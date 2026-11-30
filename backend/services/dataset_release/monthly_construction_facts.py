@@ -14,7 +14,7 @@ from .errors import SourceManifestError
 from .index_contract import DOMESTIC_INDEX_DEFINITIONS
 from .monthly_legacy_prefix import (
     LegacyMonthlyPrefix, LegacyMonthlyPrefixError, _plain_chain, _relative, _signature,
-    read_legacy_qfq_anchors, resolve_legacy_component_pin,
+    read_legacy_qfq_anchors, require_preceding_month_prefix, resolve_legacy_component_pin,
 )
 
 
@@ -279,7 +279,7 @@ def collect_suspended_daily_facts(
 
 
 def collect_qfq_construction_anchors(
-    prefix: LegacyMonthlyPrefix, *, month_start: date,
+    prefix: LegacyMonthlyPrefix, *, month_start: date, official_previous_cutoff: date | None,
     instruments: tuple[str, ...],
     checkpoint: Callable[[], None] = lambda: None,
     progress: Callable[[Mapping], None] = lambda _: None,
@@ -291,8 +291,9 @@ def collect_qfq_construction_anchors(
     factor aggregate contributes its actual one-row rolling boundary. SOURCE
     then queries precisely these raw facts in the same snapshot as the month.
     """
-    if prefix.cutoff != month_start - date.resolution:
-        raise LegacyMonthlyPrefixError("construction prefix does not precede target month")
+    require_preceding_month_prefix(prefix, month_start=month_start)
+    if prefix.cutoff != official_previous_cutoff:
+        raise LegacyMonthlyPrefixError("construction prefix cutoff is not the official last trading day of the preceding month")
     provider = _relative(resolve_legacy_component_pin(prefix, "day_meta_export")["path"]).parent
     catalog = prefix.root / provider / "instruments/all.txt"
     _plain_chain(catalog)

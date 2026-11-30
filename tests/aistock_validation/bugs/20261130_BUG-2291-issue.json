@@ -281,8 +281,12 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
+    "fresh_process_evidence": [
+      "Fresh Python from the isolated fix worktree used the original operation plan, immutable October predecessor manifest 772112c58f959748787b939e33ec874fb0766ca921d88eddbd49c131c3b3c43d and read-only official calendar. It resolved 2026-10-30 as the prior cutoff and 2026-11-30 as the target, read exact real QFQ construction anchors for 000001.SZ and 600519.SH, and rejected a missing or mismatched authoritative date. No process control or database write.",
+      "The local targeted monthly SOURCE, private preparation, BUILD bridge, index, suspension, factor and Qlib matrix passed (412 passed, 2 skipped)."
+    ],
     "inference_basis": "planned_scope",
+    "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
     "provisional": true,

@@ -48,6 +48,13 @@ class LegacyMonthlyPrefix:
     release_id: str
 
 
+def require_preceding_month_prefix(prefix: LegacyMonthlyPrefix, *, month_start: date) -> None:
+    """Check month adjacency after SOURCE verifies the official trading cutoff."""
+    previous_month_start = (month_start - date.resolution).replace(day=1)
+    if not previous_month_start <= prefix.cutoff < month_start:
+        raise LegacyMonthlyPrefixError("predecessor cutoff is outside the preceding month")
+
+
 def resolve_legacy_component_pin(prefix: LegacyMonthlyPrefix, name: str) -> Mapping[str, Any]:
     """Resolve logical roles in old or path-keyed inventories, without rewriting them.
 
