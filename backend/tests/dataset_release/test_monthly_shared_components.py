@@ -365,27 +365,30 @@ def test_sealed_suspension_supplement_is_explicit_bound_and_never_runtime_fallba
     assert cas.get_json_bounded(snapshot.source_manifest_ref, max_bytes=1024) == {}
 
 
-def test_native_suspend_keeps_pinned_prefix_and_checks_only_new_month(tmp_path):
+@pytest.mark.parametrize("previous_cutoff,day", [
+    (date(2026, 8, 31), date(2026, 9, 1)),
+    (date(2026, 10, 30), date(2026, 11, 2)),
+])
+def test_native_suspend_keeps_pinned_prefix_and_checks_only_new_month(tmp_path, previous_cutoff, day):
     import json
 
-    old_root = tmp_path / "august"
+    old_root = tmp_path / "predecessor"
     old_root.mkdir()
-    old = pd.DataFrame([{"trade_date": pd.Timestamp("2026-08-31"), "ts_code": "000005.SZ",
+    old = pd.DataFrame([{"trade_date": pd.Timestamp(previous_cutoff), "ts_code": "000005.SZ",
                          "suspend_type": "S", "suspend_timing": None}])
     old.to_parquet(old_root / "suspend.parquet", index=False)
-    (old_root / "meta.json").write_text(json.dumps({"end": "2026-08-31", "row_count": 1,
-        "daily_row_counts": {"2026-08-31": 1}}), encoding="utf-8")
+    (old_root / "meta.json").write_text(json.dumps({"end": previous_cutoff.isoformat(), "row_count": 1,
+        "daily_row_counts": {previous_cutoff.isoformat(): 1}}), encoding="utf-8")
     def pin(name):
         path = old_root / name
         return {"path": name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
-    prefix = SimpleNamespace(root=old_root, cutoff=date(2026, 8, 31), manifest_sha256="a" * 64,
+    prefix = SimpleNamespace(root=old_root, cutoff=previous_cutoff, manifest_sha256="a" * 64,
         manifest={"components": {"suspend_data": pin("suspend.parquet"), "suspend_meta": pin("meta.json")}})
-    new_root = tmp_path / "september"
+    new_root = tmp_path / "successor"
     new_root.mkdir()
-    day = date(2026, 9, 1)
     parquet, meta, keys, count = _build_suspend(root=new_root, rows=[{
         "trade_date": day, "ts_code": "000001.SZ", "suspend_type": "S", "suspend_timing": None,
-    }], pit_rows=[("000001.SZ", day, day)], calendar=(date(2026, 8, 31), day),
+    }], pit_rows=[("000001.SZ", day, day)], calendar=(previous_cutoff, day),
         profile=SimpleNamespace(start_date=date(2018, 8, 1), universe_key="pit"), cutoff=day, prefix=prefix)
     actual = pd.read_parquet(parquet)
     pd.testing.assert_frame_equal(actual.iloc[:1].reset_index(drop=True), old)
@@ -395,7 +398,7 @@ def test_native_suspend_keeps_pinned_prefix_and_checks_only_new_month(tmp_path):
     assert readback["validation_scope"] == "month_delta"
     assert readback["historical_values_validated"] == 0
     assert readback["row_count"] == 2
-    assert readback["daily_row_counts"] == {"2026-08-31": 1, "2026-09-01": 1}
+    assert readback["daily_row_counts"] == {previous_cutoff.isoformat(): 1, day.isoformat(): 1}
     assert hashlib.sha256((old_root / "suspend.parquet").read_bytes()).hexdigest() == prefix.manifest["components"]["suspend_data"]["sha256"]
 
 

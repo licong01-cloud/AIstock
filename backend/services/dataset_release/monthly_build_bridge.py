@@ -34,7 +34,9 @@ from .monthly_incremental_baseline import (
     load_monthly_incremental_baseline,
 )
 from .monthly_unified import COMPONENTS, ComponentAction as MonthlyAction
-from .monthly_legacy_prefix import LegacyMonthlyPrefix, LegacyMonthlyPrefixError, load_legacy_prefix
+from .monthly_legacy_prefix import (
+    LegacyMonthlyPrefix, LegacyMonthlyPrefixError, load_legacy_prefix, require_preceding_month_prefix,
+)
 from .profile import DatasetProfile
 from .resolution import BUILD_INPUTS_SCHEMA_VERSION
 from .resolution_processor import (
@@ -541,8 +543,10 @@ def compile_initial_monthly_build(
     )
     prefix = load_monthly_predecessor_prefix(context_plan=context_plan, profile=profile)
     month_start = target_cutoff.replace(day=1)
-    if prefix.cutoff != month_start - date.resolution:
-        raise MonthlyBuildBridgeError("monthly predecessor must end immediately before the target month")
+    try:
+        require_preceding_month_prefix(prefix, month_start=month_start)
+    except LegacyMonthlyPrefixError as exc:
+        raise MonthlyBuildBridgeError(str(exc)) from exc
     action_plan = _physical_action_plan(monthly_actions)
     if any(item.action not in {PhysicalAction.REUSE, PhysicalAction.INCREMENTAL} for item in action_plan.actions):
         raise MonthlyBuildBridgeError("historical source correction requires an approved repair input, not a full export")

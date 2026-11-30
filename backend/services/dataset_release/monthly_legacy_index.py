@@ -20,7 +20,7 @@ from .index_contract import DOMESTIC_INDEX_DEFINITIONS, IndexDefinition, index_c
 from .index_materializer import IndexContextSource, IndexMaterializationReceipt, _index_csv_frames, _normalized_rows, _to_context_frame
 from .monthly_legacy_prefix import (
     LegacyMonthlyPrefix, LegacyMonthlyPrefixError, _plain_chain, _relative, _signature,
-    resolve_legacy_component_pin,
+    require_preceding_month_prefix, resolve_legacy_component_pin,
 )
 
 
@@ -37,8 +37,7 @@ def append_legacy_index_context(
     ensure_sha256(source_bundle_sha256, field="monthly index source bundle")
     definitions = validate_index_definitions(definitions)
     start = cutoff.replace(day=1)
-    if prefix.cutoff != start - date.resolution:
-        raise LegacyMonthlyPrefixError("native index predecessor is not the preceding month")
+    require_preceding_month_prefix(prefix, month_start=start)
     _plain_chain(output_root.parent)
     if output_root.exists() or output_root.resolve().is_relative_to(prefix.root.resolve()) or prefix.root.resolve().is_relative_to(output_root.resolve()):
         raise LegacyMonthlyPrefixError("native index output root overlaps predecessor or exists")
