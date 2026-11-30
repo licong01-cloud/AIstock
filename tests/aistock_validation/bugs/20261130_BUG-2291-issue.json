@@ -38,22 +38,32 @@
   ],
   "expected": "月末休市的合法前任可推进先行和完整月更，缺少有效前一月交易尾部的前任仍被拒绝。",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/dataset_release/monthly_build_bridge.py",
+      "backend/services/dataset_release/monthly_construction_facts.py",
+      "backend/services/dataset_release/monthly_legacy_factor.py",
+      "backend/services/dataset_release/monthly_legacy_index.py",
+      "backend/services/dataset_release/monthly_legacy_prefix.py",
+      "backend/services/dataset_release/monthly_postgres_source.py",
+      "backend/services/dataset_release/monthly_shared_components.py",
+      "backend/tests/dataset_release/test_monthly_construction_facts.py",
+      "backend/tests/dataset_release/test_monthly_shared_components.py",
+      "tests/aistock_validation/bugs/20261130_BUG-2291-issue.json"
+    ],
     "added_files": [],
     "changed_files": [
-      "backend/services/dataset_release/monthly_legacy_prefix.py",
-      "backend/services/dataset_release/monthly_construction_facts.py",
-      "backend/services/dataset_release/monthly_postgres_source.py",
       "backend/services/dataset_release/monthly_build_bridge.py",
-      "backend/services/dataset_release/monthly_legacy_index.py",
-      "backend/services/dataset_release/monthly_shared_components.py",
+      "backend/services/dataset_release/monthly_construction_facts.py",
       "backend/services/dataset_release/monthly_legacy_factor.py",
+      "backend/services/dataset_release/monthly_legacy_index.py",
+      "backend/services/dataset_release/monthly_legacy_prefix.py",
+      "backend/services/dataset_release/monthly_postgres_source.py",
+      "backend/services/dataset_release/monthly_shared_components.py",
       "backend/tests/dataset_release/test_monthly_construction_facts.py",
-      "backend/tests/dataset_release/test_monthly_postgres_source.py",
-      "backend/tests/dataset_release/test_monthly_legacy_build_stage.py",
       "backend/tests/dataset_release/test_monthly_shared_components.py",
-      "backend/tests/dataset_release/test_monthly_legacy_prefix.py"
+      "tests/aistock_validation/bugs/20261130_BUG-2291-issue.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/dataset_release/monthly_legacy_prefix.py",
@@ -285,11 +295,15 @@
       "Fresh Python from the isolated fix worktree used the original operation plan, immutable October predecessor manifest 772112c58f959748787b939e33ec874fb0766ca921d88eddbd49c131c3b3c43d and read-only official calendar. It resolved 2026-10-30 as the prior cutoff and 2026-11-30 as the target, read exact real QFQ construction anchors for 000001.SZ and 600519.SH, and rejected a missing or mismatched authoritative date. No process control or database write.",
       "The local targeted monthly SOURCE, private preparation, BUILD bridge, index, suspension, factor and Qlib matrix passed (412 passed, 2 skipped)."
     ],
-    "inference_basis": "planned_scope",
+    "inference_basis": "actual_changed_files",
     "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "worker-scheduler"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "worker-scheduler",
