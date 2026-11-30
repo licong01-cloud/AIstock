@@ -270,8 +270,8 @@
   },
   "first_seen_at": "2026-11-30T18:12:48.684087Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "2e7c31e9f25dbf8227fa01f72232daba0230d9c0",
+  "fixed_at": "2026-11-30T18:22:15Z",
   "github_issue_number": 7490,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7490",
   "last_seen_at": "2026-11-30T18:12:48.684087Z",
@@ -279,6 +279,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7491",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -302,6 +303,7 @@
       "worker-scheduler"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
@@ -313,7 +315,30 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2291",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "23ce1e3aa37dc265",
+    "recorded_at": "2026-11-30T18:22:55.057871Z",
+    "runtime_contract_digest": "030e3dda72008edb83703df558ad43b6fa93b39b9343a3cb6f86efaa0a17af9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "6ec6de6dd748ecadf3a9f44379822e54488fbd6b",
+    "source_merge_commit": "2e7c31e9f25dbf8227fa01f72232daba0230d9c0",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7491",
+    "validation_evidence": [
+      "validation-receipt: id=f97891e7e901105e commit=6ec6de6dd748ecadf3a9f44379822e54488fbd6b kind=pytest plan=direct status=passed command=`rtk pytest backend/tests/dataset_release/test_monthly_construction_facts.py backend/tests/dataset_release/test_monthly_shared_components.py backend/tests/dataset_release/test_monthly_postgres_source.py backend/tests/dataset_release/test_monthly_legacy_index.py backend/tests/dataset_release/test_monthly_legacy_build_stage.py backend/tests/dataset_release/test_monthly_build_bridge.py backend/tests/dataset_release/test_monthly_legacy_prefix.py backend/tests/dataset_release/test_monthly_legacy_factor.py backend/tests/dataset_release/test_monthly_preparation_executor.py backend/tests/dataset_release/test_monthly_preparation_composition.py -q --tb=short` result=`412 passed, 2 skipped`",
+      "validation-receipt: id=3013d96b1e25ccfa commit=6ec6de6dd748ecadf3a9f44379822e54488fbd6b kind=nox plan=l0 status=passed command=`python -m nox -s l0 -- changed files` result=`passed, 0 blocking findings`",
+      "validation-receipt: id=81d1c3a4d95c2973 commit=6ec6de6dd748ecadf3a9f44379822e54488fbd6b kind=diff_check plan=direct status=passed command=`git diff --check` result=`passed`"
+    ],
+    "validation_evidence_digest": "e37f7371a24f7625c64a9506f8b5ca441a276970cb8eff4f799bbf3f472ef130"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "qlib_data"
   ],
@@ -322,6 +347,11 @@
     "fingerprint": "e6d92036f5ccf47e73e81d0a",
     "source_event_id": "FE-20261130-e6d92036f5cc"
   },
+  "validation_evidence": [
+    "validation-receipt: id=f97891e7e901105e commit=6ec6de6dd748ecadf3a9f44379822e54488fbd6b kind=pytest plan=direct status=passed command=`rtk pytest backend/tests/dataset_release/test_monthly_construction_facts.py backend/tests/dataset_release/test_monthly_shared_components.py backend/tests/dataset_release/test_monthly_postgres_source.py backend/tests/dataset_release/test_monthly_legacy_index.py backend/tests/dataset_release/test_monthly_legacy_build_stage.py backend/tests/dataset_release/test_monthly_build_bridge.py backend/tests/dataset_release/test_monthly_legacy_prefix.py backend/tests/dataset_release/test_monthly_legacy_factor.py backend/tests/dataset_release/test_monthly_preparation_executor.py backend/tests/dataset_release/test_monthly_preparation_composition.py -q --tb=short` result=`412 passed, 2 skipped`",
+    "validation-receipt: id=3013d96b1e25ccfa commit=6ec6de6dd748ecadf3a9f44379822e54488fbd6b kind=nox plan=l0 status=passed command=`python -m nox -s l0 -- changed files` result=`passed, 0 blocking findings`",
+    "validation-receipt: id=81d1c3a4d95c2973 commit=6ec6de6dd748ecadf3a9f44379822e54488fbd6b kind=diff_check plan=direct status=passed command=`git diff --check` result=`passed`"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
