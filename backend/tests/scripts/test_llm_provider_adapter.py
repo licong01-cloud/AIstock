@@ -1156,19 +1156,30 @@ def test_nightly_scheduler_advice_includes_codegraph_and_ua_refs():
     assert payload["llm_invocation_evidence"]["input_policy"] == "changed_files_recent_failures_codegraph_ua_refs_catalog_only"
 
 
-def test_nightly_scheduler_advice_rejects_live_trading_or_business_state_plans():
+def test_nightly_scheduler_advice_rejects_live_trading_or_business_state_plans(monkeypatch):
+    plan_key = "manual_business_state_plan"
+    plan = {
+        "enabled": True,
+        "runner_enabled": True,
+        "writes_business_state": True,
+        "requires_confirmation": True,
+    }
+    monkeypatch.setattr(adapter, "_catalog_plans_by_key", lambda *args, **kwargs: {plan_key: plan})
+
     payload = adapter.build_nightly_scheduler_advice(
         "deterministic",
         adapter.load_config(),
-        recent_failure_plan_keys=["miniqmt_sim_trading_hours_l5"],
+        recent_failure_plan_keys=[plan_key],
         codegraph_freshness="fresh",
         resource_budget_seconds=9000,
     )
 
     item = payload["queue"][0]
+    assert item["plan_key"] == plan_key
     assert item["allowed"] is False
     assert "writes_business_state" in item["deferred_reason"]
     assert "requires_confirmation" in item["deferred_reason"]
+    assert plan_key not in payload["executed_plan_keys"]
     assert payload["deterministic_gate"]["workflow_gate"] == "blocked"
 
 
