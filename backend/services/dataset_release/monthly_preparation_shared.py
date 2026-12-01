@@ -32,7 +32,9 @@ from .monthly_preparation_artifacts import require_preparation_domain_audit
 from .monthly_preparation_sector import materialize_preparation_sector_facts
 from .monthly_preparation_source import PreparationSourceSnapshot
 from .monthly_shared_components import (
+    _append_sector_month_sidecars,
     _build_suspend,
+    _read_sector_prefix_sidecars,
     _index_pool_intervals,
     _pit_intervals,
     _source_rows,
@@ -245,6 +247,11 @@ class MonthlyPrivateSharedPreparationExecutor:
             root / ".staging" / f"{context.operation_id}-preparation-attempt-{context.attempt}", root=root
         )
         component_root = staging / component
+        prefix = None
+        if component == "sector_context" and self.sector_membership_start < snapshot.official_cutoff.replace(day=1):
+            from .monthly_build_bridge import load_monthly_predecessor_prefix
+
+            prefix = load_monthly_predecessor_prefix(context_plan=context.plan, profile=self.profile)
         readback = prepare_shared_domain_files(
             cas=self.cas,
             snapshot=snapshot,
@@ -255,6 +262,7 @@ class MonthlyPrivateSharedPreparationExecutor:
             sector_membership_start=self.sector_membership_start,
             max_rows_in_memory=self.profile.resource_policy.validation_read_chunk_rows,
             checkpoint=checkpoint,
+            sector_prefix=prefix,
         )
         checkpoint()
         if identity != shared_preparation_identity(
@@ -387,9 +395,16 @@ def _sector_context_files(
     start: date,
     bound: int,
     checkpoint: Callable[[], None],
+    prefix=None,
 ) -> tuple[list[str], Mapping[str, Any]]:
     if not profile.start_date <= start <= snapshot.official_cutoff:
         raise ComponentPreparationError("private sector policy window differs")
+    month_start = snapshot.official_cutoff.replace(day=1)
+    if prefix is None and start < month_start <= calendar[0]:
+        raise ComponentPreparationError("private sector month requires an immutable historical predecessor")
+    if prefix is not None and calendar[0] < month_start:
+        raise ComponentPreparationError("private sector tail calendar overlaps the inherited scope")
+    summary_start = calendar[0] if prefix is not None else start
     facts = materialize_preparation_sector_facts(
         cas=cas,
         snapshot=snapshot,
@@ -421,7 +436,7 @@ def _sector_context_files(
     code_map = validate_release_sw_l2_code_map(code_payload)
     publication_evidence = {}
     quote_payload = build_quote_availability_payload(
-        code_map=code_map, required_start=start, cutoff=snapshot.official_cutoff,
+        code_map=code_map, required_start=summary_start, cutoff=snapshot.official_cutoff,
         classification_rows=classify,
         quote_observations=publication_quote_observations(root / "facts" / "sector_data.h5", chunk_rows=bound),
         evidence=publication_evidence,
@@ -430,9 +445,23 @@ def _sector_context_files(
     membership, market, counts = summarize_sector_context(
         sector_h5=root / "facts" / "sector_data.h5", profile=profile,
         enricher=enricher, code_map=code_map, quote=quote,
-        calendar=calendar, pit_rows=pit_rows, start=start,
+        calendar=calendar, pit_rows=pit_rows, start=summary_start,
         cutoff=snapshot.official_cutoff, bound=bound, checkpoint=checkpoint,
+        market_start=summary_start if prefix is not None else None,
     )
+    if prefix is not None:
+        old_member, old_market = _read_sector_prefix_sidecars(prefix, code_map)
+        membership, market = _append_sector_month_sidecars(
+            old_membership=old_member, old_market=old_market, new_membership=membership, new_market=market,
+            calendar=tuple(old_market["trade_date"]) + tuple(calendar),
+            predecessor_cutoff=prefix.cutoff, cutoff=snapshot.official_cutoff,
+        )
+        validate_membership_frame(
+            membership, id_to_code=code_map.id_to_code, required_start=start, required_end=snapshot.official_cutoff,
+        )
+        validate_market_context_frame(market, required_end=snapshot.official_cutoff)
+        counts = {**counts, "validation_scope": "month_delta", "historical_sector_values_read": 0,
+                  "predecessor_manifest_sha256": prefix.manifest_sha256}
     _write_json(root / "sector_code_map.json", code_payload)
     _write_json(root / "sector_quote_availability.json", quote_payload)
     membership.to_parquet(root / "sector_membership_spans.parquet", index=False)
@@ -619,6 +648,7 @@ def prepare_shared_domain_files(
     sector_membership_start: date,
     max_rows_in_memory: int = 100_000,
     checkpoint: Callable[[], None] = lambda: None,
+    sector_prefix=None,
 ) -> Mapping[str, Any]:
     """Materialize one logical domain and return a private scoped readback."""
     if component not in _GATES:
@@ -682,6 +712,7 @@ def prepare_shared_domain_files(
             start=sector_membership_start,
             bound=max_rows_in_memory,
             checkpoint=checkpoint,
+            prefix=sector_prefix,
         )
     body = {
         "schema_version": PRIVATE_SHARED_DOMAIN_SCHEMA,

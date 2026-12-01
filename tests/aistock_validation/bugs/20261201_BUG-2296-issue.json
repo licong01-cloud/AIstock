@@ -32,16 +32,26 @@
   ],
   "expected": "月末非交易日的前任可继承，历史值及交易边界保持准确，行业失败的真实状态被记录，独立组件仍可完成。",
   "file_scope_contract": {
-    "added_files": [],
-    "changed_files": [
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261201_BUG-2296-issue.json",
+      "backend/services/dataset_release/monthly_preparation_composition.py",
       "backend/services/dataset_release/monthly_preparation_shared.py",
       "backend/services/dataset_release/monthly_shared_components.py",
-      "backend/services/dataset_release/monthly_preparation_composition.py",
-      "backend/tests/dataset_release/test_monthly_preparation_sector.py",
       "backend/tests/dataset_release/test_monthly_preparation_composition.py",
+      "backend/tests/dataset_release/test_monthly_preparation_sector.py",
       "backend/tests/dataset_release/test_monthly_shared_components.py"
     ],
-    "changed_files_source": "planned_intake",
+    "added_files": [],
+    "changed_files": [
+      "tests/aistock_validation/bugs/20261201_BUG-2296-issue.json",
+      "backend/services/dataset_release/monthly_preparation_composition.py",
+      "backend/services/dataset_release/monthly_preparation_shared.py",
+      "backend/services/dataset_release/monthly_shared_components.py",
+      "backend/tests/dataset_release/test_monthly_preparation_composition.py",
+      "backend/tests/dataset_release/test_monthly_preparation_sector.py",
+      "backend/tests/dataset_release/test_monthly_shared_components.py"
+    ],
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/dataset_release/monthly_preparation_shared.py",
@@ -179,11 +189,19 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "fresh_process_evidence": [
+      "Fresh worktree Python read the original operation plan, restored the exact frozen attempt-3 PIT and monthly classification via CAS, and verified the pinned 2026-10-30 predecessor manifest 772112c58f959748787b939e33ec874fb0766ca921d88eddbd49c131c3b3c43d. Replayed 103502 November sector stock-day rows from the failed attempt read-only; merged and validated 5416 spans for 5151 stocks covering 2024-07-01 through 2026-11-30 and 1292 market sessions, with no historical sector H5 scan or DB write.",
+      "Focused regression verified real month-tail sidecars join pinned history, non-trading month end handling, changed industry identity rejection, and continuing independent prices while retaining an actual industry failure."
+    ],
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "worker-scheduler"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "worker-scheduler",
