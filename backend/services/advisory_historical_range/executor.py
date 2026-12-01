@@ -344,6 +344,11 @@ class HistoricalRangeDayExecutor:
                     claim=claim,
                     candidate_prefetch_per_program=candidate_prefetch_per_program,
                 )
+            elif program.selection_input_source_plan is not None:
+                candidate_ref = self._candidate_producer.revalidate_candidate(
+                    request_payload=request_payload, research_program_id=program.research_program_id,
+                    decision_trade_date=claim.decision_trade_date, request_artifact_ref=claim.request_ref,
+                    candidate_ref=candidate_ref)
             candidate_payload = _load_candidate_payload(store=self._artifact_store, ref=candidate_ref)
             _validate_candidate_for_claim(
                 claim=claim,
@@ -556,34 +561,33 @@ class HistoricalRangeDayExecutor:
                 if (claim.range_run_id, trade_date) not in self._prefetched_candidates:
                     missing_dates.append(trade_date)
         if missing_dates:
-            with ThreadPoolExecutor(max_workers=len(missing_dates)) as pool:
-                futures = {
-                    pool.submit(
-                        self._candidate_producer.produce,
-                        request_payload=request_payload,
-                        research_program_id=claim.research_program_id,
-                        decision_trade_date=trade_date,
-                        request_artifact_ref=claim.request_ref,
-                    ): trade_date
-                    for trade_date in missing_dates
-                }
-                produced: dict[Any, HistoricalRangeArtifactRefV1] = {}
-                for future in as_completed(futures):
-                    trade_date = futures[future]
-                    try:
-                        result = future.result()
-                    except Exception as exc:
-                        if trade_date == claim.decision_trade_date:
-                            raise
-                        LOGGER.warning(
-                            "R3 candidate prefetch failed without changing current-day execution "
-                            "range_run_id=%s decision_trade_date=%s error_type=%s",
-                            claim.range_run_id,
-                            trade_date,
-                            type(exc).__name__,
-                        )
-                        continue
-                    produced[trade_date] = result.candidate_artifact_ref
+            batch_produce = getattr(self._candidate_producer, "produce_dates", None)
+            if callable(batch_produce):
+                results = batch_produce(request_payload=request_payload, research_program_id=claim.research_program_id,
+                                        decision_trade_dates=tuple(missing_dates), current_trade_date=claim.decision_trade_date,
+                                        request_artifact_ref=claim.request_ref)
+                produced = {day: result.candidate_artifact_ref for day, result in results.items()}
+            else:
+                # Compatibility for explicitly supplied legacy providers. The
+                # production factory above uses the bounded shared node batch.
+                with ThreadPoolExecutor(max_workers=len(missing_dates)) as pool:
+                    futures = {
+                        pool.submit(self._candidate_producer.produce, request_payload=request_payload,
+                                    research_program_id=claim.research_program_id, decision_trade_date=trade_date,
+                                    request_artifact_ref=claim.request_ref): trade_date for trade_date in missing_dates
+                    }
+                    produced = {}
+                    for future in as_completed(futures):
+                        trade_date = futures[future]
+                        try:
+                            result = future.result()
+                        except Exception as exc:
+                            if trade_date == claim.decision_trade_date:
+                                raise
+                            LOGGER.warning("R3 candidate prefetch future day failed range_run_id=%s date=%s error_type=%s",
+                                           claim.range_run_id, trade_date, type(exc).__name__)
+                            continue
+                        produced[trade_date] = result.candidate_artifact_ref
             with self._prefetch_lock:
                 for trade_date, ref in produced.items():
                     existing = self._prefetched_candidates.setdefault((claim.range_run_id, trade_date), ref)
@@ -807,6 +811,26 @@ class HistoricalRangeDayExecutor:
             mark_ref=mark_ref,
         )
         error_json = {"reason_codes": list(reason_codes), "stage": stage, "error_type": type(error).__name__}
+        if (isinstance(error, HistoricalRangeContractError)
+                and error.reason_code == "ADVISORY_HR_SOURCE_REVISION_MISMATCH"):
+            # Only identifiers and scalar digests/counts from the source verifier
+            # belong in the durable receipt; never persist arbitrary exceptions,
+            # connection parameters, or the original message/context wholesale.
+            source_context = {
+                key: value
+                for key in (
+                    "requirement_id", "revision_id", "source_role", "dataset_id", "partition_ref",
+                    "package_id", "component_id", "decision_trade_date",
+                    "expected_revision_hash", "actual_revision_hash",
+                    "expected_content_hash", "actual_content_hash",
+                    "expected_row_count", "actual_row_count",
+                    "expected_schema_fingerprint", "actual_schema_fingerprint",
+                )
+                if type(value := error.context.get(key)) in (str, int)
+                and (not isinstance(value, str) or len(value) <= 512)
+            }
+            if source_context:
+                error_json["source_revision_context"] = source_context
         if isinstance(error, TradingCoreError):
             error_json["domain_error_code"] = error.error_code
         elif isinstance(error, HistoricalRangeSourceInputUnavailable):
@@ -2004,6 +2028,13 @@ def _failure_input_hash(
 
 
 def _classify_failure(exc: Exception) -> tuple[HistoricalRangeDayStatus, tuple[str, ...]]:
+    from .input_source_plan import SourcePlanError
+    from .selection_signal_kernel import SelectionSignalBatchError
+
+    if isinstance(exc, SelectionSignalBatchError):
+        return _classify_failure(exc.cause)
+    if isinstance(exc, SourcePlanError):
+        return HistoricalRangeDayStatus.FAILED, (exc.reason_code,)
     if isinstance(exc, HistoricalRangeDayWaitingInput):
         return HistoricalRangeDayStatus.WAITING_INPUT, exc.reason_codes
     if isinstance(exc, HistoricalRangeSourceInputUnavailable):
