@@ -22,6 +22,12 @@
       "actor": "issue_flow",
       "note": "Promoted from IC-20260814-e7f1c5daaec6",
       "timestamp": "2026-08-14T09:38:42.347841Z"
+    },
+    {
+      "action": "bind_existing_postfix_runtime_witness",
+      "actor": "Codex",
+      "timestamp": "2026-12-01T17:18:45.153591+00:00",
+      "note": "Witness receipts and original failure remain distinct. Frozen result hashes and runtime source ancestry verified. No runtime validator or success criteria changed."
     }
   ],
   "evidence_uris": [
@@ -100,7 +106,7 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-operations/ahrop_17dcb4ce0ba99506ebca2ad072b0ad23",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-operations/ahrop_40e1c292a6661e17428944353ee417e0",
     "fresh_process_evidence": [
       "Fresh Python process ran the outcome parent heartbeat ownership regressions: same-owner renewal, lost-ownership surfacing, and finalization with the heartbeat-updated row_version all passed"
     ],
@@ -228,5 +234,17 @@
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-45%"
     }
+  },
+  "runtime_acceptance_witness": {
+    "schema_version": "advisory_existing_witness_rebinding_v1",
+    "previous_probe_retained_as_failure": "http://127.0.0.1:8001/api/v1/advisory/historical-range-operations/ahrop_17dcb4ce0ba99506ebca2ad072b0ad23",
+    "current_probe": "http://127.0.0.1:8001/api/v1/advisory/historical-range-operations/ahrop_40e1c292a6661e17428944353ee417e0",
+    "contract_id_unchanged": "run_terminal_success",
+    "proof_path": "X:\\AIstock_temp\\ADVISORY\\advisory-three-runtime-closeout-20261201T1708Z\\existing-success-proof.json",
+    "proof_sha256": "7167be2a19113202b1cfdd767a41d0630a18c489865d099c21f6752091feed30",
+    "source_fix_reimplemented": false,
+    "business_database_written": false,
+    "replay_started": false,
+    "reason": "Use an already-committed post-fix native execution covering the original defect. This verifies the fix without relaunching obsolete failed research or rewriting its state."
   }
 }
