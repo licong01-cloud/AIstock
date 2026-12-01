@@ -31,15 +31,24 @@
   ],
   "expected": "先行日线和分钟的辅助事实使用同一封存的实际行情键，不扩大 PIT。独立共享组件可推进；缺行、重复和非法数据仍报错。",
   "file_scope_contract": {
-    "added_files": [],
-    "changed_files": [
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261201_BUG-2292-issue.json",
       "backend/services/dataset_release/build_stage.py",
       "backend/services/dataset_release/monthly_preparation_composition.py",
       "backend/services/dataset_release/monthly_preparation_executor.py",
       "backend/tests/dataset_release/test_monthly_preparation_composition.py",
       "backend/tests/dataset_release/test_monthly_preparation_executor.py"
     ],
-    "changed_files_source": "planned_intake",
+    "added_files": [],
+    "changed_files": [
+      "tests/aistock_validation/bugs/20261201_BUG-2292-issue.json",
+      "backend/services/dataset_release/build_stage.py",
+      "backend/services/dataset_release/monthly_preparation_composition.py",
+      "backend/services/dataset_release/monthly_preparation_executor.py",
+      "backend/tests/dataset_release/test_monthly_preparation_composition.py",
+      "backend/tests/dataset_release/test_monthly_preparation_executor.py"
+    ],
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/dataset_release/build_stage.py",
@@ -162,11 +171,19 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "fresh_process_evidence": [
+      "Fresh test processes executed the actual SOURCE-private BUILD stage with canonical PIT, price limit source filtering, both real daily and 240-label minute stock transformers, and isolated bin failure. Before-entry quote facts retained exact limit rows and the PIT span was unchanged. The shared-domain execution-order regression confirmed all four independent shared outputs precede the bin failure.",
+      "Read-only production query confirms that November 30 daily and stk_limit facts exist outside active buy PIT for 000010.SZ, 000056.SZ, 000078.SZ, 000488.SZ, and 000609.SZ. The prior SOURCE audit passed the suspend_limit gate with 103502 of 103502 covered stock-days. No database writes or service control."
+    ],
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "worker-scheduler"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "worker-scheduler",
