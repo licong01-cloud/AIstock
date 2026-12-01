@@ -7,7 +7,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2267",
-  "closed_at": null,
+  "closed_at": "2026-12-01T03:37:36.949500Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -133,10 +133,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
-    "post_restart_receipt_ref": null,
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_worktrees/BUG-2267-close-sync-20261120/tmp/issue_workflow/BUG-2267/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2267",
+      "business_smoke_semantic": {
+        "contract_id": "local_data_freshness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "f23ba2fea91167937b7ff2b852ba7811b3c98f9d4851b6f2049773e577d40a40",
+      "expected_identity": "c2eb34a738a6c65064d23cb6c26794b00907a671",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-11-21T15:38:55.604549Z",
+      "mode": "read_only",
+      "observed_identity": "fd8c4d6d5d855c847088ae12a78ef29de1bfae76",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "7392b0b0f80de2b54fda7fd8df12385478019c1ac2cbe02c054b11d1525be2ca",
+      "receipt_sha256": "00c2478b8286b3242ab95d9a7dafe000882a99345982ea8a71cbb8d4e689e105",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "3a77ede8eaff3396798787dde3238916c4798a6440dfc35a552a4553826dacc9",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -167,7 +189,7 @@
     ],
     "validation_evidence_digest": "b75f7c65a3bb411bb034acf57ec8e288d66eea972b795d51b015208878186a13"
   },
-  "status": "fixed_source_pending_user_restart",
+  "status": "verified",
   "suspected_modules": [
     "local_data"
   ],
