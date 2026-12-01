@@ -44,9 +44,13 @@ class _Repository:
         self,
         snapshots: dict[str, AdjFactorSnapshot],
         price_dates: dict[str, frozenset[dt.date]],
+        *,
+        delist_dates: dict[str, dt.date] | None = None,
     ) -> None:
         self.snapshots = snapshots
         self.price_dates = price_dates
+        self.delist_dates = delist_dates or {}
+        self.full_day_suspensions: frozenset[dt.date] = frozenset()
         self.staged: dict[str, AdjFactorSnapshot] = {}
         self.apply_calls = 0
         self.basis_normalizations: list[dict[str, Any]] = []
@@ -54,7 +58,8 @@ class _Repository:
     def list_symbol_scopes(self, *, end_date: dt.date, symbols: Sequence[str] | None = None) -> Sequence[SymbolScope]:
         requested = set(symbols or self.snapshots)
         return [
-            SymbolScope(symbol, min({self.snapshots[symbol].first_date, *self.price_dates[symbol]}))
+            SymbolScope(symbol, min({self.snapshots[symbol].first_date, *self.price_dates[symbol]}),
+                        self.delist_dates.get(symbol))
             for symbol in sorted(requested)
         ]
 
@@ -63,6 +68,9 @@ class _Repository:
 
     def load_price_dates(self, symbol: str, *, end_date: dt.date) -> frozenset[dt.date]:
         return self.price_dates[symbol]
+
+    def load_full_day_suspensions(self, symbol: str, *, dates: Sequence[dt.date]) -> frozenset[dt.date]:
+        return self.full_day_suspensions.intersection(dates)
 
     def begin_stage(self) -> None:
         self.staged.clear()
@@ -397,6 +405,44 @@ def test_reconcile_fails_closed_when_provider_omits_a_raw_price_date() -> None:
     assert repository.apply_calls == 0
 
 
+def test_verified_prefix_repair_inserts_only_named_rows_and_is_idempotent():
+    symbol = "000005.SZ"
+    first_local = DAY_3 + dt.timedelta(days=3)
+    last = first_local + dt.timedelta(days=1)
+    local_rows = [(first_local, "3.5"), (last, "4.0")]
+    source_rows = _provider_rows(symbol, [(DAY_1, "3.5"), (DAY_2, "3.5"), (DAY_3, "3.5"), *local_rows])
+    repository = _Repository({symbol: _snapshot(symbol, _rows(symbol, local_rows))}, {symbol: frozenset()})
+    reconciler = _reconciler(repository, _SequencedProvider({symbol: [source_rows]}))
+
+    dry = reconciler.repair_verified_prefix(symbol=symbol, dates=[DAY_1, DAY_3], end_date=last, dry_run=True)
+    assert dry["addition_dates"] == [DAY_1.isoformat(), DAY_3.isoformat()]
+    assert dry["written_row_count"] == repository.apply_calls == 0
+    applied = reconciler.repair_verified_prefix(symbol=symbol, dates=[DAY_1, DAY_3], end_date=last)
+    assert applied["written_row_count"] == 2
+    assert repository.snapshots[symbol].rows == _rows(symbol, [(DAY_1, "3.5"), (DAY_3, "3.5"), *local_rows])
+    assert reconciler.repair_verified_prefix(symbol=symbol, dates=[DAY_1, DAY_3], end_date=last)["status"] == "unchanged"
+    assert repository.apply_calls == 1
+
+
+@pytest.mark.parametrize("target_present,changed_overlap,error", [
+    (False, False, "lacks a requested"),
+    (True, True, "exact local suffix"),
+])
+def test_prefix_repair_rejects_unproven_source_keys_and_restatements(target_present, changed_overlap, error):
+    symbol = "000005.SZ"
+    earlier = DAY_1 - dt.timedelta(days=1)
+    local = _snapshot(symbol, _rows(symbol, [(DAY_2, "3"), (DAY_3, "4")]))
+    upstream = [(earlier, "3"), (DAY_2, "3" if not changed_overlap else "3.1"), (DAY_3, "4")]
+    if target_present:
+        upstream.append((DAY_1, "3"))
+    repository = _Repository({symbol: local}, {symbol: frozenset()})
+    reconciler = _reconciler(repository, _SequencedProvider({symbol: [_provider_rows(symbol, upstream)]}))
+
+    with pytest.raises(AdjFactorHistoryReconcileError, match=error):
+        reconciler.repair_verified_prefix(symbol=symbol, dates=[DAY_1], end_date=DAY_3)
+    assert repository.apply_calls == 0
+
+
 def test_reconcile_retains_only_a_bounded_nontrading_source_omission() -> None:
     symbol = "002231.SZ"
     local = _snapshot(
@@ -419,6 +465,62 @@ def test_reconcile_retains_only_a_bounded_nontrading_source_omission() -> None:
     assert repository.apply_calls == 0
 
 
+def test_reconcile_preserves_a_legacy_carry_across_a_source_precision_upgrade() -> None:
+    symbol = "000156.SZ"
+    target_day = DAY_3 + dt.timedelta(days=3)
+    local = _snapshot(symbol, _rows(symbol, [(DAY_1, "1.007"), (DAY_2, "1.007"), (DAY_3, "0.969")]))
+    provider_rows = _provider_rows(symbol, [(DAY_1, "1.0069"), (DAY_3, "0.9695"), (target_day, "0.9695")])
+    repository = _Repository({symbol: local}, {symbol: frozenset({DAY_1, DAY_3, target_day})})
+    reconciler = _reconciler(repository, _SequencedProvider({symbol: [provider_rows]}))
+
+    first = reconciler.reconcile(end_date=target_day, symbols=[symbol], scope_date=target_day, independent=True)
+    repeated = reconciler.reconcile(end_date=target_day, symbols=[symbol], scope_date=target_day, independent=True)
+
+    assert first["failures"] == repeated["failures"] == []
+    assert first["retained_nontrading_row_count"] == repeated["retained_nontrading_row_count"] == 1
+    assert repository.snapshots[symbol].rows == _rows(
+        symbol, [(DAY_1, "1.0069"), (DAY_2, "1.007"), (DAY_3, "0.9695"), (target_day, "0.9695")],
+    )
+    assert repository.apply_calls == 1
+    assert repeated["status"] == "unchanged"
+
+
+def test_reconcile_preserves_rounded_carry_when_both_source_boundaries_confirm_one_value() -> None:
+    symbol = "000545.SZ"
+    local = _snapshot(symbol, _rows(symbol, [(DAY_1, "1.701"), (DAY_2, "1.701"), (DAY_3, "2.2112")]))
+    provider_rows = _provider_rows(symbol, [(DAY_1, "1.7006"), (DAY_3, "1.7006")])
+    repository = _Repository({symbol: local}, {symbol: frozenset({DAY_1, DAY_3})})
+    reconciler = _reconciler(repository, _SequencedProvider({symbol: [provider_rows]}))
+
+    receipt = reconciler.reconcile(end_date=DAY_3, independent=True)
+
+    assert receipt["failures"] == []
+    assert repository.snapshots[symbol].rows == _rows(
+        symbol, [(DAY_1, "1.7006"), (DAY_2, "1.701"), (DAY_3, "1.7006")],
+    )
+    assert receipt["downstream_invalidation"]["instruments"] == [symbol]
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_reconcile_requires_full_day_evidence_for_a_carry_only_correlated_to_the_new_trade(confirmed: bool) -> None:
+    symbol = "600567.SH"
+    local = _snapshot(symbol, _rows(symbol, [(DAY_1, "4.2141"), (DAY_2, "4.2141")]))
+    provider_rows = _provider_rows(symbol, [(DAY_1, "4.2138"), (DAY_3, "4.2141")])
+    repository = _Repository({symbol: local}, {symbol: frozenset({DAY_1, DAY_3})})
+    if confirmed:
+        repository.full_day_suspensions = frozenset({DAY_2})
+    reconciler = _reconciler(repository, _SequencedProvider({symbol: [provider_rows]}))
+
+    receipt = reconciler.reconcile(end_date=DAY_3, independent=True)
+
+    if confirmed:
+        assert receipt["failed_symbols"] == []
+        assert repository.snapshots[symbol].rows[1] == local.rows[1]
+    else:
+        assert receipt["failed_symbols"] == [symbol]
+        assert repository.apply_calls == 0
+
+
 def test_reconcile_rejects_an_unbounded_nontrading_source_omission() -> None:
     symbol = "002231.SZ"
     local = _snapshot(
@@ -433,6 +535,72 @@ def test_reconcile_rejects_an_unbounded_nontrading_source_omission() -> None:
             repository,
             _SequencedProvider({symbol: [provider_rows, provider_rows]}),
         ).reconcile(end_date=DAY_3)
+
+    assert repository.apply_calls == 0
+
+
+def test_dated_repair_admits_historical_listing_and_reads_current_suffix(monkeypatch):
+    symbol = "600001.SH"
+    local = _snapshot(symbol, _rows(symbol, [(DAY_3, "3")]))
+    repository = _Repository({symbol: local}, {symbol: frozenset({DAY_3})})
+    provider_rows = _provider_rows(symbol, [(DAY_1, "2"), (DAY_3, "3")])
+    reconciler = _reconciler(repository, _SequencedProvider({symbol: [provider_rows, provider_rows]}))
+
+    def scoped_listing(*, end_date, symbols):
+        assert end_date == DAY_1 and symbols == [symbol]
+        return [SymbolScope(symbol, DAY_1)]
+
+    def current_history(requested, *, end_date):
+        assert requested == symbol and end_date == DAY_3
+        return local
+
+    monkeypatch.setattr(repository, "list_symbol_scopes", scoped_listing)
+    monkeypatch.setattr(repository, "load_snapshot", current_history)
+
+    receipt = reconciler.reconcile(end_date=DAY_3, scope_date=DAY_1, symbols=[symbol], independent=True)
+
+    assert receipt["failures"] == []
+    assert receipt["written_row_count"] == 2
+    assert [row.trade_date for row in repository.snapshots[symbol].rows] == [DAY_1, DAY_3]
+
+
+@pytest.mark.parametrize("restated", [False, True])
+def test_reconcile_preserves_post_delist_rows_without_requiring_provider_coverage(restated):
+    symbol = "600001.SH"
+    local = _snapshot(symbol, _rows(symbol, [(DAY_1, "3"), (DAY_2, "9")]))
+    provider_rows = _provider_rows(symbol, [(DAY_1, "4" if restated else "3")])
+    repository = _Repository({symbol: local}, {symbol: frozenset({DAY_1})}, delist_dates={symbol: DAY_1})
+
+    receipt = _reconciler(repository, _SequencedProvider({symbol: [provider_rows, provider_rows]})).reconcile(
+        end_date=DAY_3, independent=True,
+    )
+
+    assert receipt["failures"] == []
+    assert receipt["retained_nontrading_row_count"] == 0
+    assert receipt["retained_post_delist_rows"] == [
+        {"symbol": symbol, "trade_date": DAY_2.isoformat(), "delist_date": DAY_1.isoformat()},
+    ]
+    assert receipt["retained_post_delist_row_count"] == 1
+    assert repository.apply_calls == int(restated)
+    assert repository.snapshots[symbol].rows[-1] == local.rows[-1]
+
+
+@pytest.mark.parametrize("delist_date,traded_tail,error", [
+    (None, False, "unbounded or changed"),
+    (DAY_2, False, "unbounded or changed"),
+    (DAY_1, True, "omits a traded local date"),
+])
+def test_reconcile_does_not_bypass_required_history(delist_date, traded_tail, error):
+    symbol = "600001.SH"
+    local = _snapshot(symbol, _rows(symbol, [(DAY_1, "3"), (DAY_2, "9")]))
+    provider_rows = _provider_rows(symbol, [(DAY_1, "3")])
+    repository = _Repository(
+        {symbol: local}, {symbol: frozenset({DAY_1, DAY_2} if traded_tail else {DAY_1})},
+        delist_dates={symbol: delist_date} if delist_date else None,
+    )
+
+    with pytest.raises(AdjFactorHistoryReconcileError, match=error):
+        _reconciler(repository, _SequencedProvider({symbol: [provider_rows, provider_rows]})).reconcile(end_date=DAY_3)
 
     assert repository.apply_calls == 0
 
@@ -735,8 +903,8 @@ class _TransactionCursor:
     def fetchall(self):
         sql = self.connection.sql[-1]
         # Model the query's provider population, not a strategy eligibility pool.
-        rows = [("000001.SZ", DAY_1), ("302132.SZ", DAY_1), ("600001.SH", DAY_1),
-                ("920196.BJ", DAY_1), ("200011.SZ", DAY_1), ("900901.SH", DAY_1)]
+        rows = [("000001.SZ", DAY_1, None), ("302132.SZ", DAY_1, None), ("600001.SH", DAY_1, DAY_2),
+                ("920196.BJ", DAY_1, None), ("200011.SZ", DAY_1, None), ("900901.SH", DAY_1, None)]
         if "'^(00|30)[0-9]{4}\\.SZ$'" in sql:
             return rows[:4]
         return rows
@@ -778,6 +946,7 @@ def test_adj_factor_scope_uses_a_share_provider_population_not_all_quotes():
     conn = _TransactionConnection(autocommit=False, in_transaction=False)
     scopes = PostgresAdjFactorHistoryRepository(conn).list_symbol_scopes(end_date=DAY_1)
     assert [scope.symbol for scope in scopes] == ["000001.SZ", "302132.SZ", "600001.SH", "920196.BJ"]
+    assert scopes[2].delist_date == DAY_2
     assert "stock_universe" not in conn.sql[-1]  # ST, delisted and aliases remain in history.
 
 

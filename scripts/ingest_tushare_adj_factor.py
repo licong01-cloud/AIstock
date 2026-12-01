@@ -112,11 +112,21 @@ def parse_args() -> argparse.Namespace:
         default=int(os.getenv("ADJ_FACTOR_HISTORY_MAX_PAGES", "4")),
         help="Maximum backward pages for provider-limited long histories",
     )
-    parser.add_argument(
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
         "--history-reconcile-symbol",
         action="append",
         default=None,
         help="Limit reconciliation to one symbol; repeat only for controlled diagnostics",
+    )
+    scope.add_argument(
+        "--history-reconcile-symbols-stdin",
+        action="store_true",
+        help="Read the exact incremental repair scope as a JSON array from standard input",
+    )
+    parser.add_argument(
+        "--scheduled-daily", action="store_true",
+        help="Report daily partition and history reconciliation outcomes independently",
     )
     parser.add_argument(
         "--history-reconcile-dry-run",
@@ -128,7 +138,23 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Ignored placeholder; kept for compatibility with scheduler default args",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.history_reconcile_symbols_stdin:
+        if args.mode != "incremental":
+            parser.error("--history-reconcile-symbols-stdin requires incremental mode")
+        try:
+            symbols = json.load(sys.stdin)
+        except (json.JSONDecodeError, OSError):
+            parser.error("invalid JSON for the adj_factor repair scope")
+        if not isinstance(symbols, list) or not symbols or any(
+            not isinstance(symbol, str) or not symbol.strip() for symbol in symbols
+        ):
+            parser.error("adj_factor repair scope must be a non-empty array of stock codes")
+        args.history_reconcile_symbol = symbols
+    if args.scheduled_daily and (args.mode != "incremental" or args.history_reconcile_symbol
+                                 or args.history_reconcile_dry_run):
+        parser.error("--scheduled-daily requires full-scope incremental ingestion")
+    return args
 
 
 def _date_range(d0: dt.date, d1: dt.date) -> List[dt.date]:
@@ -383,7 +409,9 @@ def _resume_checkpoint(conn, end_date: dt.date, job_id) -> Dict[str, Any]:
             "collection_started_at": checkpoint.get("collection_started_at")}
 
 
-def _record_history_state(conn, day: dt.date, status: str, *, failures=(), job_id=None) -> None:
+def _record_history_state(
+    conn, day: dt.date, status: str | None, *, failures=(), job_id=None, recovered_symbols=(),
+) -> None:
     """Reuse the existing partition metadata; no extra table or success authority."""
     from backend.services.data_integrity.repository import schema_installed, enqueue_validation, IntegrityRepository
     if not schema_installed(conn):
@@ -392,14 +420,28 @@ def _record_history_state(conn, day: dt.date, status: str, *, failures=(), job_i
     if previous:
         conn.autocommit = False
     try:
-        IntegrityRepository().ensure_partition(conn, "adj_factor", day)
-        value = {"status": status, "end_date": day.isoformat(), "job_id": str(job_id),
-                 "failed_symbols": sorted({f["symbol"] for f in failures})}
+        if status is not None:
+            IntegrityRepository().ensure_partition(conn, "adj_factor", day)
         with conn.cursor() as cur:
             cur.execute("""SELECT metadata->'adj_factor_history' FROM market.dataset_date_refresh_audit
                 WHERE dataset='adj_factor' AND trade_date=%s AND data_source='canonical_db' FOR UPDATE""", (day,))
             row = cur.fetchone()
             previous_value = (row[0] if row else None) or {}
+            if status is None:
+                blocked = set(previous_value.get("failed_symbols", ()))
+                verified = blocked.intersection(recovered_symbols)
+                if previous_value.get("status") != "PARTIAL" or not verified:
+                    conn.commit()
+                    return
+                cur.execute("""SELECT ts_code FROM market.adj_factor WHERE trade_date=%s
+                    AND ts_code=ANY(%s) AND adj_factor>0 AND adj_factor<'Infinity'::double precision""",
+                    (day, sorted(verified)))
+                blocked.difference_update(code for (code,) in cur.fetchall())
+                value = {**previous_value, "status": "PARTIAL" if blocked else "COMPLETE",
+                         "job_id": str(job_id), "failed_symbols": sorted(blocked)}
+            else:
+                value = {"status": status, "end_date": day.isoformat(), "job_id": str(job_id),
+                         "failed_symbols": sorted({f["symbol"] for f in failures})}
             if all(previous_value.get(key) == value[key] for key in ("status", "end_date", "failed_symbols")):
                 conn.commit()
                 return
@@ -470,6 +512,7 @@ def run_history_ingestion(conn, args, job_id, end_date: dt.date) -> Dict[str, An
                 calls_per_minute=args.history_reconcile_rate_per_minute,
                 max_pages=args.history_reconcile_max_pages,
             ).reconcile(end_date=effective_end, symbols=args.history_reconcile_symbol,
+                        scope_date=end_date if args.history_reconcile_symbol else None,
                         dry_run=dry_run, independent=True, progress=checkpoint, completed=completed)
             if latest and not dry_run:
                 checkpoint(latest, force=True)
@@ -477,9 +520,13 @@ def run_history_ingestion(conn, args, job_id, end_date: dt.date) -> Dict[str, An
             receipt["collection_started_at"] = collection_started_at
             receipt["collection_finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
             receipt["source_observation_policy"] = "per_security_stable_reads_same_collection_checkpoints"
-            if full_scope and not dry_run:
-                _record_history_state(conn, end_date, "PARTIAL" if receipt["failures"] else "COMPLETE",
-                                      failures=receipt["failures"], job_id=job_id)
+            if not dry_run:
+                if full_scope:
+                    _record_history_state(conn, end_date, "PARTIAL" if receipt["failures"] else "COMPLETE",
+                                          failures=receipt["failures"], job_id=job_id)
+                elif receipt["completed_symbols"]:
+                    _record_history_state(conn, end_date, None, job_id=job_id,
+                                          recovered_symbols=receipt["completed_symbols"])
             return receipt
         except Exception:
             if latest and not dry_run:
@@ -553,6 +600,27 @@ def run_ingestion(
     return stats
 
 
+def _scheduled_daily_partitions(conn, start_date: dt.date, end_date: dt.date) -> list[dict[str, Any]]:
+    """Read the canonical daily contract after history writes have committed."""
+    from backend.services.data_integrity.catalog import obligations
+    from backend.services.data_integrity.validation import PhysicalValidator
+
+    obligation = next(o for o in obligations()[0] if o.dataset == "adj_factor")
+    validator = PhysicalValidator()
+    previous = conn.autocommit
+    conn.autocommit = False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        return [
+            {"fact_date": str(day), **validator.validate(conn, obligation, day, 0).as_dict()}
+            for day in _trading_dates(conn, min(start_date, end_date), end_date)
+        ]
+    finally:
+        conn.rollback()
+        conn.autocommit = previous
+
+
 def main() -> None:
     args = parse_args()
     mode = (args.mode or "init").strip().lower()
@@ -624,6 +692,7 @@ def main() -> None:
 
         try:
             history_receipt = None
+            daily_partitions = None
             if mode == "incremental":
                 _log(
                     conn,
@@ -633,7 +702,13 @@ def main() -> None:
                     "this is the only incremental market.adj_factor write path",
                 )
                 history_receipt = run_history_ingestion(conn, args, job_id, end_date)
-                if history_receipt.get("failures"):
+                if getattr(args, "scheduled_daily", False):
+                    daily_partitions = _scheduled_daily_partitions(conn, start_date, end_date)
+                    if any(partition["state"] != "VALID" for partition in daily_partitions):
+                        _finish_job(conn, job_id, "failed", {"history_reconciliation": history_receipt,
+                                                           "daily_partitions": daily_partitions})
+                        raise RuntimeError("adj_factor scheduled daily partition did not validate")
+                elif history_receipt.get("failures"):
                     _finish_job(conn, job_id, "failed", {"history_reconciliation": history_receipt})
                     raise RuntimeError(f"adj_factor history unresolved: {history_receipt['failed_symbols']}")
                 _log(
@@ -673,6 +748,8 @@ def main() -> None:
             finish_summary = {"stats": stats}
             if history_receipt is not None:
                 finish_summary["history_reconciliation"] = history_receipt
+            if daily_partitions is not None:
+                finish_summary["daily_partitions"] = daily_partitions
             _finish_job(conn, job_id, "success", finish_summary)
             print(
                 f"[DONE] adj_factor mode={mode} stats={stats} "

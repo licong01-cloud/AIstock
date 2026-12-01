@@ -463,6 +463,30 @@ def run_preparation_build_stage(
     }
 
 
+def _private_bin_quote_days(
+    source: ArtifactReadyPreparationBuildSource | None,
+    component: Component,
+    *,
+    staging: Path,
+    trading_days: tuple[date, ...],
+    checkpoint: Callable[[], None],
+) -> tuple[tuple[str, date], ...]:
+    if source is None:
+        return ()
+    from .monthly_quote_population import observed_daily_fact_days, observed_quote_days
+
+    population = observed_daily_fact_days if component is Component.DAILY_BIN else observed_quote_days
+    return population(
+        _merged_rows(
+            source, component, "kline_daily_raw", staging=staging,
+            key=lambda row: (str(row["ts_code"]), _as_date(row["trade_date"])),
+            checkpoint=checkpoint,
+        ),
+        known_codes=frozenset(source.qfq_authority.by_code),
+        trading_days=trading_days,
+    )
+
+
 def _prepare(
     invocation: BuildStageInvocation,
     *,
@@ -594,11 +618,16 @@ def _prepare(
         dump_operations.extend(daily_preparation["qlib_dump_operations"])
         ledger.chunk("daily-bounded-patch")
     else:
+        quote_days = _private_bin_quote_days(
+            private_source, Component.DAILY_BIN, staging=staging,
+            trading_days=trading_days, checkpoint=checkpoint,
+        )
         transform = CanonicalStockTransformSpec(
             cutoff=pit.cutoff,
             pit_snapshot=pit,
             trading_days=trading_days,
             qfq_denominators=source.qfq_authority,
+            quote_days=quote_days,
         )
         daily_metrics = CanonicalStockTransformMetrics("daily_bin")
         daily_rows = CanonicalStockTransformer().transform_daily(
@@ -626,6 +655,7 @@ def _prepare(
                 staging=staging,
                 key=lambda row: (str(row["ts_code"]), _as_date(row["trade_date"])),
                 checkpoint=checkpoint,
+                quote_days=quote_days,
             ),
             suspend_rows=_merged_rows(
                 source,
@@ -700,11 +730,16 @@ def _prepare(
         ledger.chunk("minute-bounded-patch")
     else:
         minute_days = tuple(value for value in trading_days if value >= invocation.profile.minute_start_date)
+        quote_days = _private_bin_quote_days(
+            private_source, Component.MINUTE_BIN, staging=staging,
+            trading_days=minute_days, checkpoint=checkpoint,
+        )
         minute_transform = CanonicalStockTransformSpec(
             cutoff=pit.cutoff,
             pit_snapshot=pit,
             trading_days=minute_days,
             qfq_denominators=source.qfq_authority,
+            quote_days=quote_days,
         )
         minute_metrics = CanonicalStockTransformMetrics("minute_bin")
         minute_rows = CanonicalStockTransformer().transform_minute(
@@ -741,6 +776,7 @@ def _prepare(
                 staging=staging,
                 key=lambda row: (str(row["ts_code"]), _as_date(row["trade_date"])),
                 checkpoint=checkpoint,
+                quote_days=quote_days,
             ),
             suspend_rows=_merged_rows(
                 source,

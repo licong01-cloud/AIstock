@@ -432,8 +432,13 @@ class PostgresMonthlySourceAdapter:
             # Any historical PIT member can remain a holding after buy exit.
             # Construction anchors are boundary facts, not buy eligibility.
             codes = tuple(sorted(set(fact_stock_codes).union(span.ts_code for span in pit.spans)))
-            return collect_qfq_construction_anchors(prefix, month_start=start, instruments=codes,
-                                                    checkpoint=checkpoint, progress=progress)
+            with session_factory(self.profile.resource_policy) as session:
+                official = session.fetch_one("official_cutoff", {"cutoff": start - date.resolution})
+            return collect_qfq_construction_anchors(
+                prefix, month_start=start,
+                official_previous_cutoff=official["official_cutoff"] if official is not None else None,
+                instruments=codes, checkpoint=checkpoint, progress=progress,
+            )
 
         sector_mapping = None
         if self.profile.profile == CANONICAL_PROFILE_ID:

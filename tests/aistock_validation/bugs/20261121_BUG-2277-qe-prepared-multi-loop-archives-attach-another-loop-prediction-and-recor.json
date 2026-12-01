@@ -1,0 +1,414 @@
+{
+  "actual": "Prepared experiment rows store the default index, which archives use as the Prediction Store lookup key. In this incident later Loops point to _L1.",
+  "allowed_write_scope": [
+    "backend/services/quantevolver/qe_run_registry.py",
+    "backend/services/quantevolver/qe_prepared_workspace_batch.py",
+    "backend/services/qe_archive/source_assembler.py",
+    "backend/services/qe_archive/archive_service.py",
+    "backend/services/qe_archive/payload_extractor.py",
+    "backend/tests/qe_archive/test_round3_fixes.py",
+    "backend/tests/quantevolver/test_qe_prepared_workspace_batch.py",
+    "tests/aistock_validation/bugs/20261121_BUG-2277-qe-prepared-multi-loop-archives-attach-another-loop-prediction-and-recor.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2277",
+  "closed_at": "2026-11-21T16:42:23.994831Z",
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-11-21T16:09:37.613171Z",
+  "description": "Prepared experiment rows store the default index, which archives use as the Prediction Store lookup key. In this incident later Loops point to _L1.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261121-f2d1bc2fa47e",
+      "timestamp": "2026-11-21T16:09:37.613155Z"
+    }
+  ],
+  "evidence_uris": [],
+  "expected": "Preserve the verified workspace Loop and separate actual account recorder from frozen training producer assets. Recover the exact 16 historical bindings only after DEV checks, preserving original run IDs and economics.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/qe_archive/archive_service.py",
+      "backend/services/qe_archive/payload_extractor.py",
+      "backend/services/qe_archive/source_assembler.py",
+      "backend/services/quantevolver/qe_prepared_workspace_batch.py",
+      "backend/services/quantevolver/qe_run_registry.py",
+      "backend/tests/qe_archive/test_round3_fixes.py",
+      "backend/tests/quantevolver/test_qe_prepared_workspace_batch.py",
+      "tests/aistock_validation/bugs/20261121_BUG-2277-qe-prepared-multi-loop-archives-attach-another-loop-prediction-and-recor.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/services/qe_archive/archive_service.py",
+      "backend/services/qe_archive/payload_extractor.py",
+      "backend/services/qe_archive/source_assembler.py",
+      "backend/services/quantevolver/qe_prepared_workspace_batch.py",
+      "backend/services/quantevolver/qe_run_registry.py",
+      "backend/tests/qe_archive/test_round3_fixes.py",
+      "backend/tests/quantevolver/test_qe_prepared_workspace_batch.py",
+      "tests/aistock_validation/bugs/20261121_BUG-2277-qe-prepared-multi-loop-archives-attach-another-loop-prediction-and-recor.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/quantevolver/qe_run_registry.py",
+        "backend/services/quantevolver/qe_prepared_workspace_batch.py",
+        "backend/services/qe_archive/source_assembler.py",
+        "backend/services/qe_archive/archive_service.py",
+        "backend/services/qe_archive/payload_extractor.py",
+        "backend/tests/qe_archive/test_round3_fixes.py",
+        "backend/tests/quantevolver/test_qe_prepared_workspace_batch.py"
+      ],
+      "impacted_modules": [
+        "qe.core",
+        "qe.single_experiment",
+        "qe.custom_evolution",
+        "qe.auto_evolution",
+        "qe.enhanced_metrics",
+        "qe.data_completeness",
+        "qe.archive",
+        "qe.archive_handlers",
+        "paper_v2"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/quantevolver/qe_run_registry.py",
+          "impact_modules": [
+            "qe.single_experiment",
+            "qe.custom_evolution",
+            "qe.auto_evolution",
+            "qe.enhanced_metrics",
+            "qe.data_completeness"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_services"
+        },
+        {
+          "file": "backend/services/quantevolver/qe_prepared_workspace_batch.py",
+          "impact_modules": [
+            "qe.single_experiment",
+            "qe.custom_evolution",
+            "qe.auto_evolution",
+            "qe.enhanced_metrics",
+            "qe.data_completeness"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_services"
+        },
+        {
+          "file": "backend/services/qe_archive/source_assembler.py",
+          "impact_modules": [
+            "qe.data_completeness",
+            "qe.enhanced_metrics"
+          ],
+          "primary_module": "qe.archive",
+          "risk_level": "high",
+          "rule_id": "qe_archive_services"
+        },
+        {
+          "file": "backend/services/qe_archive/archive_service.py",
+          "impact_modules": [
+            "qe.data_completeness",
+            "qe.enhanced_metrics"
+          ],
+          "primary_module": "qe.archive",
+          "risk_level": "high",
+          "rule_id": "qe_archive_services"
+        },
+        {
+          "file": "backend/services/qe_archive/payload_extractor.py",
+          "impact_modules": [
+            "qe.data_completeness",
+            "qe.enhanced_metrics"
+          ],
+          "primary_module": "qe.archive",
+          "risk_level": "high",
+          "rule_id": "qe_archive_services"
+        },
+        {
+          "file": "backend/tests/qe_archive/test_round3_fixes.py",
+          "impact_modules": [
+            "qe.archive",
+            "qe.data_completeness",
+            "paper_v2"
+          ],
+          "primary_module": "qe.archive_handlers",
+          "risk_level": "high",
+          "rule_id": "qe_archive_handlers"
+        },
+        {
+          "file": "backend/tests/quantevolver/test_qe_prepared_workspace_batch.py",
+          "impact_modules": [
+            "qe.auto_evolution",
+            "qe.enhanced_metrics"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_remaining_tests"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/quantevolver/qe_run_registry.py",
+        "backend/services/quantevolver/qe_prepared_workspace_batch.py",
+        "backend/services/qe_archive/source_assembler.py",
+        "backend/services/qe_archive/archive_service.py",
+        "backend/services/qe_archive/payload_extractor.py",
+        "backend/tests/qe_archive/test_round3_fixes.py",
+        "backend/tests/quantevolver/test_qe_prepared_workspace_batch.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/quantevolver/qe_run_registry.py",
+      "backend/services/quantevolver/qe_prepared_workspace_batch.py",
+      "backend/services/qe_archive/source_assembler.py",
+      "backend/services/qe_archive/archive_service.py",
+      "backend/services/qe_archive/payload_extractor.py",
+      "backend/tests/qe_archive/test_round3_fixes.py",
+      "backend/tests/quantevolver/test_qe_prepared_workspace_batch.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/quantevolver/qe_run_registry.py",
+      "backend/services/quantevolver/qe_prepared_workspace_batch.py",
+      "backend/services/qe_archive/source_assembler.py",
+      "backend/services/qe_archive/archive_service.py",
+      "backend/services/qe_archive/payload_extractor.py",
+      "backend/tests/qe_archive/test_round3_fixes.py",
+      "backend/tests/quantevolver/test_qe_prepared_workspace_batch.py"
+    ]
+  },
+  "first_seen_at": "2026-11-21T16:09:37.613171Z",
+  "fix_branch": null,
+  "fix_commit": "f6160884d7f06a87cee74486b4b154ebdfe6ac72",
+  "fixed_at": "2026-11-21T16:29:56Z",
+  "github_issue_number": 7431,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7431",
+  "last_seen_at": "2026-11-21T16:09:37.613171Z",
+  "module": "qe.archive",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7436",
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "qe_read_backend",
+    "qe_archive_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/qe-archive/health",
+    "fresh_process_evidence": [
+      "Fresh tracked source resolved the three graph tasks against the original Prediction Store and the signed native completion/consumption references. All 16 exact history rows were repaired and read back in an isolated transaction on existing DEV. Experimental and Archive IDs, account metrics and curves stayed unchanged. DEV rollback was independently verified. Receipt tmp/handoff/qe-graph-mainline-next-15h-20261121/bug2277_dev_lineage.json SHA256 a33eadf07c4058a0cae451c6667b9825c5ae58faf00db057ebec2baa064816ee.",
+      "Fresh registry DEV transaction wrote Loop9 through QERunRegistry.reserve_single and rolled back; focused archive, prepared workspace, lifecycle and manual selection tests passed 67 cases."
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "post_restart_effective_gate": "passed",
+    "post_restart_note": "After the user reloads backend-main, verify runtime identity and read back the exact 16 BUG-2277 records. Compare Archive IDs, task ID and Loop, replay and producer recorder identities, and Prediction Store SHA256 against the repair receipt. Preserve historical payloads and all economics. No execution node changes or compute replay.",
+    "post_restart_receipt_ref": "F:/Dev/AIstock/tmp/issue_workflow/BUG-2277/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2277",
+      "business_smoke_semantic": {
+        "contract_id": "health_ok",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "7e566e34089b329cf71fc329d390e789019c7e3cf6ad0e6b1b910a736e01a7c6",
+      "expected_identity": "f6160884d7f06a87cee74486b4b154ebdfe6ac72",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-11-21T16:41:44.510891Z",
+      "mode": "read_only",
+      "observed_identity": "f6160884d7f06a87cee74486b4b154ebdfe6ac72",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "5bf0972f93d71409cc2d11b57899cf46f5779e2c216a95798251255cb9518a11",
+      "receipt_sha256": "5a1f1c091bd5f3ab1efb7b746c19b0189c5f71150825c76cbd85dfe0f8f24e9f",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "6b6eeaa08df9f4bfb329f58dddf9e6cc8d7b530f345258b7d3184d7311e20802",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
+    "provisional": false,
+    "runtime_identity_match": true,
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2277",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "afdb1ae278b3ffc5",
+    "recorded_at": "2026-11-21T16:30:53.330654Z",
+    "runtime_contract_digest": "7e566e34089b329cf71fc329d390e789019c7e3cf6ad0e6b1b910a736e01a7c6",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "478a46dbd95283da689df47ce4f34d8de38fbe15",
+    "source_merge_commit": "f6160884d7f06a87cee74486b4b154ebdfe6ac72",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7436",
+    "validation_evidence": [
+      "validation-receipt: id=6bc5a6cfd6e2a23b commit=478a46dbd95283da689df47ce4f34d8de38fbe15 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed at 478a46d`",
+      "validation-receipt: id=6c9ff8072ef63b56 commit=478a46dbd95283da689df47ce4f34d8de38fbe15 kind=pytest plan=direct status=passed command=`python -m pytest -q backend/tests/qe_archive/test_round3_fixes.py -k prepared_archive or source_assembler or history_projection` result=`passed (7 cases)`",
+      "validation-receipt: id=ca85f89421848fb8 commit=478a46dbd95283da689df47ce4f34d8de38fbe15 kind=pytest plan=direct status=passed command=`python -m pytest -q backend/tests/quantevolver/test_qe_prepared_workspace_batch.py` result=`passed (5 cases)`",
+      "validation-receipt: id=e3d49231a61c5ddd commit=478a46dbd95283da689df47ce4f34d8de38fbe15 kind=pytest plan=direct status=passed command=`python -m pytest -q backend/tests/qe_archive/test_qe_asset_lifecycle.py backend/tests/qe_archive/test_manual_ingestion_selection.py` result=`passed (55 cases)`",
+      "validation-receipt: id=ef86ca7bd14c1004 commit=478a46dbd95283da689df47ce4f34d8de38fbe15 kind=ruff plan=direct status=passed command=`ruff check and git diff --check` result=`passed`"
+    ],
+    "validation_evidence_digest": "2fd5bf8f45c8f01cc981e3dfbe132b78e170ad8e246b5033b4c3c811b50b7b4f"
+  },
+  "status": "verified",
+  "suspected_modules": [
+    "qe.archive"
+  ],
+  "title": "QE prepared multi-Loop archives attach another Loop prediction and recorder",
+  "trigger_condition": {
+    "fingerprint": "f2d1bc2fa47e8742f5fea39f",
+    "source_event_id": "FE-20261121-f2d1bc2fa47e"
+  },
+  "validation_evidence": [
+    "validation-receipt: id=6bc5a6cfd6e2a23b commit=478a46dbd95283da689df47ce4f34d8de38fbe15 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed at 478a46d`",
+    "validation-receipt: id=6c9ff8072ef63b56 commit=478a46dbd95283da689df47ce4f34d8de38fbe15 kind=pytest plan=direct status=passed command=`python -m pytest -q backend/tests/qe_archive/test_round3_fixes.py -k prepared_archive or source_assembler or history_projection` result=`passed (7 cases)`",
+    "validation-receipt: id=ca85f89421848fb8 commit=478a46dbd95283da689df47ce4f34d8de38fbe15 kind=pytest plan=direct status=passed command=`python -m pytest -q backend/tests/quantevolver/test_qe_prepared_workspace_batch.py` result=`passed (5 cases)`",
+    "validation-receipt: id=e3d49231a61c5ddd commit=478a46dbd95283da689df47ce4f34d8de38fbe15 kind=pytest plan=direct status=passed command=`python -m pytest -q backend/tests/qe_archive/test_qe_asset_lifecycle.py backend/tests/qe_archive/test_manual_ingestion_selection.py` result=`passed (55 cases)`",
+    "validation-receipt: id=ef86ca7bd14c1004 commit=478a46dbd95283da689df47ce4f34d8de38fbe15 kind=ruff plan=direct status=passed command=`ruff check and git diff --check` result=`passed`",
+    "post-restart 16 live pointer readbacks and read-only stale Loop 1 enrichment regressions -> passed (16/16 source hashes and economics matched; 10 producer and replay recorder pairs)"
+  ],
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "qe.archive",
+        "qe_read",
+        "qe_archive"
+      ],
+      "plans": [
+        "qe_read_backend",
+        "qe_archive_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "qe.archive",
+          "qe_read",
+          "qe_archive"
+        ],
+        "plans": [
+          "qe_read_backend",
+          "qe_archive_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}
