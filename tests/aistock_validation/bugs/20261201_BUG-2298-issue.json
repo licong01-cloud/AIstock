@@ -28,12 +28,18 @@
   ],
   "expected": "复用月更前序月份检查，沿用SOURCE的正式交易日证据，合并当月因子增量。",
   "file_scope_contract": {
-    "added_files": [],
-    "changed_files": [
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261201_BUG-2298-issue.json",
       "backend/services/dataset_release/build_stage.py",
       "backend/tests/dataset_release/test_monthly_legacy_factor.py"
     ],
-    "changed_files_source": "planned_intake",
+    "added_files": [],
+    "changed_files": [
+      "tests/aistock_validation/bugs/20261201_BUG-2298-issue.json",
+      "backend/services/dataset_release/build_stage.py",
+      "backend/tests/dataset_release/test_monthly_legacy_factor.py"
+    ],
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/dataset_release/build_stage.py",
@@ -111,11 +117,20 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "fresh_process_evidence": [
+      "Fresh-process factor-stage regression uses a pinned 2026-10-30 predecessor and a 2026-11-30 target month. The original factor entry fails both November cases at the natural month-end check. With the shared month-adjacency rule, both cases build and verify all eight native factor aggregates without changing the predecessor.",
+      "Fresh pytest process passed 363 tests across native factor, monthly shared components, retained BUILD resume, and monthly PostgreSQL source. L0 passed on the two exact changed paths.",
+      "Live readback of the original operation retains the sealed attempt-4 SOURCE checkpoint and the attempt-4 build directory with 5237 daily and 5222 minute CSV inputs ending on 2026-11-30. The runtime worker remains on its old source until the user-owned backend restart."
+    ],
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "worker-scheduler"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "worker-scheduler",

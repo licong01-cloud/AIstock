@@ -116,7 +116,11 @@ from .index_context_candidate_manifest import (
     validate_index_context_candidate_manifest,
 )
 from .minute_overlay import canonical_session_times
-from .monthly_legacy_prefix import read_legacy_qfq_anchors, resolve_legacy_component_pin
+from .monthly_legacy_prefix import (
+    read_legacy_qfq_anchors,
+    require_preceding_month_prefix,
+    resolve_legacy_component_pin,
+)
 from .pit import (
     DATASET_CANDIDATE_MANIFEST_SCHEMA,
     FrozenPitSnapshot,
@@ -1929,14 +1933,13 @@ def _patch_legacy_factor_component(
     source_digest = ensure_sha256(invocation.build_inputs.get("source_bundle_sha256"), field="monthly source bundle")
     prefix = load_monthly_predecessor_prefix(context_plan=invocation.build_inputs["monthly_legacy_predecessor"], profile=invocation.profile)
     start = pit.cutoff.replace(day=1)
+    require_preceding_month_prefix(prefix, month_start=start)
     repaired_prefixes, null_repairs = {}, []
     repair_inputs = invocation.build_inputs.get("monthly_repair_inputs")
     if repair_inputs is not None:
         from .monthly_repair_inputs import repair_materials, validate_monthly_repair_inputs
         validate_monthly_repair_inputs(repair_inputs, predecessor=prefix, target_cutoff=pit.cutoff)
         repaired_prefixes, null_repairs = repair_materials(repair_inputs, predecessor=prefix)
-    if prefix.cutoff != start - date.resolution:
-        raise CandidateBuildStageError("legacy factor predecessor is not the preceding month")
     codes = tuple(source.qfq_authority.by_code)
     # A September IPO cannot have an August rolling seed. Use the physical
     # provider catalog to avoid searching the unindexed historical H5 for it.
