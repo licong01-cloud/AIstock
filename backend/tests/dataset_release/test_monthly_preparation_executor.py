@@ -347,6 +347,74 @@ def test_private_index_csv_dependency_reuses_the_real_completed_index(physical):
     assert not (new / "prepared-component.json").exists()
 
 
+@pytest.mark.parametrize("dataset,component", [
+    ("daily_bin", Component.DAILY_BIN), ("minute_bin", Component.MINUTE_BIN),
+])
+def test_private_bin_uses_sealed_non_buy_quote_keys_for_price_limits(physical, monkeypatch, dataset, component):
+    from datetime import datetime
+
+    from backend.services.dataset_release import build_stage as stages
+    from backend.services.dataset_release.artifact_ready_build_source import _filter_stk_limit_rows_to_pit
+    from backend.services.dataset_release.canonical_stock_transformer import (
+        MINUTE_SESSION_TIMES, build_qfq_denominator_authority,
+    )
+    from backend.services.dataset_release.pit import freeze_pit_snapshot
+
+    _, _, source, _, _ = physical
+    code = "000001.SZ"
+    before_entry = source.cutoff.replace(day=29)
+    days = (before_entry, source.cutoff)
+    source.profile.minute_start_date = before_entry
+    source.trading_days = lambda: days
+    source.pit_snapshot = freeze_pit_snapshot([
+        {"ts_code": code, "eligible_start": source.cutoff, "eligible_end": source.cutoff,
+         "entry_reason": None, "exit_reason": None},
+    ], universe_key="test", rule_version="test", scope_start=before_entry, cutoff=source.cutoff,
+       state_identity="test", source_fingerprint_sha256="a" * 64, parameter_hash="b" * 64)
+    factors = [{"ts_code": code, "trade_date": day, "adj_factor": 2.0} for day in days]
+    source.qfq_authority = build_qfq_denominator_authority(factors, pit_snapshot=source.pit_snapshot,
+                                                          cutoff=source.cutoff)
+    index_rows = tuple(source.index_rows())
+    source.index_rows = lambda: iter({**row, "trade_date": day} for day in days for row in index_rows)
+    index = Component.DOMESTIC_INDEX_CONTEXT
+    source.component_manifests[component] = dict(source.component_manifests[index])
+    if component is Component.MINUTE_BIN:
+        del source.component_manifests[index]
+    raw = {"ts_code": code, "open_li": 9500, "high_li": 10000, "low_li": 9000,
+           "close_li": 10000, "volume_hand": 100, "amount_li": 123000}
+    facts = {
+        "kline_daily_raw": [{**raw, "trade_date": day} for day in days],
+        "adj_factor": factors,
+        "stk_limit": [{"ts_code": code, "trade_date": day, "pre_close": 9.5,
+                       "up_limit": 11.0, "down_limit": 9.0} for day in days],
+        "suspend_d": [],
+        "kline_minute_raw": [{**raw, "trade_time": datetime.combine(day, label).isoformat(sep=" ") + "+08:00",
+                              "freq": "1m"} for day in days for label in MINUTE_SESSION_TIMES],
+    }
+
+    def merged_rows(_source, _component, name, *, quote_days=(), **_):
+        if name == "stk_limit":
+            return _filter_stk_limit_rows_to_pit(facts[name], source.pit_snapshot, quote_days=quote_days)
+        return iter(facts[name])
+
+    class Materialized(Exception):
+        pass
+
+    def assert_stock_rows(_self, spec, *, rows, checkpoint):
+        actual = list(rows)
+        assert spec == dataset
+        assert len(actual) == (2 if dataset == "daily_bin" else 480)
+        assert len(source.pit_snapshot.spans) == 1
+        assert source.pit_snapshot.spans[0].eligible_start == source.cutoff
+        raise Materialized
+
+    monkeypatch.setattr(stages, "_merged_rows", merged_rows)
+    monkeypatch.setattr(stages, "_bin_spec", lambda _invocation, *, dataset, **_: dataset)
+    monkeypatch.setattr(stages.DailyMinuteCsvPreparer, "prepare", assert_stock_rows)
+    with pytest.raises(Materialized):
+        execute(physical)
+
+
 @pytest.mark.skipif(os.getenv("AISTOCK_MONTHLY_REAL_QLIB_TEST") != "1", reason="requires existing WSL Qlib toolchain")
 def test_real_wsl_private_daily_minute_dump_finalize_and_recovery(physical, monkeypatch):
     """Actual official dump processes, never a fabricated binary writer.
