@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from backend.services.simulation_runtime.localsim_replay_recovery import (
+    FAILED_EVIDENCE_ARCHIVE_PATTERN,
     LocalSimReplayRecoverRequestV1, LocalSimReplayRecoveryCheckV1,
 )
 
 from datetime import date
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -26,6 +27,7 @@ from backend.services.simulation_runtime.localsim_cutover_readiness import Local
 from backend.services.simulation_runtime.localsim_dependencies import (
     build_localsim_product_service,
     build_localsim_profile_service,
+    build_localsim_pit_migration_service,
     build_localsim_query_service,
     build_localsim_economic_query_service,
 )
@@ -49,6 +51,9 @@ from backend.services.simulation_runtime.localsim_product_control import (
 )
 from backend.services.simulation_runtime.localsim_query import LocalSimListResponseV1, LocalSimQueryService
 from backend.services.simulation_runtime.localsim_runtime_profile_service import LocalSimRuntimeProfileService
+from backend.services.simulation_runtime.localsim_pit_migration import (
+    LocalSimPitMigrationRequest, LocalSimPitMigrationService,
+)
 from backend.services.simulation_runtime.ops import SimulationRuntimeOpsService
 from backend.services.simulation_runtime.successor_models import LocalSimReplayStatus, SimulationAccountStatus
 from backend.services.simulation_runtime.tca_read_api import ExecutionTcaReadService
@@ -62,6 +67,42 @@ from backend.services.trading_core.errors import (
 )
 
 router = APIRouter(prefix="/simulation-runtime", tags=["simulation-runtime"])
+
+
+def get_localsim_dual_mode_service():
+    from backend.services.simulation_execution.localsim.dual_mode_projection import DualModeReadService
+    from backend.services.simulation_runtime.localsim_workbench_presentation import strategy_name
+
+    return DualModeReadService(name_resolver=strategy_name)
+
+
+@router.get("/localsim/comparisons")
+def localsim_comparison_studies(service=Depends(get_localsim_dual_mode_service)):
+    try:
+        return service.list_studies()
+    except TradingCoreError as exc:
+        _raise_localsim_http(exc)
+
+
+@router.get("/localsim/comparisons/{study_id}")
+def localsim_comparison_detail(study_id: str, service=Depends(get_localsim_dual_mode_service)):
+    try:
+        return service.detail(study_id)
+    except TradingCoreError as exc:
+        _raise_localsim_http(exc)
+
+
+@router.get("/localsim/comparisons/{study_id}/accounts/{account_id}")
+def localsim_comparison_account(study_id: str, account_id: str,
+                               view: Literal["positions", "trades", "orders", "actions", "pnl"] = "positions",
+                               start: str | None = None, end: str | None = None,
+                               cursor: str | None = None, page_size: int = Query(default=50, ge=1, le=200),
+                               service=Depends(get_localsim_dual_mode_service)):
+    try:
+        return service.account_view(study_id, account_id, view=view, start=start, end=end,
+                                     cursor=cursor, page_size=page_size)
+    except TradingCoreError as exc:
+        _raise_localsim_http(exc)
 
 DESTRUCTIVE_MINIQMT_OPERATOR_COMMANDS = frozenset(
     {
@@ -103,6 +144,33 @@ def get_localsim_product_service() -> LocalSimProductControlPlaneService:
 
 def get_localsim_profile_service() -> LocalSimRuntimeProfileService:
     return build_localsim_profile_service()
+
+
+def get_localsim_pit_migration_service() -> LocalSimPitMigrationService:
+    return build_localsim_pit_migration_service()
+
+
+@router.get("/localsim/accounts/{account_id}/pit-migration")
+def plan_localsim_pit_migration(
+    account_id: str,
+    service: LocalSimPitMigrationService = Depends(get_localsim_pit_migration_service),
+):
+    try:
+        return service.plan(account_id)
+    except Exception as exc:
+        _raise_http(exc)
+
+
+@router.post("/localsim/accounts/{account_id}/pit-migration")
+def apply_localsim_pit_migration(
+    account_id: str,
+    request: LocalSimPitMigrationRequest,
+    service: LocalSimPitMigrationService = Depends(get_localsim_pit_migration_service),
+):
+    try:
+        return service.apply(account_id, request)
+    except Exception as exc:
+        _raise_http(exc)
 
 
 def get_localsim_query_service() -> LocalSimQueryService:
@@ -467,9 +535,10 @@ def cancel_localsim_replay(
 def inspect_localsim_replay_recovery(
     replay_job_id: str,
     service: LocalSimProductControlPlaneService = Depends(get_localsim_product_service),
+    archive_ref: Annotated[str | None, Query(pattern=FAILED_EVIDENCE_ARCHIVE_PATTERN)] = None,
 ) -> LocalSimReplayRecoveryCheckV1:
     try:
-        return service.inspect_replay_recovery(replay_job_id)
+        return service.inspect_replay_recovery(replay_job_id, archive_ref=archive_ref) if archive_ref else service.inspect_replay_recovery(replay_job_id)
     except TradingCoreError as exc:
         _raise_localsim_http(exc)
 

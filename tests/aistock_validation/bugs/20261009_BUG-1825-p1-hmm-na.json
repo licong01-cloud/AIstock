@@ -7,7 +7,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-1825",
-  "closed_at": null,
+  "closed_at": "2026-12-01T06:07:26.651492Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -29,15 +29,15 @@
   "expected": "103个计划收益日不得因reader冷启动人为缺失；真实合法NA继续保留，源缺失/hash漂移fail closed；新旧模型参数完全不变",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261009_BUG-1825-p1-hmm-na.json",
       "backend/services/hmm_risk/frozen_l2_history_input.py",
-      "backend/tests/hmm_risk/test_frozen_l2_history_input.py"
+      "backend/tests/hmm_risk/test_frozen_l2_history_input.py",
+      "tests/aistock_validation/bugs/20261009_BUG-1825-p1-hmm-na.json"
     ],
     "added_files": [],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261009_BUG-1825-p1-hmm-na.json",
       "backend/services/hmm_risk/frozen_l2_history_input.py",
-      "backend/tests/hmm_risk/test_frozen_l2_history_input.py"
+      "backend/tests/hmm_risk/test_frozen_l2_history_input.py",
+      "tests/aistock_validation/bugs/20261009_BUG-1825-p1-hmm-na.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -85,8 +85,8 @@
   },
   "first_seen_at": "2026-10-09T05:52:07.383304Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "13afc8550ac903be8c21ce8482c756c9049e36b4",
+  "fixed_at": "2026-10-09T06:25:06Z",
   "github_issue_number": 5820,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/5820",
   "last_seen_at": "2026-10-09T05:52:07.383304Z",
@@ -94,6 +94,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/5821",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -117,9 +118,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_cleanup_receipts/hmm-retire-20261201-135541/BUG-1825-fresh-runtime.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-1825",
+      "business_smoke_semantic": {
+        "contract_id": "openapi_document",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "3bd1771dfd27621c8836771a2cfbcd66dff00fa4e1dfffefff11e16650a92cef",
+      "expected_identity": "13afc8550ac903be8c21ce8482c756c9049e36b4",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-01T06:07:16.039740Z",
+      "mode": "read_only",
+      "observed_identity": "7929640dac0d68f6ac324b6545dd9bd97f1c9045",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "406a9a7a3d9027451078ae5aa830fa9c90d989774288fe371da907e10b407560",
+      "receipt_sha256": "6c3abe403ce99197fa5716f98c1220fe1c0a986c50d747ddf0d76acaad0ae6df",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "82ba0de2be80b09bd1f132356e0213b0e5ad4da4a57cf111e2fc10a308479f87",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -129,7 +153,33 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-1825",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "097bb00d8ef797ad",
+    "recorded_at": "2026-10-09T06:25:48.519403Z",
+    "runtime_contract_digest": "3bd1771dfd27621c8836771a2cfbcd66dff00fa4e1dfffefff11e16650a92cef",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "a2539943e67cb5535f90f3ddd017a8d4b7141a17",
+    "source_merge_commit": "13afc8550ac903be8c21ce8482c756c9049e36b4",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/5821",
+    "validation_evidence": [
+      "validation-receipt: id=77a4a1e4907717f1 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=nox plan=hmm_risk_pr_slice status=passed command=`python -m nox -s hmm_risk_pr_slice -- backend/tests/hmm_risk/test_frozen_l2_history_input.py backend/tests/hmm_risk/test_frozen_l2_history.py backend/tests/hmm_risk/test_validate_frozen_l2_history.py` result=`passed`",
+      "validation-receipt: id=c40eea296ff90675 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=nox plan=validation_module_registry_l0 status=passed command=`python -m nox -s validation_module_registry_l0` result=`passed`",
+      "validation-receipt: id=c8aa8928967386b3 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`",
+      "validation-receipt: id=2fbc85c825501670 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=ruff plan=direct status=passed command=`rtk ruff check backend/services/hmm_risk/frozen_l2_history_input.py backend/tests/hmm_risk/test_frozen_l2_history_input.py` result=`passed`",
+      "validation-receipt: id=5ff3f87fcaaf18a9 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=compile plan=direct status=passed command=`python -m py_compile backend/services/hmm_risk/frozen_l2_history_input.py backend/tests/hmm_risk/test_frozen_l2_history_input.py` result=`passed`",
+      "validation-receipt: id=a439e3de7086e0ca commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=diff_check plan=direct status=passed command=`git diff --check` result=`passed`"
+    ],
+    "validation_evidence_digest": "eb27d5f503317b0210e1a6572053b154fc50432476474d5b93b303ced21cb987"
+  },
+  "status": "verified",
   "suspected_modules": [
     "hmm.risk"
   ],
@@ -138,6 +188,14 @@
     "fingerprint": "3e85235452c6202931e8bd27",
     "source_event_id": "FE-20261009-3e85235452c6"
   },
+  "validation_evidence": [
+    "validation-receipt: id=77a4a1e4907717f1 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=nox plan=hmm_risk_pr_slice status=passed command=`python -m nox -s hmm_risk_pr_slice -- backend/tests/hmm_risk/test_frozen_l2_history_input.py backend/tests/hmm_risk/test_frozen_l2_history.py backend/tests/hmm_risk/test_validate_frozen_l2_history.py` result=`passed`",
+    "validation-receipt: id=c40eea296ff90675 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=nox plan=validation_module_registry_l0 status=passed command=`python -m nox -s validation_module_registry_l0` result=`passed`",
+    "validation-receipt: id=c8aa8928967386b3 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`",
+    "validation-receipt: id=2fbc85c825501670 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=ruff plan=direct status=passed command=`rtk ruff check backend/services/hmm_risk/frozen_l2_history_input.py backend/tests/hmm_risk/test_frozen_l2_history_input.py` result=`passed`",
+    "validation-receipt: id=5ff3f87fcaaf18a9 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=compile plan=direct status=passed command=`python -m py_compile backend/services/hmm_risk/frozen_l2_history_input.py backend/tests/hmm_risk/test_frozen_l2_history_input.py` result=`passed`",
+    "validation-receipt: id=a439e3de7086e0ca commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=diff_check plan=direct status=passed command=`git diff --check` result=`passed`"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],

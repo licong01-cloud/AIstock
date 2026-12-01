@@ -100,6 +100,17 @@ def _strict_inference_enabled() -> bool:
     return str(os.environ.get("AISTOCK_STRICT_INFERENCE", "")).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _prepare_inference_precomputed_factors(frame, history, *, input_session=None):
+    """Preserve declared frozen model inputs; calculate only non-frozen views."""
+    dataset = getattr(input_session, "file_dataset", None)
+    if dataset is not None and "static_factors" in dataset.binding["files"]:
+        # QE training consumed the producer's projection, including derived
+        # fields and NA. Recomputing them on a shorter inference window changes
+        # the frozen input even when the underlying H5 files are unchanged.
+        return frame
+    return compute_precomputed_factors(frame, history)
+
+
 def _load_admitted_strategy_package_pickle(path: Path) -> Any:
     """Load an asset whose integrity was established during package admission.
 
@@ -506,20 +517,26 @@ def predict_scores(
                     raise ValueError("frozen QE sequence input does not match the scored feature schema")
                 if not np.isfinite(x_values).all():
                     raise ValueError("frozen QE sequence input contains non-finite values")
-            x_tensor = torch.tensor(x_values, dtype=torch.float32)
-
             model_type_name = type(inner_model).__name__
             is_seq = any(kw in model_type_name for kw in ["GRU", "LSTM", "RNN", "Sequence", "Recurrent"])
-            if is_seq and sequence_data is None:
-                x_tensor = x_tensor.unsqueeze(1)
-
-            if torch.cuda.is_available():
-                x_tensor = x_tensor.cuda()
-            elif hasattr(model, "device"):
-                x_tensor = x_tensor.to(model.device)
-
-            output = inner_model(x_tensor)
-            scores = output.cpu().numpy()
+            # GeneralPTNN.predict uses its persisted batch size. Preserve that
+            # inference contract rather than changing the reduction kernels by
+            # sending the complete stock population in one new batch.
+            batch_size = getattr(model, "batch_size", None)
+            if batch_size is not None and (not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0):
+                raise ValueError("saved pytorch inference batch size is invalid")
+            batch_size = batch_size or max(1, len(X))
+            batches = []
+            for first in range(0, len(X), batch_size):
+                x_tensor = torch.tensor(x_values[first:first + batch_size], dtype=torch.float32)
+                if is_seq and sequence_data is None:
+                    x_tensor = x_tensor.unsqueeze(1)
+                if torch.cuda.is_available():
+                    x_tensor = x_tensor.cuda()
+                elif hasattr(model, "device"):
+                    x_tensor = x_tensor.to(model.device)
+                batches.append(inner_model(x_tensor).cpu().numpy())
+            scores = np.concatenate(batches) if batches else np.empty(0, dtype=np.float32)
 
             if len(scores.shape) == 3:
                 scores = scores[:, -1, :]
@@ -597,6 +614,29 @@ def _apply_saved_qe_infer_processors(
         [type(processor).__name__ for processor in processors],
     )
     return processed
+
+
+def _apply_frozen_observation_panel(features: pd.DataFrame, contract: dict | None) -> tuple[pd.DataFrame, dict | None]:
+    """Apply the original raw reference mask before fitted transforms/Fillna."""
+    if contract is None:
+        return features, None
+    if not isinstance(contract, dict):
+        raise ValueError("frozen observation panel contract is invalid")
+    names = contract.get("reference_factor_names")
+    if (contract.get("mode") != "reference_factor_intersection"
+            or contract.get("schema_version") not in {"qe_observation_panel_v1", "qe_observation_panel_v2"}
+            or not isinstance(names, list) or not names
+            or any(not isinstance(name, str) or not name.strip() for name in names)
+            or len(names) != len(set(names))):
+        raise ValueError("frozen observation panel contract is invalid")
+    columns = [("feature", name) for name in names] if isinstance(features.columns, pd.MultiIndex) else names
+    if any(column not in features.columns for column in columns):
+        raise ValueError("frozen observation panel reference factors are missing")
+    keep = features.loc[:, columns].notna().all(axis=1)
+    result = features.loc[keep].copy()
+    return result, {"contract": contract, "input_rows": len(features), "kept_rows": len(result),
+                    "dropped_rows": int((~keep).sum()), "mask_sha256": _frame_receipt_sha256(keep.to_frame("keep")),
+                    "stage": "raw_factors_before_infer_processors"}
 
 
 def _saved_qe_feature_order(processors: list[Any]) -> list[str] | None:
@@ -736,6 +776,7 @@ class InferenceEngine:
         # read this from the same engine instance; existing score consumers keep
         # the original DataFrame return contract.
         self.last_inference_receipt: dict[str, Any] | None = None
+        self.last_input_capture = None
         self.resource_session = resource_session
         self.performance_reference = performance_reference
         self.input_session = input_session
@@ -972,6 +1013,13 @@ class InferenceEngine:
         预期效果：内存占用从 50GB+ 降低到 < 2GB
         """
         import gc
+
+        # The fitted QE loader uses Qlib Alpha158 semantics. Keep the legacy
+        # explicit-day entry on the same corrected formulas as sequence calls.
+        ordered_history = df_history.sort_index()
+        if supports_batch(ordered_history, col_list):
+            day = _safe_get_datetime_level(ordered_history).max()
+            return self._alpha158_evaluator(ordered_history).for_dates([day], col_list)
         
         df = df_history
         if not isinstance(df.index, pd.MultiIndex) or "instrument" not in df.index.names or "datetime" not in df.index.names:
@@ -1406,7 +1454,7 @@ class InferenceEngine:
         sequence_dates = sorted(history_dates.unique())[-sequence_length:]
         if not getattr(self, "performance_reference", False) and supports_batch(df_history, col_list):
             logger.info("Alpha158 execution mode=indexed_causal_batch dates=%s", len(sequence_dates))
-            evaluator = Alpha158BatchEvaluator(df_history)
+            evaluator = self._alpha158_evaluator(df_history)
             cache = getattr(self, "feature_session", None)
             if cache is None:
                 return evaluator.for_dates(sequence_dates, col_list)
@@ -1420,6 +1468,11 @@ class InferenceEngine:
             self._compute_alpha158_subset(df_history.loc[history_dates <= day], col_list)
             for day in sequence_dates
         ])
+
+    def _alpha158_evaluator(self, history: pd.DataFrame) -> Alpha158BatchEvaluator:
+        dataset = getattr(getattr(self, "input_session", None), "file_dataset", None)
+        calendar = dataset.calendar if dataset is not None else None
+        return Alpha158BatchEvaluator(history, calendar=calendar)
 
     def _load_task_manifest(self, task_id: str) -> Optional[Dict[str, Any]]:
         """加载本地任务 manifest.json"""
@@ -1587,6 +1640,7 @@ class InferenceEngine:
         2. QE runtime cache mode: experiment_id + AIstock-owned runtime cache workspace_path.
         """
         self.last_inference_receipt = None
+        self.last_input_capture = None
         self.last_inference_performance = None
         if self.feature_session is not None:
             self.feature_session.bind_source((self.input_session.consumer_scope, self.input_session.run_id,
@@ -1632,6 +1686,19 @@ class InferenceEngine:
                 raise ValueError(f"未找到本地任务资产 manifest: {task_id}")
             task_dir = self.assets_root / task_id
 
+        input_readiness = manifest.get("input_readiness")
+        if input_readiness is not None:
+            from .services.data_integrity.inputs import check_binding, InputReadinessError
+            check_binding(input_readiness)
+            if self.input_session is not None or actual_date.date().isoformat() != input_readiness["data_date"]:
+                raise InputReadinessError("bound daily inference requires the exact database decision date")
+            allow_external_market_fallback = False
+            universe_ensure = False
+        source_route = getattr(self.input_session, "source_plan_route", None)
+        if source_route is not None:
+            from .services.advisory_historical_range.input_source_plan import session_pit_identity
+            pit_identity = session_pit_identity(self.input_session, request_identity=pit_identity,
+                                                manifest_identity=manifest_inference_pit_identity(manifest))
         resolved_pit_identity = _resolve_inference_pit_identity_for_run(
             manifest=manifest,
             pit_identity=pit_identity,
@@ -1735,9 +1802,18 @@ class InferenceEngine:
         # 4.1 检查因子所需的数据窗口
         # factor_order 已在步骤2中通过 _infer_expected_features 获取
         required_window = (self.required_window_resolver or get_required_data_window)(factor_order) + sequence_length - 1
+        if input_readiness is not None:
+            pinned_window = input_readiness["dependencies"]["window_trading_days"] - 5
+            if pinned_window < required_window:
+                raise InputReadinessError("model window exceeds frozen input readiness")
+            required_window = pinned_window
         start_date, start_date_source = self._resolve_inference_start_date(
             actual_date, required_window, buffer_days=5
         )
+        if source_route is not None:
+            from .services.advisory_historical_range.input_source_plan import validate_native_window
+            validate_native_window(source_route, start=start_date.date(), cutoff=actual_date.date(),
+                                   decision=requested_trade_date.date(), pit_binding=resolved_pit_identity.binding)
 
         logger.info(
             "因子所需数据窗口: %s交易日 + 5日安全余量, start_date=%s, source=%s",
@@ -1747,55 +1823,72 @@ class InferenceEngine:
         )
         timings.mark("universe_calendar_window")
 
-        # 4.2 尝试从缓存获取数据
-        cache = get_selection_data_cache() if use_selection_data_cache and self.input_session is None else None
-        cached_data = cache.get(actual_date.date(), universe) if cache is not None else None
-
-        if cached_data is not None:
-            df_history, df_fund_raw = cached_data
-            cached_ok, cached_days, cached_msg = check_data_window_sufficient(
-                df_history, required_window, buffer_days=5
-            )
-            if cached_ok:
-                logger.info(f"✓ 从缓存获取数据: df_history={df_history.shape}, df_fund_raw={df_fund_raw.shape}")
-            else:
-                logger.info(
-                    "缓存数据窗口不足，将按当前策略包窗口重新加载: actual_days=%s, msg=%s",
-                    cached_days,
-                    cached_msg,
-                )
-                cached_data = None
-
-        if cached_data is None:
-            # 4.3 缓存未命中或窗口不足，从数据库获取
-            if self.input_session is not None:
-                if allow_external_market_fallback:
-                    raise ValueError("consumer input sessions require explicit DB-only source selection")
-                if self.input_session.price_reader is None or self.input_session.static_builder is None:
-                    raise ValueError("input session has no read-only daily view providers")
-                df_history = self.input_session.price_reader(universe, start_date.date(), actual_date.date())
-                df_fund_raw = self.input_session.static_builder(
-                    universe, start_date.date(), actual_date.date(), asof_fill_slow_static=True)
-            else:
-                df_history = get_history_window(
-                universe=universe,
-                start=start_date,
-                end=actual_date,
-                fields=["open", "high", "low", "close", "volume", "amount", "factor"],
-                freq="1d",
-                adj="front",
-                allow_xtquant_fallback=allow_external_market_fallback,
-                allow_tushare_adj_fallback=allow_external_market_fallback,
-                )
-                df_fund_raw = (self.fundamental_reader or _fetch_inference_fundamental_data)(
-                    universe=universe, start_date=start_date.date(), end_date=actual_date.date())
-            if df_history.empty:
-                raise ValueError("获取历史数据为空")
-
-            # 存入缓存
-            if cache is not None:
-                cache.put(actual_date.date(), universe, df_history, df_fund_raw)
-            logger.info(f"✓ 数据已缓存: df_history={df_history.shape}, df_fund_raw={df_fund_raw.shape}")
+        # Capture only source reads, never factor/model computation. All nested
+        # DB readers borrow the same short snapshot. File sessions keep their
+        # immutable source; neither kind silently rebinds a frozen task.
+        from .services.data_integrity.inputs import capture_inputs
+        capture = self.input_session.capture if self.input_session is not None else capture_inputs
+        capture_options = {"datasets": list(input_readiness["dependencies"]["datasets"])} if input_readiness is not None else {}
+        with capture(start_date.date(), actual_date.date(), **capture_options) as input_capture:
+            # The earlier call may have prepared an explicit legacy pool. Actual
+            # membership, prices and fundamentals are captured together here.
+            universe = self._get_default_universe_excluding_st(
+                actual_date, ensure=False, pit_identity=resolved_pit_identity)
+            if input_capture is not None:
+                input_capture = {**input_capture, "pit_identity": resolved_pit_identity.as_dict(),
+                    "universe_sha256": _inference_receipt_sha256(sorted(universe)),
+                    "external_fallback_allowed": allow_external_market_fallback}
+            if input_readiness is not None:
+                from .services.data_integrity.inputs import verify_capture, verify_current
+                verify_capture(input_readiness, input_capture)
+                # get_conn borrows capture_inputs' snapshot; no second source view.
+                with get_conn() as captured_connection:
+                    verify_current(captured_connection, {input_readiness["binding_id"]: input_readiness})
+                input_capture["readiness_binding_sha256"] = input_readiness["binding_sha256"]
+            cache = get_selection_data_cache() if use_selection_data_cache and self.input_session is None else None
+            if input_capture is None or not input_capture.get("ledger_available"):
+                cache = None  # untracked DB cannot safely certify a legacy cache
+            cache_identity = input_capture.get("input_revision_sha256") if input_capture else None
+            cached_data = cache.get(actual_date.date(), universe, source_identity=cache_identity) if cache is not None else None
+            if cached_data is not None:
+                df_history, df_fund_raw = cached_data
+                cached_ok, _, _ = check_data_window_sufficient(df_history, required_window, buffer_days=5)
+                if not cached_ok:
+                    cached_data = None
+            if cached_data is None:
+                if self.input_session is not None:
+                    if allow_external_market_fallback:
+                        raise ValueError("consumer input sessions require explicit DB-only source selection")
+                    if self.input_session.price_reader is None or self.input_session.static_builder is None:
+                        raise ValueError("input session has no read-only daily view providers")
+                    price_reader = getattr(self.input_session, "model_price_reader", None) or self.input_session.price_reader
+                    computation_members = universe
+                    context_reader = getattr(self.input_session, "model_universe_reader", None)
+                    if manifest.get("observation_panel") is not None and context_reader is not None:
+                        computation_members = context_reader(start_date.date(), actual_date.date())
+                    df_history = price_reader(computation_members, start_date.date(), actual_date.date())
+                    model_static_builder = getattr(self.input_session, "model_static_builder", None)
+                    if model_static_builder is not None:
+                        df_fund_raw = model_static_builder(computation_members, start_date.date(), actual_date.date())
+                    else:
+                        df_fund_raw = self.input_session.static_builder(
+                            universe, start_date.date(), actual_date.date(), asof_fill_slow_static=True)
+                else:
+                    df_history = get_history_window(
+                        universe=universe, start=start_date, end=actual_date,
+                        fields=["open", "high", "low", "close", "volume", "amount", "factor"],
+                        freq="1d", adj="front", allow_xtquant_fallback=allow_external_market_fallback,
+                        allow_tushare_adj_fallback=allow_external_market_fallback)
+                    df_fund_raw = (self.fundamental_reader or _fetch_inference_fundamental_data)(
+                        universe=universe, start_date=start_date.date(), end_date=actual_date.date())
+                if df_history.empty:
+                    raise ValueError("获取历史数据为空")
+                if cache is not None:
+                    cache.put(actual_date.date(), universe, df_history, df_fund_raw, source_identity=cache_identity)
+            if input_readiness is not None:
+                from .services.data_integrity.advisory_scope import verify_missing_chip_values
+                verify_missing_chip_values(input_readiness, df_fund_raw)
+            self.last_input_capture = input_capture
         timings.mark("market_and_fundamental_read")
         
         # 🔍 诊断：检查df_history初始列数
@@ -1874,8 +1967,8 @@ class InferenceEngine:
                 df_fund = df_fund_raw.rename(columns=field_mapping)
 
                 # 7. 调用预计算因子服务（集中计算所有派生字段）
-                logger.info("调用预计算因子服务计算派生字段...")
-                df_fund = compute_precomputed_factors(df_fund, df_history)
+                df_fund = _prepare_inference_precomputed_factors(
+                    df_fund, df_history, input_session=self.input_session)
 
                 # 验证预计算字段完整性
                 is_valid, missing_fields = validate_precomputed_factors(df_fund)
@@ -2086,6 +2179,10 @@ class InferenceEngine:
                     f"SOTA因子计算函数必须返回DataFrame，实际返回类型: {type(df_factors_raw)}"
                 )
             
+            df_factors_raw, observation_panel_receipt = _apply_frozen_observation_panel(
+                df_factors_raw, manifest.get("observation_panel"),
+            )
+
             # 检查是否为空DataFrame（QE实验可能只使用Alpha158基线因子）
             if df_factors_raw.empty:
                 if _strict_inference_enabled() and dynamic_feats:
@@ -2172,10 +2269,17 @@ class InferenceEngine:
         if alpha158_feats:
             logger.info(f"开始计算 Alpha158 基线因子，请求的因子数量: {len(alpha158_feats)}")
             logger.info(f"请求的Alpha158因子列表: {alpha158_feats}")
+            alpha_history = df_history
+            alpha_reader = getattr(self.input_session, "model_alpha_reader", None)
+            if alpha_reader is not None:
+                alpha_history = alpha_reader(computation_members, start_date.date(), actual_date.date())
             if sequence_length > 1:
-                alpha_subset = self._compute_alpha158_sequence(df_history, alpha158_feats, sequence_length)
+                alpha_subset = self._compute_alpha158_sequence(alpha_history, alpha158_feats, sequence_length)
             else:
-                alpha_subset = self._compute_alpha158_subset(df_history, alpha158_feats)
+                alpha_subset = self._compute_alpha158_subset(alpha_history, alpha158_feats)
+            alpha_price_input_hash = _frame_receipt_sha256(alpha_history)
+            alpha_price_row_count = len(alpha_history)
+            del alpha_history
             
             # 关键诊断：检查实际返回的列数
             logger.info(f"⚠️ Alpha158计算完成，实际返回列数: {len(alpha_subset.columns)}")
@@ -2270,6 +2374,10 @@ class InferenceEngine:
 
         # 7. 模型预测（使用提取的模块级函数）
         timings.mark("feature_assembly_validation")
+        history_filter = getattr(self.input_session, "model_history_filter", None)
+        if history_filter is not None:
+            df_factors_combined = history_filter(df_factors_combined)
+            df_today = df_factors_combined.loc[_safe_get_datetime_level(df_factors_combined) == actual_date]
         df_today = _apply_saved_qe_infer_processors(
             df_factors_combined if sequence_length > 1 else df_today,
             task_dir=task_dir,
@@ -2277,6 +2385,10 @@ class InferenceEngine:
             processor_bundle=processor_bundle,
         )
         timings.mark("frozen_infer_processors")
+
+        # Compute-only rows preserve the original cross-sectional factors; they
+        # never enlarge the authorized decision-day stock pool or its scores.
+        df_today = df_today.loc[df_today.index.get_level_values("instrument").isin(universe)]
 
         sequence_data = None
         if sequence_length > 1:
@@ -2404,6 +2516,8 @@ class InferenceEngine:
                 },
             ],
             "input_context": {
+                "observation_panel": observation_panel_receipt,
+                "input_capture": self.last_input_capture,
                 "requested_trade_date": requested_trade_date.date().isoformat(),
                 "effective_trade_date": actual_date.date().isoformat(),
                 "score_trade_date": actual_date.date().isoformat(),
@@ -2428,13 +2542,29 @@ class InferenceEngine:
             context.update(calendar_version=file_dataset.identity, calendar_source="FROZEN_DATASET_FILES",
                            frozen_file_binding_hash=file_dataset.identity)
             names = {"pit_universe": "day_selection_universe", "market_history": "daily_pv",
-                     "fundamental_moneyflow": "static_factor_h5", "trading_calendar": "day_calendar"}
+                     "fundamental_moneyflow": ("static_factors" if "static_factors" in file_dataset.binding["files"]
+                                                else "static_factor_h5"), "trading_calendar": "day_calendar"}
             for receipt in self.last_inference_receipt["source_read_receipts"]:
                 receipt["dataset_id"] = "dataset_files." + names[receipt["source_role"]]
                 receipt["query_template_id"] = "FrozenDataset." + names[receipt["source_role"]]
                 receipt["query_template_version"] = "frozen_market_dataset_files_v1"
                 receipt["parameter_hash"] = _inference_receipt_sha256({
                     "native_parameters": receipt["parameter_hash"], "file_binding_hash": file_dataset.identity})
+            if alpha158_feats and getattr(self.input_session, "model_alpha_reader", None) is not None:
+                self.last_inference_receipt["source_read_receipts"].append({
+                    "source_role": "alpha158_price_history", "dataset_id": "dataset_files.day_model_bins",
+                    "partition_ref": f"{start_date.date()}:{actual_date.date()}",
+                    "query_template_id": "FrozenDataset.daily_model_history",
+                    "query_template_version": "frozen_market_dataset_files_v1",
+                    "parameter_hash": _inference_receipt_sha256({"universe": sorted(universe), "file_binding_hash": file_dataset.identity}),
+                    "row_count": int(alpha_price_row_count),
+                    "content_hash": alpha_price_input_hash, "first_observed_at": observed_at.isoformat(),
+                    "admissibility": "RETROSPECTIVE_FILE_CONTENT_HASH",
+                })
+        if source_route is not None:
+            from .services.advisory_historical_range.input_source_plan import input_receipt
+            self.last_inference_receipt["input_context"]["source_plan_receipt"] = input_receipt(
+                source_route, self.last_inference_receipt)
         timings.mark("source_receipts")
         # 保存信号到数据库（使用提取的模块级函数）
         if persist_signals:

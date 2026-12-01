@@ -1,0 +1,287 @@
+{
+  "actual": "Nightly 44594962096 timed out at 302.781s. Offline exact node passed; scoped profile isolates repeated graph subprocess work.",
+  "allowed_write_scope": [
+    "noxfile.py",
+    "backend/tests/research_assistant/conftest.py",
+    "tests/aistock_validation/bugs/20261120_BUG-2259-research-assistant-unit-regression-re-enters-live-code-intelligence-adap.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2259",
+  "closed_at": "2026-11-20T06:46:24Z",
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized.",
+    "Successful natural Nightly on a post-merge main revision with research_assistant_backend selected and the full session receipt passing under its existing budget."
+  ],
+  "created_at": "2026-11-20T06:12:05.614414Z",
+  "description": "Nightly 44594962096 timed out at 302.781s. Offline exact node passed; scoped profile isolates repeated graph subprocess work.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261120-20555f082a37",
+      "timestamp": "2026-11-20T06:12:05.614395Z"
+    }
+  ],
+  "evidence_uris": [
+    "https://github.com/licong01-cloud/AIstock/actions/runs/44594962096"
+  ],
+  "expected": "Complete the same Research Assistant test roster within the existing 300s budget and preserve graph contract coverage.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/tests/research_assistant/conftest.py",
+      "noxfile.py",
+      "tests/aistock_validation/bugs/20261120_BUG-2259-research-assistant-unit-regression-re-enters-live-code-intelligence-adap.json"
+    ],
+    "added_files": [
+      "backend/tests/research_assistant/conftest.py"
+    ],
+    "changed_files": [
+      "backend/tests/research_assistant/conftest.py",
+      "noxfile.py",
+      "tests/aistock_validation/bugs/20261120_BUG-2259-research-assistant-unit-regression-re-enters-live-code-intelligence-adap.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "noxfile.py",
+        "backend/tests/research_assistant/conftest.py"
+      ],
+      "impacted_modules": [
+        "validation.runner",
+        "validation.center",
+        "validation.guardrails",
+        "validation.module_quality",
+        "tests.backend",
+        "tests.frontend",
+        "research_assistant"
+      ],
+      "matched_rules": [
+        {
+          "file": "noxfile.py",
+          "impact_modules": [
+            "validation.center",
+            "validation.guardrails",
+            "validation.module_quality",
+            "tests.backend",
+            "tests.frontend"
+          ],
+          "primary_module": "validation.runner",
+          "risk_level": "high",
+          "rule_id": "noxfile_validation_runner"
+        },
+        {
+          "file": "backend/tests/research_assistant/conftest.py",
+          "impact_modules": [
+            "tests.backend",
+            "validation.runner"
+          ],
+          "primary_module": "research_assistant",
+          "risk_level": "high",
+          "rule_id": "research_assistant_tests"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "noxfile.py",
+        "backend/tests/research_assistant/conftest.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "noxfile.py",
+      "backend/tests/research_assistant/conftest.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "noxfile.py",
+      "backend/tests/research_assistant/conftest.py"
+    ]
+  },
+  "first_seen_at": "2026-11-20T06:12:05.614414Z",
+  "fix_branch": null,
+  "fix_commit": "17a039b6b7977ad44c8e015b814e0ebb1ad76445",
+  "fixed_at": "2026-11-20T06:46:24Z",
+  "github_issue_number": 7364,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7364",
+  "implementation_and_review": "Keep all 446 cases. Chat, route and memory contract tests isolate their graph query dependency. Dedicated code-context injection and cache tests keep the real contract. Nightly uses two deterministic file shards and separate scratch prompt caches. Catalog budget 300s and normal CI/local test entry are unchanged.",
+  "last_seen_at": "2026-11-20T06:12:05.614414Z",
+  "module": "research_assistant",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7383",
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "python -m nox -s research_assistant_backend",
+  "required_verification": [
+    "l0",
+    "research_assistant_backend"
+  ],
+  "risk_area": "regression",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "fresh_process_evidence": [],
+    "inference_basis": "actual_changed_files",
+    "persistence_basis": "not_required",
+    "planned_target_ids": [],
+    "post_restart_effective_gate": "not_required",
+    "post_restart_receipt_ref": null,
+    "provisional": false,
+    "runtime_identity_match": "not_required",
+    "runtime_impact": "none",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": null,
+    "target_ids": []
+  },
+  "scheduled_acceptance": "pending_post_merge_nightly",
+  "schema_version": "aistock_validation_bug_v1",
+  "scope_expansion_evidence": "The offline fixture removes repeated query subprocesses without affecting graph tests. At about 300s the serial full suite was still near 80 percent, so complete Nightly RA must use two file shards with separate temporary prompt caches. Keep normal CI/local route and 300s unchanged.",
+  "severity": "P1",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2259",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "16584dd106a813bf",
+    "recorded_at": "2026-12-01T08:44:17.490162Z",
+    "runtime_contract_digest": "4df999da60cd8921d14e1dad10cfc9aae6898b731f8600555a45daa0bae4c538",
+    "runtime_identity_match": "not_required",
+    "runtime_verification": "not_required",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "f92232f76633144a6104760559b3f1d081c4954f",
+    "source_merge_commit": "17a039b6b7977ad44c8e015b814e0ebb1ad76445",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7383",
+    "validation_evidence": [
+      "Scheduled Nightly https://github.com/licong01-cloud/AIstock/actions/runs/44799137171 repository_dispatch on main, head=23dd1be0c41cf0f394c36ac5d15632968a85c11d, run conclusion=success; plan=research_assistant_backend actual session success (179.81s); verified Nightly summary artifact 14660599492 sha256:da9fe08d833cdfb7e124eb34886498f446224af9adac398f30e027053b295630 and L3 shard artifact 14661069314 sha256:600b5ea90f6fe8e9d63280692fec8c90dc69cd2d1d6786cb788847945c390a4d; scheduled commit contains source merge 17a039b6b7977ad44c8e015b814e0ebb1ad76445.",
+      "Source PR https://github.com/licong01-cloud/AIstock/pull/7383 merged, source head=f92232f76633144a6104760559b3f1d081c4954f, merge=17a039b6b7977ad44c8e015b814e0ebb1ad76445; head-bound CI verdict SUCCESS, https://github.com/licong01-cloud/AIstock/actions/runs/44689272750."
+    ],
+    "validation_evidence_digest": "f69ca24c0fdeba5857df7a9e341e962980f801f1c49496bd995287ff2fec96e3"
+  },
+  "status": "fixed",
+  "suspected_modules": [
+    "research_assistant"
+  ],
+  "title": "Research Assistant unit regression re-enters live Code Intelligence adapter and exhausts Nightly budget",
+  "trigger_condition": {
+    "fingerprint": "20555f082a3779379eb9e72b",
+    "source_event_id": "FE-20261120-20555f082a37"
+  },
+  "validation_evidence": [
+    "Scheduled Nightly https://github.com/licong01-cloud/AIstock/actions/runs/44799137171 repository_dispatch on main, head=23dd1be0c41cf0f394c36ac5d15632968a85c11d, run conclusion=success; plan=research_assistant_backend actual session success (179.81s); verified Nightly summary artifact 14660599492 sha256:da9fe08d833cdfb7e124eb34886498f446224af9adac398f30e027053b295630 and L3 shard artifact 14661069314 sha256:600b5ea90f6fe8e9d63280692fec8c90dc69cd2d1d6786cb788847945c390a4d; scheduled commit contains source merge 17a039b6b7977ad44c8e015b814e0ebb1ad76445.",
+    "Source PR https://github.com/licong01-cloud/AIstock/pull/7383 merged, source head=f92232f76633144a6104760559b3f1d081c4954f, merge=17a039b6b7977ad44c8e015b814e0ebb1ad76445; head-bound CI verdict SUCCESS, https://github.com/licong01-cloud/AIstock/actions/runs/44689272750."
+  ],
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "research_assistant"
+      ],
+      "plans": [
+        "research_assistant_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "research_assistant"
+        ],
+        "plans": [
+          "research_assistant_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}
