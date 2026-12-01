@@ -1,0 +1,386 @@
+{
+  "actual": "维护线程在运行，但公告关联风险审计阻塞PIT滚动，6个荐股包均报global PIT does not cover the requested source date。",
+  "allowed_write_scope": [
+    "scripts/build_stock_universe_pit_spans.py",
+    "backend/services/stock_universe_pit_service.py",
+    "backend/services/tushare_sync_engine.py",
+    "backend/tests/test_stock_universe_pit_spans.py",
+    "backend/tests/test_stock_universe_pit_service.py",
+    "backend/tests/test_tushare_sync_engine.py",
+    "tests/aistock_validation/bugs/20261125_BUG-2288-pit-st.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2288",
+  "closed_at": "2026-11-25T18:57:31.061439Z",
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-11-25T16:27:35.813448Z",
+  "description": "维护线程在运行，但公告关联风险审计阻塞PIT滚动，6个荐股包均报global PIT does not cover the requested source date。",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261125-8cf9a01be7ab",
+      "timestamp": "2026-11-25T16:27:35.813432Z"
+    }
+  ],
+  "evidence_uris": [],
+  "expected": "每日ST状态及股票基础生命周期可用即更新全局PIT，缺失或迟到的公告不影响。覆盖延伸或修正必须正确维护已发布PIT身份及下游兼容性。",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/stock_universe_pit_service.py",
+      "backend/services/tushare_sync_engine.py",
+      "backend/tests/test_stock_universe_pit_service.py",
+      "backend/tests/test_stock_universe_pit_spans.py",
+      "backend/tests/test_tushare_sync_engine.py",
+      "scripts/build_stock_universe_pit_spans.py",
+      "tests/aistock_validation/bugs/20261125_BUG-2288-pit-st.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/services/stock_universe_pit_service.py",
+      "backend/services/tushare_sync_engine.py",
+      "backend/tests/test_stock_universe_pit_service.py",
+      "backend/tests/test_stock_universe_pit_spans.py",
+      "backend/tests/test_tushare_sync_engine.py",
+      "scripts/build_stock_universe_pit_spans.py",
+      "tests/aistock_validation/bugs/20261125_BUG-2288-pit-st.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "scripts/build_stock_universe_pit_spans.py",
+        "backend/services/stock_universe_pit_service.py",
+        "backend/services/tushare_sync_engine.py",
+        "backend/tests/test_stock_universe_pit_spans.py",
+        "backend/tests/test_stock_universe_pit_service.py",
+        "backend/tests/test_tushare_sync_engine.py"
+      ],
+      "impacted_modules": [
+        "local_data",
+        "selection_center",
+        "qe.core",
+        "paper_v2",
+        "qlib_data"
+      ],
+      "matched_rules": [
+        {
+          "file": "scripts/build_stock_universe_pit_spans.py",
+          "impact_modules": [
+            "selection_center",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_stock_universe_pit"
+        },
+        {
+          "file": "backend/services/stock_universe_pit_service.py",
+          "impact_modules": [
+            "selection_center",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_stock_universe_pit"
+        },
+        {
+          "file": "backend/services/tushare_sync_engine.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2",
+            "selection_center"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_tushare_sync_engine"
+        },
+        {
+          "file": "backend/tests/test_stock_universe_pit_spans.py",
+          "impact_modules": [
+            "selection_center",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_stock_universe_pit"
+        },
+        {
+          "file": "backend/tests/test_stock_universe_pit_service.py",
+          "impact_modules": [
+            "selection_center",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_stock_universe_pit"
+        },
+        {
+          "file": "backend/tests/test_tushare_sync_engine.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2",
+            "selection_center"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_tushare_sync_engine"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "scripts/build_stock_universe_pit_spans.py",
+        "backend/services/stock_universe_pit_service.py",
+        "backend/services/tushare_sync_engine.py",
+        "backend/tests/test_stock_universe_pit_spans.py",
+        "backend/tests/test_stock_universe_pit_service.py",
+        "backend/tests/test_tushare_sync_engine.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "scripts/build_stock_universe_pit_spans.py",
+      "backend/services/stock_universe_pit_service.py",
+      "backend/services/tushare_sync_engine.py",
+      "backend/tests/test_stock_universe_pit_spans.py",
+      "backend/tests/test_stock_universe_pit_service.py",
+      "backend/tests/test_tushare_sync_engine.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "scripts/build_stock_universe_pit_spans.py",
+      "backend/services/stock_universe_pit_service.py",
+      "backend/services/tushare_sync_engine.py",
+      "backend/tests/test_stock_universe_pit_spans.py",
+      "backend/tests/test_stock_universe_pit_service.py",
+      "backend/tests/test_tushare_sync_engine.py"
+    ]
+  },
+  "first_seen_at": "2026-11-25T16:27:35.813448Z",
+  "fix_branch": null,
+  "fix_commit": "e8f3578cb98f02e6bfe0992c75feec8e160e3c1b",
+  "fixed_at": "2026-11-25T16:43:43Z",
+  "github_issue_number": 7480,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7480",
+  "last_seen_at": "2026-11-25T16:27:35.813448Z",
+  "module": "local_data",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7481",
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "data_sync_autonomy_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_contract_id": "local_data_freshness",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/local-data/overview",
+    "database_readback_ref": "http://127.0.0.1:8001/api/v1/local-data/integrity/days/2026-11-25",
+    "fresh_process_evidence": [
+      "Fresh isolated Python process from BUG-2288 commit 19bd62e1c imported the tracked stock_universe_pit_service and span builder. DEV aistock_dev rollback transaction verified atomic PIT span/state writes, ST exclusion from snapshot, restoration on same-day validated snapshot, and idempotent repeat. Separate read-only production shadow replay excluded 000892.SZ from 2026-11-24 and projected through 2026-11-26 without ST announcements."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:\\Dev\\AIstock\\tmp\\issue_workflow\\BUG-2288\\post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2288",
+      "business_smoke_semantic": {
+        "contract_id": "local_data_freshness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "8bd4db2d96f2a8153ea34753bfa1f3954ce9272ed29539cdac674a892c77b526",
+      "expected_identity": "e8f3578cb98f02e6bfe0992c75feec8e160e3c1b",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-11-25T18:56:44.703455Z",
+      "mode": "read_only",
+      "observed_identity": "e8f3578cb98f02e6bfe0992c75feec8e160e3c1b",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "ae6ce86dc0522e8970322ec1aa8180802fa2a5fd5066960fa56c73cf52086751",
+      "receipt_sha256": "78edf63eb352f9f20bcd46dc2ff2f81b6fbe46cb1ba28884725528e547c1b8a0",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "f237b41e656b9969f3300a7f33aaf108b6d4a913c3652e8b1b932d41def29ae7",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
+    "provisional": false,
+    "runtime_identity_match": true,
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2288",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "891d8e978be76f95",
+    "recorded_at": "2026-11-25T16:45:00.518898Z",
+    "runtime_contract_digest": "8bd4db2d96f2a8153ea34753bfa1f3954ce9272ed29539cdac674a892c77b526",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "0177e54fcea775989c85721f0f28e6612b27a1ba",
+    "source_merge_commit": "e8f3578cb98f02e6bfe0992c75feec8e160e3c1b",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7481",
+    "validation_evidence": [
+      "python -m nox -s l0 -> passed",
+      "python -m nox -s data_sync_autonomy_backend -> 1748 passed, 21 skipped"
+    ],
+    "validation_evidence_digest": "3faaa66c5436394cb0b0b44a4955f4ecb4ebacae770e6c4802b6f8bdee525ae4"
+  },
+  "status": "verified",
+  "suspected_modules": [
+    "local_data"
+  ],
+  "title": "全局 PIT 每日滚动被 ST 公告事件阻塞",
+  "trigger_condition": {
+    "fingerprint": "8cf9a01be7abf2e2448f3970",
+    "source_event_id": "FE-20261125-8cf9a01be7ab"
+  },
+  "validation_evidence": [
+    "python -m nox -s l0 -> passed",
+    "python -m nox -s data_sync_autonomy_backend -> 1748 passed, 21 skipped"
+  ],
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "local_data",
+        "data_sync_autonomy"
+      ],
+      "plans": [
+        "data_sync_autonomy_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "local_data",
+          "data_sync_autonomy"
+        ],
+        "plans": [
+          "data_sync_autonomy_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

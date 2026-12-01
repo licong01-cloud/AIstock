@@ -154,7 +154,8 @@ def _rotation_source(request):
     return original, references, root, manifest, files, code_map, quote, calendar, stamps
 
 
-def _risk_source(request):
+def _risk_model_source(request):
+    """Validate the original model carrier, without reading its numeric release."""
     risk = history.risk
     source_path = Path(request["source_request_path"])
     require(
@@ -197,12 +198,19 @@ def _risk_source(request):
         == source["frozen"]["industry_authority"]["identity"]["bundle_hash"],
         "risk PIT identity differs",
     )
+    require(_stamp(source_path) == source_stamp, "risk source request changed while read")
+    return source, features, sealed["parameters"]
+
+
+def _risk_source(request):
+    before = _stamp(request["source_request_path"])
+    source, features, parameters = _risk_model_source(request)
     root = Path(source["source"]["candidate_root"])
     calendar_path = reader._require_file(root, "components/daily_bin_candidate/calendars/day.txt", history.CALENDAR_SHA)
     calendar = [d.isoformat() for d in reader._parse_calendar(calendar_path) if d <= history.END]
     history.schedule(calendar)
-    require(_stamp(source_path) == source_stamp, "risk source request changed while read")
-    return source, features, sealed["parameters"], calendar
+    require(_stamp(request["source_request_path"]) == before, "risk source request changed while read")
+    return source, features, parameters, calendar
 
 
 def prepare(request, source_commit):
@@ -351,17 +359,28 @@ def outcomes(request, bundle):
         }
         _stable_files(files, stamps)
     else:
-        source, old, _, _ = _risk_source(request)
+        source, old, _, calendar = _risk_source(request)
         require(old["input_identity"] == bundle["source_identity"], "risk outcome source changed")
+        require(calendar == bundle["calendar"], "risk outcome calendar changed")
+        plan = history.schedule(calendar)
+        # Normal suspension does not supply a quote. Carry ten real prior
+        # observations within each stock's PIT span, without changing C-010
+        # coverage or adding/shortening any evaluation date.
         assets, window, aggregates, identity = _bounded_l2_stock_facts(
-            source["frozen"], source["source"], start=history.START, end=history.END
+            source["frozen"],
+            source["source"],
+            start=history.START,
+            end=history.END,
+            prewarm_price_history=True,
         )
         require(
             identity["release_identity"] == old["input_identity"]["release_identity"], "risk outcome release changed"
         )
-        returns = {d.isoformat(): {c: None for c in bundle["catalog"]} for d in window}
+        returns = {d: {c: None for c in bundle["catalog"]} for d in plan["days"]}
         for a in aggregates:
-            returns[a.trade_date.isoformat()][a.l1_code] = float(a.l1_return)
+            day = a.trade_date.isoformat()
+            if day in returns:
+                returns[day][a.l1_code] = float(a.l1_return)
         result = {
             "returns": {d: v for d, v in returns.items() if d > history.START.isoformat()},
             "event_returns": returns,

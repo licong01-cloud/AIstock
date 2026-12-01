@@ -15,9 +15,11 @@ Environment:
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, closing
 import datetime as dt
 import json
 import os
+import math
 from pathlib import Path
 import sys
 import threading
@@ -57,6 +59,7 @@ DB_CFG = dict(
 )
 
 _HISTORY_PROVIDER_LOCAL = threading.local()
+_CHECKPOINT_SCHEMA = "adj_factor_per_security_checkpoint_v1"
 
 
 def _load_tushare():
@@ -109,11 +112,21 @@ def parse_args() -> argparse.Namespace:
         default=int(os.getenv("ADJ_FACTOR_HISTORY_MAX_PAGES", "4")),
         help="Maximum backward pages for provider-limited long histories",
     )
-    parser.add_argument(
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
         "--history-reconcile-symbol",
         action="append",
         default=None,
         help="Limit reconciliation to one symbol; repeat only for controlled diagnostics",
+    )
+    scope.add_argument(
+        "--history-reconcile-symbols-stdin",
+        action="store_true",
+        help="Read the exact incremental repair scope as a JSON array from standard input",
+    )
+    parser.add_argument(
+        "--scheduled-daily", action="store_true",
+        help="Report daily partition and history reconciliation outcomes independently",
     )
     parser.add_argument(
         "--history-reconcile-dry-run",
@@ -125,7 +138,23 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Ignored placeholder; kept for compatibility with scheduler default args",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.history_reconcile_symbols_stdin:
+        if args.mode != "incremental":
+            parser.error("--history-reconcile-symbols-stdin requires incremental mode")
+        try:
+            symbols = json.load(sys.stdin)
+        except (json.JSONDecodeError, OSError):
+            parser.error("invalid JSON for the adj_factor repair scope")
+        if not isinstance(symbols, list) or not symbols or any(
+            not isinstance(symbol, str) or not symbol.strip() for symbol in symbols
+        ):
+            parser.error("adj_factor repair scope must be a non-empty array of stock codes")
+        args.history_reconcile_symbol = symbols
+    if args.scheduled_daily and (args.mode != "incremental" or args.history_reconcile_symbol
+                                 or args.history_reconcile_dry_run):
+        parser.error("--scheduled-daily requires full-scope incremental ingestion")
+    return args
 
 
 def _date_range(d0: dt.date, d1: dt.date) -> List[dt.date]:
@@ -140,7 +169,8 @@ def _date_range(d0: dt.date, d1: dt.date) -> List[dt.date]:
 
 def _get_max_trade_date(conn) -> Optional[dt.date]:
     with conn.cursor() as cur:
-        cur.execute("SELECT max(trade_date) FROM market.adj_factor")
+        from backend.services.data_integrity.stock_scope import stock_scope_sql
+        cur.execute("SELECT max(trade_date) FROM market.adj_factor WHERE TRUE" + stock_scope_sql())
         row = cur.fetchone()
         if not row or row[0] is None:
             return None
@@ -168,12 +198,11 @@ def _start_existing_job(conn, job_id: uuid.UUID, summary: Dict[str, Any]) -> Non
     with conn.cursor() as cur:
         sql = """
             UPDATE market.ingestion_jobs
-               SET status='running', started_at=COALESCE(started_at, NOW()), summary=%s
+               SET status='running', started_at=COALESCE(started_at, NOW()),
+                   summary=(COALESCE(summary,'{}'::jsonb)-'error')||%s::jsonb
              WHERE job_id=%s
             """
         payload = (json.dumps(summary, ensure_ascii=False), job_id)
-        print("[DEBUG] _start_existing_job SQL:", sql.strip().replace("\n", " "))
-        print("[DEBUG] _start_existing_job params:", payload)
         cur.execute(
             sql,
             payload,
@@ -274,6 +303,8 @@ def _update_job_progress(conn, job_id: uuid.UUID, stats: Dict[str, Any]) -> None
 
 
 def _insert_adj_factor_init(conn, rows: List[Dict[str, Any]]) -> int:
+    from backend.services.data_integrity.stock_scope import filter_stock_rows
+    rows = filter_stock_rows(rows)
     if not rows:
         return 0
     sql = "INSERT INTO market.adj_factor (ts_code, trade_date, adj_factor) VALUES %s"
@@ -284,15 +315,19 @@ def _insert_adj_factor_init(conn, rows: List[Dict[str, Any]]) -> int:
         adj = r.get("adj_factor")
         if not ts_code or trade_date is None or adj is None:
             continue
+        from backend.services.data_integrity.contracts import finite_number
+        if isinstance(adj, bool) or not finite_number(float(adj), positive=True):
+            raise ValueError("adj_factor source must be finite and positive")
         values.append((ts_code, trade_date, float(adj)))
     if not values:
         return 0
-    with conn.cursor() as cur:
-        pgx.execute_values(cur, sql, values)
-    return len(values)
+    from backend.services.data_integrity.writes import changed_values
+    return changed_values(conn, sql+" RETURNING trade_date", values, dataset="adj_factor", source="tushare_adj_factor_init")
 
 
 def _upsert_adj_factor(conn, rows: List[Dict[str, Any]]) -> int:
+    from backend.services.data_integrity.stock_scope import filter_stock_rows
+    rows = filter_stock_rows(rows)
     if not rows:
         return 0
     sql = (
@@ -306,28 +341,199 @@ def _upsert_adj_factor(conn, rows: List[Dict[str, Any]]) -> int:
         adj = r.get("adj_factor")
         if not ts_code or trade_date is None or adj is None:
             continue
+        from backend.services.data_integrity.contracts import finite_number
+        if isinstance(adj, bool) or not finite_number(float(adj), positive=True):
+            raise ValueError("adj_factor source must be finite and positive")
         values.append((ts_code, trade_date, float(adj)))
     if not values:
         return 0
-    with conn.cursor() as cur:
-        pgx.execute_values(cur, sql, values)
-    return len(values)
+    from backend.services.data_integrity.writes import changed_values
+    sql += " WHERE adj_factor.adj_factor IS DISTINCT FROM EXCLUDED.adj_factor RETURNING trade_date"
+    return changed_values(conn, sql, values, dataset="adj_factor", source="tushare_adj_factor")
 
 
 def _fetch_adj_factor_for_date(pro, trade_date: dt.date) -> List[Dict[str, Any]]:
+    from backend.services.data_integrity.stock_scope import filter_stock_rows
     ymd = trade_date.strftime("%Y%m%d")
     df = pro.adj_factor(trade_date=ymd)
     rows: List[Dict[str, Any]] = []
+    codes = set()
     if df is not None and not df.empty:
         for _, row in df.iterrows():
+            if not filter_stock_rows([row]):
+                continue
+            code = str(row.get("ts_code") or "").strip().upper()
+            if not code or code in codes or str(row.get("trade_date") or "") != ymd:
+                raise ValueError("adj_factor source has an invalid/duplicate security-date identity")
+            value = row.get("adj_factor")
+            if isinstance(value, bool) or value is None or not math.isfinite(float(value)) or float(value) <= 0:
+                raise ValueError("adj_factor source must be finite and positive")
+            codes.add(code)
             rows.append(
                 {
                     "trade_date": trade_date,
-                    "ts_code": row.get("ts_code"),
-                    "adj_factor": row.get("adj_factor"),
+                    "ts_code": code,
+                    "adj_factor": value,
                 }
             )
+    if not rows:
+        raise RuntimeError(f"adj_factor {trade_date}: empty provider response is not a completed trading day")
     return rows
+
+
+def _trading_dates(conn, start: dt.date, end: dt.date) -> List[dt.date]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT cal_date,is_trading FROM market.trading_calendar "
+                    "WHERE cal_date BETWEEN %s AND %s ORDER BY cal_date", (start, end))
+        calendar = cur.fetchall()
+    if {r[0] for r in calendar} != set(_date_range(start, end)):
+        raise RuntimeError("adj_factor requested range has an unknown trading calendar")
+    return [day for day, is_trading in calendar if is_trading]
+
+
+def _resume_checkpoint(conn, end_date: dt.date, job_id) -> Dict[str, Any]:
+    """Resume only an unfinished same-day collection, never a new day's audit."""
+    with conn.cursor() as cur:
+        cur.execute("""SELECT status,summary->'adj_factor_checkpoint',job_id FROM market.ingestion_jobs
+            WHERE summary->>'dataset'='adj_factor' AND summary->>'mode'='incremental'
+              AND summary#>>'{adj_factor_checkpoint,end_date}'=%s AND job_id<>%s AND created_at>=CURRENT_DATE
+            ORDER BY created_at DESC LIMIT 1""", (end_date.isoformat(), job_id))
+        row = cur.fetchone()
+    if not row or row[0] != "failed" or not isinstance(row[1], dict):
+        return {}
+    checkpoint = row[1]
+    if checkpoint.get("schema_version") != _CHECKPOINT_SCHEMA or checkpoint.get("end_date") != end_date.isoformat():
+        return {}
+    return {"completed": {str(k): str(v) for k, v in checkpoint.get("completed", {}).items()},
+            "collection_id": str(checkpoint.get("collection_id") or row[2]),
+            "collection_started_at": checkpoint.get("collection_started_at")}
+
+
+def _record_history_state(
+    conn, day: dt.date, status: str | None, *, failures=(), job_id=None, recovered_symbols=(),
+) -> None:
+    """Reuse the existing partition metadata; no extra table or success authority."""
+    from backend.services.data_integrity.repository import schema_installed, enqueue_validation, IntegrityRepository
+    if not schema_installed(conn):
+        return
+    previous = conn.autocommit
+    if previous:
+        conn.autocommit = False
+    try:
+        if status is not None:
+            IntegrityRepository().ensure_partition(conn, "adj_factor", day)
+        with conn.cursor() as cur:
+            cur.execute("""SELECT metadata->'adj_factor_history' FROM market.dataset_date_refresh_audit
+                WHERE dataset='adj_factor' AND trade_date=%s AND data_source='canonical_db' FOR UPDATE""", (day,))
+            row = cur.fetchone()
+            previous_value = (row[0] if row else None) or {}
+            if status is None:
+                blocked = set(previous_value.get("failed_symbols", ()))
+                verified = blocked.intersection(recovered_symbols)
+                if previous_value.get("status") != "PARTIAL" or not verified:
+                    conn.commit()
+                    return
+                cur.execute("""SELECT ts_code FROM market.adj_factor WHERE trade_date=%s
+                    AND ts_code=ANY(%s) AND adj_factor>0 AND adj_factor<'Infinity'::double precision""",
+                    (day, sorted(verified)))
+                blocked.difference_update(code for (code,) in cur.fetchall())
+                value = {**previous_value, "status": "PARTIAL" if blocked else "COMPLETE",
+                         "job_id": str(job_id), "failed_symbols": sorted(blocked)}
+            else:
+                value = {"status": status, "end_date": day.isoformat(), "job_id": str(job_id),
+                         "failed_symbols": sorted({f["symbol"] for f in failures})}
+            if all(previous_value.get(key) == value[key] for key in ("status", "end_date", "failed_symbols")):
+                conn.commit()
+                return
+            cur.execute("""UPDATE market.dataset_date_refresh_audit SET
+                metadata=COALESCE(metadata,'{}'::jsonb)||jsonb_build_object('adj_factor_history',%s::jsonb),
+                validated_revision=NULL,validation_id=NULL,validation_status='UNVERIFIED'
+                WHERE dataset='adj_factor' AND trade_date=%s AND data_source='canonical_db'""",
+                (json.dumps(value), day))
+        enqueue_validation(conn, "adj_factor", day)
+        # Fence validators of the previous verdict without inventing a change
+        # to physical facts. Lock order remains partition, then persistent target.
+        with conn.cursor() as cur:
+            cur.execute("""UPDATE market.data_sync_targets SET target_status='pending',
+                next_retry_at=clock_timestamp(),metadata=metadata-'lease_token'-'lease_until',
+                updated_at=clock_timestamp() WHERE dataset='adj_factor' AND target_date=%s
+                AND data_source='canonical_db' AND target_scope->>'operation'='VALIDATE_ONLY'""", (day,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if previous:
+            conn.autocommit = True
+
+
+def run_history_ingestion(conn, args, job_id, end_date: dt.date) -> Dict[str, Any]:
+    repository = PostgresAdjFactorHistoryRepository(conn)
+    with repository.writer_lock():
+        # A historical retry must never replace a prefix below a newer local suffix.
+        effective_end = max(end_date, _get_max_trade_date(conn) or end_date)
+        full_scope = not args.history_reconcile_symbol
+        dry_run = args.history_reconcile_dry_run
+        seed = {} if dry_run else _resume_checkpoint(conn, effective_end, job_id)
+        completed = seed.get("completed", {})
+        from backend.services.data_integrity.stock_scope import is_supported_stock_code
+        completed = {code: identity for code, identity in completed.items() if is_supported_stock_code(code)}
+        collection_id = seed.get("collection_id") or str(job_id)
+        collection_started_at = seed.get("collection_started_at") or dt.datetime.now(dt.timezone.utc).isoformat()
+        last_flush = 0.0
+        latest = {}
+
+        def checkpoint(value, *, force=False):
+            nonlocal last_flush, latest
+            latest = {"schema_version": _CHECKPOINT_SCHEMA, **value, "collection_id": collection_id,
+                      "collection_started_at": collection_started_at}
+            if dry_run:
+                return
+            now = time.monotonic()
+            done = len(value["completed"])+len(value["failures"])
+            if not force and now-last_flush < 30:
+                return
+            last_flush = now
+            counters = {"unit": "security", "total": value["total"], "done": done,
+                        "success": len(value["completed"]), "failed": len(value["failures"]),
+                        "pending": value["total"]-done, "inserted_rows": value["written_row_count"]}
+            payload = {"adj_factor_checkpoint": latest, "counters": counters,
+                       "progress": round(100 * done/value["total"], 2) if value["total"] else 0}
+            with conn.cursor() as cur:
+                cur.execute("""UPDATE market.ingestion_jobs SET summary=COALESCE(summary,'{}'::jsonb)||%s::jsonb
+                    WHERE job_id=%s""", (json.dumps(payload), job_id))
+            print(f"[PROGRESS] adj_factor checked={done}/{value['total']} "
+                  f"failed={len(value['failures'])} written={value['written_row_count']}", flush=True)
+
+        try:
+            receipt = AdjFactorHistoryReconciler(
+                repository=repository, provider_factory=_history_provider_factory,
+                workers=args.history_reconcile_workers,
+                calls_per_minute=args.history_reconcile_rate_per_minute,
+                max_pages=args.history_reconcile_max_pages,
+            ).reconcile(end_date=effective_end, symbols=args.history_reconcile_symbol,
+                        scope_date=end_date if args.history_reconcile_symbol else None,
+                        dry_run=dry_run, independent=True, progress=checkpoint, completed=completed)
+            if latest and not dry_run:
+                checkpoint(latest, force=True)
+            receipt["collection_id"] = collection_id
+            receipt["collection_started_at"] = collection_started_at
+            receipt["collection_finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+            receipt["source_observation_policy"] = "per_security_stable_reads_same_collection_checkpoints"
+            if not dry_run:
+                if full_scope:
+                    _record_history_state(conn, end_date, "PARTIAL" if receipt["failures"] else "COMPLETE",
+                                          failures=receipt["failures"], job_id=job_id)
+                elif receipt["completed_symbols"]:
+                    _record_history_state(conn, end_date, None, job_id=job_id,
+                                          recovered_symbols=receipt["completed_symbols"])
+            return receipt
+        except Exception:
+            if latest and not dry_run:
+                checkpoint(latest, force=True)
+            if full_scope and not dry_run:
+                _record_history_state(conn, end_date, "INTERRUPTED", job_id=job_id)
+            raise
 
 
 def run_ingestion(
@@ -340,7 +546,7 @@ def run_ingestion(
     batch_sleep: float,
 ) -> Dict[str, Any]:
     stats: Dict[str, Any] = {"total_days": 0, "success_days": 0, "failed_days": 0, "inserted_rows": 0}
-    days = _date_range(start_date, end_date)
+    days = _trading_dates(conn, start_date, end_date)
     stats["total_days"] = len(days)
     for idx, d in enumerate(days, start=1):
         try:
@@ -394,6 +600,27 @@ def run_ingestion(
     return stats
 
 
+def _scheduled_daily_partitions(conn, start_date: dt.date, end_date: dt.date) -> list[dict[str, Any]]:
+    """Read the canonical daily contract after history writes have committed."""
+    from backend.services.data_integrity.catalog import obligations
+    from backend.services.data_integrity.validation import PhysicalValidator
+
+    obligation = next(o for o in obligations()[0] if o.dataset == "adj_factor")
+    validator = PhysicalValidator()
+    previous = conn.autocommit
+    conn.autocommit = False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        return [
+            {"fact_date": str(day), **validator.validate(conn, obligation, day, 0).as_dict()}
+            for day in _trading_dates(conn, min(start_date, end_date), end_date)
+        ]
+    finally:
+        conn.rollback()
+        conn.autocommit = previous
+
+
 def main() -> None:
     args = parse_args()
     mode = (args.mode or "init").strip().lower()
@@ -411,9 +638,14 @@ def main() -> None:
     else:
         end_date = today
 
-    with psycopg2.connect(**DB_CFG) as conn:
+    # psycopg2's connection context starts a transaction even in autocommit
+    # mode. The repository owns fact/checkpoint/verdict transactions; this
+    # outer scope owns only connection lifetime and must not roll them back.
+    with closing(psycopg2.connect(**DB_CFG)) as conn, ExitStack() as stack:
         # 启用 autocommit，同时在 run_ingestion 中对进度更新显式调用 conn.commit()
         conn.autocommit = True
+        # Acquire before touching job ownership, not only before fact writes.
+        stack.enter_context(PostgresAdjFactorHistoryRepository(conn).writer_lock())
         pro = pro_api()
 
         if mode == "init":
@@ -445,11 +677,6 @@ def main() -> None:
             print(f"[ERROR] unsupported mode: {mode}")
             sys.exit(1)
 
-        if mode == "init" and args.truncate:
-            with conn.cursor() as cur:
-                cur.execute("TRUNCATE TABLE market.adj_factor")
-            print("[WARN] TRUNCATE market.adj_factor executed before full adj_factor ingestion")
-
         job_summary = {
             "dataset": "adj_factor",
             "mode": mode,
@@ -465,6 +692,7 @@ def main() -> None:
 
         try:
             history_receipt = None
+            daily_partitions = None
             if mode == "incremental":
                 _log(
                     conn,
@@ -473,17 +701,16 @@ def main() -> None:
                     "start mandatory no-LLM adj_factor complete-history reconciliation; "
                     "this is the only incremental market.adj_factor write path",
                 )
-                history_receipt = AdjFactorHistoryReconciler(
-                    repository=PostgresAdjFactorHistoryRepository(conn),
-                    provider_factory=_history_provider_factory,
-                    workers=args.history_reconcile_workers,
-                    calls_per_minute=args.history_reconcile_rate_per_minute,
-                    max_pages=args.history_reconcile_max_pages,
-                ).reconcile(
-                    end_date=end_date,
-                    symbols=args.history_reconcile_symbol,
-                    dry_run=args.history_reconcile_dry_run,
-                )
+                history_receipt = run_history_ingestion(conn, args, job_id, end_date)
+                if getattr(args, "scheduled_daily", False):
+                    daily_partitions = _scheduled_daily_partitions(conn, start_date, end_date)
+                    if any(partition["state"] != "VALID" for partition in daily_partitions):
+                        _finish_job(conn, job_id, "failed", {"history_reconciliation": history_receipt,
+                                                           "daily_partitions": daily_partitions})
+                        raise RuntimeError("adj_factor scheduled daily partition did not validate")
+                elif history_receipt.get("failures"):
+                    _finish_job(conn, job_id, "failed", {"history_reconciliation": history_receipt})
+                    raise RuntimeError(f"adj_factor history unresolved: {history_receipt['failed_symbols']}")
                 _log(
                     conn,
                     job_id,
@@ -501,19 +728,16 @@ def main() -> None:
                     "inserted_rows": history_receipt["written_row_count"],
                 }
             else:
-                stats = run_ingestion(
-                    conn,
-                    pro,
-                    mode,
-                    start_date,
-                    end_date,
-                    job_id,
-                    args.batch_sleep,
-                )
+                with PostgresAdjFactorHistoryRepository(conn).writer_lock():
+                    if args.truncate:
+                        with conn.cursor() as cur:
+                            cur.execute("TRUNCATE TABLE market.adj_factor")
+                    stats = run_ingestion(conn, pro, mode, start_date, end_date, job_id, args.batch_sleep)
                 if stats["failed_days"]:
                     raise RuntimeError(f"adj_factor ingestion has {stats['failed_days']} failed date batches")
             # 更新 data_stats.last_updated_at，仅针对 adj_factor
-            _touch_data_stats_last_updated(conn)
+            if not (mode == "incremental" and args.history_reconcile_dry_run):
+                _touch_data_stats_last_updated(conn)
             # 结束时写一条总览日志，汇总成功/失败天数与插入行数
             _log(
                 conn,
@@ -524,6 +748,8 @@ def main() -> None:
             finish_summary = {"stats": stats}
             if history_receipt is not None:
                 finish_summary["history_reconciliation"] = history_receipt
+            if daily_partitions is not None:
+                finish_summary["daily_partitions"] = daily_partitions
             _finish_job(conn, job_id, "success", finish_summary)
             print(
                 f"[DONE] adj_factor mode={mode} stats={stats} "
