@@ -25,6 +25,7 @@ from .monthly_preparation_shared import (
     MonthlyPrivateSharedPreparationExecutor,
 )
 from .monthly_preparation_source import PreparationSourceSnapshot
+from .monthly_shared_components import MonthlySharedComponentsError
 from .monthly_snapshot import MonthlySnapshotIdentity
 from .monthly_worker import ProducerContext
 from .profile import DatasetProfile
@@ -105,29 +106,44 @@ class MonthlyPrivatePreparationExecutor:
         # These sidecars use the sealed SOURCE directly. Finish them before
         # physical bin construction, which can fail independently.
         shared = MonthlyPrivateSharedPreparationExecutor(self.profile, self.cas, self.sector_membership_start)
+        sector_error = None
         for name in SHARED_GATES:
             checkpoint()
-            if domains[name]["status"] == "ELIGIBLE":
+            if domains[name]["status"] != "ELIGIBLE":
+                continue
+            try:
                 record = shared.execute(context=context, snapshot=snapshot, audit=audit, component=name,
                                         source_snapshot_id=snapshot_id, checkpoint=checkpoint)
+            except (ComponentPreparationError, MonthlySharedComponentsError, ValueError) as exc:
+                if name != "sector_context":
+                    raise
+                sector_error = exc
+            else:
                 domains[name] = {"status": "PREPARED_UNPUBLISHED", "record": record}
         selected = tuple(component for name, component in _PHYSICAL.items()
                          if domains[name]["status"] == "ELIGIBLE")
-        if selected:
-            bundle = normalize_preparation_artifacts(
-                ArtifactReadySourceBuilder(self.profile, self.cas, month_start=snapshot.official_cutoff.replace(day=1)), snapshot=snapshot,
-                audit=audit, components=selected, checkpoint=checkpoint,
-            )
-            source = ArtifactReadyPreparationBuildSource(
-                cas=self.cas, profile=self.profile, snapshot=snapshot, reference=bundle.reference,
-            )
-            result = MonthlyPrivatePhysicalPreparationExecutor(
-                self.profile, self.cas, self.project_root, self.execution_scope_factory,
-            ).execute(context=context, source=source, source_snapshot_id=snapshot_id, checkpoint=checkpoint)
-            for name, component in _PHYSICAL.items():
-                if component in selected:
-                    domains[name] = {"status": "PREPARED_UNPUBLISHED",
-                                     "record": result["prepared_components"][component.value]}
+        try:
+            if selected:
+                bundle = normalize_preparation_artifacts(
+                    ArtifactReadySourceBuilder(self.profile, self.cas, month_start=snapshot.official_cutoff.replace(day=1)), snapshot=snapshot,
+                    audit=audit, components=selected, checkpoint=checkpoint,
+                )
+                source = ArtifactReadyPreparationBuildSource(
+                    cas=self.cas, profile=self.profile, snapshot=snapshot, reference=bundle.reference,
+                )
+                result = MonthlyPrivatePhysicalPreparationExecutor(
+                    self.profile, self.cas, self.project_root, self.execution_scope_factory,
+                ).execute(context=context, source=source, source_snapshot_id=snapshot_id, checkpoint=checkpoint)
+                for name, component in _PHYSICAL.items():
+                    if component in selected:
+                        domains[name] = {"status": "PREPARED_UNPUBLISHED",
+                                         "record": result["prepared_components"][component.value]}
+        except Exception as exc:
+            if sector_error is not None:
+                raise exc from sector_error
+            raise
+        if sector_error is not None:
+            raise sector_error
         count = sum(row["status"] == "PREPARED_UNPUBLISHED" for row in domains.values())
         return {
             "status": "COMPONENTS_PREPARED_UNPUBLISHED" if count else "SOURCE_PREPARED_UNPUBLISHED",
