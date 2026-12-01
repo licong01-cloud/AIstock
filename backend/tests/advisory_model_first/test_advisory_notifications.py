@@ -22,7 +22,9 @@ def no_external_network(monkeypatch):
     monkeypatch.setattr(socket, 'create_connection', lambda *a, **k: pytest.fail('real network forbidden'))
     monkeypatch.setattr(requests.sessions.Session, 'request', lambda *a, **k: pytest.fail('real HTTP forbidden'))
     for key in ('AISTOCK_ADVISORY_FEISHU_ENABLED', 'AISTOCK_ADVISORY_FEISHU_WEBHOOK_URL',
-                'AISTOCK_ADVISORY_FEISHU_SIGNING_SECRET'):
+                'AISTOCK_ADVISORY_FEISHU_SIGNING_SECRET', 'AISTOCK_ADVISORY_FEISHU_DETAILS_ENABLED',
+                'AISTOCK_ADVISORY_FEISHU_APP_ID', 'AISTOCK_ADVISORY_FEISHU_APP_SECRET',
+                'AISTOCK_ADVISORY_FEISHU_CHAT_ID'):
         monkeypatch.delenv(key, raising=False)
 
 
