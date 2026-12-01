@@ -1,0 +1,231 @@
+{
+  "actual": "Failure summary: AttributeError: 'object' object has no attribute 'completion_days'",
+  "allowed_write_scope": [
+    "backend/tests/advisory_model_first/test_advisory_notifications.py",
+    "tests/aistock_validation/bugs/20261201_BUG-2293-advisory-modeling-ci-failure-requires-triage-test-missing-or-invalid-ded.json",
+    "tests/aistock_validation/bugs/.bug_id_allocator.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2293",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-01T05:15:28.302735Z",
+  "description": "Nightly 46491703687 advisory_modeling_backend failed because the completion-webhook test inherited app-ready detail mode and accessed an intentionally absent repository. The shared transport production app-bot behavior is correct.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261201-788510eca0a5",
+      "timestamp": "2026-12-01T05:15:28.302713Z"
+    },
+    {
+      "action": "scoped_root_cause_review",
+      "actor": "Codex",
+      "timestamp": "2026-12-01T05:23:46.824830+00:00",
+      "note": "Before: exact failing node reproduced under synthetic app-ready env. After: 1 failed-node regression and final 67-test file matrix passed in the same environment. Four delivery checks: full fixture isolation; no silent success; no runtime semantic changes; no extra gate/RBAC/manual controls. fit=0, DB writes=0, sends=0."
+    }
+  ],
+  "evidence_uris": [
+    "https://github.com/licong01-cloud/AIstock/actions/runs/46491703687",
+    "https://github.com/licong01-cloud/AIstock/issues/7363",
+    "tmp/issue_workflow/ci-issue-7363/failure-event.json",
+    "tmp/issue_workflow/ci-issue-7363/context-pack.md"
+  ],
+  "expected": "Completion-webhook unit tests are independent of host app-bot detail configuration, and all network stays blocked.",
+  "file_scope_contract": {
+    "added_files": [],
+    "changed_files": [
+      "backend/tests/advisory_model_first/test_advisory_notifications.py"
+    ],
+    "changed_files_source": "planned_intake",
+    "ownership": {
+      "changed_files": [
+        "backend/tests/advisory_model_first/test_advisory_notifications.py"
+      ],
+      "impacted_modules": [
+        "advisory.model_first"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/tests/advisory_model_first/test_advisory_notifications.py",
+          "impact_modules": [],
+          "primary_module": "advisory.model_first",
+          "risk_level": "high",
+          "rule_id": "advisory_model_first_training"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/tests/advisory_model_first/test_advisory_notifications.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/tests/advisory_model_first/test_advisory_notifications.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/tests/advisory_model_first/test_advisory_notifications.py"
+    ]
+  },
+  "first_seen_at": "2026-12-01T05:15:28.302735Z",
+  "fix_branch": null,
+  "fix_commit": null,
+  "fixed_at": null,
+  "github_issue_number": 7363,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7363",
+  "last_seen_at": "2026-12-01T05:15:28.302735Z",
+  "module": "advisory.modeling",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "registry_intake_updates_legacy_observation",
+  "reproduce_command": "python -m pytest backend/tests/advisory_model_first/test_advisory_notifications.py::test_missing_or_invalid_dedicated_endpoint_never_falls_back[] -q -p no:cacheprovider",
+  "required_verification": [
+    "l0",
+    "advisory_modeling_backend"
+  ],
+  "risk_area": "regression",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "fresh_process_evidence": [],
+    "inference_basis": "planned_scope",
+    "persistence_basis": "not_required",
+    "post_restart_effective_gate": "not_required",
+    "provisional": true,
+    "runtime_impact": "none",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": null,
+    "target_ids": []
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "status": "open",
+  "suspected_modules": [
+    "advisory.modeling"
+  ],
+  "title": "Advisory notification unit fixture inherits app-bot detail configuration",
+  "trigger_condition": {
+    "fingerprint": "788510eca0a589097c5a224f",
+    "source_event_id": "FE-20261201-788510eca0a5"
+  },
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "advisory.modeling",
+        "advisory_modeling"
+      ],
+      "plans": [
+        "advisory_modeling_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "advisory.modeling",
+          "advisory_modeling"
+        ],
+        "plans": [
+          "advisory_modeling_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  },
+  "root_cause": "Autouse fixture cleared webhook configuration but retained DETAILS_ENABLED and APP_ID/APP_SECRET/CHAT_ID from the host environment.",
+  "fix_description": "Clear both dedicated webhook and application detail configuration in the existing monkeypatch fixture; production notification code and credentials are unchanged."
+}
