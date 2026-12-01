@@ -1,0 +1,307 @@
+{
+  "actual": "2026-04-02..2026-04-15连续9日各131个return=None，共1179项；前十日prev_close_10_yuan冷启动导致coverage失败，被错误当成合法NA；完整路径目前不可验收",
+  "allowed_write_scope": [
+    "backend/services/hmm_risk/frozen_l2_history_input.py",
+    "backend/tests/hmm_risk/test_frozen_l2_history_input.py",
+    "tests/aistock_validation/bugs/20261009_BUG-1825-p1-hmm-na.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-1825",
+  "closed_at": "2026-12-01T06:07:26.651492Z",
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-10-09T05:52:07.383304Z",
+  "description": "正式P2零fit验证的预测完整，但收益reader从评价首日冷启动，没有读取C-010聚合所需的十个真实前置收盘。2026-04-02..2026-04-15共9日/1179项收益因此误为NA，并非共享数据缺失、停牌或行业停发。仅修复HMM outcome读取边界；原模型、参数、PIT、coverage、评价窗口和数据集均保持不变。旧运行结果保留，不能宣称已完成完整经济验收。",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261009-3e85235452c6",
+      "timestamp": "2026-10-09T05:52:07.383285Z"
+    }
+  ],
+  "evidence_uris": [
+    "F:/Dev/AIstock_runtime/hmm_l2_frozen_history/20261009_0c7b12636/P2/run/acceptance.json"
+  ],
+  "expected": "103个计划收益日不得因reader冷启动人为缺失；真实合法NA继续保留，源缺失/hash漂移fail closed；新旧模型参数完全不变",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/hmm_risk/frozen_l2_history_input.py",
+      "backend/tests/hmm_risk/test_frozen_l2_history_input.py",
+      "tests/aistock_validation/bugs/20261009_BUG-1825-p1-hmm-na.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/services/hmm_risk/frozen_l2_history_input.py",
+      "backend/tests/hmm_risk/test_frozen_l2_history_input.py",
+      "tests/aistock_validation/bugs/20261009_BUG-1825-p1-hmm-na.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/hmm_risk/frozen_l2_history_input.py",
+        "backend/tests/hmm_risk/test_frozen_l2_history_input.py"
+      ],
+      "impacted_modules": [
+        "hmm.risk"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/hmm_risk/frozen_l2_history_input.py",
+          "impact_modules": [],
+          "primary_module": "hmm.risk",
+          "risk_level": "high",
+          "rule_id": "hmm_risk_services"
+        },
+        {
+          "file": "backend/tests/hmm_risk/test_frozen_l2_history_input.py",
+          "impact_modules": [],
+          "primary_module": "hmm.risk",
+          "risk_level": "high",
+          "rule_id": "hmm_risk_services"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/hmm_risk/frozen_l2_history_input.py",
+        "backend/tests/hmm_risk/test_frozen_l2_history_input.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/hmm_risk/frozen_l2_history_input.py",
+      "backend/tests/hmm_risk/test_frozen_l2_history_input.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/hmm_risk/frozen_l2_history_input.py",
+      "backend/tests/hmm_risk/test_frozen_l2_history_input.py"
+    ]
+  },
+  "first_seen_at": "2026-10-09T05:52:07.383304Z",
+  "fix_branch": null,
+  "fix_commit": "13afc8550ac903be8c21ce8482c756c9049e36b4",
+  "fixed_at": "2026-10-09T06:25:06Z",
+  "github_issue_number": 5820,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/5820",
+  "last_seen_at": "2026-10-09T05:52:07.383304Z",
+  "module": "hmm.risk",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/5821",
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "python scripts/hmm_risk/validate_frozen_l2_history.py run --request <approved-P2-request> --request-sha256 aba569372de679261a1c6ffff6de024954d4c7cb7959c7e6b646cbf81a8aec23 --features <P2-features> --feature-sha256 2ae78ed2dcf37be9a00833ffc95f8fc601d115bc505b1a671c0c87d35019d6b5 --output <fresh-output>",
+  "required_verification": [
+    "l0",
+    "hmm_risk_pr_slice"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/openapi.json",
+    "fresh_process_evidence": [
+      "python - (BUG-1825 fresh-process router imports and pinned ten-session Qlib boundary smoke) -> passed"
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_cleanup_receipts/hmm-retire-20261201-135541/BUG-1825-fresh-runtime.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-1825",
+      "business_smoke_semantic": {
+        "contract_id": "openapi_document",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "3bd1771dfd27621c8836771a2cfbcd66dff00fa4e1dfffefff11e16650a92cef",
+      "expected_identity": "13afc8550ac903be8c21ce8482c756c9049e36b4",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-01T06:07:16.039740Z",
+      "mode": "read_only",
+      "observed_identity": "7929640dac0d68f6ac324b6545dd9bd97f1c9045",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "406a9a7a3d9027451078ae5aa830fa9c90d989774288fe371da907e10b407560",
+      "receipt_sha256": "6c3abe403ce99197fa5716f98c1220fe1c0a986c50d747ddf0d76acaad0ae6df",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "82ba0de2be80b09bd1f132356e0213b0e5ad4da4a57cf111e2fc10a308479f87",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
+    "provisional": false,
+    "runtime_identity_match": true,
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "source_merge_receipt": {
+    "bug_id": "BUG-1825",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "097bb00d8ef797ad",
+    "recorded_at": "2026-10-09T06:25:48.519403Z",
+    "runtime_contract_digest": "3bd1771dfd27621c8836771a2cfbcd66dff00fa4e1dfffefff11e16650a92cef",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "a2539943e67cb5535f90f3ddd017a8d4b7141a17",
+    "source_merge_commit": "13afc8550ac903be8c21ce8482c756c9049e36b4",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/5821",
+    "validation_evidence": [
+      "validation-receipt: id=77a4a1e4907717f1 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=nox plan=hmm_risk_pr_slice status=passed command=`python -m nox -s hmm_risk_pr_slice -- backend/tests/hmm_risk/test_frozen_l2_history_input.py backend/tests/hmm_risk/test_frozen_l2_history.py backend/tests/hmm_risk/test_validate_frozen_l2_history.py` result=`passed`",
+      "validation-receipt: id=c40eea296ff90675 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=nox plan=validation_module_registry_l0 status=passed command=`python -m nox -s validation_module_registry_l0` result=`passed`",
+      "validation-receipt: id=c8aa8928967386b3 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`",
+      "validation-receipt: id=2fbc85c825501670 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=ruff plan=direct status=passed command=`rtk ruff check backend/services/hmm_risk/frozen_l2_history_input.py backend/tests/hmm_risk/test_frozen_l2_history_input.py` result=`passed`",
+      "validation-receipt: id=5ff3f87fcaaf18a9 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=compile plan=direct status=passed command=`python -m py_compile backend/services/hmm_risk/frozen_l2_history_input.py backend/tests/hmm_risk/test_frozen_l2_history_input.py` result=`passed`",
+      "validation-receipt: id=a439e3de7086e0ca commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=diff_check plan=direct status=passed command=`git diff --check` result=`passed`"
+    ],
+    "validation_evidence_digest": "eb27d5f503317b0210e1a6572053b154fc50432476474d5b93b303ced21cb987"
+  },
+  "status": "verified",
+  "suspected_modules": [
+    "hmm.risk"
+  ],
+  "title": "P1 HMM冻结风险新历史收益冷启动遗漏十日价格预热并误报合法NA",
+  "trigger_condition": {
+    "fingerprint": "3e85235452c6202931e8bd27",
+    "source_event_id": "FE-20261009-3e85235452c6"
+  },
+  "validation_evidence": [
+    "validation-receipt: id=77a4a1e4907717f1 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=nox plan=hmm_risk_pr_slice status=passed command=`python -m nox -s hmm_risk_pr_slice -- backend/tests/hmm_risk/test_frozen_l2_history_input.py backend/tests/hmm_risk/test_frozen_l2_history.py backend/tests/hmm_risk/test_validate_frozen_l2_history.py` result=`passed`",
+    "validation-receipt: id=c40eea296ff90675 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=nox plan=validation_module_registry_l0 status=passed command=`python -m nox -s validation_module_registry_l0` result=`passed`",
+    "validation-receipt: id=c8aa8928967386b3 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`",
+    "validation-receipt: id=2fbc85c825501670 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=ruff plan=direct status=passed command=`rtk ruff check backend/services/hmm_risk/frozen_l2_history_input.py backend/tests/hmm_risk/test_frozen_l2_history_input.py` result=`passed`",
+    "validation-receipt: id=5ff3f87fcaaf18a9 commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=compile plan=direct status=passed command=`python -m py_compile backend/services/hmm_risk/frozen_l2_history_input.py backend/tests/hmm_risk/test_frozen_l2_history_input.py` result=`passed`",
+    "validation-receipt: id=a439e3de7086e0ca commit=a2539943e67cb5535f90f3ddd017a8d4b7141a17 kind=diff_check plan=direct status=passed command=`git diff --check` result=`passed`"
+  ],
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "hmm.risk",
+        "hmm_risk_pr_slice"
+      ],
+      "plans": [
+        "hmm_risk_pr_slice"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "hmm.risk",
+          "hmm_risk_pr_slice"
+        ],
+        "plans": [
+          "hmm_risk_pr_slice"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

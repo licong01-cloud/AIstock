@@ -20,6 +20,7 @@ modules. All public methods are thread-safe.
 from __future__ import annotations
 
 import datetime as dt
+import asyncio
 import json
 import os
 import subprocess
@@ -29,8 +30,9 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, Future
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 import psycopg2.extras as pgx
@@ -41,13 +43,17 @@ from dotenv import load_dotenv
 
 from ..db.pg_pool import get_conn
 from ..services.tushare_dataset_specs import DATASET_REGISTRY
-from ..services.tushare_sync_engine import TushareSyncEngine
+from ..services.tushare_sync_engine import SyncResult, TushareSyncEngine
 from ..services.trading_calendar_status import TradingCalendarStatusService
 from ..services.audit_backed_data_health import AuditBackedDataHealthChecker
 from ..services.data_completeness import DATASET_TABLE_MAP
 from ..services.data_refresh_audit import DataRefreshAuditRepository
 from ..services.data_health_alerter import DataHealthAlerter, classify_retry_alert
-from ..services.data_sync_targets import DataSyncAttemptRecord, DataSyncTargetRecord, DataSyncTargetRepository
+from ..services.data_sync_targets import (
+    DataSyncAttemptRecord, DataSyncTargetRecord, DataSyncTargetRepository,
+    PUBLICATION_LAG_DAYS, PUBLICATION_READY_AT, publication_target_date,
+    LATE_PUBLICATION_TAIL_DAYS,
+)
 from ..services.suspend_d_coverage import (
     SCHEMA_VERSION as SUSPEND_D_COVERAGE_SCHEMA_VERSION,
     audit_suspend_d_coverage,
@@ -86,8 +92,8 @@ _SCHEDULE_ERROR_CLEAR_STATUSES = frozenset({"success"})
 _STALE_QUEUED_JOB_MINUTES = 10
 _TARGET_STALE_QUEUED_JOB_MINUTES = _AUTO_RETRY_LEASE_MINUTES
 _STALE_RUNNING_JOB_MINUTES = _ACTIVE_JOB_LEASE_MINUTES
-_AVAILABILITY_LAG_TRADING_DAYS = {"margin_detail": 1}
-_AVAILABILITY_READY_AT = {"margin_detail": dt.time(19, 10)}
+_AVAILABILITY_LAG_TRADING_DAYS = PUBLICATION_LAG_DAYS
+_AVAILABILITY_READY_AT = PUBLICATION_READY_AT
 _DAILY_DATA_COMPLETION_READY_AT = dt.time(16, 0)
 _NEXT_DAY_RECOVERY_DEADLINE_DATASETS = frozenset(
     {"index_daily", "sector_data", "stock_moneyflow_ts", "sw_daily", "sw_sector"}
@@ -170,6 +176,14 @@ def _parse_options(options: Any) -> Dict[str, Any]:
 def _is_auto_retry_excluded_dataset(dataset: str) -> bool:
     ds = (dataset or "").strip().lower()
     return ds in _AUTO_RETRY_EXCLUDED_DATASETS or ds.startswith(_AUTO_RETRY_EXCLUDED_PREFIXES)
+
+
+def _terminal_adj_factor_history(outcome: Dict[str, Any]) -> bool:
+    if outcome.get("status") == "success":
+        return False
+    history = outcome.get("history_reconciliation") or {}
+    failures = history.get("failures") or []
+    return bool(failures) and all(f.get("retryable") is False for f in failures)
 
 
 def _coerce_int(value: Any) -> Optional[int]:
@@ -290,6 +304,19 @@ class _FutureTracker:
             return self._active.get(key)
 
 
+@dataclass
+class _CompletionCallback:
+    datasets: tuple[str, ...]
+    callback: Callable[[], Awaitable[bool | None]]
+    loop: asyncio.AbstractEventLoop
+    future: Future | None = None
+    completed_watermark: str | None = None
+    dispatched_watermark: str | None = None
+    request_version: int = 1
+    completed_version: int = 0
+    dispatched_version: int = 0
+
+
 class TDXScheduler:
     """Coordinates background execution of testing and ingestion jobs."""
 
@@ -305,7 +332,130 @@ class TDXScheduler:
         self._lock = threading.RLock()
         self._tracker = _FutureTracker()
         self._delayed_retry_keys: set[str] = set()
+        self._completion_callbacks: dict[str, _CompletionCallback] = {}
+        self._canonical_pit_roll_future: Future | None = None
+        self._canonical_pit_roll_next_check = 0.0
         DEFAULT_TEST_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    def register_completion_callback(
+        self, name: str, *, datasets: Iterable[str], callback: Callable[[], Awaitable[bool | None]]
+    ) -> None:
+        """Register on the consumer's running loop, without adding schedules.
+
+        The existing refresh sweep observes audit changes, not business cadence.
+        Each registration receives one startup catch-up and is single-flight.
+        The audit watermark is only a wakeup hint: the consumer must validate
+        its own authority. A False result or exception retries on a later sweep.
+        """
+        datasets = tuple(sorted(set(datasets)))
+        if not name or not datasets or any(not isinstance(value, str) or not value for value in datasets):
+            raise ValueError("completion callback requires a name and dataset names")
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._stop_event.is_set():
+                raise RuntimeError("completion callback owner is shut down")
+            existing = self._completion_callbacks.get(name)
+            if existing is not None:
+                if (existing.datasets, existing.callback, existing.loop) == (datasets, callback, loop):
+                    return
+                raise ValueError(f"completion callback already registered: {name}")
+            self._completion_callbacks[name] = _CompletionCallback(datasets, callback, loop)
+
+    def unregister_completion_callback(self, name: str) -> bool:
+        """Stop future dispatch; never interrupt an already running consumer job."""
+        with self._lock:
+            return self._completion_callbacks.pop(name, None) is not None
+
+    def request_completion_check(self, name: str) -> bool:
+        """Wake an existing registration after subscription changes, without I/O."""
+        with self._lock:
+            entry = self._completion_callbacks.get(name)
+            if entry is None:
+                return False
+            entry.request_version += 1
+            return True
+
+    def completion_callback_status(self, name: str) -> dict[str, Any]:
+        """Read-only binding state; never certifies consumer data or model value."""
+        with self._lock:
+            entry = self._completion_callbacks.get(name)
+            return {
+                "registered": entry is not None,
+                "owner_running": bool(self._refresh_thread and self._refresh_thread.is_alive())
+                and not self._stop_event.is_set(),
+                "loop_running": bool(entry and entry.loop.is_running() and not entry.loop.is_closed()),
+                "in_flight": bool(entry and entry.future is not None and not entry.future.done()),
+                "datasets": list(entry.datasets) if entry is not None else [],
+            }
+
+    async def _run_completion_callback(self, name: str, entry: _CompletionCallback) -> bool | None:
+        with self._lock:
+            if self._stop_event.is_set() or self._completion_callbacks.get(name) is not entry:
+                return True
+        return await entry.callback()
+
+    def _dispatch_completion_callbacks(self) -> None:
+        # Existing unit fixtures may construct only the legacy scheduler surface.
+        if not getattr(self, "_completion_callbacks", None):
+            return
+        with self._lock:
+            entries = list(self._completion_callbacks.items())
+        for name, entry in entries:
+            try:
+                with self._lock:
+                    if self._stop_event.is_set() or self._completion_callbacks.get(name) is not entry:
+                        continue
+                    if entry.future is not None:
+                        if not entry.future.done():
+                            continue
+                        future, entry.future = entry.future, None
+                        if future.result() is not False:
+                            entry.completed_watermark = entry.dispatched_watermark
+                            entry.completed_version = entry.dispatched_version
+                        else:
+                            _logger.warning("completion callback pending retry: %s", name)
+                rows = self._fetchall(
+                    """
+                    SELECT latest.*, revisions.integrity_watermark
+                    FROM unnest(%s::text[]) AS requested(dataset)
+                    CROSS JOIN LATERAL (
+                        SELECT a.dataset, a.trade_date, a.data_source, a.refreshed_at,
+                               a.status, a.quality_status, a.row_count, a.job_id::text
+                        FROM market.dataset_date_refresh_audit a
+                        WHERE a.dataset=requested.dataset AND a.trade_date<=%s
+                        ORDER BY a.trade_date DESC, a.refreshed_at DESC, a.data_source
+                        LIMIT 1
+                    ) latest
+                    LEFT JOIN LATERAL (
+                        SELECT md5(string_agg(concat_ws(':',a.trade_date::text,
+                            to_jsonb(a)->>'data_revision',to_jsonb(a)->>'validated_revision',
+                            to_jsonb(a)->>'validation_id',to_jsonb(a)->>'scope_version',
+                            to_jsonb(a)->>'rule_version'), ',' ORDER BY a.trade_date)) AS integrity_watermark
+                        FROM market.dataset_date_refresh_audit a
+                        WHERE a.dataset=requested.dataset AND a.data_source='canonical_db' AND a.trade_date<=latest.trade_date
+                    ) revisions ON TRUE ORDER BY latest.dataset
+                    """,
+                    (list(entry.datasets), dt.datetime.now(_CN_TZ).date()),
+                )
+                watermark = _json_dump(rows)
+                with self._lock:
+                    if self._stop_event.is_set() or self._completion_callbacks.get(name) is not entry:
+                        continue
+                    if entry.future is not None:
+                        continue
+                    if watermark == entry.completed_watermark and entry.request_version == entry.completed_version:
+                        continue
+                    coroutine = self._run_completion_callback(name, entry)
+                    try:
+                        entry.future = asyncio.run_coroutine_threadsafe(coroutine, entry.loop)
+                    except Exception:
+                        coroutine.close()
+                        raise
+                    entry.dispatched_watermark = watermark
+                    entry.dispatched_version = entry.request_version
+            except Exception:
+                # Consumer failure must not fail a data sync or another callback.
+                _logger.exception("completion callback dispatch failed: %s", name)
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -333,6 +483,8 @@ class TDXScheduler:
 
     def shutdown(self, wait: bool = False) -> None:
         self._stop_event.set()
+        with self._lock:
+            self._completion_callbacks.clear()
         if self._schedule_thread:
             self._schedule_thread.join(timeout=3)
         if self._refresh_thread:
@@ -414,8 +566,9 @@ class TDXScheduler:
                    AND (
                        (
                            status IN ('queued', 'pending', 'running')
-                           AND COALESCE(started_at, created_at) >=
-                               NOW() - (%s || ' minutes')::interval
+                           AND (summary->>'via' = 'go_init'
+                                OR COALESCE(started_at, created_at) >=
+                                    NOW() - (%s || ' minutes')::interval)
                        )
                        OR (
                            status = 'success'
@@ -645,6 +798,7 @@ class TDXScheduler:
                    finished_at = NOW(),
                    summary = COALESCE(summary::jsonb, '{}'::jsonb) || %s::jsonb
              WHERE status = 'running'
+               AND COALESCE(summary->>'via', '') <> 'go_init'
                AND started_at IS NOT NULL
                AND started_at < NOW() - (%s || ' minutes')::interval
                AND (%s IS NULL OR lower(summary->>'dataset') = %s)
@@ -742,7 +896,7 @@ class TDXScheduler:
     def _job_update_outcome(self, job_id: uuid.UUID) -> Dict[str, Any]:
         rows = self._fetchall(
             """
-            SELECT status,
+            SELECT status,summary->'history_reconciliation' AS history_reconciliation,
                    COALESCE(
                        summary->>'inserted_rows',
                        summary#>>'{stats,inserted_rows}',
@@ -850,6 +1004,11 @@ class TDXScheduler:
     # schedule management
     def refresh_schedules(self) -> None:
         """Reload enabled schedules from database and update in-memory jobs."""
+        self._dispatch_canonical_pit_roll()
+        try:
+            self._reconcile_lost_go_jobs()
+        except Exception:  # noqa: BLE001 - never infer absence from a transport failure.
+            _logger.exception("Go task identity reconciliation failed")
         try:
             self._reconcile_stale_running_ingestion_jobs()
         except Exception:  # noqa: BLE001 - refresh continues so the next cadence can retry.
@@ -889,10 +1048,155 @@ class TDXScheduler:
             self._reconcile_go_job_refresh_audit()
         except Exception:  # noqa: BLE001 - audit self-heal must not block schedule refresh.
             _logger.exception("go job refresh audit reconciliation failed")
+        self._dispatch_daily_integrity()
         try:
             self._reconcile_due_data_sync_targets()
         except Exception as exc:  # noqa: BLE001
             _logger.warning("data sync target reconciliation failed: %s", exc)
+        self._dispatch_completion_callbacks()
+
+    def _dispatch_daily_integrity(self) -> None:
+        """Reuse the maintenance executor, with one bounded durable-ledger sweep."""
+        if getattr(self, "_schedule_thread", None) is None:
+            return
+        now = time.monotonic()
+        with self._lock:
+            pending = getattr(self, "_daily_integrity_future", None)
+            if pending is not None and not pending.done():
+                return
+            if now < getattr(self, "_daily_integrity_next_check", 0.0):
+                return
+            self._daily_integrity_next_check = now + 60.0
+            self._daily_integrity_future = self._executor.submit(self._run_daily_integrity)
+
+    @staticmethod
+    def _run_daily_integrity():
+        from backend.services.data_integrity.repository import IntegrityRepository, schema_installed
+        from backend.services.data_integrity.worker import DailyIntegrityWorker
+        try:
+            repository = IntegrityRepository()
+            try:
+                with repository.transaction() as conn:
+                    if schema_installed(conn):
+                        repository.wake_adj_factor_history(conn)
+            except Exception:
+                _logger.exception("adj_factor history wakeup failed")
+            return DailyIntegrityWorker(repository=repository).run_once()
+        except Exception:
+            _logger.exception("daily integrity maintenance unavailable; existing collection continues")
+            return {"status": "ERROR"}
+
+    def _dispatch_canonical_pit_roll(self) -> None:
+        """Reuse the maintenance executor; never block collection or business loops."""
+        if getattr(self, "_schedule_thread", None) is None:
+            return
+        now = time.monotonic()
+        with self._lock:
+            pending = getattr(self, "_canonical_pit_roll_future", None)
+            if pending is not None and not pending.done():
+                return
+            if now < getattr(self, "_canonical_pit_roll_next_check", 0.0):
+                return
+            self._canonical_pit_roll_next_check = now + 60.0
+            self._canonical_pit_roll_future = self._executor.submit(self._run_canonical_pit_roll)
+
+    @staticmethod
+    def _run_canonical_pit_roll() -> dict[str, Any]:
+        from backend.services.stock_universe_pit_service import StockUniversePitService
+        try:
+            result = StockUniversePitService(existing_schema_only=True).advance_canonical_trade_day()
+            if result.get("rebuilt"):
+                _logger.info("canonical PIT daily roll: %s", _json_dump(result))
+            return result
+        except Exception as exc:  # noqa: BLE001 - retry maintenance, never re-fetch source facts.
+            _logger.warning("canonical PIT daily roll waiting: %s", exc)
+            return {"status": "waiting", "error": str(exc)}
+
+    def _reconcile_lost_go_jobs(self) -> int:
+        """Release only expired jobs whose accepted native task is explicitly gone.
+
+        A Go watcher can vanish during backend restarts, while Go replaces its
+        database summary. Recover its identity from the append-only acceptance
+        log; elapsed time alone is never evidence that an async writer stopped.
+        """
+        now = _now()
+        last = getattr(self, "_last_go_identity_sweep", None)
+        if last is not None and now - last < dt.timedelta(minutes=10):
+            return 0
+        self._last_go_identity_sweep = now
+        rows = self._fetchall("""
+            SELECT j.job_id,j.summary,l.message AS accepted_message
+              FROM market.ingestion_jobs j
+              LEFT JOIN LATERAL (
+                  SELECT message FROM market.ingestion_logs
+                   WHERE job_id=j.job_id AND message LIKE '%%go_task_accepted%%'
+                   ORDER BY ts DESC LIMIT 1
+              ) l ON TRUE
+             WHERE j.status='running' AND j.summary->>'via'='go_init'
+               AND COALESCE(j.started_at,j.created_at)<NOW()-(%s||' minutes')::interval
+             ORDER BY j.created_at LIMIT 20
+            """, (str(_ACTIVE_JOB_LEASE_MINUTES),))
+        count = 0
+        deadline = time.monotonic() + 10
+        base = os.getenv("TDX_API_BASE", "http://localhost:19080").rstrip("/")
+        for row in rows:
+            if time.monotonic() >= deadline:
+                break  # A failed Go endpoint must not monopolize schedule refresh.
+            summary = row.get("summary") or {}
+            if isinstance(summary, str):
+                try:
+                    summary = json.loads(summary)
+                except ValueError:
+                    continue
+            if not isinstance(summary, dict):
+                continue
+            task_id = summary.get("go_task_id")
+            if not task_id and row.get("accepted_message"):
+                try:
+                    accepted = json.loads(row["accepted_message"])
+                    if accepted.get("detail", {}).get("phase") == "go_task_accepted":
+                        task_id = accepted.get("summary", {}).get("go_task_id")
+                except (ValueError, TypeError, AttributeError):
+                    continue
+            try:
+                task_id = str(uuid.UUID(str(task_id)))
+            except (ValueError, TypeError, AttributeError):
+                continue
+            try:
+                response = requests.get(f"{base}/api/tasks/{task_id}", timeout=5)
+                response.raise_for_status()
+                payload = response.json()
+            except (requests.RequestException, ValueError):
+                continue
+            if not isinstance(payload, dict) or payload.get("code") != -1:
+                continue
+            # Older Go builds have a mojibake not-found message. Do not depend
+            # on that text: independently confirm absence in the native list.
+            try:
+                listed = requests.get(f"{base}/api/tasks", timeout=5)
+                listed.raise_for_status()
+                inventory = listed.json()
+            except (requests.RequestException, ValueError):
+                continue
+            if not isinstance(inventory, dict) or inventory.get("code") != 0:
+                continue
+            tasks = inventory.get("data")
+            if not isinstance(tasks, list) or any(
+                not isinstance(task, dict) or not task.get("id") for task in tasks
+            ) or any(task["id"] == task_id for task in tasks):
+                continue
+            patch = {"failure_category": "go_task_identity_lost", "go_task_id": task_id,
+                     "error": "accepted native Go task no longer exists", "reconciled_at": now.isoformat()}
+            # CAS against the complete observed summary: don't overwrite a newer
+            # watcher, completion or concurrently revised job identity.
+            changed = self._fetchall("""UPDATE market.ingestion_jobs
+                SET status='failed',finished_at=NOW(),summary=summary||%s::jsonb
+                WHERE job_id=%s AND status='running' AND summary=%s::jsonb
+                  AND COALESCE(started_at,created_at)<NOW()-(%s||' minutes')::interval
+                RETURNING job_id""", (json.dumps(patch), row["job_id"], json.dumps(summary),
+                                       str(_ACTIVE_JOB_LEASE_MINUTES)))
+            count += len(changed)
+        return count
 
     def _reconcile_go_job_refresh_audit(self) -> None:
         """Self-heal refresh-audit rows for successful Go-engine jobs (BUG-972).
@@ -915,7 +1219,7 @@ class TDXScheduler:
         self._last_go_audit_reconcile_sweep = now
         rows = self._fetchall(
             """
-            SELECT job_id, summary
+            SELECT job_id, summary, status
               FROM market.ingestion_jobs
              WHERE status = 'success'
                AND finished_at >= NOW() - INTERVAL '3 days'
@@ -945,18 +1249,18 @@ class TDXScheduler:
             if start_d is None or end_d is None:
                 continue
             audit_rows = self._fetchall(
-                """
-                SELECT MAX(trade_date)::date AS mx
-                  FROM market.dataset_date_refresh_audit
-                 WHERE dataset = %s AND status = 'success'
-                """,
-                (dataset,),
+                """SELECT COUNT(*) AS unproven_dates FROM market.trading_calendar c
+                    WHERE c.is_trading=TRUE AND c.cal_date BETWEEN %s AND %s
+                      AND NOT EXISTS (SELECT 1 FROM market.dataset_date_refresh_audit a
+                          WHERE a.dataset=%s AND a.trade_date=c.cal_date
+                            AND a.status='success' AND a.quality_status='ok'
+                            AND a.metadata ? 'raw_date_completeness' AND a.job_id=%s)""",
+                (start_d, end_d, dataset, row.get("job_id")),
             )
-            audit_max = audit_rows[0].get("mx") if audit_rows else None
-            if audit_max is not None and audit_max >= end_d:
+            if audit_rows and audit_rows[0].get("unproven_dates") == 0:
                 continue
             try:
-                self._record_refresh_audit_from_table_range(
+                audit_ready = self._record_refresh_audit_from_table_range(
                     dataset=dataset,
                     job_id=row.get("job_id"),
                     start_date=start_d,
@@ -964,6 +1268,17 @@ class TDXScheduler:
                     data_source="tdx_api",
                     metadata={"mode": "incremental", "via": "go_init", "audit_reconcile": True},
                 )
+                if audit_ready:
+                    # Never clear a newer job's failure with an older completion.
+                    self._execute(
+                        """UPDATE market.ingestion_schedules SET last_status='success', last_error=NULL,
+                                  updated_at=NOW()
+                            WHERE enabled=TRUE AND dataset=%s
+                              AND %s=(SELECT job_id FROM market.ingestion_jobs
+                                      WHERE summary->>'dataset'=%s
+                                      ORDER BY created_at DESC LIMIT 1)""",
+                        (dataset, row.get("job_id"), dataset),
+                    )
                 _logger.info(
                     "go audit reconcile: backfilled refresh audit for %s %s→%s (job %s)",
                     dataset, start_d, end_d, row.get("job_id"),
@@ -1001,25 +1316,62 @@ class TDXScheduler:
         if isinstance(metadata_obj, dict):
             explicit_owner = str(metadata_obj.get("schedule_dataset") or "").strip().lower()
             if explicit_owner:
-                return explicit_owner
+                # Integrity repair metadata can name the physical table. Its
+                # existing composite schedule still owns collection/retries.
+                return _AUTO_RETRY_SCHEDULE_ALIASES.get(explicit_owner, explicit_owner)
         return _AUTO_RETRY_SCHEDULE_ALIASES.get(health_dataset, health_dataset)
 
     def _reconcile_recovered_final_targets(self) -> List[str]:
-        """Recheck final readiness targets so historical recovered families self-heal."""
+        """Refresh existing final targets/alarms using the bounded maintenance sweep."""
 
         now = _now()
         last_sweep = getattr(self, "_last_final_target_recovery_sweep", None)
         if last_sweep is not None and now - last_sweep < dt.timedelta(minutes=10):
             return []
         self._last_final_target_recovery_sweep = now
+        try:
+            self._reconcile_recovered_schedule_states()
+        except Exception:
+            _logger.exception("recovered schedule projection failed; retaining current schedule states")
         candidates = self._fetchall(
-            """SELECT DISTINCT ON (dataset, target_date)
-                      target_id, dataset, target_date
-                 FROM market.data_sync_targets
-                WHERE target_status = 'final_blocked'
-                  AND data_source = 'readiness_gate'
+            """WITH candidates AS (SELECT DISTINCT ON (t.dataset, target_date)
+                      target_id, t.dataset, target_date, t.metadata, t.data_source, target_status,
+                      attempt_count, last_error_message AS failure_category,
+                      COALESCE(p.validation_status IN ('VALID','NOT_APPLICABLE')
+                          AND p.data_revision=p.validated_revision,FALSE) AS recovered_priority,
+                      EXISTS (SELECT 1 FROM market.data_alerts e WHERE e.dataset=t.dataset
+                          AND NOT e.acknowledged AND e.alert_type='retry_exhausted'
+                          AND e.details->>'target_id'=t.target_id) AS alarm_priority
+                 FROM market.data_sync_targets AS t
+                 LEFT JOIN market.dataset_date_refresh_audit p
+                   ON p.dataset=CASE t.dataset WHEN 'stock_moneyflow_ts' THEN 'moneyflow_ts'
+                       WHEN 'sw_sector' THEN 'sw_daily' ELSE t.dataset END
+                  AND p.trade_date=t.target_date AND p.data_source='canonical_db'
+                WHERE (target_status = 'final_blocked'
+                    OR ((target_status = 'reconciled' OR (t.dataset='adj_factor'
+                         AND t.data_source='integrity_repair' AND t.target_status IN ('pending','retry'))) AND EXISTS (
+                        SELECT 1 FROM market.data_alerts AS a
+                        WHERE a.dataset=t.dataset AND NOT a.acknowledged
+                          AND (t.target_status='reconciled' OR (a.alert_type='retry_exhausted'
+                               AND a.details->>'alert_gate'='data_sync_targets_final_state'))
+                          AND (a.alert_type IN ('retry_exhausted','retry_pending')
+                            OR (a.alert_type='gap' AND a.details->>'retry_result'='pending'
+                              AND a.details->>'alert_gate'='data_sync_targets_final_state'))
+                          AND a.details->>'target_id'=t.target_id)))
+                  AND t.data_source IN ('readiness_gate','tushare','integrity_repair')
+                  AND NOT (t.dataset='adj_factor' AND t.data_source='integrity_repair'
+                      AND COALESCE(p.metadata#>>'{validation,reason}',t.last_error_message,'')='adj_factor_history_evidence_pending'
+                      AND NOT EXISTS (SELECT 1 FROM market.data_alerts e WHERE e.dataset=t.dataset
+                          AND NOT e.acknowledged AND e.details->>'target_id'=t.target_id)
+                      AND NOT COALESCE(p.validation_status IN ('VALID','NOT_APPLICABLE')
+                          AND p.data_revision=p.validated_revision,FALSE))
                   AND target_date IS NOT NULL
-                ORDER BY dataset, target_date DESC, updated_at DESC
+                ORDER BY t.dataset, target_date DESC, t.updated_at DESC)
+                SELECT * FROM candidates
+                ORDER BY recovered_priority DESC,alarm_priority DESC,
+                         ROW_NUMBER() OVER (PARTITION BY dataset ORDER BY recovered_priority DESC,
+                             alarm_priority DESC,target_date DESC),
+                         target_date DESC,dataset
                 LIMIT 100"""
         )
         reconciled: List[str] = []
@@ -1030,11 +1382,21 @@ class TDXScheduler:
             if not dataset or not target_id or target_date is None:
                 continue
             try:
+                if (target.get("data_source", "readiness_gate") != "readiness_gate"
+                        or dataset in {"bak_basic", "cyq_perf"}):
+                    self._flush_final_data_sync_alerts([target])
+                    continue  # no refetch or assumed success for a final provider target
                 readiness = self._check_dataset_recovered(dataset, target_date)
             except Exception as exc:  # noqa: BLE001 - one dataset must not block the sweep.
                 _logger.warning("final target recovery precheck failed for %s/%s: %s", dataset, target_date, exc)
                 continue
             if readiness is None or getattr(readiness, "status", None) != "ok":
+                # Deadline upgrades the alert, not an eternal end to provider
+                # catch-up. Reopen only reviewed late-publication families.
+                if dataset in LATE_PUBLICATION_TAIL_DAYS:
+                    DataSyncTargetRepository().mark_retry(target_id,
+                        retry_after=now+dt.timedelta(hours=6), reason="late_publication_followup",
+                        context={"deadline_alerted": True, "integrity_repair": True})
                 continue
             self._reconcile_recovered_target_state(
                 dataset=dataset,
@@ -1047,12 +1409,151 @@ class TDXScheduler:
             reconciled.append(target_id)
         return reconciled
 
+    def _reconcile_recovered_schedule_states(self) -> None:
+        """Converge old schedule cards even if their recovery targets are done.
+
+        Reuse the ten-minute maintenance sweep and current dated verdicts only;
+        never refetch facts, rewrite failed jobs or clear a newer schedule error.
+        """
+        from ..services.data_integrity.catalog import ALIASES, RULE_VERSION, SCOPE_VERSION
+        from ..services.data_integrity.contracts import DENSE_TRADED_BASIS, DENSE_TRADED_DATASETS
+        self._execute("""WITH recovered AS (
+            SELECT s.schedule_id
+            FROM market.ingestion_schedules AS s
+            JOIN market.dataset_date_refresh_audit AS p
+              ON p.dataset=COALESCE(%s::jsonb->>s.dataset,s.dataset)
+             AND p.trade_date=(s.last_run_at AT TIME ZONE 'Asia/Shanghai')::date
+             AND p.data_source='canonical_db'
+            WHERE s.enabled=TRUE AND s.mode='incremental' AND s.last_status IN ('failed','delayed')
+              AND p.data_revision>=0 AND p.data_revision=p.validated_revision AND p.validation_status='VALID'
+              AND NULLIF(BTRIM(p.validation_id),'') IS NOT NULL
+              AND p.scope_version=%s AND p.rule_version=%s
+              AND (p.dataset<>ALL(%s::text[]) OR p.metadata->'validation'->'checks'->>'coverage_basis'=%s)
+              AND p.refreshed_at>=s.last_run_at
+              AND NOT EXISTS (
+                  SELECT 1 FROM market.ingestion_jobs AS j
+                  WHERE j.status IN ('failed','timeout')
+                    AND j.created_at>=(p.trade_date::timestamp AT TIME ZONE 'Asia/Shanghai')
+                    AND j.finished_at>p.refreshed_at
+                    AND j.summary->>'dataset' IN (s.dataset,p.dataset)
+                    AND (j.summary->>'target_date'=p.trade_date::text
+                         OR (j.summary->>'target_date' IS NULL
+                             AND (j.created_at AT TIME ZONE 'Asia/Shanghai')::date=p.trade_date)))
+            ORDER BY s.last_run_at DESC,s.schedule_id LIMIT 100
+            FOR UPDATE OF s,p SKIP LOCKED)
+            UPDATE market.ingestion_schedules AS s
+            SET last_status='success',last_error=NULL,updated_at=clock_timestamp()
+            FROM recovered WHERE s.schedule_id=recovered.schedule_id""",
+            (pgx.Json(ALIASES), SCOPE_VERSION, RULE_VERSION, sorted(DENSE_TRADED_DATASETS), DENSE_TRADED_BASIS))
+
+    def _defer_obsolete_integrity_fetch(self, target: Dict[str, Any]) -> bool:
+        """Revalidate obsolete alarms; never refetch unsupported stock gaps.
+
+        Only integrity-generated repair targets qualify. Genuine supported
+        missing facts and normal scheduled/manual collections are unchanged.
+        """
+        if target.get("data_source") != "integrity_repair":
+            return False
+        from backend.services.data_integrity.catalog import canonical_dataset
+        from backend.services.data_integrity.repository import enqueue_validation
+        from backend.services.data_integrity.stock_scope import is_excluded_stock_code
+        dataset = canonical_dataset(str(target.get("dataset") or ""))
+        day = self._coerce_target_date(target.get("target_date"))
+        if day is None:
+            return False
+        records = self._fetchall("""SELECT validation_status,metadata->'validation' AS validation
+            FROM market.dataset_date_refresh_audit WHERE dataset=%s AND trade_date=%s
+            AND data_source='canonical_db'""", (dataset, day))
+        if not records:
+            return False
+        verdict = records[0].get("validation") or {}
+        gaps = [g for g in verdict.get("gaps", []) if g.get("classification") != "LEGAL_NA"]
+        unsupported_only = (records[0].get("validation_status") == "INCOMPLETE" and bool(gaps)
+            and all(g.get("classification") in {"MISSING", "INVALID"} and g.get("symbols")
+                    and all(is_excluded_stock_code(code) for code in g["symbols"]) for g in gaps))
+        dense_receipt_only = (dataset in {"cyq_perf", "bak_basic"}
+            and records[0].get("validation_status") == "UNVERIFIED"
+            and verdict.get("reason") in {"complete_source_scan_not_bound_to_revision", "row_count_seed_is_not_a_complete_source_scan"})
+        if dataset in {"bak_basic", "cyq_perf"} and records[0].get("validation_status") == "INCOMPLETE":
+            # Optional selection panels need not be repeatedly fetched during
+            # confirmed delisting consolidation. Do NOT remove these securities
+            # from the fact denominator, change their verdict, or hide quotes.
+            counts = verdict.get("counts") or []
+            missing = {str(code).strip() for gap in gaps for code in gap.get("symbols", [])}
+            closed = (len(counts) == 1 and bool(missing)
+                and all(g.get("classification") == "MISSING" for g in gaps)
+                and counts[0].get("missing") == len(missing)
+                and counts[0].get("invalid") == 0 and counts[0].get("unverified") == 0
+                and all(type(counts[0].get(key)) is int for key in ("expected", "valid", "legal_na"))
+                and counts[0]["expected"] == counts[0]["valid"] + counts[0]["legal_na"] + len(missing))
+            if closed:
+                events = self._fetchall("""SELECT DISTINCT ts_code FROM market.stock_st_events
+                    WHERE ts_code=ANY(%s::text[]) AND st_type='退市整理期'
+                      AND pub_date<=%s AND imp_date<=%s""", (sorted(missing), day, day))
+                if missing <= {str(row["ts_code"]).strip() for row in events}:
+                    DataSyncTargetRepository().mark_retry(str(target["target_id"]),
+                        retry_after=_now() + dt.timedelta(days=1),
+                        reason="delisting_panel_optional_fetch_deferred",
+                        context={"source_gap_preserved": True, "missing_symbols": sorted(missing)})
+                    return True
+        if not (unsupported_only or dense_receipt_only):
+            return False
+        with get_conn(autocommit=False, manage_transaction=True) as conn:
+            enqueue_validation(conn, dataset, day)
+        return True
+
+    def _historical_event_retry(self, target: Dict[str, Any]) -> bool:
+        """A fact-date daily deadline is not the lifetime of a new backfill.
+
+        The creation date also recognizes durable pre-fix targets. Explicit
+        request deadlines are never silently extended by this inference.
+        """
+        from backend.services.tushare_event_inputs import EVENT_DATASETS
+        if target.get("dataset") not in EVENT_DATASETS or target.get("required_before") is not None:
+            return False
+        day = self._coerce_target_date(target.get("target_date"))
+        created = self._coerce_target_datetime(target.get("created_at"))
+        return bool(day and ((target.get("metadata") or {}).get("retry_intent") == "historical_event_backfill"
+            or (created and day < created.astimezone(_CN_TZ).date())))
+
+    def _defer_completed_event_fetch(self, target: Dict[str, Any]) -> bool:
+        """Source success queues the fenced validator, never a fabricated VALID."""
+        from backend.services.tushare_event_inputs import EVENT_DATASETS
+        from backend.services.data_integrity.repository import enqueue_validation
+        dataset, source = target.get("dataset"), target.get("data_source")
+        day = self._coerce_target_date(target.get("target_date"))
+        if dataset not in EVENT_DATASETS or source not in {"tushare", "integrity_repair"} or day is None:
+            return False
+        with get_conn(autocommit=False, manage_transaction=True) as conn:
+            with conn.cursor(cursor_factory=pgx.RealDictCursor) as cur:
+                cur.execute("""SELECT p.data_revision,p.validation_status,s.status,s.metadata
+                    FROM market.dataset_date_refresh_audit p
+                    JOIN market.dataset_date_refresh_audit s ON s.dataset=p.dataset
+                      AND s.trade_date=p.trade_date AND s.data_source='tushare'
+                    WHERE p.dataset=%s AND p.trade_date=%s AND p.data_source='canonical_db'
+                    FOR UPDATE OF p""", (dataset, day))
+                row = cur.fetchone()
+            metadata = (row or {}).get("metadata") or {}
+            scan = metadata.get("event_scan") or {}
+            if (not row or row["validation_status"] != "UNVERIFIED" or row["status"] != "success"
+                    or scan.get("complete") is not True or scan.get("schema_version") != "tushare_event_scan_v1"
+                    or metadata.get("integrity_observed_revision") != row["data_revision"]):
+                return False
+            enqueue_validation(conn, dataset, day)
+        DataSyncTargetRepository().mark_retry(str(target["target_id"]),
+            retry_after=_now() + dt.timedelta(minutes=30),
+            reason="event_source_complete_validation_pending",
+            context={"source_query_complete": True, "physical_validation_pending": True})
+        return True
+
     def _reconcile_due_data_sync_targets(self, schedule_map: Optional[Dict[str, Dict[str, Any]]] = None) -> list[str]:
         """Resume persisted retry targets that survived scheduler restart."""
 
         repo = DataSyncTargetRepository()
         try:
-            due_targets = repo.list_fillable_targets(limit=100)
+            due_targets = repo.list_fillable_targets(
+                limit=100, exclude_operation="VALIDATE_ONLY", latest_per_dataset=True,
+            )
         except Exception as exc:  # noqa: BLE001
             _logger.warning("target retry: due-target scan skipped: %s", exc)
             return []
@@ -1064,6 +1565,8 @@ class TDXScheduler:
         seen: Set[str] = set()
         now = _now()
         for target in due_targets:
+            if (target.get("target_scope") or {}).get("operation") == "VALIDATE_ONLY":
+                continue  # canonical validation has its own fenced claim, not a fetch job
             health_dataset = str(target.get("dataset") or "").strip().lower()
             schedule_dataset = self._retry_schedule_dataset(health_dataset, target.get("metadata"))
             if (
@@ -1078,6 +1581,13 @@ class TDXScheduler:
             retry_mode = (sched or {}).get("mode") or "incremental"
             target_id = str(target.get("target_id") or "").strip()
             target_date = self._coerce_target_date(target.get("target_date"))
+
+            try:
+                if self._defer_completed_event_fetch(target) or self._defer_obsolete_integrity_fetch(target):
+                    continue
+            except Exception as exc:
+                _logger.warning("integrity repair revalidation failed for %s/%s: %s", health_dataset, target_date, exc)
+                continue
 
             try:
                 readiness = self._check_dataset_recovered(health_dataset, target_date)
@@ -1102,7 +1612,9 @@ class TDXScheduler:
             required_before = self._coerce_target_datetime(target.get("required_before"))
             if required_before is None:
                 required_before = self._final_deadline_for_target(schedule_dataset, target_date)
-            if required_before is not None and now >= required_before:
+            continued_upstream_retry = (health_dataset in LATE_PUBLICATION_TAIL_DAYS
+                or target.get("data_source") == "integrity_repair" or self._historical_event_retry(target))
+            if required_before is not None and now >= required_before and not continued_upstream_retry:
                 failure_category = str(
                     getattr(readiness, "failure_category", None) or "target_deadline_expired"
                 )
@@ -1163,11 +1675,15 @@ class TDXScheduler:
                 )
                 continue
 
-            if not self._target_retry_window_open(schedule_dataset, target_date=target_date, now=now):
+            needs_publication_clock = not continued_upstream_retry or schedule_dataset in _GO_INCREMENTAL_DATASETS
+            if needs_publication_clock and not self._target_retry_window_open(schedule_dataset, target_date=target_date, now=now):
                 continue
             if self._recent_dataset_submission_exists(schedule_dataset, retry_mode):
                 continue
             try:
+                if health_dataset == "adj_factor" and target.get("data_source") == "integrity_repair":
+                    if not self._scope_adj_factor_repair(target):
+                        continue
                 claimed = repo.claim_fillable_target(
                     target_id,
                     due_at=now,
@@ -1195,6 +1711,95 @@ class TDXScheduler:
             except Exception as exc:  # noqa: BLE001
                 _logger.warning("target retry: submit failed for %s: %s", schedule_dataset, exc)
         return submitted
+
+    def _scope_adj_factor_repair(self, target: Dict[str, Any]) -> bool:
+        """A dated gap repair must not launch the scheduled whole-market audit.
+
+        Reuse the current exact partition verdict and indexed named-code lookups,
+        then run the existing safe history reconciler only for its named gaps.
+        Unproven/obsolete verdicts go back to validation, never to a full scan.
+        """
+        day = self._coerce_target_date(target.get("target_date"))
+        if day is None:
+            return False
+        records = self._fetchall("""SELECT data_revision,validated_revision,validation_status,validation_id,
+            metadata->'validation' AS validation FROM market.dataset_date_refresh_audit
+            WHERE dataset='adj_factor' AND trade_date=%s AND data_source='canonical_db'""", (day,))
+        row = records[0] if records else {}
+        verdict = row.get("validation") or {}
+        current = row.get("data_revision") is not None and row["data_revision"] == row.get("validated_revision")
+        historical = (_now().astimezone(_CN_TZ).date() - day).days >= 7
+        gaps = verdict.get("gaps") or []
+        actionable = {"MISSING", "INVALID", "HISTORY_CONFLICT"}
+        from ..services.data_integrity.stock_scope import is_supported_stock_code
+        symbols = sorted({str(code).strip() for gap in gaps if gap.get("classification") in actionable
+                          for code in gap.get("symbols", []) if is_supported_stock_code(str(code).strip())})
+        validation_key = {"adj_factor_validation_id": row.get("validation_id")}
+        if current and verdict.get("reason") == "adj_factor_history_evidence_pending":
+            DataSyncTargetRepository().park_adj_factor_repair(str(target["target_id"]),
+                reason="adj_factor_history_evidence_pending", validation_id=row.get("validation_id"))
+            return False
+        if (row.get("validation_status") == "INCOMPLETE" and current and symbols
+                and all(gap.get("classification") in actionable | {"UNVERIFIED"} for gap in gaps)):
+            from ..data_service.security_source_identity import load_default_security_source_identity_manifest
+            authority = load_default_security_source_identity_manifest()
+            quote_codes = [authority.resolve(code, day, "market.kline_daily_raw").source_ts_code for code in symbols]
+            observed = self._fetchall("""WITH requested AS (
+                SELECT code, quote_code, %s::date AS day
+                FROM unnest(%s::character(9)[], %s::character(9)[]) AS code_pairs(code, quote_code)
+            )
+            SELECT r.code AS ts_code,
+                (b.list_date<=r.day AND (b.delist_date IS NULL OR b.delist_date>r.day))
+                OR EXISTS (SELECT 1 FROM market.adj_factor f
+                    WHERE f.ts_code=r.code::text AND f.trade_date<=r.day)
+                OR EXISTS (SELECT 1 FROM market.kline_daily_raw p
+                    WHERE p.ts_code=r.code AND p.trade_date<=r.day
+                      AND (p.volume_hand>0 OR p.amount_li>0)) AS collectable,
+                b.list_status='D' AND b.delist_date<=r.day
+                AND NOT EXISTS (SELECT 1 FROM market.kline_daily_raw p
+                    WHERE p.ts_code IN (r.code,r.quote_code) AND p.trade_date=r.day
+                      AND (p.volume_hand>0 OR p.volume_shares>0 OR p.amount_li>0)) AS retired_on_date,
+                EXISTS (SELECT 1 FROM market.kline_daily_raw p WHERE p.ts_code IN (r.code,r.quote_code)
+                    AND p.trade_date=r.day AND p.adjust_type='none' AND p.close_li>0
+                    AND (p.volume_hand>0 OR p.volume_shares>0)) AS traded_on_date
+            FROM requested r LEFT JOIN market.stock_basic b ON b.ts_code=r.code""",
+                (day, symbols, quote_codes))
+            retired = {str(item["ts_code"]).strip() for item in observed if item["retired_on_date"]}
+            available = {str(item["ts_code"]).strip() for item in observed if item["collectable"]} - retired
+            missing = sorted(set(symbols) - available - retired)
+            symbols = sorted(set(symbols) & available)
+            if historical and "adj_factor_raw_revision" not in (verdict.get("checks") or {}):
+                # A legacy verdict did not separate physical absence from dated
+                # applicability. Retain existing INVALID/HISTORY_CONFLICT keys.
+                non_missing = {str(code).strip() for gap in gaps if gap.get("classification") != "MISSING"
+                               for code in gap.get("symbols", [])}
+                traded = {str(item["ts_code"]).strip() for item in observed if item.get("traded_on_date")}
+                unknown = (set(symbols) | set(missing)) - traded - non_missing
+                symbols = [code for code in symbols if code not in unknown]
+                if unknown and not symbols:
+                    from ..services.data_integrity.repository import enqueue_validation
+                    with get_conn(autocommit=False, manage_transaction=True) as conn:
+                        enqueue_validation(conn, "adj_factor", day, source_completed=True)
+                    DataSyncTargetRepository().park_adj_factor_repair(str(target["target_id"]),
+                        reason="adj_factor_history_evidence_pending", validation_id=row.get("validation_id"))
+                    return False
+            if not symbols and missing:
+                DataSyncTargetRepository().mark_retry(str(target["target_id"]),
+                    retry_after=_now() + dt.timedelta(days=1),
+                    reason="factor_repair_local_history_unavailable",
+                    context={"source_gap_preserved": True, "missing_symbols": missing})
+                return False
+            if symbols:
+                target["metadata"] = {**(target.get("metadata") or {}),
+                    **validation_key, "history_reconcile_symbols": symbols, "history_unavailable_symbols": missing}
+                return True
+            # A retired-only gap needs a fresh canonical verdict, not a fetch.
+        from ..services.data_integrity.repository import enqueue_validation
+        with get_conn(autocommit=False, manage_transaction=True) as conn:
+            enqueue_validation(conn, "adj_factor", day)
+        DataSyncTargetRepository().mark_retry(str(target["target_id"]),
+            retry_after=_now() + dt.timedelta(hours=6), reason="factor_repair_requires_dated_gap_validation")
+        return False
 
     @staticmethod
     def _coerce_target_date(value: Any) -> Optional[dt.date]:
@@ -1235,6 +1840,12 @@ class TDXScheduler:
         current = now or _now()
         if current.tzinfo is None:
             current = current.replace(tzinfo=dt.timezone.utc)
+        if dataset_key in _GO_INCREMENTAL_DATASETS and target_date is not None:
+            # Share the collector's existing complete-day clock. An integrity
+            # repair may bypass retry deadlines, never the publication boundary;
+            # completed historical targets remain eligible during the daytime.
+            completed = self._latest_completed_trading_day(now=current)
+            return completed is not None and target_date <= completed
         if target_date is not None and dataset_key in _AVAILABILITY_LAG_TRADING_DAYS:
             try:
                 availability_date = self._availability_date_for_target(dataset_key, target_date)
@@ -1429,13 +2040,12 @@ class TDXScheduler:
         dataset: str,
         expected_date: Optional[dt.date],
     ) -> Optional[dt.date]:
-        adjusted = expected_date
-        lag_days = _AVAILABILITY_LAG_TRADING_DAYS.get((dataset or "").strip().lower(), 0)
-        for _ in range(lag_days):
-            if adjusted is None:
-                return None
-            adjusted = self._latest_trading_day(adjusted - dt.timedelta(days=1))
-        return adjusted
+        if expected_date is None:
+            return None
+        return publication_target_date(
+            (dataset or "").strip().lower(), expected_date, _now().astimezone(_CN_TZ),
+            lambda day: self._latest_trading_day(day - dt.timedelta(days=1)),
+        )
 
     def _availability_date_for_target(self, dataset: str, target_date: dt.date) -> dt.date:
         availability_date = target_date
@@ -1443,6 +2053,66 @@ class TDXScheduler:
         for _ in range(lag_days):
             availability_date = self._next_trading_day(availability_date)
         return availability_date
+
+    def _minute_replay_start(self) -> dt.date:
+        """Locate committed recent facts, not a completeness watermark.
+
+        Use the time index with chunk-prunable bounds, never full-history MAX.
+        Legacy success audits may predate whole-population/bar checks, so they
+        cannot justify advancing past this day. Existing repair targets retain
+        responsibility for holes before it; exact requested windows bypass it.
+        """
+        rows = self._fetchall(
+            """SELECT (trade_time AT TIME ZONE 'Asia/Shanghai')::date AS mx
+                 FROM market.kline_minute_raw
+                WHERE trade_time >= CURRENT_DATE - INTERVAL '45 days' AND freq='1m'
+                ORDER BY trade_time DESC LIMIT 1"""
+        )
+        value = rows[0].get("mx") if rows else None
+        if value is None:
+            raise RuntimeError("TDX incremental has no recent cursor; specify an exact date window")
+        return value if isinstance(value, dt.date) else dt.date.fromisoformat(str(value))
+
+    def _minute_incremental_start(self, latest_date: dt.date) -> dt.date:
+        """Skip only a closed day with a complete, committed target-table audit.
+
+        The physical maximum alone remains a replay cursor. Legacy successes,
+        partial audits and a newer failure cannot justify skipping that day.
+        Explicit user/repair windows do not call this automatic cursor.
+        """
+        observed = self._minute_replay_start()
+        if observed > latest_date:
+            raise RuntimeError("TDX source maximum date is beyond latest trading date")
+        rows = self._fetchall(
+            """SELECT status, quality_status, row_count, data_max_at, metadata
+                 FROM market.dataset_date_refresh_audit
+                WHERE dataset='kline_minute_raw' AND trade_date=%s
+                ORDER BY refreshed_at DESC LIMIT 1""",
+            (observed,),
+        )
+        if not rows:
+            return observed
+        row = rows[0]
+        metadata = row.get("metadata")
+        if not isinstance(metadata, dict):
+            return observed
+        completeness = metadata.get("raw_date_completeness")
+        maximum = row.get("data_max_at")
+        if not isinstance(completeness, dict) or not isinstance(maximum, dt.datetime):
+            return observed
+        expected = completeness.get("expected_symbols")
+        if (row.get("status") != "success" or row.get("quality_status") != "ok"
+                or metadata.get("audit_from_target_table") is not True
+                or metadata.get("table") != "market.kline_minute_raw"
+                or type(expected) is not int or expected <= 0
+                or completeness.get("incomplete_symbols") != 0
+                or row.get("row_count") != expected * 240):
+            return observed
+        local_maximum = (maximum.replace(tzinfo=_CN_TZ) if maximum.tzinfo is None
+                         else maximum.astimezone(_CN_TZ))
+        if local_maximum.date() != observed or local_maximum.time() != dt.time(15):
+            return observed
+        return self._next_trading_day(observed)
 
     def _compute_auto_range(self, dataset: str) -> Tuple[Optional[dt.date], Optional[dt.date]]:
         """Return (start_date, end_date) for incremental catch-up.
@@ -1481,6 +2151,15 @@ class TDXScheduler:
         if not table_name:
             return None, None
 
+        if dataset == "kline_minute_raw":
+            latest_date = self._latest_completed_trading_day()
+            if latest_date is None:
+                return None, None
+            start_date = self._minute_incremental_start(latest_date)
+            if start_date > latest_date:
+                return None, None
+            return start_date, latest_date
+
         current_max: Optional[dt.date] = None
         if use_refresh_audit_cursor:
             # Audit cursor first: a successful refresh audit fully determines
@@ -1514,9 +2193,14 @@ class TDXScheduler:
                 current_max = rows[0].get("mx") if rows and rows[0].get("mx") else None
 
         if use_calendar_dates:
-            latest_date: Optional[dt.date] = dt.date.today()
+            if dataset == "vix_index":
+                from backend.services.tushare_supplemental_inputs import latest_vix_query_date
+                latest_date = latest_vix_query_date()
+            else:
+                latest_date: Optional[dt.date] = dt.date.today()
         else:
-            latest_date = self._latest_completed_trading_day()
+            latest_date = (self._latest_trading_day() if dataset in PUBLICATION_LAG_DAYS
+                           else self._latest_completed_trading_day())
             latest_date = self._availability_adjusted_target_date(dataset, latest_date)
         if latest_date is None:
             return None, None
@@ -1585,6 +2269,16 @@ class TDXScheduler:
     def _scheduled_ingestion_run(
         self, schedule_id: str, dataset: str, mode: str, options: Dict[str, Any], frequency: str = ""
     ) -> None:
+        if dataset in {"_vix_index_midday", "_index_global_midday"}:
+            dataset = {"_vix_index_midday": "vix_index", "_index_global_midday": "index_global"}[dataset]
+        event_aliases = {'_stk_shock_morning': 'stk_shock', '_stk_high_shock_morning': 'stk_high_shock',
+                         '_stk_alert_morning': 'stk_alert', '_idx_anns_morning': 'idx_anns',
+                         '_stk_seasoned_morning': 'stk_seasoned', '_stk_seasoned_project_review': 'stk_seasoned'}
+        if dataset in event_aliases:
+            options = dict(options)
+            if dataset == '_stk_seasoned_project_review':
+                options['review_open_projects'] = True
+            dataset = event_aliases[dataset]
         if (dataset or "").strip().lower() == "_weekend_compensation" and not self._weekend_compensation_due():
             if schedule_id:
                 self._update_ingestion_schedule(
@@ -1633,7 +2327,7 @@ class TDXScheduler:
         if dataset != "news_realtime" and not skip_auto_range:
             today = dt.date.today()
             try:
-                if not self._is_trading_day(today):
+                if not self._is_trading_day(today) and dataset not in LATE_PUBLICATION_TAIL_DAYS:
                     # Check if the latest trading day has data
                     try:
                         start_d, end_d = self._compute_auto_range(dataset)
@@ -1664,7 +2358,13 @@ class TDXScheduler:
             try:
                 start_date, end_date = self._compute_auto_range(dataset)
                 if start_date is not None and end_date is not None:
-                    effective_options.setdefault("start_date", start_date.isoformat())
+                    # An automatically injected start date would bypass the
+                    # engine's bounded late-field tail and unresolved-date
+                    # queue. Explicit user/target windows remain exact.
+                    automatic_late = (mode == "incremental" and dataset in LATE_PUBLICATION_TAIL_DAYS
+                                      and not options.get("start_date") and not options.get("end_date"))
+                    if not automatic_late:
+                        effective_options.setdefault("start_date", start_date.isoformat())
                     effective_options.setdefault("end_date", end_date.isoformat())
                     _logger.info("auto-range %s: %s → %s", dataset, start_date, end_date)
                 elif start_date is None and end_date is None:
@@ -1815,7 +2515,28 @@ class TDXScheduler:
         # TushareSyncEngine path.
         elif ds_lower == "adj_factor":
             cmd_opts = options.copy()
+            stdin_payload = ()
+            symbols = cmd_opts.get("history_reconcile_symbol")
+            if (
+                mode_lower == "incremental"
+                and symbols is not None
+                and not cmd_opts.get("args")
+                and Path(cmd_opts.get("script") or DEFAULT_INGEST_TUSHARE_ADJ_FACTOR).resolve()
+                == DEFAULT_INGEST_TUSHARE_ADJ_FACTOR.resolve()
+            ):
+                cmd_opts.pop("history_reconcile_symbol")
+                if not isinstance(symbols, (list, tuple)):
+                    symbols = [symbols]
+                stdin_payload = (json.dumps(symbols),)
             cmd = self._build_ingestion_command(dataset, mode, cmd_opts)
+            if stdin_payload:
+                cmd.append("--history-reconcile-symbols-stdin")
+            elif (mode_lower == "incremental" and triggered_by in {"schedule", "auto_retry", "data_sync_target_due"}
+                    and symbols is None and not cmd_opts.get("args")
+                    and not cmd_opts.get("history_reconcile_dry_run")
+                    and Path(cmd_opts.get("script") or DEFAULT_INGEST_TUSHARE_ADJ_FACTOR).resolve()
+                    == DEFAULT_INGEST_TUSHARE_ADJ_FACTOR.resolve()):
+                cmd.append("--scheduled-daily")
             future = self._executor.submit(
                 self._run_ingestion_process,
                 run_id,
@@ -1824,6 +2545,7 @@ class TDXScheduler:
                 mode,
                 triggered_by,
                 cmd,
+                *stdin_payload,
             )
         # Route engine-supported datasets through TushareSyncEngine
         elif ds_lower in _ENGINE_DATASETS and not options.get("script"):
@@ -1871,7 +2593,8 @@ class TDXScheduler:
                     return dt.date.fromisoformat(str(raw))
                 except ValueError:
                     continue
-        latest_trading_day = self._latest_completed_trading_day()
+        latest_trading_day = (self._latest_trading_day() if dataset in PUBLICATION_LAG_DAYS
+                              else self._latest_completed_trading_day())
         return self._availability_adjusted_target_date(dataset, latest_trading_day)
 
     def _final_deadline_for_target(self, dataset: str, target_date: Optional[dt.date]) -> Optional[dt.datetime]:
@@ -1880,6 +2603,10 @@ class TDXScheduler:
         dataset_key = (dataset or "").strip().lower()
         deadline_date = self._availability_date_for_target(dataset_key, target_date)
         deadline_time = dt.time(23, 30)
+        if dataset_key == "etf_share_size":
+            # Overseas funds may publish later than the T+1 morning batch.
+            for _ in range(4):
+                deadline_date = self._next_trading_day(deadline_date)
         if dataset_key in _NEXT_DAY_RECOVERY_DEADLINE_DATASETS:
             deadline_date += dt.timedelta(days=1)
             deadline_time = dt.time(2, 0)
@@ -1927,7 +2654,16 @@ class TDXScheduler:
             "triggered_by": triggered_by,
             "data_sync_target_id": target_id,
             "data_sync_target_dataset": health_dataset,
+            "integrity_repair": target.get("data_source") == "integrity_repair",
+            "historical_event_retry": self._historical_event_retry(target),
+            "data_sync_target_source": target.get("data_source"),
         }
+        if health_dataset == "adj_factor" and retry_opts["integrity_repair"]:
+            symbols = (target.get("metadata") or {}).get("history_reconcile_symbols")
+            if not isinstance(symbols, list) or not symbols:
+                raise ValueError("exact adj_factor repair requires validated gap symbols")
+            retry_opts["history_reconcile_symbol"] = symbols
+            retry_opts["adj_factor_validation_id"] = (target.get("metadata") or {}).get("adj_factor_validation_id")
         if target_date is not None:
             target_date_text = target_date.isoformat()
             retry_opts.update(
@@ -2014,8 +2750,30 @@ class TDXScheduler:
         target_date = self._target_date_for_retry(health_dataset, options)
         recovered = False
         failure_category = "not_ready_after_retry"
+        history_failed = False
+        factor_history = {}
+        factor_job_succeeded = False
+        if health_dataset == "adj_factor" and options.get("job_id"):
+            try:
+                outcome = self._job_update_outcome(uuid.UUID(str(options["job_id"])))
+                factor_history = outcome.get("history_reconciliation") or {}
+                factor_job_succeeded = outcome.get("status") == "success"
+                history_failed = not factor_job_succeeded and bool(factor_history.get("failures"))
+                if _terminal_adj_factor_history(outcome):
+                    context = {"job_id": options["job_id"], "failure_category": "adj_factor_history_conflict",
+                               "history_reconciliation": factor_history,
+                               "adj_factor_validation_id": options.get("adj_factor_validation_id")}
+                    repo.mark_final_blocked(target_id, reason="adj_factor_history_conflict", context=context)
+                    repo.record_attempt(DataSyncAttemptRecord(target_id=target_id, status="final_blocked",
+                        job_id=options["job_id"], trigger_source="data_sync_target_retry", finished_at=now,
+                        error_message="adj_factor_history_conflict", context_json=context))
+                    return
+            except Exception as exc:
+                history_failed = True
+                error_message = error_message or str(exc)
+                failure_category = "adj_factor_history_outcome_unavailable"
         try:
-            readiness = self._check_dataset_recovered(health_dataset, target_date)
+            readiness = None if history_failed else self._check_dataset_recovered(health_dataset, target_date)
             if readiness is not None and getattr(readiness, "status", None) == "ok":
                 recovered = True
             elif readiness is not None and getattr(readiness, "failure_category", None):
@@ -2023,6 +2781,23 @@ class TDXScheduler:
         except Exception as exc:  # noqa: BLE001
             error_message = error_message or str(exc)
             failure_category = "readiness_check_failed"
+
+        # Engine jobs persist a failed result without necessarily throwing from
+        # their Future. Keep that actual source error instead of relabelling an
+        # HTTP failure as a generic pending canonical-validation failure.
+        from backend.services.tushare_event_inputs import EVENT_DATASETS
+        if health_dataset in EVENT_DATASETS and not recovered:
+            try:
+                source_rows = self._fetchall("""SELECT status,error_message
+                    FROM market.dataset_date_refresh_audit
+                    WHERE dataset=%s AND trade_date=%s AND data_source='tushare'""",
+                    (health_dataset, target_date))
+                if source_rows and source_rows[0].get("status") == "failed":
+                    error_message = error_message or source_rows[0].get("error_message")
+                    failure_category = "event_query_incomplete"
+            except Exception as exc:
+                error_message = error_message or str(exc)
+                failure_category = "source_outcome_read_failed"
 
         metadata = {
             "mode": mode,
@@ -2045,11 +2820,28 @@ class TDXScheduler:
                 )
                 return
 
+            if (health_dataset == "adj_factor" and options.get("integrity_repair") is True
+                    and target_date is not None and (now.astimezone(_CN_TZ).date() - target_date).days >= 7
+                    and options.get("adj_factor_validation_id") and error_message is None
+                    and factor_job_succeeded and factor_history.get("status") == "unchanged"
+                    and factor_history.get("written_row_count") == 0 and factor_history.get("completed_symbols")):
+                repo.park_adj_factor_repair(target_id, reason="adj_factor_history_source_unchanged",
+                                            validation_id=options["adj_factor_validation_id"])
+                return
+
+            if error_message is None and self._defer_completed_event_fetch({
+                    "target_id": target_id, "dataset": health_dataset,
+                    "target_date": target_date, "data_source": options.get("data_sync_target_source")}):
+                return
+
             final_deadline_at = self._coerce_target_datetime(options.get("target_required_before"))
             if final_deadline_at is None:
                 final_deadline_at = self._final_deadline_for_target(health_dataset, target_date)
             after_deadline = final_deadline_at is not None and now >= final_deadline_at
-            if after_deadline:
+            continued_upstream_retry = (health_dataset in LATE_PUBLICATION_TAIL_DAYS
+                or options.get("integrity_repair") is True
+                or options.get("historical_event_retry") is True)
+            if after_deadline and not continued_upstream_retry:
                 repo.mark_final_blocked(target_id, reason=error_message or failure_category, context=metadata)
                 repo.record_attempt(
                     DataSyncAttemptRecord(
@@ -2077,9 +2869,13 @@ class TDXScheduler:
                 )
                 return
 
+            retry_minutes = 360 if after_deadline else _AUTO_RETRY_DELAY_MINUTES
+            if (options.get("integrity_repair") is True and target_date is not None
+                    and (_now().astimezone(_CN_TZ).date() - target_date).days >= 7):
+                retry_minutes = 1440
             repo.mark_retry(
                 target_id,
-                retry_after=now + dt.timedelta(minutes=_AUTO_RETRY_DELAY_MINUTES),
+                retry_after=now + dt.timedelta(minutes=retry_minutes),
                 reason=error_message or failure_category,
                 context={**metadata, "failure_category": failure_category},
             )
@@ -2091,7 +2887,7 @@ class TDXScheduler:
                     job_id=options.get("job_id"),
                     finished_at=now,
                     error_message=error_message,
-                    retry_after=now + dt.timedelta(minutes=_AUTO_RETRY_DELAY_MINUTES),
+                    retry_after=now + dt.timedelta(minutes=retry_minutes),
                     context_json={**metadata, "failure_category": failure_category},
                 )
             )
@@ -2124,6 +2920,17 @@ class TDXScheduler:
         finished_at = finished_at or _now()
         with get_conn(autocommit=False, manage_transaction=True) as conn:
             with conn.cursor(cursor_factory=pgx.RealDictCursor) as cur:
+                if (context or {}).get("canonical_validation_id"):
+                    from ..services.data_integrity.catalog import RULE_VERSION, SCOPE_VERSION
+                    from ..services.data_integrity.contracts import effective_partition
+                    canonical = {"stock_moneyflow_ts": "moneyflow_ts", "sw_sector": "sw_daily"}.get(dataset_key, dataset_key)
+                    cur.execute("""SELECT * FROM market.dataset_date_refresh_audit
+                        WHERE dataset=%s AND trade_date=%s AND data_source='canonical_db' FOR UPDATE""",
+                        (canonical, target_date))
+                    current = effective_partition(cur.fetchone(), scope_version=SCOPE_VERSION, rule_version=RULE_VERSION)
+                    if (not current["source_complete"]
+                            or current["validation_id"] != context["canonical_validation_id"]):
+                        return {"targets_reconciled": 0, "alerts_acknowledged": 0}
                 cur.execute(
                     """SELECT target_id, target_status
                          FROM market.data_sync_targets
@@ -2202,12 +3009,53 @@ class TDXScheduler:
                     """UPDATE market.data_alerts
                           SET acknowledged = TRUE, ack_at = NOW()
                         WHERE dataset = %s
-                          AND alert_type = 'retry_exhausted'
+                          AND (alert_type = 'retry_exhausted' OR alert_type = 'retry_pending'
+                            OR (alert_type='gap' AND details->>'retry_result'='pending'
+                              AND details->>'alert_gate'='data_sync_targets_final_state'))
                           AND acknowledged = FALSE
                           AND details->>'target_id' = ANY(%s)""",
                     (dataset_key, family_ids),
                 )
                 alerts_acknowledged = int(cur.rowcount or 0)
+                if (context or {}).get("canonical_validation_id"):
+                    # The locked, current partition certifies this date even
+                    # when an older alarm belongs to another fetch target.
+                    cur.execute("""UPDATE market.data_alerts SET acknowledged=TRUE,ack_at=NOW()
+                        WHERE dataset=%s AND acknowledged=FALSE
+                          AND (alert_type IN ('retry_exhausted','retry_pending')
+                            OR (alert_type='gap' AND details->>'retry_result'='pending'
+                              AND details->>'alert_gate'='data_sync_targets_final_state'))
+                          AND details->>'target_date'=%s
+                          AND details->>'alert_gate'='data_sync_targets_final_state'""",
+                        (dataset_key, str(target_date)))
+                    alerts_acknowledged += int(cur.rowcount or 0)
+                if target_date is not None:
+                    # A retry has no schedule_id. Reconcile only the displayed
+                    # same-day schedule and only against a CURRENT green ledger
+                    # revision. Never rewrite failed jobs or a newer day's error.
+                    from ..services.data_integrity.catalog import SCOPE_VERSION, RULE_VERSION, canonical_dataset
+                    cur.execute("""UPDATE market.ingestion_schedules AS s SET
+                        last_status='success',last_error=NULL,updated_at=clock_timestamp()
+                        FROM market.dataset_date_refresh_audit AS p
+                        WHERE p.dataset=%s AND p.trade_date=%s AND p.data_source='canonical_db'
+                          AND p.data_revision=p.validated_revision AND p.validation_status='VALID'
+                          AND p.validation_id IS NOT NULL AND p.scope_version=%s AND p.rule_version=%s
+                          AND s.dataset=ANY(%s) AND s.mode='incremental'
+                          AND s.last_status IN ('failed','delayed')
+                          AND (s.last_run_at AT TIME ZONE 'Asia/Shanghai')::date=p.trade_date
+                          AND p.refreshed_at>=s.last_run_at
+                          AND NOT EXISTS (
+                              SELECT 1 FROM market.ingestion_jobs AS j
+                              WHERE j.status IN ('failed','timeout')
+                                AND j.created_at>=(p.trade_date::timestamp AT TIME ZONE 'Asia/Shanghai')
+                                AND j.finished_at>p.refreshed_at
+                                AND j.summary->>'dataset' IN (s.dataset,p.dataset)
+                                AND (j.summary->>'target_date'=p.trade_date::text
+                                     OR (j.summary->>'target_date' IS NULL
+                                         AND (j.created_at AT TIME ZONE 'Asia/Shanghai')::date=p.trade_date)))
+                          AND s.last_run_at<=%s""",
+                        (canonical_dataset(dataset_key), target_date, SCOPE_VERSION, RULE_VERSION,
+                         sorted({dataset_key, _AUTO_RETRY_SCHEDULE_ALIASES.get(dataset_key, dataset_key)}), finished_at))
 
         return {
             "targets_reconciled": targets_reconciled,
@@ -2216,15 +3064,63 @@ class TDXScheduler:
 
     def _flush_final_data_sync_alerts(self, targets: List[Dict[str, Any]]) -> Dict[str, int]:
         alerts = []
+        pending_ack = []
         for target in targets:
             status = str(target.get("target_status") or target.get("status") or "").lower()
             failure_category = str(target.get("failure_category") or "retry_exhausted")
-            if status != "final_blocked" and failure_category not in {"db_unavailable", "provider_contract_error"}:
-                continue
             dataset = str(target.get("dataset") or "?")
+            reopened = (dataset == "adj_factor" and target.get("data_source") == "integrity_repair"
+                        and status in {"pending", "retry"})
+            if (not reopened and status not in {"final_blocked", "reconciled"}
+                    and failure_category not in {"db_unavailable", "provider_contract_error"}):
+                continue
             target_date = target.get("target_date")
+            recovery_ids = []
+            if target_date is not None:
+                from ..services.data_integrity.catalog import RULE_VERSION, SCOPE_VERSION
+                from ..services.data_integrity.contracts import effective_partition
+                canonical = {"stock_moneyflow_ts": "moneyflow_ts", "sw_sector": "sw_daily"}.get(dataset, dataset)
+                family = {dataset, canonical, _AUTO_RETRY_SCHEDULE_ALIASES.get(canonical, canonical)}
+                if canonical == "moneyflow_ts":
+                    family.add("stock_moneyflow_ts")
+                observed = self._fetchall("""SELECT
+                    (SELECT to_jsonb(p) FROM market.dataset_date_refresh_audit p
+                     WHERE dataset=%s AND trade_date=%s AND data_source='canonical_db') AS partition,
+                    ARRAY(SELECT target_id FROM market.data_sync_targets t
+                        WHERE dataset=ANY(%s) AND target_date=%s AND (target_id IS DISTINCT FROM %s OR %s)
+                          AND target_status IN ('pending','retry')
+                          AND COALESCE(target_scope->>'operation','FETCH')<>'VALIDATE_ONLY'
+                          AND (data_source='integrity_repair' OR required_before IS NULL
+                               OR required_before>clock_timestamp() OR dataset=ANY(%s))) AS recovery_target_ids""",
+                    (canonical, target_date, sorted(family), target_date, target.get("target_id"),
+                     reopened, list(LATE_PUBLICATION_TAIL_DAYS)))
+                context = observed[0] if observed else {}
+                partition = effective_partition(context.get("partition"),
+                    scope_version=SCOPE_VERSION, rule_version=RULE_VERSION)
+                if partition["source_complete"]:
+                    self._reconcile_recovered_target_state(dataset=dataset, target_id=target.get("target_id"),
+                        target_date=target_date, trigger_source="final_alert_readback",
+                        context={"canonical_validation_id": partition["validation_id"]})
+                    continue
+                if dataset == "adj_factor" and target.get("data_source") == "integrity_repair" and (
+                    (partition.get("current") and partition.get("state") == "UNVERIFIED"
+                     and ((partition.get("metadata") or {}).get("validation") or {}).get("reason")
+                     == "adj_factor_history_evidence_pending")
+                    or failure_category == "adj_factor_history_evidence_pending"
+                ):
+                    # The dated issue stays visible as unverified. Retire the
+                    # superseded automatic-fetch alarm for this exact target.
+                    self._execute("""UPDATE market.data_alerts SET acknowledged=TRUE,ack_at=NOW()
+                        WHERE dataset='adj_factor' AND NOT acknowledged
+                          AND details->>'target_id'=%s
+                          AND details->>'alert_gate'='data_sync_targets_final_state'""", (target.get("target_id"),))
+                    continue
+                recovery_ids = context.get("recovery_target_ids") or []
+            if status == "reconciled" or (reopened and not recovery_ids):
+                continue  # a reopened alarm may only be replaced by observed pending repair
             alerts.append(
-                classify_retry_alert(dataset, "exhausted", original_status=failure_category)
+                classify_retry_alert(dataset, "exhausted", original_status=failure_category,
+                                     attempt_count=target.get("attempt_count"))
             )
             alerts[-1].alert_type = "retry_exhausted"
             alerts[-1].details.update(
@@ -2236,9 +3132,27 @@ class TDXScheduler:
                     "alert_gate": "data_sync_targets_final_state",
                 }
             )
+            if recovery_ids:
+                # A failed source target is not exhaustion of the dated repair
+                # family. Keep the real gap visible without claiming success.
+                alerts[-1].severity = "warning"
+                # Keep the deployed alert vocabulary: pending is a detailed
+                # recovery state, not an unregistered database alert type.
+                alerts[-1].alert_type = "gap"
+                alerts[-1].title = f"{dataset} 数据待补齐，已安排自动修复"
+                alerts[-1].message = f"数据集 {dataset} / {target_date} 尚未通过完整性验证，已保留自动修复任务"
+                alerts[-1].details.update(retry_result="pending", recovery_target_ids=recovery_ids)
+                pending_ack.append((dataset, str(target_date)))
         if not alerts:
             return {}
-        return DataHealthAlerter(self._db_cfg).flush(alerts)
+        counts = DataHealthAlerter(self._db_cfg).flush(alerts)
+        # Retain old errors if persisting the replacement warning failed.
+        for dataset, target_date in pending_ack:
+            self._execute("""UPDATE market.data_alerts SET acknowledged=TRUE,ack_at=NOW()
+                    WHERE dataset=%s AND alert_type='retry_exhausted' AND acknowledged=FALSE
+                      AND details->>'target_date'=%s
+                      AND details->>'alert_gate'='data_sync_targets_final_state'""", (dataset, target_date))
+        return counts
 
     def _schedule_delayed_retry(
         self,
@@ -2472,7 +3386,9 @@ class TDXScheduler:
                 for option_name, argument_name in history_options.items():
                     option_value = options.get(option_name)
                     if option_value is not None:
-                        args += [argument_name, str(option_value)]
+                        values = option_value if option_name == "history_reconcile_symbol" and isinstance(option_value, (list, tuple)) else [option_value]
+                        for value in values:
+                            args += [argument_name, str(value)]
                 if options.get("history_reconcile_dry_run"):
                     args += ["--history-reconcile-dry-run"]
             elif dataset == "index_daily":
@@ -2879,7 +3795,8 @@ class TDXScheduler:
                 _logger.error("unexpected error: %s", exc)
 
         # 子数据集: (name, mode_override)
-        # classify 和 member 始终全量替换，daily 跟随用户选择的 mode
+        # classify/member 全量采集；member 按正式非破坏性合同保留旧历史。
+        # daily 跟随用户选择的 mode，不以成员刷新成功作为采集前提。
         sub_datasets = [
             ("sw_index_classify", "init"),
             ("sw_index_member", "init"),
@@ -2887,6 +3804,7 @@ class TDXScheduler:
         ]
 
         overall_status = "success"
+        failures = []
         try:
             engine = TushareSyncEngine()
             for i, (ds_name, ds_mode) in enumerate(sub_datasets):
@@ -2911,11 +3829,22 @@ class TDXScheduler:
                 if spec is None:
                     raise RuntimeError(f"DatasetSpec '{ds_name}' not found in DATASET_REGISTRY")
                 _logger.info("sw_sector composite: syncing %s (mode=%s)", ds_name, ds_mode)
-                result = engine.sync(
-                    spec=spec, mode=ds_mode,
-                    start_date=start_date, end_date=end_date,
-                    job_id=child_job_id,
-                )
+                try:
+                    result = engine.sync(
+                        spec=spec, mode=ds_mode,
+                        start_date=start_date, end_date=end_date,
+                        job_id=child_job_id,
+                    )
+                except Exception as exc:
+                    _logger.exception("sw_sector child %s failed", ds_name)
+                    result = SyncResult(ds_name, ds_mode, child_job_id or run_id,
+                                        failed_batches=1, error=f"{type(exc).__name__}: {exc}")
+
+                failure = None
+                if not result.ok:
+                    overall_status = "failed"
+                    failure = f"{ds_name}: {getattr(result, 'error', None) or 'source batches failed'}"
+                    failures.append(failure)
 
                 coverage = None
                 retry_reason = None
@@ -2950,6 +3879,8 @@ class TDXScheduler:
                             "dataset": ds_name,
                             "mode": ds_mode,
                         }
+                        if failure:
+                            child_summary["error"] = failure
                         if coverage is not None:
                             child_summary["level_coverage"] = coverage
                             child_summary["coverage_warning"] = retry_reason is not None
@@ -2964,25 +3895,14 @@ class TDXScheduler:
                     except Exception as exc:
                         _logger.error("unexpected error: %s", exc)
 
-                if not result.ok:
-                    overall_status = "failed"
-                    # 标记剩余子 job 为 failed
-                    for j in range(i + 1, len(sub_job_ids)):
-                        try:
-                            remaining_jid = uuid.UUID(sub_job_ids[j])
-                            self._execute(
-                                """UPDATE market.ingestion_jobs
-                                      SET status='failed', finished_at=NOW(),
-                                          summary=COALESCE(summary::jsonb,'{}'::jsonb)||'{"error":"previous sub-dataset failed"}'::jsonb
-                                    WHERE job_id=%s""",
-                                (remaining_jid,),
-                            )
-                        except Exception as exc:
-                            _logger.error("unexpected error: %s", exc)
-                    break
+                # A member refresh failure must not hide independently
+                # published quotes. Keep each child's genuine outcome and the
+                # failed aggregate; existing validated catalog facts remain
+                # available to the quote collector's own normal contract.
 
         except Exception as exc:
             overall_status = "failed"
+            failures.append(f"sw_sector: {type(exc).__name__}: {exc}")
             _logger.exception("sw_sector composite sync error: %s", exc)
 
         # 更新父 job (由 _scheduled_ingestion_run 预创建的 sw_sector job)
@@ -2991,15 +3911,19 @@ class TDXScheduler:
             try:
                 pjid = uuid.UUID(str(parent_job_id))
                 self._execute(
-                    "UPDATE market.ingestion_jobs SET status=%s, started_at=COALESCE(started_at, %s), finished_at=NOW() WHERE job_id=%s",
-                    (overall_status, start_ts, pjid),
+                    """UPDATE market.ingestion_jobs SET status=%s, started_at=COALESCE(started_at, %s),
+                       finished_at=NOW(), summary=COALESCE(summary::jsonb,'{}'::jsonb)||%s::jsonb
+                       WHERE job_id=%s""",
+                    (overall_status, start_ts, json.dumps({"errors": failures,
+                        "error": "; ".join(failures) or None}, ensure_ascii=False), pjid),
                 )
             except Exception as exc:
                 _logger.error("unexpected error: %s", exc)
 
         if schedule_id:
             self._update_ingestion_schedule(
-                schedule_id, last_run=start_ts, last_status=overall_status, last_error=None,
+                schedule_id, last_run=start_ts, last_status=overall_status,
+                last_error="; ".join(failures) or None,
             )
 
     def _sw_daily_level_coverage(
@@ -3100,7 +4024,7 @@ class TDXScheduler:
 
         sector_data 依赖 sw_index_member + sw_daily + moneyflow_ts 三张表。
         - init: 用户指定 start_date/end_date，全量构建
-        - incremental: 自动推断 (sector_data.max+1 ~ min(sw_daily.max, moneyflow_ts.max))
+        - incremental: 定向消费来源修订日期，再追加 (sector_data.max+1 ~ ready_end)
         """
         import datetime as _dt
         import logging
@@ -3112,24 +4036,26 @@ class TDXScheduler:
 
         start_date = None
         end_date = None
-        if options.get("start_date"):
-            try:
-                start_date = _dt.date.fromisoformat(str(options["start_date"]))
-            except Exception as exc:
-                _logger.error("unexpected error: %s", exc)
-        if options.get("end_date"):
-            try:
-                end_date = _dt.date.fromisoformat(str(options["end_date"]))
-            except Exception as exc:
-                _logger.error("unexpected error: %s", exc)
-
         status = "success"
         rows = 0
         error_msg: Optional[str] = None
         delayed = False
         audit_start: Optional[_dt.date] = None
         audit_end: Optional[_dt.date] = None
+        repaired_dates: List[str] = []
+        revision_errors: Dict[str, str] = {}
+        deferred_revisions = 0
         try:
+            # Parse inside the guarded job boundary: malformed input must
+            # fail this job rather than silently become an automatic rebuild.
+            if options.get("start_date"):
+                start_date = _dt.date.fromisoformat(str(options["start_date"]))
+            if options.get("end_date"):
+                end_date = _dt.date.fromisoformat(str(options["end_date"]))
+            if (start_date is None) != (end_date is None) or (
+                start_date is not None and end_date is not None and start_date > end_date
+            ):
+                raise ValueError("sector_data exact repair requires an ordered start_date/end_date pair")
             # 标记 job 为 running
             if job_id is not None:
                 try:
@@ -3149,6 +4075,11 @@ class TDXScheduler:
                 _logger.info("sector_data init: building %s ~ %s", start_date, end_date)
                 rows = builder.build_range(start_date, end_date)
                 audit_start, audit_end = start_date, end_date
+            elif start_date is not None and end_date is not None:
+                # A dated repair must fix that partition, not drain unrelated
+                # source-revision history or infer its range from global MAX.
+                rows = builder.build_range(start_date, end_date)
+                audit_start, audit_end = start_date, end_date
             else:
                 # incremental: 自动推断日期范围
                 latest_sector = self._query_max_date("market.sector_data", "trade_date")
@@ -3157,6 +4088,7 @@ class TDXScheduler:
                 if not latest_sw or not latest_mf:
                     raise ValueError("依赖表 sw_daily 或 moneyflow_ts 无数据，无法增量构建 sector_data")
 
+                auto_end = min(latest_sw, latest_mf)
                 # 上游就绪检查：确保 sw_daily 和 moneyflow_ts 已更新到最新交易日
                 latest_trading = self._latest_completed_trading_day()
                 if latest_trading:
@@ -3193,38 +4125,57 @@ class TDXScheduler:
                                 + "; ".join(upstream_unready)
                             )
                         else:
-                            raise ValueError(
-                                f"上游未就绪已达{delayed_attempt}次延迟重试上限: "
-                                + "; ".join(upstream_unready)
-                            )
+                            # The persistent dated target remains retryable.
+                            # Publication waiting is not a producer exception.
+                            status, delayed = "delayed", True
+                            error_msg = "upstream not ready: " + "; ".join(upstream_unready)
 
                 if not delayed:
-                    auto_end = min(latest_sw, latest_mf)
                     if latest_sector:
                         auto_start = latest_sector + _dt.timedelta(days=1)
                     else:
                         auto_start = _dt.date(2018, 8, 1)
                     if auto_start > auto_end:
                         _logger.info("sector_data incremental: already up-to-date (max=%s)", latest_sector)
-                        rows = 0
                     else:
                         _logger.info("sector_data incremental: building %s ~ %s", auto_start, auto_end)
-                        rows = builder.build_range(auto_start, auto_end)
+                        rows += builder.build_range(auto_start, auto_end)
                         audit_start, audit_end = auto_start, auto_end
+                        self._audit_sector_build(
+                            dataset="sector_data", job_id=job_id, start_date=auto_start, end_date=auto_end,
+                            data_source="sector_builder", metadata={"mode": mode, "repair_kind": "append"},
+                        )
+                        audit_start = audit_end = None
+
+                # Current appends have priority. Preserve failed historical
+                # revisions in the durable queue and expose partial completion,
+                # rather than allowing an old PIT error to starve every day.
+                pending = sorted((day for day in builder.pending_dates(auto_end)
+                                  if latest_sector is not None and day <= latest_sector), reverse=True)
+                deferred_revisions = max(0, len(pending) - 10)
+                for day in sorted(pending[:10]):
+                    try:
+                        changed_rows = builder.build_date(day)
+                        rows += changed_rows
+                        self._audit_sector_build(
+                            dataset="sector_data", job_id=job_id, start_date=day, end_date=day,
+                            data_source="sector_builder",
+                            metadata={"mode": mode, "rows": changed_rows, "repair_kind": "source_revision"},
+                        )
+                        repaired_dates.append(day.isoformat())
+                    except Exception as exc:
+                        revision_errors[day.isoformat()] = str(exc)
+                if not delayed and (revision_errors or deferred_revisions):
+                    status = "partial"
+                    error_msg = json.dumps({"source_revision_errors": revision_errors,
+                                           "deferred_revision_count": deferred_revisions}, ensure_ascii=False)
 
             # 标记 job 状态（delayed 不标记为 success）
-            if not delayed:
-                try:
-                    self._record_refresh_audit_from_table_range(
-                        dataset="sector_data",
-                        job_id=job_id,
-                        start_date=audit_start,
-                        end_date=audit_end,
-                        data_source="sector_builder",
-                        metadata={"mode": mode, "rows": rows},
-                    )
-                except Exception as audit_exc:
-                    _logger.warning("sector_data refresh audit failed: %s", audit_exc)
+            if not delayed and audit_start is not None:
+                self._audit_sector_build(
+                    dataset="sector_data", job_id=job_id, start_date=audit_start, end_date=audit_end,
+                    data_source="sector_builder", metadata={"mode": mode, "rows": rows},
+                )
             if job_id is not None and delayed:
                 try:
                     summary_patch = json.dumps(
@@ -3233,6 +4184,7 @@ class TDXScheduler:
                             "mode": mode,
                             "delay_reason": error_msg,
                             "delayed_attempt": options.get("delayed_attempt", 0),
+                            "source_revision_dates": repaired_dates,
                         },
                         ensure_ascii=False,
                         default=str,
@@ -3249,31 +4201,41 @@ class TDXScheduler:
             if job_id is not None and not delayed:
                 try:
                     summary_patch = json.dumps(
-                        {"inserted_rows": rows, "dataset": "sector_data", "mode": mode},
+                        {"inserted_rows": rows, "dataset": "sector_data", "mode": mode,
+                         "source_revision_dates": repaired_dates, "source_revision_errors": revision_errors,
+                         "deferred_revision_count": deferred_revisions,
+                         "error": error_msg, "delay_reason": None},
                         ensure_ascii=False, default=str,
                     )
                     self._execute(
                         """UPDATE market.ingestion_jobs
-                              SET status='success', finished_at=NOW(),
+                              SET status=%s, finished_at=NOW(),
                                   summary=COALESCE(summary::jsonb,'{}'::jsonb)||%s::jsonb
                             WHERE job_id=%s""",
-                        (summary_patch, job_id),
+                        (status, summary_patch, job_id),
                     )
                 except Exception as exc:
                     _logger.error("unexpected error: %s", exc)
 
         except Exception as exc:
-            status = "failed"
+            source_pending = getattr(exc, "source_pending", False) is True and mode == "incremental"
+            status = "delayed" if source_pending else "failed"
             error_msg = str(exc)
-            _logger.exception("sector_data build error: %s", exc)
+            if source_pending:
+                _logger.warning("sector_data source pending: %s", exc)
+                if options.get("delayed_attempt", 0) < 3:
+                    self._schedule_delayed_retry("sector_data", mode, delay_minutes=30,
+                        reason=error_msg, options={**options, "delayed_attempt": options.get("delayed_attempt", 0)+1})
+            else:
+                _logger.exception("sector_data build error: %s", exc)
             if job_id is not None:
                 try:
                     self._execute(
                         """UPDATE market.ingestion_jobs
-                              SET status='failed', finished_at=NOW(),
+                              SET status=%s, finished_at=NOW(),
                                   summary=COALESCE(summary::jsonb,'{}'::jsonb)||%s::jsonb
                             WHERE job_id=%s""",
-                        (json.dumps({"error": error_msg}, ensure_ascii=False), job_id),
+                        (status, json.dumps({"error": error_msg}, ensure_ascii=False), job_id),
                     )
                 except Exception as exc:
                     _logger.error("unexpected error: %s", exc)
@@ -3285,7 +4247,7 @@ class TDXScheduler:
             triggered_by,
             start_ts,
             status,
-            {"dataset": "sector_data", "mode": mode, "rows": rows},
+            {"dataset": "sector_data", "mode": mode, "rows": rows, "source_revision_dates": repaired_dates},
             {},
             [],
             error=error_msg,
@@ -3342,6 +4304,26 @@ class TDXScheduler:
             return None
         return dt.date(year, month, day)
 
+    def _audit_sector_build(self, **kwargs) -> None:
+        """Never turn missing refresh evidence into a successful sector job."""
+        try:
+            if not self._record_refresh_audit_from_table_range(**kwargs):
+                raise RuntimeError("sector_data refresh audit is not ready")
+        except Exception:
+            # build_date clears its dependency queue atomically. If the separate
+            # refresh audit fails, retain an explicit retry date instead of
+            # letting the physical MAX cursor hide this failure permanently.
+            from ..services.sector_data_repair import _MARK_SQL
+
+            start, end = kwargs["start_date"], kwargs["end_date"]
+            dates = [start] if start == end else [row["cal_date"] for row in self._fetchall(
+                "SELECT cal_date FROM market.trading_calendar WHERE is_trading=TRUE "
+                "AND cal_date BETWEEN %s AND %s ORDER BY cal_date", (start, end),
+            )]
+            if dates:
+                self._execute(_MARK_SQL, ("sector_refresh_audit", dates))
+            raise
+
     def _record_refresh_audit_from_table_range(
         self,
         *,
@@ -3351,13 +4333,13 @@ class TDXScheduler:
         end_date: Optional[dt.date],
         data_source: str,
         metadata: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        """Write per-date readiness rows from the physical table after a job."""
+    ) -> bool:
+        """Write per-date readiness rows and return whether every date is ready."""
         if start_date is None or end_date is None or start_date > end_date:
-            return
+            return False
         info = DATASET_TABLE_MAP.get(dataset)
         if info is None:
-            return
+            return False
         table_name, date_col = info
         if dataset == "kline_minute_raw":
             floor = self._recent_trading_floor(30)
@@ -3374,7 +4356,9 @@ class TDXScheduler:
                        WHERE volume_ratio IS NOT NULL
                          AND volume_ratio::text NOT IN ('NaN', 'Infinity', '-Infinity')
                    )::bigint AS required_volume_ratio_count"""
-        rows = self._fetchall(
+        # Raw observations already aggregate each date for cross-provider
+        # completeness. Reuse their counts/maxima rather than scan the range twice.
+        rows = [] if dataset in _GO_INCREMENTAL_DATASETS else self._fetchall(
             f"""
             SELECT {date_col}::date AS trade_date,
                    COUNT(*)::bigint AS row_count,
@@ -3411,16 +4395,26 @@ class TDXScheduler:
         repo = DataRefreshAuditRepository()
         base_metadata = dict(metadata or {})
         base_metadata.update({"audit_from_target_table": True, "table": table_name})
+        all_ready = bool(target_dates)
         with _get_conn(self._db_cfg) as conn:
             for row in target_dates:
                 trade_date = row.get("cal_date")
-                row_count = int(counts.get(trade_date, 0))
-                data_max_at = max_at.get(trade_date)
+                completeness = None
+                if dataset in _GO_INCREMENTAL_DATASETS:
+                    row_count, data_max_at, completeness = self._raw_date_observation(dataset, trade_date)
+                else:
+                    row_count = int(counts.get(trade_date, 0))
+                    data_max_at = max_at.get(trade_date)
                 if not isinstance(data_max_at, dt.datetime):
                     data_max_at = None
                 row_metadata = dict(base_metadata)
                 quality_status = "ok"
                 failure_category = None
+                if dataset in _GO_INCREMENTAL_DATASETS and row_count > 0:
+                    row_metadata["raw_date_completeness"] = completeness
+                    if completeness["expected_symbols"] <= 0 or completeness["incomplete_symbols"]:
+                        quality_status = "low_coverage"
+                        failure_category = "raw_traded_date_incomplete"
                 if dataset == "daily_basic" and row_count > 0:
                     required_counts = daily_basic_required_counts.get(
                         trade_date,
@@ -3463,8 +4457,11 @@ class TDXScheduler:
                         conn=conn,
                     )
                 else:
+                    all_ready = False
                     error_message = f"{dataset} has 0 rows in {table_name} for {trade_date}"
-                    if row_count > 0:
+                    if row_count > 0 and dataset in _GO_INCREMENTAL_DATASETS:
+                        error_message = f"{dataset}/{trade_date}: {row_metadata['raw_date_completeness']}"
+                    elif row_count > 0:
                         coverages = row_metadata["required_field_coverages"]["fields"]
                         failing = [
                             (field, value)
@@ -3492,6 +4489,94 @@ class TDXScheduler:
                         failure_category=failure_category or "empty_invalid",
                         conn=conn,
                     )
+        return all_ready
+
+    def _raw_date_completeness(self, dataset: str, trade_date: dt.date) -> Dict[str, int]:
+        """Bounded cross-provider key/bar evidence; never a full-history scan."""
+        return self._raw_date_observation(dataset, trade_date)[2]
+
+    def _raw_date_observation(
+        self, dataset: str, trade_date: dt.date, *, include_details: bool = False,
+    ) -> Tuple[int, Optional[dt.datetime], Dict[str, int]]:
+        """Observe raw totals and the existing 1m completeness contract once."""
+        from backend.services.data_integrity.stock_scope import filter_stock_rows, is_excluded_stock_code
+
+        # Keep hypertable scans independently time-prunable. Joining them
+        # together can produce a nested-loop scan over thousands of chunks.
+        daily_rows = self._fetchall(
+            """SELECT ts_code,volume_hand,volume_shares,
+                (open_li IS NULL OR high_li IS NULL OR low_li IS NULL OR close_li IS NULL
+                 OR volume_hand IS NULL OR amount_li IS NULL OR open_li<=0 OR low_li<=0
+                 OR high_li<low_li OR open_li NOT BETWEEN low_li AND high_li
+                 OR close_li NOT BETWEEN low_li AND high_li OR volume_hand<0 OR amount_li<0
+                 OR volume_shares<0) AS invalid_fact
+                FROM market.kline_daily_raw WHERE trade_date=%s AND adjust_type='none'""",
+            (trade_date,),
+        )
+        daily_rows = filter_stock_rows(daily_rows)
+        daily = {str(row["ts_code"]).strip(): row for row in daily_rows}
+        if dataset == "kline_daily_raw":
+            # Daily runs before minute collection. A minute-derived denominator
+            # is empty then, and falsely rejects an otherwise complete daily day.
+            # Use the same date-valid provider directory as dispatch, never the
+            # PIT buy pool. Only unambiguous full-day suspension can excuse an
+            # absent quote; missing/invalid traded facts remain incomplete.
+            population = {code for code in self._go_provider_codes(trade_date, trade_date)
+                          if not is_excluded_stock_code(code)}
+            from backend.data_service.suspension_day_authority import full_day_keys
+            suspension_rows = self._fetchall(
+                """SELECT ts_code,trade_date,suspend_type,suspend_timing FROM market.suspend_d
+                    WHERE trade_date=%s""", (trade_date,))
+            suspended = {symbol for symbol, _day in full_day_keys(filter_stock_rows(suspension_rows), required_dates=(trade_date,))}
+            expected = population - suspended
+            missing_codes = sorted(expected.difference(daily))
+            invalid_codes = sorted(code for code, row in daily.items() if row["invalid_fact"]
+                or (code in suspended and ((row["volume_hand"] or 0)>0 or (row["volume_shares"] or 0)>0)))
+            incomplete = len(missing_codes) + len(invalid_codes)
+            coverage = {"expected_symbols": len(expected), "incomplete_symbols": incomplete}
+            if include_details:
+                coverage.update(missing_symbols=missing_codes, invalid_symbols=invalid_codes,
+                                expected_symbol_keys=sorted(expected), legal_na_symbols=sorted(population & suspended))
+            return len(daily_rows), None, coverage
+        day_start = dt.datetime.combine(trade_date, dt.time.min, tzinfo=_CN_TZ)
+        minute_rows = self._fetchall(
+            """SELECT ts_code,freq,COUNT(*) FILTER (WHERE
+                (trade_time AT TIME ZONE 'Asia/Shanghai')::time NOT IN (TIME '09:00',TIME '09:30')) AS bars,
+                MAX(trade_time) AS data_max_at,
+                BOOL_OR(volume_hand > 0 OR volume_shares > 0) AS traded,
+                COUNT(*) FILTER (WHERE
+                  (trade_time AT TIME ZONE 'Asia/Shanghai')::time NOT IN (TIME '09:00',TIME '09:30') AND (NOT (
+                    ((trade_time AT TIME ZONE 'Asia/Shanghai')::time BETWEEN TIME '09:31' AND TIME '11:30') OR
+                    ((trade_time AT TIME ZONE 'Asia/Shanghai')::time BETWEEN TIME '13:01' AND TIME '15:00'))
+                    OR EXTRACT(SECOND FROM trade_time)<>0
+                    OR open_li IS NULL OR high_li IS NULL OR low_li IS NULL OR close_li IS NULL
+                    OR volume_hand IS NULL OR amount_li IS NULL
+                    OR open_li <= 0 OR low_li <= 0 OR high_li <= 0 OR close_li <= 0
+                    OR high_li<low_li OR open_li NOT BETWEEN low_li AND high_li
+                    OR close_li NOT BETWEEN low_li AND high_li
+                    OR volume_hand < 0 OR amount_li < 0 OR volume_shares<0)) AS bad_bars
+              FROM market.kline_minute_raw
+             WHERE trade_time >= %s AND trade_time < %s AND freq='1m' AND adjust_type='none'
+             GROUP BY ts_code,freq""",
+            (day_start, day_start + dt.timedelta(days=1)),
+        )
+        # Old unsupported-board facts remain stored, but never enter completion
+        # population after their collection has been disabled.
+        minute_rows = filter_stock_rows(minute_rows)
+        minute = {str(row["ts_code"]).strip(): row for row in minute_rows if row["freq"] == "1m"}
+        expected = {code for code, row in daily.items()
+                    if (row["volume_hand"] or 0) > 0 or (row["volume_shares"] or 0) > 0}
+        missing_codes = sorted(code for code in expected if code not in minute or minute[code]["bars"] != 240)
+        invalid_codes = sorted(code for code in expected if code in minute and minute[code]["bad_bars"] > 0)
+        incomplete = len(set(missing_codes) | set(invalid_codes))
+        row_count = sum(int(row["bars"]) for row in minute_rows)
+        data_max_at = max((row["data_max_at"] for row in minute_rows
+                           if row["data_max_at"] is not None), default=None)
+        coverage = {"expected_symbols": len(expected), "incomplete_symbols": incomplete}
+        if include_details:
+            coverage.update(missing_symbols=missing_codes, invalid_symbols=invalid_codes,
+                            expected_symbol_keys=sorted(expected), legal_na_symbols=[])
+        return row_count, data_max_at, coverage
 
     def _retry_range_for_health_failure(
         self,
@@ -3500,13 +4585,9 @@ class TDXScheduler:
         target_date: Optional[dt.date],
         failure_category: Optional[str],
     ) -> Tuple[Optional[dt.date], Optional[dt.date]]:
-        """Anchor repairable same-date quality failures to their exact partition."""
+        """A dated failure repairs that date, never a cursor-derived history scan."""
 
-        if target_date is not None and failure_category in {
-            "required_field_low_coverage",
-            "required_field_coverage_unproven",
-            "required_source_field_unpublished",
-        }:
+        if target_date is not None:
             return target_date, target_date
         return self._compute_auto_range(dataset)
 
@@ -3657,7 +4738,8 @@ class TDXScheduler:
                 continue
             dataset = str(getattr(result, "dataset", "") or "").strip().lower()
             raw_expected_date = self._coerce_target_date(getattr(result, "expected_date", None))
-            expected_date = self._availability_adjusted_target_date(dataset, raw_expected_date)
+            # Health expected_date already applies the publication policy.
+            expected_date = raw_expected_date
             if not dataset or expected_date is None:
                 continue
             try:
@@ -3979,13 +5061,29 @@ class TDXScheduler:
                                 fut.result(timeout=600)
                                 _log.info("auto-retry L%d: %s attempt %d completed",
                                           layer_idx, ds, attempt + 1)
+                            except TimeoutError as wait_exc:
+                                if ds == "adj_factor" and not fut.done():
+                                    entry["retry_status"] = "waiting_active"
+                                    _log.info("adj_factor history owner remains active; preserve it without duplicate retry")
+                                    break
+                                _log.warning("auto-retry L%d: %s failed: %s", layer_idx, ds, wait_exc)
                             except Exception as wait_exc:
                                 _log.warning("auto-retry L%d: %s attempt %d wait failed: %s",
                                             layer_idx, ds, attempt + 1, wait_exc)
 
                         # Re-check freshness after retry
                         try:
-                            r = self._check_dataset_recovered(ds)
+                            outcome = self._job_update_outcome(retry_job_id) if ds == "adj_factor" else {}
+                            if ds == "adj_factor" and _terminal_adj_factor_history(outcome):
+                                entry["retry_status"] = "blocked_history_conflict"
+                                entry["failure_category"] = "adj_factor_history_conflict"
+                                if target_id:
+                                    DataSyncTargetRepository().mark_final_blocked(target_id,
+                                        reason="adj_factor_history_conflict", context={"job_id": str(retry_job_id)})
+                                break
+                            history_failed = outcome.get("status") != "success" and bool(
+                                (outcome.get("history_reconciliation") or {}).get("failures"))
+                            r = None if history_failed else self._check_dataset_recovered(ds)
                             if r is not None:
                                 if r.status == "ok":
                                     _log.info("auto-retry L%d: %s RECOVERED on attempt %d",
@@ -4058,7 +5156,7 @@ class TDXScheduler:
                     # After all attempts: check if exhausted
                     if delayed_no_update:
                         continue
-                    if entry.get("retry_status") == "skipped_duplicate_recent":
+                    if entry.get("retry_status") in {"skipped_duplicate_recent", "waiting_active", "blocked_history_conflict"}:
                         continue
                     if not recovered:
                         _log.error("auto-retry L%d: %s EXHAUSTED after %d attempts",
@@ -4390,16 +5488,21 @@ class TDXScheduler:
             except Exception as exc:
                 _logger.error("unexpected error: %s", exc)
 
+        error_msg = None
         try:
             engine = TushareSyncEngine()
             result = engine.sync(
                 spec=spec, mode=mode,
                 start_date=start_date, end_date=end_date,
                 job_id=job_id,
+                **({'review_open_projects': True} if options.get('review_open_projects') else {}),
             )
             status = "success" if result.ok else "failed"
+            if not result.ok:
+                error_msg = result.error or f"{dataset} sync failed without a native error summary"
         except Exception as exc:
             status = "failed"
+            error_msg = str(exc)
             result = None
             if job_id is not None:
                 try:
@@ -4415,7 +5518,7 @@ class TDXScheduler:
 
         if schedule_id:
             self._update_ingestion_schedule(
-                schedule_id, last_run=start_ts, last_status=status, last_error=None,
+                schedule_id, last_run=start_ts, last_status=status, last_error=error_msg,
             )
 
     def _run_suspend_d_refresh(
@@ -4584,6 +5687,7 @@ class TDXScheduler:
         mode: str,
         triggered_by: str,
         cmd: List[str],
+        stdin_text: Optional[str] = None,
     ) -> None:
         start_ts = _now()
         log_lines: List[str] = []
@@ -4601,7 +5705,10 @@ class TDXScheduler:
         except Exception as exc:
             _logger.error("unexpected error: %s", exc)
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, encoding="utf-8", errors="replace")
+            proc = subprocess.run(
+                cmd, input=stdin_text, capture_output=True, text=True,
+                check=False, encoding="utf-8", errors="replace",
+            )
             log_lines.append(proc.stdout)
             log_lines.append(proc.stderr)
             status = "success" if proc.returncode == 0 else "failed"
@@ -4713,12 +5820,9 @@ class TDXScheduler:
                 _logger.error("unexpected error: %s", exc)
 
         try:
-            # 1) auto-range: query latest trading date and current max date
-            rows = self._fetchall(
-                "SELECT MAX(cal_date) AS latest FROM market.trading_calendar"
-                " WHERE is_trading = TRUE AND cal_date <= CURRENT_DATE"
-            )
-            latest_trading = rows[0]["latest"] if rows else None
+            # Default daily ingestion must not request an unfinished intraday
+            # date merely because that date exists in the trading calendar.
+            latest_trading = self._latest_completed_trading_day()
             if latest_trading is None:
                 raise RuntimeError("no trading_calendar rows")
             if not isinstance(latest_trading, dt.date):
@@ -4726,57 +5830,64 @@ class TDXScheduler:
 
             # 直接查实际数据的 MAX date（TimescaleDB chunk range_end 是预分配区间，
             # 不代表实际数据的最大日期，会导致误判 "already up to date"）
-            max_rows = self._fetchall(
-                f"SELECT MAX({spec['date_col']})::date AS mx FROM {spec['table']}"
-            )
-            current_max = max_rows[0]["mx"] if max_rows else None
+            current_max = None
 
-            if current_max is None:
-                start_date = dt.date(1990, 1, 1)
+            requested_start = options.get("start_date")
+            requested_end = options.get("end_date")
+            if bool(requested_start) != bool(requested_end):
+                raise RuntimeError("explicit TDX window requires both start_date and end_date")
+            if requested_start:
+                start_date = dt.date.fromisoformat(str(requested_start))
+                end_date = dt.date.fromisoformat(str(requested_end))
+                if start_date > end_date or end_date > latest_trading:
+                    raise RuntimeError("explicit TDX date window is invalid")
             else:
-                next_rows = self._fetchall(
-                    "SELECT MIN(cal_date) AS nt FROM market.trading_calendar"
-                    " WHERE is_trading = TRUE AND cal_date > %s",
-                    (current_max,),
-                )
-                nt = next_rows[0]["nt"] if next_rows else None
-                start_date = nt if nt else latest_trading
+                if dataset == "kline_minute_raw":
+                    current_max = self._minute_incremental_start(latest_trading)
+                else:
+                    max_rows = self._fetchall(
+                        f"SELECT MAX({spec['date_col']})::date AS mx FROM {spec['table']} "
+                        f"WHERE {spec['date_col']} >= CURRENT_DATE - INTERVAL '45 days'"
+                    )
+                    current_max = max_rows[0]["mx"] if max_rows else None
+                    if current_max is None:
+                        raise RuntimeError("TDX incremental has no recent cursor; specify an exact date window")
+                # Unproven/partial boundary dates are replayed. Only the strict
+                # minute target-table receipt above advances to the next day.
+                start_date = (current_max if isinstance(current_max, dt.date)
+                              else dt.date.fromisoformat(str(current_max)))
+                end_date = latest_trading
 
             if start_date > latest_trading:
-                # already up to date
-                status = "success"
-                summary["message"] = "already up to date"
-                try:
-                    self._record_refresh_audit_from_table_range(
-                        dataset=dataset,
-                        job_id=job_id,
-                        start_date=current_max,
-                        end_date=current_max,
-                        data_source="tdx_api",
-                        metadata={"mode": "incremental", "via": "go_init", "already_up_to_date": True},
-                    )
-                except Exception as audit_exc:
-                    _logger.warning("%s already-up-to-date refresh audit failed: %s", dataset, audit_exc)
-                # 更新 job 记录（由 _scheduled_ingestion_run 预创建）
-                if job_id:
-                    try:
+                if dataset == "kline_minute_raw" and not requested_start:
+                    status = "success"
+                    summary.update({"already_complete": True, "end_date": latest_trading.isoformat(),
+                                    "via": "committed_target_table_audit"})
+                    if job_id is not None:
                         self._execute(
                             "UPDATE market.ingestion_jobs SET status='success', finished_at=NOW(), summary=%s WHERE job_id=%s",
                             (json.dumps(summary, ensure_ascii=False), job_id),
                         )
-                    except Exception as exc:
-                        _logger.error("unexpected error: %s", exc)
-                if schedule_id:
-                    self._update_ingestion_schedule(schedule_id, last_run=start_ts, last_status=status)
-                return
+                    self._log_ingestion_run(job_id or run_id, schedule_id, triggered_by, start_ts,
+                                            status, summary, {"phase": "already_complete"}, [])
+                    return
+                raise RuntimeError("TDX source maximum date is beyond latest trading date")
 
             # 2) create job record (or reuse one from _scheduled_ingestion_run)
             workers = int(options.get("workers") or spec["default_workers"])
+            # Provider population is independent of buy eligibility. Explicit
+            # requests must obey the same B-share exclusion as scheduled runs.
+            codes = self._go_provider_codes(
+                start_date, end_date, requested_codes=options.get("codes") or None,
+            )
+            if not codes:
+                raise RuntimeError("date-valid non-B-share TDX provider population is unavailable")
             summary.update({
                 "data_kind": spec["data_kind"],
                 "start_date": start_date.isoformat(),
-                "end_date": latest_trading.isoformat(),
+                "end_date": end_date.isoformat(),
                 "workers": workers,
+                "requested_code_count": len(codes),
             })
             if job_id:
                 self._execute(
@@ -4798,8 +5909,9 @@ class TDXScheduler:
             start_dt = dt.datetime.combine(start_date, dt.time.min).replace(tzinfo=tz)
             go_payload = {
                 "job_id": str(job_id),
-                "codes": [],
+                "codes": codes,
                 "start_time": start_dt.isoformat(),
+                "end_time": end_date.isoformat(),
                 "workers": workers,
                 "options": {
                     "truncate_before": False,
@@ -4812,7 +5924,7 @@ class TDXScheduler:
             resp.raise_for_status()
             data = resp.json()
 
-            if isinstance(data, dict) and data.get("code") not in (0, None):
+            if not isinstance(data, dict) or data.get("code") != 0:
                 raise RuntimeError(f"Go task error: {data}")
 
             # extract go task_id
@@ -4820,10 +5932,24 @@ class TDXScheduler:
             go_task_id = None
             if isinstance(payload_data, dict):
                 raw_tid = payload_data.get("task_id")
-                if raw_tid is not None:
-                    go_task_id = str(raw_tid)
+                if isinstance(raw_tid, str) and raw_tid.strip():
+                    go_task_id = raw_tid.strip()
+
+            if not go_task_id:
+                raise RuntimeError("Go ingestion response lacks task identity")
 
             summary["go_task_id"] = go_task_id
+            # Persist the accepted task identity before polling. A watcher
+            # timeout/restart must not convert an asynchronously writing Go job
+            # into a failed/re-dispatchable job.
+            self._execute(
+                "UPDATE market.ingestion_jobs SET summary=COALESCE(summary::jsonb,'{}'::jsonb)||%s::jsonb WHERE job_id=%s",
+                (json.dumps({"go_task_id": go_task_id}), job_id),
+            )
+            # Go periodically replaces its summary from an in-memory snapshot.
+            # Keep the accepted identity in the append-only job log as well.
+            self._log_ingestion_run(job_id, schedule_id, triggered_by, start_ts,
+                                    "running", dict(summary), {"phase": "go_task_accepted"}, [])
 
             # Poll Go task until it finishes (or timeout after 40 min).
             # Go backend's markJobFinished() already updates ingestion_jobs
@@ -4840,6 +5966,8 @@ class TDXScheduler:
                         poll_resp = requests.get(poll_url, timeout=10)
                         poll_resp.raise_for_status()
                         poll_data = poll_resp.json()
+                        if not isinstance(poll_data, dict) or poll_data.get('code') != 0:
+                            raise RuntimeError("Go task poll returned invalid status envelope")
                         task_info = poll_data.get("data") if isinstance(poll_data, dict) else poll_data
                         if isinstance(task_info, dict):
                             go_status = str(task_info.get("status", "")).lower()
@@ -4853,47 +5981,41 @@ class TDXScheduler:
                         # Go backend may be temporarily unreachable; keep trying
                         continue
                 else:
-                    # Timeout — treat as failure so we don't silently lose data
-                    raise RuntimeError(f"Go task {go_task_id} timed out after 2400s, status={go_status}")
+                    status = "delayed"
+                    summary["watcher_pending"] = True
+                    summary["error"] = f"Go task {go_task_id} remains pending after watcher timeout; status={go_status}"
+                    self._log_ingestion_run(
+                        job_id or run_id, schedule_id, triggered_by, start_ts,
+                        status, summary, {}, [], error=summary["error"],
+                    )
+                    return
 
             status = "success"
             try:
-                self._record_refresh_audit_from_table_range(
+                audit_ready = self._record_refresh_audit_from_table_range(
                     dataset=dataset,
                     job_id=job_id,
                     start_date=start_date,
-                    end_date=latest_trading,
+                    end_date=end_date,
                     data_source="tdx_api",
                     metadata={"mode": "incremental", "via": "go_init", "go_task_id": go_task_id},
                 )
+                if not audit_ready:
+                    raise RuntimeError("raw traded-date completeness audit is not ready")
             except Exception as audit_exc:
-                _logger.warning("%s refresh audit after Go sync failed: %s", dataset, audit_exc)
+                raise RuntimeError(f"{dataset} Go completion audit failed: {audit_exc}") from audit_exc
 
         except Exception as exc:  # noqa: BLE001
+            status = "failed"
             summary["error"] = str(exc)
             if job_id is not None:
                 try:
-                    # Defensive: check if Go backend already marked job as success
-                    # (e.g., poll timed out but task actually finished).
-                    actual_rows = self._fetchall(
-                        "SELECT status FROM market.ingestion_jobs WHERE job_id = %s",
-                        (job_id,),
+                    # A database success row alone cannot override a malformed
+                    # response, missing task identity, source error or failed poll.
+                    self._execute(
+                        "UPDATE market.ingestion_jobs SET status='failed', finished_at=NOW(), summary=COALESCE(summary::jsonb,'{}'::jsonb)||%s::jsonb WHERE job_id=%s",
+                        (json.dumps(summary, ensure_ascii=False), job_id),
                     )
-                    actual_status = actual_rows[0].get("status") if actual_rows else None
-                    if actual_status == "success":
-                        # Go backend completed — poll timeout was a false alarm.
-                        status = "success"
-                        summary.pop("error", None)
-                        summary["poll_warning"] = str(exc)
-                        self._execute(
-                            "UPDATE market.ingestion_jobs SET summary=%s WHERE job_id=%s",
-                            (json.dumps(summary, ensure_ascii=False), job_id),
-                        )
-                    else:
-                        self._execute(
-                            "UPDATE market.ingestion_jobs SET status='failed', finished_at=NOW(), summary=%s WHERE job_id=%s",
-                            (json.dumps(summary, ensure_ascii=False), job_id),
-                        )
                 except Exception as exc:
                     _logger.error("unexpected error: %s", exc)
             self._log_ingestion_run(
@@ -4902,7 +6024,8 @@ class TDXScheduler:
             )
         finally:
             if schedule_id:
-                self._update_ingestion_schedule(schedule_id, last_run=start_ts, last_status=status)
+                self._update_ingestion_schedule(schedule_id, last_run=start_ts, last_status=status,
+                                                last_error=summary.get("error"))
 
     # ------------------------------------------------------------------
     # DB write helpers
@@ -5013,6 +6136,36 @@ class TDXScheduler:
                     _logger.warning("_extract_job_id_from_cmd: invalid UUID '%s'", cmd[i + 1])
                     return None
         return None
+
+    def _go_provider_codes(
+        self, start_date: dt.date, end_date: dt.date,
+        *, requested_codes: Optional[List[str]] = None,
+    ) -> List[str]:
+        # Reuse the existing global PIT board identity, not its buy-eligible
+        # members: preserve ST/exit quotes, but never collect unsupported boards.
+        from backend.services.data_integrity.stock_scope import is_supported_stock_code, stock_scope_sql
+
+        if requested_codes is not None:
+            return [str(code).strip() for code in requested_codes if is_supported_stock_code(code)]
+        # The stock-basic directory may lag an IPO. A real same-window daily
+        # quote is also provider-population evidence, never PIT buy eligibility.
+        # delist_date is the effective terminal boundary, not a final trading
+        # day. Retain a multi-day repair reaching earlier sessions and let real
+        # positive quotes override the directory if its boundary is stale.
+        sql = r"""WITH bounds AS (SELECT %s::date AS end_day,%s::date AS start_day), population AS (
+            SELECT ts_code FROM market.stock_basic,bounds WHERE list_date<=end_day
+              AND (delist_date IS NULL OR delist_date>start_day)
+            UNION
+            SELECT DISTINCT k.ts_code FROM market.kline_daily_raw k,bounds
+             WHERE k.trade_date BETWEEN start_day AND end_day AND k.adjust_type='none'
+               AND (k.volume_hand>0 OR k.volume_shares>0)
+               AND (k.ts_code ~ '^(00|20|30)[0-9]{4}\.SZ$'
+                 OR k.ts_code ~ '^(6[0-9]{5}|900[0-9]{3})\.SH$'
+                 )
+            ) SELECT ts_code FROM population WHERE TRUE"""
+        sql += stock_scope_sql("ts_code") + " ORDER BY ts_code"
+        rows = self._fetchall(sql, (end_date, start_date))
+        return [str(row["ts_code"]).strip() for row in rows if is_supported_stock_code(row["ts_code"])]
 
     def _update_ingestion_job_status(
         self, job_id: uuid.UUID, status: str, start_ts: dt.datetime, summary: Dict[str, Any]

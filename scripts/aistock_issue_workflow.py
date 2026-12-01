@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
 import contextlib
@@ -31,6 +31,13 @@ except ModuleNotFoundError as exc:
         raise
     psutil = None  # Metadata-only CI intake must not require process inspection.
 import yaml
+
+try:
+    import scripts.aistock_runtime_semantics as _runtime_semantics
+except ModuleNotFoundError as exc:  # Direct script entry without the repository on sys.path.
+    if exc.name not in {"scripts", "scripts.aistock_runtime_semantics"}:
+        raise
+    import aistock_runtime_semantics as _runtime_semantics
 
 try:
     from scripts.aistock_bug_id_allocator import (
@@ -92,6 +99,7 @@ SUPERSEDED_CLEANUP_MODES = (
     "canonical_bug_replacement",
     "owner_comment",
     "patch_equivalent",
+    "reviewed_disposal",
 )
 CLEANUP_BATCH_TARGET_KEYS = {
     "branch",
@@ -690,6 +698,61 @@ def _workflow_rule_digests(root: Path | None = None) -> list[dict[str, Any]]:
     return refs
 
 
+def _agent_execution_policy(record: dict[str, Any] | None = None, *, root: Path | None = None) -> dict[str, Any]:
+    """Expose the approved agent procedure; never manufacture a review verdict."""
+    record = record or {}
+    catalog = (root or REPO_ROOT) / "docs/standards/aistock_development_standard_v1.5_20260523.yaml"
+    defaults = flow._load_yaml(catalog).get("agent_execution_defaults", {}) if catalog.exists() else {}
+    delivery = defaults.get("source_delivery") or {}
+    restrictions = flow._as_list(record.get("execution_restrictions"))
+    known = {"analysis_only", "no_commit", "no_pr", "no_merge"}
+    invalid = set(restrictions) - known
+    enabled = delivery.get("enabled") is True and bool(delivery.get("authorization_ref"))
+    actions = ["commit", "push", "create_or_update_pr", "merge_source", "metadata_sync", "root_sync"] if enabled else []
+    excluded = {
+        "analysis_only": set(actions),
+        "no_commit": set(actions),
+        "no_pr": {"push", "create_or_update_pr", "merge_source"},
+        "no_merge": {"merge_source"},
+    }
+    denied = set().union(*(excluded.get(item, set(actions)) for item in restrictions))
+    return {
+        "standard_refs": ["DOC-MINIMUM-001", "AUTO-REVIEW-DELIVERY-001"],
+        "documentation": {"extra_narrative_files": 0, "context_markdown": "on_demand", "preserve_required_evidence": True},
+        "review": {
+            "enabled": True, "perspectives": ["correctness", "completeness_and_regression"],
+            "repair_and_recheck": True, "max_consecutive_no_progress": 3,
+            "final_revision_required": True, "executor": "active_agent", "independent_review": False,
+            "record": "existing_task_state_or_pr_only",
+        },
+        "source_delivery": {
+            "enabled": enabled and not invalid and bool(set(actions) - denied),
+            "authorization_ref": delivery.get("authorization_ref"),
+            "actions": [item for item in actions if item not in denied] if not invalid else [],
+            "requires": ["final_revision_review_passed", "current_head_required_ci_passed", "branch_protection_satisfied"],
+            "implies_runtime_db_training_or_cleanup": False,
+        },
+        "execution_restrictions": restrictions,
+        "warnings": [f"unknown execution restrictions: {', '.join(sorted(invalid))}"] if invalid else [],
+    }
+
+
+def _assert_task_source_restrictions(bug_id: str, action: str, issue_json: str | None = None) -> None:
+    state = _load_state(bug_id, REPO_ROOT) or {}
+    restrictions = set(flow._as_list(state.get("execution_restrictions")))
+    record_ref = issue_json or state.get("target_bug_json") or state.get("source_bug_json")
+    if record_ref:
+        record_path = Path(record_ref)
+        if not record_path.is_absolute():
+            record_path = REPO_ROOT / record_path
+        if record_path.exists():
+            restrictions.update(flow._as_list(_load_json(record_path).get("execution_restrictions")))
+    denied = {"analysis_only", "no_commit", "no_pr"} | ({"no_merge"} if action == "merge" else set())
+    unknown = restrictions - {"analysis_only", "no_commit", "no_pr", "no_merge"}
+    if restrictions & denied or unknown:
+        raise WorkflowError(f"task execution restrictions prohibit source {action}: {', '.join(sorted(restrictions))}")
+
+
 def _workflow_context_resume_digest(state: dict[str, Any], *, root: Path | None = None) -> dict[str, Any]:
     allowed = flow._as_list(state.get("allowed_write_scope"))
     required = flow._as_list(state.get("required_verification"))
@@ -697,6 +760,7 @@ def _workflow_context_resume_digest(state: dict[str, Any], *, root: Path | None 
     return {
         "schema_version": "aistock_workflow_context_resume_digest_v1",
         "rule_digests": _workflow_rule_digests(root),
+        "execution_policy": _agent_execution_policy(state, root=root),
         "reuse_policy": [
             "After context compaction, read this resume digest and task-card.md first.",
             "Do not re-read skills, project memory, standards README, quickstart, or RTK unless a listed hash changed, state is missing, or the user explicitly asks.",
@@ -724,7 +788,8 @@ def _workflow_context_resume_digest(state: dict[str, Any], *, root: Path | None 
         "success_artifact_policy": {
             "stdout": "compact_by_default",
             "json": "diagnostic_only_on_failure_or_AISTOCK_WORKFLOW_ARTIFACTS=1",
-            "required_runtime_state": ["state.json", "events.jsonl", "task-card.md", "context-pack.md", "pr-body.md"],
+            "required_runtime_state": ["state.json", "events.jsonl", "task-card.json", "task-card.md"],
+            "on_demand": ["context-pack.md", "pr-body.md"],
         },
     }
 
@@ -1295,7 +1360,11 @@ def _compact_triage_ci_issue(value: Any) -> dict[str, Any] | None:
 def _compact_promote_ci_issue(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
-    compact = _pick(value, "dry_run")
+    compact = _pick(value, "dry_run", "excluded_scope_paths", "blocking")
+    if isinstance(value.get("registry_pr_capability"), dict):
+        compact["registry_pr_capability"] = _pick(value["registry_pr_capability"], "allowed", "source", "reason")
+    if isinstance(value.get("local_intake"), dict):
+        compact["local_intake"] = _pick(value["local_intake"], "status", "owner_role", "claim_status", "repair_module", "next_command")
     triage = _compact_triage_ci_issue(value.get("triage"))
     if triage:
         compact["triage"] = triage
@@ -2006,11 +2075,46 @@ def _load_runtime_target_catalog(root: Path | None = None) -> dict[str, Any]:
                 raise WorkflowError(
                     f"runtime target {target_id} probe route {route_id} requires sources outside its route"
                 )
+            route_mode = route.get("probe_mode")
+            if route_mode == "http":
+                # HTTP business defaults belong to exact existing backend sources,
+                # never a broad backend/** fallback or a Worker route.
+                if target.get("runtime_kind") != "backend" or probe_mode != "http":
+                    raise WorkflowError(f"runtime target {target_id} HTTP probe route requires a backend HTTP target")
+                if any(
+                    any(character in path for character in "*?[\\")
+                    or Path(path).is_absolute()
+                    or ".." in Path(path).parts
+                    or not (root / path).is_file()
+                    or not any(_runtime_glob_matches(path, str(pattern)) for pattern in target["source_globs"])
+                    for path in route_globs
+                ):
+                    raise WorkflowError(f"runtime target {target_id} HTTP probe route requires exact target-owned sources")
+                runbook_error = _validate_operator_runbook_ref(route.get("operator_runbook_ref"), root=root)
+                if runbook_error:
+                    raise WorkflowError(f"runtime target {target_id} HTTP probe route {runbook_error}")
+                route_probes = route.get("probes")
+                if not isinstance(route_probes, dict):
+                    raise WorkflowError(f"runtime target {target_id} HTTP probe route probes must be a mapping")
+                for field in ("health_ref", "identity_ref", "business_smoke_ref"):
+                    error = _validate_runtime_probe_ref(
+                        field, route_probes.get(field), allowed_origins=flow._as_list(target.get("probe_origins"))
+                    )
+                    if error:
+                        raise WorkflowError(f"runtime target {target_id} HTTP probe route {error}")
+                smoke_path = urllib.parse.urlsplit(route_probes["business_smoke_ref"]).path
+                semantic = _business_smoke_semantic_contract(smoke_path)
+                contract_id = route.get("business_smoke_contract_id")
+                if (
+                    not contract_id or semantic is None or semantic[0] != contract_id
+                    or contract_id in {"health_ok", "openapi_document", "object_liveness", "research_pipeline_readiness_only"}
+                ):
+                    raise WorkflowError(f"runtime target {target_id} HTTP probe route requires a bound business semantic contract")
+                continue
             if not set(route_globs).issubset(set(flow._as_list(target.get("source_globs")))):
                 raise WorkflowError(
                     f"runtime target {target_id} probe route {route_id} contains sources outside its target"
                 )
-            route_mode = route.get("probe_mode")
             if route_mode not in {
                 _DATASET_RELEASE_WORKER_HEARTBEAT_MODE,
                 _MONTHLY_RELEASE_WORKER_PROCESS_MODE,
@@ -2300,7 +2404,11 @@ def _classify_runtime_impact(changed_files: Iterable[str], *, root: Path | None 
         if path == "scripts/aistock_issue_workflow.py":
             impacts.add("none")
             continue
-        if path in catalog_non_runtime_files or lower.startswith(known_non_runtime_prefixes):
+        if (
+            path in catalog_non_runtime_files or lower.startswith(known_non_runtime_prefixes)
+            or lower == "frontend/scripts/next-config-3100.test.mjs"
+            or (lower.startswith("tdx-api-main/") and lower.endswith("_test.go"))
+        ):
             impacts.add("none")
             continue
         matched_targets: list[tuple[str, str, str]] = []
@@ -2368,7 +2476,9 @@ def _classify_runtime_impact(changed_files: Iterable[str], *, root: Path | None 
                 impacts.add("backend")
                 target_ids.add("backend-main")
             runtime_files.append(path)
-        elif lower.startswith(("frontend/src/", "frontend/app/", "frontend/pages/", "frontend/components/", "frontend/lib/")):
+        elif lower == "frontend/next.config.mjs" or lower.startswith((
+            "frontend/src/", "frontend/app/", "frontend/pages/", "frontend/components/", "frontend/lib/",
+        )):
             impacts.add("frontend")
         elif lower.startswith(("migrations/", "backend/migrations/")) or lower.endswith(".sql"):
             impacts.add("database")
@@ -2523,6 +2633,10 @@ def _runtime_contract_digest(contract: dict[str, Any]) -> str:
         "local_probe": target.get("local_probe") or None,
         "probes": target.get("probes") or {},
     }
+    # Preserve legacy receipt digests, but bind new HTTP routes to their
+    # source-owned business contract as well as their endpoint references.
+    if target.get("business_smoke_contract_id"):
+        payload["business_smoke_contract_id"] = target["business_smoke_contract_id"]
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -2557,11 +2671,14 @@ def _select_runtime_probe_route(
         if partially_matched:
             return (
                 selected,
-                "runtime files mix routed and non-routed Worker sources: "
+                "runtime files mix routed and non-routed sources: "
                 + json.dumps(partially_matched, ensure_ascii=False),
             )
         return selected, None
     route = fully_matched[0]
+    if route.get("probe_mode") == "http":
+        selected["operator_runbook_ref"] = route["operator_runbook_ref"]
+        selected["business_smoke_contract_id"] = route["business_smoke_contract_id"]
     selected.update(
         {
             "probe_route_id": str(route.get("route_id")),
@@ -2663,11 +2780,22 @@ def build_runtime_contract(
                 if probe_route_error:
                     blocking.append(f"runtime target {target_id} {probe_route_error}")
                 probes = raw_target.get("probes") if isinstance(raw_target.get("probes"), dict) else {}
+                # HTTP routes provide defaults only. Keep explicit BUG references
+                # (including invalid/empty ones) subject to the normal strict gate.
+                http_route = raw_target.get("probe_route_id") and raw_target.get("probe_mode") == "http"
+                runbook = (
+                    explicit["operator_runbook_ref"]
+                    if http_route and "operator_runbook_ref" in explicit
+                    else raw_target.get("operator_runbook_ref")
+                )
                 target = {
                     **raw_target,
                     "target_id": target_id,
-                    "operator_runbook_ref": _resolve_runtime_ref(raw_target.get("operator_runbook_ref"), explicit),
-                    "probes": {key: _resolve_runtime_ref(value, explicit) for key, value in probes.items()},
+                    "operator_runbook_ref": _resolve_runtime_ref(runbook, explicit),
+                    "probes": {
+                        key: _resolve_runtime_ref(explicit[key] if http_route and key in explicit else value, explicit)
+                        for key, value in probes.items()
+                    },
                 }
                 if not target.get("operator_runbook_ref"):
                     blocking.append(f"runtime target {target_id} operator runbook ref is incomplete")
@@ -2715,6 +2843,10 @@ def build_runtime_contract(
                             f"runtime target {target_id} has no target-owned business-smoke "
                             f"semantic contract registered for endpoint path: {smoke_path}"
                         )
+                    elif smoke_ref and target.get("business_smoke_contract_id"):
+                        semantic = _business_smoke_semantic_contract(smoke_path)
+                        if semantic[0] != target["business_smoke_contract_id"]:
+                            blocking.append(f"runtime target {target_id} business smoke conflicts with its source-owned semantic contract")
                     if database_ref:
                         probe_error = _validate_runtime_probe_ref(
                             "database_readback_ref",
@@ -2794,6 +2926,8 @@ def build_runtime_contract(
         "backend_restart_owner": "user",
         "target_id": target_id,
         "target_ids": target_ids,
+        # Diagnostic only: excluded from runtime receipt digest and gate decisions.
+        "inferred_runtime_files": list(inferred.get("runtime_files") or []),
         "catalog_ref": catalog_ref,
         "operator_runbook_ref": (target or {}).get("operator_runbook_ref"),
         "expected_identity_ref": (target or {}).get("expected_identity_ref"),
@@ -3360,1366 +3494,92 @@ def _read_monthly_release_worker_process_probes(
 # no HTTP-only fallback.
 # ---------------------------------------------------------------------------
 
-BUSINESS_SMOKE_SEMANTIC_SCHEMA = "aistock_business_smoke_semantic_verdict_v1"
-SCHEDULER_VERIFICATION_STATUS_SCHEMA = "simulation_scheduler_verification_status_v1"
-SCHEDULER_VERIFICATION_SCOPE_SCHEMA = "simulation_scheduler_verification_scope_v1"
-_SCHEDULER_VERIFICATION_RUN_ID_RE = re.compile(r"^simrun_[0-9a-f]{16}$")
-EXPECTED_TERMINAL_OUTCOME_SCHEMA = "aistock_expected_terminal_outcome_v1"
-SIMULATION_RUN_TERMINAL_EVIDENCE_PAYLOAD_SCHEMA = "simulation_run_terminal_evidence_v1"
-_EXPECTATION_CAPABLE_CONTRACT_IDS = frozenset({"run_terminal_evidence"})
-_EXPECTED_TERMINAL_OUTCOME_FIELDS = (
-    "schema_version",
-    "contract_id",
-    "expected_status",
-    "expected_previous_status",
-    "expected_reason_code",
-    "expected_evidence_schema",
-    "expected_run_id",
-)
-_EXPECTED_REASON_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,127}$")
-_EXPECTED_EVIDENCE_SCHEMA_RE = re.compile(r"^[a-z][a-z0-9_]{2,127}$")
-_EXPECTED_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{2,127}$")
-
-_RUN_STATUS_SUCCESS = frozenset({
-    "APPLIED",
-    "CLOSED",
-    "COMPLETED",
-    "DONE",
-    "FILLED",
-    "PASSED",
-    "READY",
-    "SUCCESS",
-    "SUCCEEDED",
-})
-_RUN_STATUS_FAILURE = frozenset({
-    "ABORTED",
-    "BLOCKED",
-    "CANCELED",
-    "CANCELLED",
-    "DEAD",
-    "ERROR",
-    "FAILED",
-    "FAILED_RETRYABLE",
-    "FAILED_TERMINAL",
-    "REJECTED",
-    "TIMED_OUT",
-    "TIMEOUT",
-})
-_HEALTH_FAILURE_STATUSES = _RUN_STATUS_FAILURE | {"DEGRADED", "DOWN", "STALLED", "UNHEALTHY"}
-_HEALTH_SUCCESS_STATUSES = frozenset({"healthy", "ok", "passed", "ready", "success", "succeeded", "up"})
-_CONTAINER_KEYS = ("run", "result", "batch", "task", "plan", "operation", "data", "scheduler", "summary")
-_STATUS_FIELD_NAMES = ("status", "state", "verdict")
-
-_COLLECTION_LIST_KEYS = (
-    "items",
-    "runs",
-    "tasks",
-    "nodes",
-    "schedules",
-    "entries",
-    "results",
-    "rows",
-    "records",
-    "batches",
-    "experiments",
-    "strategies",
-    "programs",
-    "data",
-)
-_SCHEDULER_BLOCKING_LIST_KEYS = frozenset({
-    "blockers",
-    "blocking_reasons",
-    "errors",
-    "failure_reasons",
-    "last_result_errors",
-})
-_SCHEDULER_CURRENT_TRADE_DATE_BLOCKERS_KEY = "current_trade_date_blockers"
-_SCHEDULER_BLOCKING_VALUE_KEYS = frozenset({"blocking_result", "last_blocking_result"})
-_SCHEDULER_REASON_KEYS = frozenset({
-    "blocked_reason",
-    "blocking_reason",
-    "failure_reason",
-    "recovery_failure_reason",
-})
-
-
-def _collect_status_fields(payload: Any) -> dict[str, str]:
-    """Collect status/state/verdict fields from a payload and known containers."""
-    found: dict[str, str] = {}
-    queue: list[tuple[str, Any]] = [("", payload)]
-    depth = 0
-    while queue and depth <= 4:
-        depth += 1
-        label, container = queue.pop(0)
-        if not isinstance(container, dict):
-            continue
-        for field in _STATUS_FIELD_NAMES:
-            value = container.get(field)
-            if isinstance(value, str) and value.strip():
-                name = f"{label}.{field}" if label else field
-                found.setdefault(name, value.strip())
-        for key in _CONTAINER_KEYS:
-            nested = container.get(key)
-            if isinstance(nested, dict):
-                nested_label = f"{label}.{key}" if label else key
-                queue.append((nested_label, nested))
-    return found
-
-
-def _normalize_expected_terminal_outcome(raw: Any) -> tuple[dict[str, Any] | None, list[str]]:
-    """Validate and normalize a declared expected terminal outcome.
-
-    The declaration is the only channel through which a failure-class terminal
-    status may satisfy a run-class business-smoke semantic contract. It is
-    fail-closed: any schema violation yields blocking errors and no
-    expectation. Normalization emits the fixed field set in canonical order so
-    digests are stable.
-    """
-    if raw is None:
-        return None, []
-    if not isinstance(raw, dict):
-        return None, ["expected_terminal_outcome must be an object"]
-    errors: list[str] = []
-    unknown_fields = sorted(set(raw) - set(_EXPECTED_TERMINAL_OUTCOME_FIELDS))
-    if unknown_fields:
-        errors.append(f"expected_terminal_outcome has unknown fields: {unknown_fields}")
-    if raw.get("schema_version") != EXPECTED_TERMINAL_OUTCOME_SCHEMA:
-        errors.append(f"expected_terminal_outcome schema_version must be {EXPECTED_TERMINAL_OUTCOME_SCHEMA}")
-    contract_id = str(raw.get("contract_id") or "").strip()
-    if contract_id not in _EXPECTATION_CAPABLE_CONTRACT_IDS:
-        errors.append(
-            "expected_terminal_outcome contract_id is not expectation-capable: "
-            f"{contract_id or 'missing'}"
-        )
-    expected_status = str(raw.get("expected_status") or "").strip().upper()
-    if expected_status not in _RUN_STATUS_FAILURE:
-        errors.append(
-            "expected_terminal_outcome expected_status must be a declared failure-class "
-            f"terminal status: {expected_status or 'missing'}"
-        )
-    expected_previous_status = str(raw.get("expected_previous_status") or "").strip().upper()
-    if expected_previous_status not in (_RUN_STATUS_FAILURE | _RUN_STATUS_SUCCESS):
-        errors.append(
-            "expected_terminal_outcome expected_previous_status must be a known terminal "
-            f"status: {expected_previous_status or 'missing'}"
-        )
-    expected_reason_code = str(raw.get("expected_reason_code") or "").strip()
-    if not _EXPECTED_REASON_CODE_RE.fullmatch(expected_reason_code):
-        errors.append(
-            "expected_terminal_outcome expected_reason_code must be an upper snake-case "
-            f"reason code: {expected_reason_code or 'missing'}"
-        )
-    expected_evidence_schema = str(raw.get("expected_evidence_schema") or "").strip()
-    if not _EXPECTED_EVIDENCE_SCHEMA_RE.fullmatch(expected_evidence_schema):
-        errors.append(
-            "expected_terminal_outcome expected_evidence_schema must be a lower snake-case "
-            f"schema id: {expected_evidence_schema or 'missing'}"
-        )
-    expected_run_id = str(raw.get("expected_run_id") or "").strip()
-    if not _EXPECTED_RUN_ID_RE.fullmatch(expected_run_id):
-        errors.append(
-            "expected_terminal_outcome expected_run_id must be a non-empty run id "
-            f"(alphanumeric, underscore or dash): {expected_run_id or 'missing'}"
-        )
-    if errors:
-        return None, errors
-    normalized = {
-        "schema_version": EXPECTED_TERMINAL_OUTCOME_SCHEMA,
-        "contract_id": contract_id,
-        "expected_status": expected_status,
-        "expected_previous_status": expected_previous_status,
-        "expected_reason_code": expected_reason_code,
-        "expected_evidence_schema": expected_evidence_schema,
-        "expected_run_id": expected_run_id,
-    }
-    return normalized, []
-
-
-def _expectation_outcome_digest(expectation: dict[str, Any] | None) -> str | None:
-    if expectation is None:
-        return None
-    encoded = json.dumps(expectation, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _validate_run_terminal_success(payload: Any) -> tuple[str, str | None, dict[str, Any]]:
-    """Run-class payloads must prove terminal target closure."""
-    if not isinstance(payload, dict):
-        return "failed", "run payload must be a JSON object", {}
-    if payload.get("ok") is False:
-        return "failed", "run payload reports ok=false", {}
-    statuses = _collect_status_fields(payload)
-    if not statuses:
-        return "failed", "run payload is missing a status/state field to prove target closure", {}
-    normalized = {name: value.upper() for name, value in statuses.items()}
-    failures = {name: value for name, value in normalized.items() if value in _RUN_STATUS_FAILURE}
-    if failures:
-        detail = ", ".join(f"{name}={value}" for name, value in sorted(failures.items()))
-        return "failed", f"run payload reports failure status: {detail}", {"statuses": normalized}
-    open_states = {name: value for name, value in normalized.items() if value not in _RUN_STATUS_SUCCESS}
-    if open_states:
-        detail = ", ".join(f"{name}={value}" for name, value in sorted(open_states.items()))
-        return (
-            "failed",
-            f"run payload has not reached terminal target closure: {detail}",
-            {"statuses": normalized},
-        )
-    return "passed", None, {"statuses": normalized}
-
-
-def _validate_run_terminal_evidence(
-    payload: Any,
-    *,
-    expectation: dict[str, Any] | None = None,
-) -> tuple[str, str | None, dict[str, Any]]:
-    """Bounded terminal-evidence payloads prove an exact expected terminal outcome.
-
-    Without a declared expectation this contract is exactly as strict as
-    ``run_terminal_success``: every status/state/verdict field in the payload
-    and its known containers is scanned, and failure-class or non-terminal
-    values fail closed. With a declared expectation the verdict passes only
-    when the subject run id, the run status, the evidence carrier schema, the
-    terminal reason code and the previous status all match the declaration
-    exactly; every mismatch fails closed with the specific drift.
-    """
-    if not isinstance(payload, dict):
-        return "failed", "run terminal-evidence payload must be a JSON object", {}
-    if payload.get("ok") is False:
-        return "failed", "run terminal-evidence payload reports ok=false", {}
-    if payload.get("schema_version") != SIMULATION_RUN_TERMINAL_EVIDENCE_PAYLOAD_SCHEMA:
-        return (
-            "failed",
-            "run terminal-evidence payload schema mismatch: "
-            f"expected {SIMULATION_RUN_TERMINAL_EVIDENCE_PAYLOAD_SCHEMA}, "
-            f"observed {payload.get('schema_version')!r}",
-            {},
-        )
-    run = payload.get("run")
-    if not isinstance(run, dict):
-        return "failed", "run terminal-evidence payload is missing the run object", {}
-    raw_status = run.get("status")
-    if not isinstance(raw_status, str) or not raw_status.strip():
-        return "failed", "run terminal-evidence payload is missing run.status", {}
-    status = raw_status.strip().upper()
-    facts: dict[str, Any] = {"statuses": {"run.status": status}}
-    if expectation is None:
-        statuses = _collect_status_fields(payload)
-        statuses.setdefault("run.status", status)
-        normalized = {name: value.upper() for name, value in statuses.items()}
-        facts = {"statuses": normalized}
-        failures = {name: value for name, value in normalized.items() if value in _RUN_STATUS_FAILURE}
-        if failures:
-            detail = ", ".join(f"{name}={value}" for name, value in sorted(failures.items()))
-            return "failed", f"run payload reports failure status: {detail}", facts
-        open_states = {name: value for name, value in normalized.items() if value not in _RUN_STATUS_SUCCESS}
-        if open_states:
-            detail = ", ".join(f"{name}={value}" for name, value in sorted(open_states.items()))
-            return (
-                "failed",
-                f"run payload has not reached terminal target closure: {detail}",
-                facts,
-            )
-        return "passed", None, facts
-    expected_status = str(expectation.get("expected_status") or "").strip().upper()
-    if expected_status not in _RUN_STATUS_FAILURE:
-        return (
-            "failed",
-            "declared expected terminal status is not failure-class: "
-            f"{expected_status or 'missing'}",
-            facts,
-        )
-    expected_run_id = str(expectation.get("expected_run_id") or "").strip()
-    observed_run_id = str(run.get("run_id") or "").strip()
-    facts["run_id"] = observed_run_id
-    if not expected_run_id or observed_run_id != expected_run_id:
-        return (
-            "failed",
-            "run id does not match the declared expected terminal outcome subject: "
-            f"observed={observed_run_id or 'missing'} expected={expected_run_id or 'missing'}",
-            facts,
-        )
-    if status != expected_status:
-        return (
-            "failed",
-            f"run status does not match the declared expected terminal status: "
-            f"run.status={status} expected={expected_status}",
-            facts,
-        )
-    carriers = run.get("terminal_evidence")
-    if not isinstance(carriers, list):
-        return (
-            "failed",
-            "run terminal-evidence payload is missing the terminal_evidence carrier list",
-            facts,
-        )
-    expected_schema = str(expectation.get("expected_evidence_schema") or "").strip()
-    carrier = next(
-        (
-            item
-            for item in carriers
-            if isinstance(item, dict) and str(item.get("schema_version") or "").strip() == expected_schema
-        ),
-        None,
-    )
-    if carrier is None:
-        return (
-            "failed",
-            f"expected terminal evidence carrier is absent: schema={expected_schema}",
-            facts,
-        )
-    facts["matched_evidence"] = {
-        "schema_version": expected_schema,
-        "reason_code": carrier.get("reason_code"),
-        "previous_status": carrier.get("previous_status"),
-        "terminal_status": carrier.get("terminal_status"),
-    }
-    expected_reason = str(expectation.get("expected_reason_code") or "").strip()
-    if str(carrier.get("reason_code") or "").strip() != expected_reason:
-        return (
-            "failed",
-            f"terminal evidence reason code does not match the declaration: "
-            f"observed={carrier.get('reason_code')!r} expected={expected_reason}",
-            facts,
-        )
-    expected_previous = str(expectation.get("expected_previous_status") or "").strip().upper()
-    observed_previous = str(carrier.get("previous_status") or "").strip().upper()
-    if observed_previous != expected_previous:
-        return (
-            "failed",
-            f"terminal evidence previous status does not match the declaration: "
-            f"observed={observed_previous or 'missing'} expected={expected_previous}",
-            facts,
-        )
-    observed_terminal = str(carrier.get("terminal_status") or "").strip().upper()
-    if observed_terminal != expected_status:
-        return (
-            "failed",
-            f"terminal evidence terminal status does not match the declaration: "
-            f"observed={observed_terminal or 'missing'} expected={expected_status}",
-            facts,
-        )
-    return "passed", None, facts
-
-
-def _structured_current_trade_date_blockers_are_clear(value: Any) -> bool:
-    """Accept only the scheduler's explicit, internally consistent CLEAR shape."""
-    if not isinstance(value, dict):
-        return False
-    return bool(
-        str(value.get("status") or "").strip().upper() == "CLEAR"
-        and type(value.get("blocker_count")) is int
-        and value["blocker_count"] == 0
-        and type(value.get("observed_blocker_count")) is int
-        and value["observed_blocker_count"] == 0
-        and value.get("blockers") == []
-        and value.get("execution_gate") is False
-        and value.get("truncated") is False
-    )
-
-
-def _scheduler_failure_markers(payload: Any) -> list[str]:
-    """Scan a scheduler/health-class payload for blocking or failure markers."""
-    markers: list[str] = []
-    queue: list[tuple[str, Any]] = [("", payload)]
-    visited = 0
-    while queue and visited < 400:
-        prefix, node = queue.pop(0)
-        if isinstance(node, dict):
-            visited += 1
-            for key, value in node.items():
-                name = f"{prefix}.{key}" if prefix else str(key)
-                lowered = str(key).lower()
-                if lowered == _SCHEDULER_CURRENT_TRADE_DATE_BLOCKERS_KEY:
-                    if isinstance(value, list):
-                        if value:
-                            markers.append(name)
-                    elif not _structured_current_trade_date_blockers_are_clear(value):
-                        markers.append(name)
-                elif lowered in _SCHEDULER_BLOCKING_LIST_KEYS and value:
-                    markers.append(name)
-                elif lowered in _SCHEDULER_BLOCKING_VALUE_KEYS and isinstance(value, dict) and value:
-                    markers.append(name)
-                elif lowered in _SCHEDULER_REASON_KEYS and isinstance(value, str) and value.strip():
-                    markers.append(name)
-                elif lowered in _STATUS_FIELD_NAMES and isinstance(value, str) and value.strip().upper() in _HEALTH_FAILURE_STATUSES:
-                    markers.append(f"{name}={value.strip()}")
-                if isinstance(value, (dict, list)) and len(str(prefix).split(".")) < 8:
-                    queue.append((name, value))
-        elif isinstance(node, list):
-            visited += 1
-            for index, value in enumerate(node):
-                if isinstance(value, (dict, list)):
-                    queue.append((f"{prefix}[{index}]", value))
-    return sorted(set(markers))
-
-
-def _validate_scheduler_status(payload: Any) -> tuple[str, str | None, dict[str, Any]]:
-    """Scheduler/health-class payloads must prove ok=true without blockers."""
-    if not isinstance(payload, dict):
-        return "failed", "scheduler payload must be a JSON object", {}
-    if payload.get("ok") is not True:
-        if "ok" not in payload:
-            return "failed", "scheduler payload is missing the required ok=true envelope", {}
-        return "failed", "scheduler payload reports ok=false", {}
-    markers = _scheduler_failure_markers(payload)
-    if markers:
-        return (
-            "failed",
-            "scheduler payload exposes blocking/failure markers: " + ", ".join(markers[:8]),
-            {"markers": markers},
-        )
-    return "passed", None, {}
-
-
-def _validate_scheduler_verification_status(
-    payload: Any,
-    *,
-    url: str,
-) -> tuple[str, str | None, dict[str, Any]]:
-    """Bind a scoped scheduler verdict to the exact broker/run subject in the probe URL."""
-
-    verdict, reason, facts = _validate_scheduler_status(payload)
-    if verdict != "passed":
-        return verdict, reason, facts
-    scheduler = payload.get("scheduler") if isinstance(payload, dict) else None
-    if not isinstance(scheduler, dict):
-        return "failed", "scheduler verification payload is missing scheduler object", {}
-    if scheduler.get("schema_version") != SCHEDULER_VERIFICATION_STATUS_SCHEMA:
-        return "failed", "scheduler verification payload schema_version is invalid", {}
-    if scheduler.get("read_only") is not True:
-        return "failed", "scheduler verification payload is not read-only", {}
-    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=True)
-    unknown_query = sorted(set(query) - {"broker_backend", "run_id"})
-    if unknown_query:
-        return "failed", f"scheduler verification probe has unknown subject query fields: {unknown_query}", {}
-    if not query or any(len(values) != 1 for values in query.values()):
-        return "failed", "scheduler verification probe must declare one value per broker/run subject field", {}
-    broker_backend = query.get("broker_backend", [None])[0]
-    run_id = query.get("run_id", [None])[0]
-    if broker_backend not in {None, "local_sim", "minqmt_sim"}:
-        return "failed", "scheduler verification probe broker_backend is invalid", {}
-    if run_id is not None and _SCHEDULER_VERIFICATION_RUN_ID_RE.fullmatch(run_id) is None:
-        return "failed", "scheduler verification probe run_id is invalid", {}
-    if broker_backend is None and run_id is None:
-        return "failed", "scheduler verification probe subject is missing", {}
-    scope = scheduler.get("verification_scope")
-    blockers = scheduler.get("current_trade_date_blockers")
-    blocker_scope = blockers.get("verification_scope") if isinstance(blockers, dict) else None
-    if not isinstance(scope, dict) or scope.get("schema_version") != SCHEDULER_VERIFICATION_SCOPE_SCHEMA:
-        return "failed", "scheduler verification response scope schema is invalid", {}
-    if scope.get("active") is not True:
-        return "failed", "scheduler verification response scope is not active", {}
-    observed_scope = {
-        "broker_backend": scope.get("broker_backend"),
-        "run_id": scope.get("run_id"),
-    }
-    if broker_backend is None and observed_scope["broker_backend"] not in {"local_sim", "minqmt_sim"}:
-        return "failed", "scheduler verification response resolved broker_backend is invalid", {}
-    expected_scope = {
-        "broker_backend": broker_backend or observed_scope["broker_backend"],
-        "run_id": run_id,
-    }
-    if observed_scope != expected_scope:
-        return (
-            "failed",
-            "scheduler verification response scope does not match probe subject: "
-            f"observed={observed_scope} expected={expected_scope}",
-            {"verification_scope": observed_scope},
-        )
-    if blocker_scope != scope:
-        return "failed", "scheduler verification blocker scope does not match response scope", {}
-    return "passed", None, {"verification_scope": observed_scope}
-
-
-def _validate_health_ok(payload: Any) -> tuple[str, str | None, dict[str, Any]]:
-    """Health endpoints must report ok=true or an explicitly healthy status."""
-    if not isinstance(payload, dict):
-        return "failed", "health payload must be a JSON object", {}
-    if payload.get("ok") is False:
-        return "failed", "health payload reports ok=false", {}
-    status = payload.get("status") or payload.get("state")
-    if isinstance(status, str) and status.strip().upper() in _HEALTH_FAILURE_STATUSES:
-        return "failed", f"health payload reports unhealthy status: {status.strip()}", {}
-    errors = payload.get("errors")
-    if errors:
-        return "failed", "health payload reports errors", {}
-    if payload.get("ok") is True:
-        return "passed", None, {}
-    if isinstance(status, str) and status.strip().lower() in _HEALTH_SUCCESS_STATUSES:
-        return "passed", None, {"status": status.strip()}
-    return "failed", "health payload is missing ok=true or an explicitly healthy status", {}
-
-
-def _validate_collection_payload(payload: Any) -> tuple[str, str | None, dict[str, Any]]:
-    """Collection endpoints must return a list or a non-error list envelope."""
-    if isinstance(payload, list):
-        return "passed", None, {"kind": "array", "size": len(payload)}
-    if not isinstance(payload, dict):
-        return "failed", "collection payload must be a JSON array or object", {}
-    if payload.get("ok") is False:
-        return "failed", "collection payload reports ok=false", {}
-    errors = payload.get("errors")
-    if errors:
-        return "failed", "collection payload reports errors", {}
-    for field in _STATUS_FIELD_NAMES:
-        value = payload.get(field)
-        if isinstance(value, str) and value.strip().upper() in _RUN_STATUS_FAILURE:
-            return "failed", f"collection payload reports failure {field}={value.strip()}", {}
-    for key in _COLLECTION_LIST_KEYS:
-        value = payload.get(key)
-        if isinstance(value, list):
-            return "passed", None, {"items_key": key, "size": len(value)}
-    if payload.get("ok") is True:
-        return "passed", None, {"ok": True}
-    for field in _STATUS_FIELD_NAMES:
-        value = payload.get(field)
-        if isinstance(value, str) and value.strip().lower() in _HEALTH_SUCCESS_STATUSES:
-            return "passed", None, {field: value.strip()}
-    return "failed", "collection payload is missing an items array or an explicit ok/success marker", {}
-
-
-def _validate_object_liveness(payload: Any) -> tuple[str, str | None, dict[str, Any]]:
-    """Object endpoints must return a non-error object or array payload."""
-    if isinstance(payload, list):
-        return "passed", None, {"kind": "array", "size": len(payload)}
-    if not isinstance(payload, dict):
-        return "failed", "object payload must be a JSON object or array", {}
-    if payload.get("ok") is False:
-        return "failed", "object payload reports ok=false", {}
-    errors = payload.get("errors")
-    if errors:
-        return "failed", "object payload reports errors", {}
-    for field in _STATUS_FIELD_NAMES:
-        value = payload.get(field)
-        if isinstance(value, str) and value.strip().upper() in _RUN_STATUS_FAILURE:
-            return "failed", f"object payload reports failure {field}={value.strip()}", {}
-    return "passed", None, {"kind": "object"}
-
-
-def _validate_advisory_entry_price_status(
-    payload: Any,
-    *,
-    url: str,
-) -> tuple[str, str | None, dict[str, Any]]:
-    """Bind the Entry Price status readback to the requested Advisory program."""
-
-    if not isinstance(payload, dict):
-        return "failed", "Entry Price status payload must be a JSON object", {}
-    if payload.get("ok") is not True or payload.get("errors"):
-        return "failed", "Entry Price status payload must report ok=true without errors", {}
-    if payload.get("schema_version") != "advisory_entry_price_status_v1":
-        return "failed", "Entry Price status schema_version is invalid", {}
-
-    path = urllib.parse.urlsplit(url).path
-    match = re.fullmatch(r"/api/v1/advisory/programs/([^/]+)/entry-price/status", path)
-    if match is None:
-        return "failed", "Entry Price status probe path is invalid", {}
-    requested_program_id = urllib.parse.unquote(match.group(1))
-    observed_program_id = payload.get("program_id")
-    if not isinstance(observed_program_id, str) or observed_program_id != requested_program_id:
-        return "failed", "Entry Price status program_id does not match the requested program", {}
-
-    configured = payload.get("configured")
-    database_written = payload.get("database_written")
-    status = payload.get("status")
-    if type(configured) is not bool:
-        return "failed", "Entry Price status configured must be boolean", {}
-    if database_written is not False:
-        return "failed", "Entry Price status must prove database_written=false", {}
-    if not isinstance(status, str):
-        return "failed", "Entry Price status must be a string", {}
-    if configured:
-        if status not in {"CONFIGURED", "QUALITY_REVIEW_REQUIRED"}:
-            return "failed", "configured Entry Price status is invalid", {}
-        if payload.get("binding_activated") is not False:
-            return "failed", "configured Entry Price status must prove binding_activated=false", {}
-    elif status != "NOT_CONFIGURED":
-        return "failed", "unconfigured Entry Price status must be NOT_CONFIGURED", {}
-
-    return (
-        "passed",
-        None,
-        {
-            "program_id": observed_program_id,
-            "configured": configured,
-            "status": status,
-            "database_written": database_written,
-        },
-    )
-
-
-def _validate_advisory_sector_entry_original_list(payload: Any, *, url: str) -> tuple[str, str | None, dict[str, Any]]:
-    """Validate a bound M1 readback, including proven zero candidates, not profitability."""
-    def failed(reason):
-        return "failed", reason, {}
-    if not isinstance(payload, dict) or payload.get("ok") is not True or payload.get("errors"):
-        return failed("sector entry must report ok=true without errors")
-    if (payload.get("schema_version") != "economic_sector_daily_service_v1"
-            or payload.get("model_family") != "M1_SECTOR_PRICE_VALUE_V1"
-            or payload.get("status") not in {"NO_CANDIDATES", "COMPUTED"}):
-        return failed("sector entry needs a configured M1 computation, not an empty/unconfigured response")
-    parsed = urllib.parse.urlsplit(url)
-    match = re.fullmatch(r"/api/v1/advisory/programs/([^/]+)/sector-entry-price", parsed.path)
-    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-    if match is None or set(query) != {"target_trade_date", "list_version_id"} or any(
-        len(values) != 1 or not values[0].strip() for values in query.values()
-    ):
-        return failed("sector entry probe requires one explicit target_trade_date and list_version_id")
-    program = urllib.parse.unquote(match.group(1))
-    day, list_id = query["target_trade_date"][0], query["list_version_id"][0]
-    receipt = payload.get("candidate_receipt")
-    if not isinstance(receipt, dict):
-        return failed("sector entry is missing the original published candidate receipt")
-    if (payload.get("program_id") != program or receipt.get("program_id") != program
-            or payload.get("requested_target_date") != day or payload.get("target_date") != day
-            or receipt.get("target_date") != day or payload.get("requested_list_version_id") != list_id
-            or receipt.get("list_version_id") != list_id):
-        return failed("sector entry program/date/list identity does not match the probe")
-    if receipt.get("source_evidence") != "CURRENT_DB_ORIGINAL_PUBLISHED_LIST_NOT_ORIGINAL_DATA_CAPTURE":
-        return failed("sector entry must use the original published-list readback, not synthetic/reselected evidence")
-    try:
-        decision = datetime.strptime(payload.get("decision_date"), "%Y-%m-%d").date()
-        target = datetime.strptime(day, "%Y-%m-%d").date()
-    except (TypeError, ValueError):
-        return failed("sector entry dates must be ISO dates")
-    if (decision.isoformat() != payload["decision_date"] or target.isoformat() != day
-            or decision >= target or receipt.get("decision_date") != decision.isoformat()):
-        return failed("sector entry decision must precede its bound target date")
-    for key in ("database_written", "outcomes_read", "package_qualification_rechecked"):
-        if payload.get(key) is not False or receipt.get(key) is not False:
-            return failed(f"sector entry must prove {key}=false")
-    if (type(payload.get("fit_count")) is not int or payload["fit_count"] != 0
-            or type(receipt.get("new_selection_runs")) is not int or receipt["new_selection_runs"] != 0
-            or receipt.get("native_receipt_created") is not False or payload.get("deployable") is not False
-            or payload.get("decision_use") != "NAVIGATION_ONLY"
-            or payload.get("economic_effectiveness") != "NOT_CONFIRMED"):
-        return failed("sector entry must remain zero-fit, zero-selection, non-activating navigation")
-    for key in ("binding_version_id", "review_run_id", "selection_run_id"):
-        if not isinstance(receipt.get(key), str) or not receipt[key].strip():
-            return failed(f"sector entry original receipt is missing {key}")
-    for key in ("model_sha256", "bundle_sha256", "config_sha256", "projection_sha256",
-                "model_parent_policy_identity", "model_value_policy_identity"):
-        if not isinstance(payload.get(key), str) or re.fullmatch(r"[0-9a-f]{64}", payload[key]) is None:
-            return failed(f"sector entry is missing a valid {key}")
-    policy = receipt.get("source_review_policy_sha256")
-    if payload.get("source_review_policy_sha256") != policy or (
-        policy is not None and (not isinstance(policy, str) or re.fullmatch(r"[0-9a-f]{64}", policy) is None)
-    ):
-        return failed("sector entry original review policy identity differs")
-    candidates, unmodeled = payload.get("candidates"), payload.get("unmodeled_items")
-    count, original_count = receipt.get("candidate_count"), receipt.get("original_list_item_count")
-    if (not isinstance(candidates, list) or not isinstance(unmodeled, list)
-            or type(count) is not int or not 0 <= count <= 20 or count != len(candidates)
-            or type(original_count) is not int or original_count != count + len(unmodeled)
-            or receipt.get("unmodeled_items") != unmodeled or receipt.get("candidate_scope") != "ORIGINAL_PUBLISHED_TOP20"
-            or (payload["status"] == "NO_CANDIDATES") != (count == 0)):
-        return failed("sector entry status/count/original-list partition is inconsistent")
-    roster_hash = receipt.get("candidate_roster_sha256")
-    if not isinstance(roster_hash, str) or re.fullmatch(r"[0-9a-f]{64}", roster_hash) is None:
-        return failed("sector entry original candidate roster hash is missing")
-    if count == 0 and roster_hash != hashlib.sha256(b"[]").hexdigest():
-        return failed("sector entry empty roster must have the canonical empty-list hash")
-    symbols = [row.get("instrument") if isinstance(row, dict) else None for row in candidates]
-    if any(not isinstance(symbol, str) or not symbol.strip() for symbol in symbols) or len(set(symbols)) != count:
-        return failed("sector entry candidates need unique non-empty instruments")
-    try:
-        projection = {key: value for key, value in payload.items() if key not in {"ok", "projection_sha256"}}
-        encoded = json.dumps(projection, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        projection_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-    except (ValueError, TypeError):
-        return failed("sector entry projection is not canonical JSON")
-    if projection_hash != payload["projection_sha256"]:
-        return failed("sector entry projection hash does not match its readback")
-    return "passed", None, dict(program_id=program, target_date=day, list_version_id=list_id,
-                                status=payload["status"], candidate_count=count, original_list_item_count=original_count,
-                                model_sha256=payload["model_sha256"], projection_sha256=projection_hash,
-                                database_written=False, fit_count=0)
-
-
-def _validate_hmm_rotation_l2_overview(
-    payload: Any,
-    *,
-    url: str,
-) -> tuple[str, str | None, dict[str, Any]]:
-    """Bind Rotation L2 overview readback to one complete persisted run."""
-
-    if (
-        not isinstance(payload, dict)
-        or payload.get("status") != "ok"
-        or payload.get("ok") is False
-        or payload.get("errors")
-    ):
-        return "failed", "Rotation L2 overview must report status=ok", {}
-    data = payload.get("data")
-    if not isinstance(data, dict):
-        return "failed", "Rotation L2 overview is missing data", {}
-
-    parsed = urllib.parse.urlsplit(url)
-    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-    requested_values = query.get("run_id") or []
-    if len(requested_values) != 1 or not str(requested_values[0]).strip():
-        return "failed", "Rotation L2 overview probe requires exactly one non-empty run_id query value", {}
-    requested_run_id = str(requested_values[0]).strip()
-    if re.fullmatch(r"[0-9a-f]{64}", requested_run_id) is None:
-        return "failed", "Rotation L2 overview probe run_id must be a lowercase SHA-256", {}
-    if data.get("run_id") != requested_run_id:
-        return "failed", "Rotation L2 overview run_id does not match the requested run", {}
-
-    facts: dict[str, Any] = {"run_id": requested_run_id}
-    for field in ("model_hash", "canonical_row_sha256"):
-        value = data.get(field)
-        if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
-            return "failed", f"Rotation L2 overview data.{field} must be a lowercase SHA-256", facts
-        facts[field] = value
-
-    parsed_dates: dict[str, str] = {}
-    for field in ("trade_date", "as_of_date"):
-        value = data.get(field)
-        if not isinstance(value, str):
-            return "failed", f"Rotation L2 overview data.{field} must be an ISO date", facts
-        try:
-            parsed_dates[field] = datetime.strptime(value, "%Y-%m-%d").date().isoformat()
-        except ValueError:
-            return "failed", f"Rotation L2 overview data.{field} must be an ISO date", facts
-        if parsed_dates[field] != value:
-            return "failed", f"Rotation L2 overview data.{field} must be an ISO date", facts
-    if parsed_dates["as_of_date"] >= parsed_dates["trade_date"]:
-        return "failed", "Rotation L2 overview as_of_date must precede trade_date", facts
-
-    sector_count = data.get("sector_count")
-    available_count = data.get("available_count")
-    if type(sector_count) is not int or sector_count != 131:
-        return "failed", "Rotation L2 overview must contain the complete 131-sector catalog", facts
-    if type(available_count) is not int or not 0 <= available_count <= sector_count:
-        return "failed", "Rotation L2 overview available_count is outside the sector catalog", facts
-
-    facts.update(
-        {
-            **parsed_dates,
-            "sector_count": sector_count,
-            "available_count": available_count,
-        }
-    )
-    return "passed", None, facts
-
-
-def _validate_hmm_workers(payload: Any, *, url: str) -> tuple[str, str | None, dict[str, Any]]:
-    """Read one explicitly identified worker; never infer a reload from controller health."""
-    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=True)
-    owners = query.get("owner_id") or []
-    if len(owners) != 1 or not owners[0].strip():
-        return "failed", "worker probe requires exactly one non-empty owner_id", {}
-    if not isinstance(payload, dict) or payload.get("status") != "ok" or payload.get("errors") or payload.get("ok") is False:
-        return "failed", "HMM worker readback must report status=ok", {}
-    data = payload.get("data")
-    rows = data.get("workers") if isinstance(data, dict) else None
-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        return "failed", "HMM worker readback is missing worker records", {}
-    matches = [row for row in rows if row.get("owner_id") == owners[0]]
-    if len(matches) != 1:
-        return "failed", "worker owner_id must match exactly one durable record", {}
-    row = matches[0]
-    facts = {"owner_id": owners[0], "pid": row.get("pid"), "started_at": row.get("started_at")}
-    if (row.get("runtime_status") != "running" or row.get("health") != "healthy"
-            or type(row.get("pid")) is not int or row["pid"] < 1
-            or not isinstance(row.get("host"), str) or not row["host"].strip()
-            or row.get("shutdown_at") is not None or row.get("exit_code") is not None):
-        return "failed", "requested worker is not an active healthy process", facts
-    try:
-        started = datetime.fromisoformat(str(row.get("started_at", "")).replace("Z", "+00:00"))
-        poll = datetime.fromisoformat(str(row.get("last_poll_at", "")).replace("Z", "+00:00"))
-        if started.tzinfo is None or poll.tzinfo is None:
-            raise ValueError("timezone missing")
-        age = (datetime.now(timezone.utc) - poll).total_seconds()
-        if poll < started or not 0 <= age <= 120 or row.get("healthy_max_poll_age_seconds") != 120:
-            raise ValueError("stale/inconsistent heartbeat")
-    except (ValueError, TypeError):
-        return "failed", "requested worker heartbeat is stale or inconsistent", facts
-    return "passed", None, {**facts, "last_poll_at": row["last_poll_at"], "scope": "worker liveness, not code reload or evaluation completion"}
-
-
-def _validate_hmm_risk_l2_overview(payload: Any, *, url: str) -> tuple[str, str | None, dict[str, Any]]:
-    """Read a complete identity-bound Risk L2 run with its formal surface receipt."""
-    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=True)
-    runs = query.get("run_id") or []
-    if len(runs) != 1 or re.fullmatch(r"[0-9a-f]{64}", runs[0]) is None:
-        return "failed", "Risk L2 probe requires exactly one lowercase SHA-256 run_id", {}
-    if not isinstance(payload, dict) or payload.get("status") != "ok" or payload.get("errors") or payload.get("ok") is False:
-        return "failed", "Risk L2 overview must report status=ok", {}
-    data = payload.get("data")
-    if not isinstance(data, dict) or data.get("run_id") != runs[0]:
-        return "failed", "Risk L2 overview does not match requested run_id", {}
-    facts = {"run_id": runs[0]}
-    for field in ("model_hash", "input_hash", "acceptance_hash"):
-        value = data.get(field)
-        if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
-            return "failed", f"Risk L2 overview is missing {field} identity", facts
-        facts[field] = value
-    compact, summary = data.get("compact_summary"), data.get("day_summary")
-    if not isinstance(compact, dict) or not isinstance(summary, dict):
-        return "failed", "Risk L2 overview is missing persisted row/day evidence", facts
-    row_hash = compact.get("row_hash")
-    if not isinstance(row_hash, str) or re.fullmatch(r"[0-9a-f]{64}", row_hash) is None:
-        return "failed", "Risk L2 overview has invalid canonical row identity", facts
-    fields = ("sector_count", "available_count", "unavailable_count", "warning_count", "unknown_warning_count")
-    if (any(type(summary.get(key)) is not int or not 0 <= summary[key] <= 131 for key in fields)
-            or summary["sector_count"] != 131 or summary["available_count"] + summary["unavailable_count"] != 131
-            or summary["warning_count"] + summary["unknown_warning_count"] > 131):
-        return "failed", "Risk L2 overview must contain balanced 131-sector counts", facts
-    try:
-        trade = datetime.strptime(data["trade_date"], "%Y-%m-%d").date()
-        as_of = datetime.strptime(data["as_of_date"], "%Y-%m-%d").date()
-        dates = data["dates"]
-        if (trade.isoformat() != data["trade_date"] or as_of.isoformat() != data["as_of_date"]
-                or as_of >= trade or not isinstance(dates, list) or not dates or dates[-1] != trade.isoformat()):
-            raise ValueError("date mismatch")
-    except (KeyError, ValueError, TypeError):
-        return "failed", "Risk L2 overview latest-date/PIT evidence is inconsistent", facts
-    if data.get("tail_accessed") is not False or data.get("research_surface_status") != "AVAILABLE_EXPERIMENTAL":
-        return "failed", "Risk L2 requires formal surface validation and no tail access", facts
-    return "passed", None, {**facts, "row_hash": row_hash, "trade_date": trade.isoformat(),
-                            "research_surface_status": data["research_surface_status"], **summary}
-
-
-def _validate_research_pipeline_health(payload: Any) -> tuple[str, str | None, dict[str, Any]]:
-    """A static readiness route cannot prove HMM recording behavior."""
-    ready = (isinstance(payload, dict) and payload.get("status") == "success"
-             and payload.get("data") == {"service": "research-pipeline", "status": "ok"})
-    return "failed", "research health is readiness only; use identity-bound experiments/{id}/backtest-records", {"route_ready": ready}
-
-
-def _validate_hmm_research_records(payload: Any, *, url: str) -> tuple[str, str | None, dict[str, Any]]:
-    parsed = urllib.parse.urlsplit(url)
-    experiment = parsed.path.split("/")[-2]
-    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-    tasks = query.get("source_task_id") or []
-    if len(tasks) != 1 or not tasks[0].strip() or query.get("research_domain") != ["hmm"]:
-        return "failed", "HMM research probe requires explicit source_task_id and research_domain=hmm", {}
-    if not isinstance(payload, dict) or payload.get("status") != "success" or payload.get("errors") or payload.get("ok") is False:
-        return "failed", "HMM research records must report status=success", {}
-    rows = payload.get("data")
-    if not isinstance(rows, list) or not rows:
-        return "failed", "HMM research readback must contain persisted records, not an empty list", {}
-    keys = []
-    for row in rows:
-        if (not isinstance(row, dict) or row.get("experiment_id") != experiment or row.get("source_task_id") != tasks[0]
-                or row.get("research_domain") != "hmm" or row.get("pipeline_type") != "hmm_research"
-                or row.get("record_version") != "hmm_backtest_record_v1"):
-            return "failed", "HMM research record does not match requested experiment/source identity", {}
-        for field, pattern in (("record_key_sha256", r"[0-9a-f]{64}"),
-                               ("hmm_config_sig", r"[0-9a-f]{12}"),
-                               ("non_hmm_config_sig", r"[0-9a-f]{12}")):
-            if not isinstance(row.get(field), str) or re.fullmatch(pattern, row[field]) is None:
-                return "failed", f"HMM research record is missing {field}", {}
-        keys.append(row["record_key_sha256"])
-    if len(set(keys)) != len(keys):
-        return "failed", "HMM research readback contains duplicate canonical records", {}
-    return "passed", None, {"experiment_id": experiment, "source_task_id": tasks[0], "record_count": len(rows),
-                            "scope": "existing record readback, not authorization or proof of a new write"}
-
-
-def _validate_qe_dataset_profile(payload: Any) -> tuple[str, str | None, dict[str, Any]]:
-    """QE dataset-profile must identify one usable active profile."""
-    if not isinstance(payload, dict) or payload.get("ok") is not True:
-        return "failed", "QE dataset profile must report ok=true", {}
-    data = payload.get("data")
-    if not isinstance(data, dict) or data.get("mode") != "active_profile":
-        return "failed", "QE dataset profile must contain data.mode=active_profile", {}
-    required = {}
-    for field in ("generation", "release_id", "cutoff"):
-        value = data.get(field)
-        if not isinstance(value, str) or not value.strip():
-            return "failed", f"QE dataset profile is missing non-empty data.{field}", {}
-        required[field] = value.strip()
-    universes = data.get("universes")
-    if not isinstance(universes, list) or not universes:
-        return "failed", "QE dataset profile must contain a non-empty universes list", required
-    pool_ids: list[str] = []
-    for universe in universes:
-        if not isinstance(universe, dict):
-            return "failed", "QE dataset profile contains a malformed universe", required
-        pool_id = universe.get("pool_id")
-        gap_count = universe.get("gap_count")
-        if not isinstance(pool_id, str) or not pool_id.strip():
-            return "failed", "QE dataset profile contains a universe without pool_id", required
-        if type(gap_count) is not int or gap_count != 0:
-            return "failed", f"QE dataset profile universe {pool_id.strip()} has non-zero or invalid gap_count", required
-        pool_ids.append(pool_id.strip())
-    if len(pool_ids) != len(set(pool_ids)):
-        return "failed", "QE dataset profile contains duplicate pool_id values", required
-    return "passed", None, {**required, "universe_count": len(pool_ids)}
-
-
-def _validate_openapi_document(payload: Any) -> tuple[str, str | None, dict[str, Any]]:
-    """The OpenAPI document smoke must prove the app serves its route schema."""
-    if not isinstance(payload, dict):
-        return "failed", "openapi payload must be a JSON object", {}
-    version = payload.get("openapi")
-    if not isinstance(version, str) or not version.strip():
-        return "failed", "openapi payload is missing the openapi version field", {}
-    paths = payload.get("paths")
-    if not isinstance(paths, dict) or not paths:
-        return "failed", "openapi payload is missing a non-empty paths mapping", {}
-    return "passed", None, {"openapi": version.strip(), "paths": len(paths)}
-
-
-def _validate_correlation_status(payload: Any) -> tuple[str, str | None, dict[str, Any]]:
-    """Correlation status reports idle/computing plus explicit refresh errors."""
-    if not isinstance(payload, dict):
-        return "failed", "correlation status payload must be a JSON object", {}
-    status = payload.get("status")
-    if not isinstance(status, str) or not status.strip():
-        return "failed", "correlation status payload is missing the status field", {}
-    normalized = status.strip()
-    if normalized.upper() in _HEALTH_FAILURE_STATUSES:
-        return "failed", f"correlation status payload reports failure status: {normalized}", {}
-    refresh_errors = payload.get("refresh_errors")
-    if refresh_errors:
-        count = len(refresh_errors) if isinstance(refresh_errors, list) else 1
-        return "failed", "correlation status payload reports refresh errors", {"refresh_errors": count}
-    if normalized.lower() in {"idle", "computing"}:
-        return "passed", None, {"status": normalized}
-    return "failed", f"correlation status payload reports unknown status: {normalized}", {}
-
-
-def _validate_factor_metrics_results(
-    payload: Any, *, url: str,
-) -> tuple[str, str | None, dict[str, Any]]:
-    """Verify a bound metrics readback, not offline algorithm acceptance."""
-    if (not isinstance(payload, dict) or payload.get("ok") is not True
-            or payload.get("domain") != "factor_metrics.result" or payload.get("errors")
-            or payload.get("error") or payload.get("success") is False
-            or ("status" in payload and payload["status"] not in ("ok", "success", "completed"))
-            or payload.get("summary_first") is not True):
-        return "failed", "factor metrics results require a successful summary envelope", {}
-    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=True)
-    bindings = {
-        "factor_name": "factor_name", "calc_batch_id": "calc_batch_id", "eval_window": "eval_window",
-        "snapshot_date": "expected_snapshot_date", "universe": "expected_universe",
-        "return_horizon": "expected_return_horizon",
-    }
-    expected: dict[str, str] = {}
-    for field, key in bindings.items():
-        values = query.get(key) or []
-        if len(values) != 1 or not values[0].strip():
-            return "failed", f"factor metrics probe requires exactly one non-empty {key}", {}
-        expected[field] = values[0]
-    try:
-        snapshot = datetime.strptime(expected["snapshot_date"], "%Y-%m-%d").date()
-    except ValueError:
-        return "failed", "factor metrics expected_snapshot_date must be an ISO date", {}
-    if snapshot.isoformat() != expected["snapshot_date"]:
-        return "failed", "factor metrics expected_snapshot_date must be an ISO date", {}
-    limits = query.get("limit") or []
-    offsets = query.get("offset", ["0"])
-    if (len(limits) != 1 or not re.fullmatch(r"[1-9][0-9]{0,2}", limits[0])
-            or not 1 <= int(limits[0]) <= 100 or offsets != ["0"]):
-        return "failed", "factor metrics probe requires limit=1..100 and offset=0", {}
-    limit = int(limits[0])
-    items, total, page = payload.get("items"), payload.get("total"), payload.get("pagination")
-    if not isinstance(items, list) or not items or type(total) is not int or total <= 0:
-        return "failed", "factor metrics readback must contain non-empty persisted results", {}
-    if not isinstance(page, dict):
-        return "failed", "factor metrics readback is missing pagination", {}
-    for field, value in {"limit": limit, "offset": 0, "next_offset": limit, "total": total}.items():
-        if type(page.get(field)) is not int or page[field] != value:
-            return "failed", f"factor metrics pagination.{field} contradicts the probe/results", {}
-    if page.get("has_more") is not (total > limit) or len(items) != min(limit, total):
-        return "failed", "factor metrics pagination contradicts item count", {}
-    row_ids: set[int] = set()
-    for row in items:
-        if not isinstance(row, dict):
-            return "failed", "factor metrics result must be an object", {}
-        for field, value in expected.items():
-            if row.get(field) != value:
-                return "failed", f"factor metrics {field} does not match the declared probe", {}
-        row_id, days = row.get("id"), row.get("n_trading_days")
-        if type(row_id) is not int or row_id <= 0 or row_id in row_ids:
-            return "failed", "factor metrics ids must be unique positive integers", {}
-        row_ids.add(row_id)
-        if type(days) is not int or days <= 0:
-            return "failed", "factor metrics n_trading_days must be positive", {}
-        for field, value in row.items():
-            if type(value) in {int, float} and (abs(value) > sys.float_info.max or not math.isfinite(value)):
-                return "failed", f"factor metrics {field} must be finite", {}
-        for field, bounds in {
-            "ic_mean": (-1, 1), "rank_ic_mean": (-1, 1),
-            "ic_positive_ratio": (0, 1), "coverage": (0, 1),
-            "icir": None, "rank_icir": None,
-        }.items():
-            value = row.get(field)
-            if (type(value) not in {int, float} or abs(value) > sys.float_info.max
-                    or not math.isfinite(value) or (bounds and not bounds[0] <= value <= bounds[1])):
-                return "failed", f"factor metrics {field} is missing, non-finite or out of range", {}
-        calculated_at = row.get("calculated_at")
-        try:
-            calculated = datetime.fromisoformat(calculated_at.replace("Z", "+00:00"))
-        except (AttributeError, TypeError, ValueError):
-            return "failed", "factor metrics calculated_at must be a timezone-aware timestamp", {}
-        if calculated.tzinfo is None or calculated.utcoffset() is None or calculated.date() < snapshot:
-            return "failed", "factor metrics calculated_at precedes the snapshot or lacks timezone", {}
-    return "passed", None, {
-        **expected, "row_ids": sorted(row_ids), "row_count": len(items), "total": total,
-        "acceptance_scope": "bound_metrics_readback_only",
-        "offline_algorithm_acceptance": "requires_separate_bug_specific_evidence",
-    }
-
-
-def _validate_factor_lifecycle_detail(
-    payload: Any,
-    *,
-    url: str,
-) -> tuple[str, str | None, dict[str, Any]]:
-    """Bind factor-library detail readback to an explicit lifecycle expectation."""
-
-    if not isinstance(payload, dict):
-        return "failed", "factor detail payload must be a JSON object", {}
-    if payload.get("ok") is not True or payload.get("domain") != "factor_library":
-        return "failed", "factor detail payload must report ok=true and domain=factor_library", {}
-    factor = payload.get("factor")
-    if not isinstance(factor, dict):
-        return "failed", "factor detail payload is missing factor", {}
-
-    parsed = urllib.parse.urlsplit(url)
-    path_match = re.fullmatch(r"/api/v1/factor-library/factors/([^/]+)", parsed.path)
-    if path_match is None:
-        return "failed", "factor detail probe path is invalid", {}
-    requested_name = urllib.parse.unquote(path_match.group(1)).strip()
-    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-
-    def required_query_value(name: str) -> tuple[str | None, str | None]:
-        values = query.get(name) or []
-        if len(values) != 1 or not str(values[0]).strip():
-            return None, f"factor detail probe requires exactly one non-empty {name} query value"
-        return str(values[0]).strip(), None
-
-    requested_source, query_error = required_query_value("source")
-    if query_error:
-        return "failed", query_error, {}
-    expected_available_text, query_error = required_query_value("expected_is_available")
-    if query_error:
-        return "failed", query_error, {}
-    expected_available_normalized = str(expected_available_text).lower()
-    if expected_available_normalized not in {"true", "false"}:
-        return "failed", "factor detail expected_is_available must be true or false", {}
-    expected_available = expected_available_normalized == "true"
-
-    factor_id = factor.get("id")
-    factor_name = factor.get("factor_name")
-    source = factor.get("source")
-    available = factor.get("is_available")
-    if type(factor_id) is not int or factor_id <= 0:
-        return "failed", "factor detail id must be a positive integer", {}
-    if not isinstance(factor_name, str) or factor_name.strip() != requested_name:
-        return "failed", "factor detail factor_name does not match the requested factor", {}
-    if not isinstance(source, str) or source.strip() != requested_source:
-        return "failed", "factor detail source does not match the requested source", {}
-    if type(available) is not bool:
-        return "failed", "factor detail is_available must be boolean", {}
-    if available is not expected_available:
-        return (
-            "failed",
-            f"factor detail availability mismatch: expected={expected_available} observed={available}",
-            {},
-        )
-
-    facts: dict[str, Any] = {
-        "factor_id": factor_id,
-        "factor_name": factor_name.strip(),
-        "source": source.strip(),
-        "is_available": available,
-    }
-    expected_reason_code_values = query.get("expected_disable_reason_code") or []
-    expected_batch_id_values = query.get("expected_disable_batch_id") or []
-    if expected_available:
-        if expected_reason_code_values or expected_batch_id_values:
-            return "failed", "available factor detail must not declare disable expectations", facts
-        return "passed", None, facts
-
-    expected_reason_code, query_error = required_query_value("expected_disable_reason_code")
-    if query_error:
-        return "failed", query_error, facts
-    expected_batch_id, query_error = required_query_value("expected_disable_batch_id")
-    if query_error:
-        return "failed", query_error, facts
-    if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,127}", str(expected_reason_code)):
-        return "failed", "factor detail expected_disable_reason_code is invalid", facts
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.\-]{2,127}", str(expected_batch_id)):
-        return "failed", "factor detail expected_disable_batch_id is invalid", facts
-
-    disable_reason = factor.get("disable_reason")
-    disable_batch_id = factor.get("disable_batch_id")
-    disable_at = factor.get("disable_at")
-    rehab_candidate = factor.get("rehab_candidate")
-    if not isinstance(disable_reason, str) or not disable_reason.strip():
-        return "failed", "disabled factor detail is missing disable_reason", facts
-    reason_prefix = f"{expected_reason_code}:"
-    if not disable_reason.strip().startswith(reason_prefix):
-        return "failed", "factor detail disable reason code does not match the declared expectation", facts
-    observed_reason_code = expected_reason_code
-    if not isinstance(disable_batch_id, str) or disable_batch_id.strip() != expected_batch_id:
-        return "failed", "factor detail disable_batch_id does not match the declared expectation", facts
-    if not isinstance(disable_at, str) or not disable_at.strip():
-        return "failed", "disabled factor detail is missing disable_at", facts
-    try:
-        parsed_disable_at = datetime.fromisoformat(disable_at.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return "failed", "factor detail disable_at must be a timezone-aware timestamp", facts
-    if parsed_disable_at.tzinfo is None or parsed_disable_at.utcoffset() is None:
-        return "failed", "factor detail disable_at must be a timezone-aware timestamp", facts
-    if rehab_candidate is not False:
-        return "failed", "quarantined factor detail must report rehab_candidate=false", facts
-
-    facts.update(
-        {
-            "disable_reason_code": observed_reason_code,
-            "disable_batch_id": disable_batch_id.strip(),
-            "disable_at": parsed_disable_at.isoformat(),
-            "rehab_candidate": rehab_candidate,
-        }
-    )
-    return "passed", None, facts
-
-
-_LOCALSIM_CUTOVER_REQUIRED_RELATIONS = frozenset({
-    "paper_v2.simulation_account_v1",
-    "paper_v2.legacy_localsim_account_lineage_v1",
-    "paper_v2.localsim_replay_job_v1",
-    "paper_v2.localsim_runtime_profile_v1",
-    "paper_v2.localsim_runtime_profile_version_v1",
-    "paper_v2.simulation_ledger_scope_v1",
-    "strategy_pkg.strategy_runtime_release",
-    "paper_v2.simulation_release_binding",
-    "paper_v2.simulation_daily_run",
-    "paper_v2.run",
-    "paper_v2.intraday_snapshots",
-})
-
-
-def _validate_localsim_cutover_readiness(payload: Any) -> tuple[str, str | None, dict[str, Any]]:
-    """Require the complete LocalSIM cutover authority to report a safe boundary."""
-    if not isinstance(payload, dict):
-        return "failed", "LocalSIM cutover-readiness payload must be a JSON object", {}
-    if payload.get("ok") is not True:
-        return "failed", "LocalSIM cutover-readiness payload must report ok=true", {}
-    readiness = payload.get("readiness")
-    if not isinstance(readiness, dict):
-        return "failed", "LocalSIM cutover-readiness payload is missing readiness", {}
-    if readiness.get("schema_version") != "localsim_cutover_readiness_v1":
-        return "failed", "LocalSIM cutover-readiness schema_version is invalid", {}
-    checked_at = readiness.get("checked_at")
-    if not isinstance(checked_at, str) or not checked_at.strip():
-        return "failed", "LocalSIM cutover-readiness checked_at must be a timezone-aware timestamp", {}
-    try:
-        parsed_checked_at = datetime.fromisoformat(checked_at.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return "failed", "LocalSIM cutover-readiness checked_at must be a timezone-aware timestamp", {}
-    if parsed_checked_at.tzinfo is None:
-        return "failed", "LocalSIM cutover-readiness checked_at must be a timezone-aware timestamp", {}
-
-    ready = readiness.get("ready")
-    blockers = readiness.get("blockers")
-    if type(ready) is not bool:
-        return "failed", "LocalSIM cutover-readiness ready must be boolean", {}
-    if not isinstance(blockers, list) or any(not isinstance(item, str) or not item.strip() for item in blockers):
-        return "failed", "LocalSIM cutover-readiness blockers must be a list of non-empty strings", {}
-    if ready != (not blockers):
-        return "failed", "LocalSIM cutover-readiness ready and blockers are inconsistent", {}
-
-    relation_presence = readiness.get("relation_presence")
-    if (
-        not isinstance(relation_presence, dict)
-        or not relation_presence
-        or any(not isinstance(name, str) or type(present) is not bool for name, present in relation_presence.items())
-    ):
-        return "failed", "LocalSIM cutover-readiness relation_presence is invalid", {}
-    relation_names = set(relation_presence)
-    if relation_names != _LOCALSIM_CUTOVER_REQUIRED_RELATIONS:
-        missing = sorted(_LOCALSIM_CUTOVER_REQUIRED_RELATIONS - relation_names)
-        unexpected = sorted(relation_names - _LOCALSIM_CUTOVER_REQUIRED_RELATIONS)
-        return (
-            "failed",
-            f"LocalSIM cutover-readiness relation_presence keys are invalid: missing={missing}, unexpected={unexpected}",
-            {},
-        )
-    missing_relations = sorted(name for name, present in relation_presence.items() if not present)
-
-    count_fields = (
-        "runtime_fk_count",
-        "orphan_ledger_scope_count",
-        "invalid_ledger_scope_count",
-        "legacy_active_session_count",
-        "legacy_auto_run_count",
-        "legacy_sentinel_count",
-        "in_flight_economic_run_count",
-    )
-    counts: dict[str, int] = {}
-    for field in count_fields:
-        value = readiness.get(field)
-        if type(value) is not int or value < 0:
-            return "failed", f"LocalSIM cutover-readiness {field} must be a non-negative integer", {}
-        counts[field] = value
-
-    retained_accounts = readiness.get("retained_legacy_account_ids")
-    missing_lineages = readiness.get("missing_lineage_account_ids")
-    for field, value in (
-        ("retained_legacy_account_ids", retained_accounts),
-        ("missing_lineage_account_ids", missing_lineages),
-    ):
-        if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
-            return "failed", f"LocalSIM cutover-readiness {field} must be a list of non-empty strings", {}
-
-    facts = {
-        "ready": ready,
-        "checked_at": parsed_checked_at.isoformat(),
-        "blockers": list(blockers),
-        "relation_count": len(relation_presence),
-        "missing_relations": missing_relations,
-        **counts,
-        "retained_legacy_account_count": len(retained_accounts),
-        "missing_lineage_account_count": len(missing_lineages),
-    }
-    invariant_failures: list[str] = []
-    if missing_relations:
-        invariant_failures.append(f"missing_relations={missing_relations}")
-    if counts["runtime_fk_count"] != 2:
-        invariant_failures.append(f"runtime_fk_count={counts['runtime_fk_count']}")
-    for field in count_fields[1:]:
-        if counts[field]:
-            invariant_failures.append(f"{field}={counts[field]}")
-    if missing_lineages:
-        invariant_failures.append(f"missing_lineage_account_count={len(missing_lineages)}")
-    if blockers:
-        invariant_failures.append(f"blockers={blockers}")
-    if invariant_failures:
-        return "failed", "LocalSIM cutover is not ready: " + "; ".join(invariant_failures), facts
-    return "passed", None, facts
-
-
-def _validate_local_data_freshness(payload: Any, *, url: str) -> tuple[str, str | None, dict[str, Any]]:
-    """Verify freshness evidence, not overall health or a cached physical MAX.
-
-    Overview collections are capped by the producer; counters cover all rows.
-    Unknown audit evidence and unrelated red alerts are legitimate readback,
-    not proof of missing prices and not grounds to fabricate a green result.
-    """
-    path = urllib.parse.urlsplit(url).path
-    overview = path.endswith('/overview')
-    operation = 'local_data_health_overview' if overview else 'local_data_list_data_stats'
-    if not isinstance(payload, dict) or payload.get('success') is not True:
-        return 'failed', 'local-data requires success=true', {}
-    if payload.get('operation') != operation or payload.get('risk_level') != 'read_only':
-        return 'failed', 'local-data operation/read-only identity differs', {}
-    data = payload.get('data')
-    if not isinstance(data, dict):
-        return 'failed', 'local-data data object missing', {}
-    rows = data.get('datasets' if overview else 'items')
-    if not isinstance(rows, list) or not rows:
-        return 'failed', 'local-data dataset evidence missing', {}
-    seen: set[str] = set()
-    counts = {'stale': 0, 'unknown': 0, 'quality_blocked': 0}
-    for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get('data_kind'), str) or not row['data_kind']:
-            return 'failed', 'local-data dataset identity missing', {}
-        if row['data_kind'] in seen:
-            return 'failed', 'local-data duplicate dataset identity', {}
-        seen.add(row['data_kind'])
-        required = ('stats_max_date', 'audit_ready_date', 'ready_date', 'physical_max_date',
-                    'physical_max_date_source', 'stats_date_source', 'readiness_source',
-                    'cache_state', 'readiness_status', 'operator_action_required')
-        if any(key not in row for key in required):
-            return 'failed', 'local-data freshness fields missing', {}
-        if (row['stats_date_source'] != 'data_stats_cache'
-                or row['readiness_source'] != 'dataset_date_refresh_audit'
-                or row['physical_max_date_source'] != 'not_probed'
-                or row['physical_max_date'] is not None):
-            return 'failed', 'local-data cache/audit was misrepresented as physical evidence', {}
-        for key in ('stats_max_date', 'audit_ready_date'):
-            value = row[key]
-            if value is not None:
-                try:
-                    if not isinstance(value, str) or datetime.strptime(value, '%Y-%m-%d').strftime('%Y-%m-%d') != value:
-                        raise ValueError('non-canonical date')
-                except ValueError:
-                    return 'failed', 'local-data date evidence invalid', {}
-        ready, cached = row['audit_ready_date'], row['stats_max_date']
-        quality = row.get('audit_quality_status')
-        if quality is not None and not isinstance(quality, str):
-            return 'failed', 'local-data audit quality evidence invalid', {}
-        expected_readiness = ('unknown' if not ready else 'quality_blocked'
-                              if quality in {'error', 'empty_invalid', 'low_coverage', 'unproven'} else 'audit_success')
-        expected_cache = ('fresh' if cached >= ready else 'stale') if ready and cached else (
-            'stale' if ready else 'audit_missing' if cached else 'unknown')
-        if (row['ready_date'] != ready or row['cache_state'] != expected_cache
-                or row['readiness_status'] != expected_readiness
-                or type(row['operator_action_required']) is not bool):
-            return 'failed', 'local-data cache/readiness semantics differ', {}
-        counts['stale'] += expected_cache == 'stale'
-        counts['unknown'] += expected_readiness == 'unknown'
-        counts['quality_blocked'] += expected_readiness == 'quality_blocked'
-    facts: dict[str, Any] = {'dataset_evidence_count': len(rows), **counts}
-    if overview:
-        fields = ('dataset_count', 'stale_dataset_count', 'stale_stats_cache_count',
-                  'readiness_unknown_count', 'quality_blocked_dataset_count',
-                  'running_job_count', 'active_alert_count', 'blocked_target_count', 'retry_target_count')
-        if any(type(data.get(k)) is not int or data[k] < 0 for k in fields):
-            return 'failed', 'local-data overview counters invalid', {}
-        if (data['dataset_count'] < len(rows)
-                or data['stale_dataset_count'] != data['stale_stats_cache_count']):
-            return 'failed', 'local-data overview cache counters differ', {}
-        for name, key in [('stale', 'stale_stats_cache_count'), ('unknown', 'readiness_unknown_count'),
-                          ('quality_blocked', 'quality_blocked_dataset_count')]:
-            if not counts[name] <= data[key] <= data['dataset_count'] or (
-                    len(rows) == data['dataset_count'] and counts[name] != data[key]):
-                return 'failed', 'local-data overview counters contradict dataset evidence', {}
-        status = data.get('status')
-        if not isinstance(status, str) or status not in {'green', 'yellow', 'red'} or (
-                (data['blocked_target_count'] or data['quality_blocked_dataset_count']) and status != 'red') or (
-                status == 'green' and any(data[k] for k in fields if k not in {'dataset_count', 'running_job_count'})):
-            return 'failed', 'local-data overview health status contradicts blockers', {}
-        facts.update({key: data[key] for key in fields})
-        facts['health_status'] = status
-    return 'passed', None, facts
-
-
-def _validate_monthly_release_ready(payload: Any, *, url: str) -> tuple[str, str | None, dict[str, Any]]:
-    """A readable operation is not a successfully prepared monthly release."""
-    from backend.services.dataset_release.monthly_unified import STATE_SCHEMA, STAGES
-
-    if not isinstance(payload, dict) or payload.get("schema_version") != "aistock_monthly_release_status_v1":
-        return "failed", "monthly release status schema differs", {}
-    data = payload.get("data")
-    if not isinstance(data, dict) or data.get("schema_version") != STATE_SCHEMA:
-        return "failed", "monthly release state schema differs", {}
-    operation_id = urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
-    if data.get("operation_id") != operation_id:
-        return "failed", "monthly release operation identity differs", {}
-    facts = {"operation_id": operation_id, "status": data.get("status")}
-    if not isinstance(data.get("status"), str) or data["status"] not in {"READY_TO_ACTIVATE", "ACTIVATED_VERIFIED"}:
-        return "failed", "monthly release has not completed prepare/verification", facts
-    if (
-        data.get("cancel_requested") is not False
-        or "last_error" not in data or data["last_error"] not in (None, {})
-        or "current_stage" not in data or data["current_stage"] is not None
-        or type(data.get("attempt")) is not int or data["attempt"] < 0
-    ):
-        return "failed", "monthly release ready state contradicts cancellation/error/progress", facts
-    for key in ("plan_sha256", "ready_receipt_sha256"):
-        value = data.get(key)
-        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
-            return "failed", "monthly release ready content identity missing", facts
-        facts[key] = value
-    checkpoints = data.get("checkpoints")
-    if (
-        not isinstance(checkpoints, dict) or set(checkpoints) != set(STAGES)
-        or any(value is not True for value in checkpoints.values())
-    ):
-        return "failed", "monthly release does not have all six successful checkpoints", facts
-    facts.update(attempt=data["attempt"], completed_stage_count=len(STAGES))
-    return "passed", None, facts
+# Keep historical workflow entry points; implementation lives in one indexable module.
+BUSINESS_SMOKE_SEMANTIC_SCHEMA = _runtime_semantics.BUSINESS_SMOKE_SEMANTIC_SCHEMA
+SCHEDULER_VERIFICATION_STATUS_SCHEMA = _runtime_semantics.SCHEDULER_VERIFICATION_STATUS_SCHEMA
+SCHEDULER_VERIFICATION_SCOPE_SCHEMA = _runtime_semantics.SCHEDULER_VERIFICATION_SCOPE_SCHEMA
+_SCHEDULER_VERIFICATION_RUN_ID_RE = _runtime_semantics._SCHEDULER_VERIFICATION_RUN_ID_RE
+EXPECTED_TERMINAL_OUTCOME_SCHEMA = _runtime_semantics.EXPECTED_TERMINAL_OUTCOME_SCHEMA
+SIMULATION_RUN_TERMINAL_EVIDENCE_PAYLOAD_SCHEMA = _runtime_semantics.SIMULATION_RUN_TERMINAL_EVIDENCE_PAYLOAD_SCHEMA
+_EXPECTATION_CAPABLE_CONTRACT_IDS = _runtime_semantics._EXPECTATION_CAPABLE_CONTRACT_IDS
+_EXPECTED_TERMINAL_OUTCOME_FIELDS = _runtime_semantics._EXPECTED_TERMINAL_OUTCOME_FIELDS
+_EXPECTED_REASON_CODE_RE = _runtime_semantics._EXPECTED_REASON_CODE_RE
+_EXPECTED_EVIDENCE_SCHEMA_RE = _runtime_semantics._EXPECTED_EVIDENCE_SCHEMA_RE
+_EXPECTED_RUN_ID_RE = _runtime_semantics._EXPECTED_RUN_ID_RE
+_RUN_STATUS_SUCCESS = _runtime_semantics._RUN_STATUS_SUCCESS
+_RUN_STATUS_FAILURE = _runtime_semantics._RUN_STATUS_FAILURE
+_HEALTH_FAILURE_STATUSES = _runtime_semantics._HEALTH_FAILURE_STATUSES
+_HEALTH_SUCCESS_STATUSES = _runtime_semantics._HEALTH_SUCCESS_STATUSES
+_CONTAINER_KEYS = _runtime_semantics._CONTAINER_KEYS
+_STATUS_FIELD_NAMES = _runtime_semantics._STATUS_FIELD_NAMES
+_COLLECTION_LIST_KEYS = _runtime_semantics._COLLECTION_LIST_KEYS
+_SCHEDULER_BLOCKING_LIST_KEYS = _runtime_semantics._SCHEDULER_BLOCKING_LIST_KEYS
+_SCHEDULER_CURRENT_TRADE_DATE_BLOCKERS_KEY = _runtime_semantics._SCHEDULER_CURRENT_TRADE_DATE_BLOCKERS_KEY
+_SCHEDULER_BLOCKING_VALUE_KEYS = _runtime_semantics._SCHEDULER_BLOCKING_VALUE_KEYS
+_SCHEDULER_REASON_KEYS = _runtime_semantics._SCHEDULER_REASON_KEYS
+_collect_status_fields = _runtime_semantics._collect_status_fields
+_normalize_expected_terminal_outcome = _runtime_semantics._normalize_expected_terminal_outcome
+_expectation_outcome_digest = _runtime_semantics._expectation_outcome_digest
+_validate_run_terminal_success = _runtime_semantics._validate_run_terminal_success
+_validate_advisory_run_terminal = _runtime_semantics._validate_advisory_run_terminal
+_validate_run_terminal_evidence = _runtime_semantics._validate_run_terminal_evidence
+_structured_current_trade_date_blockers_are_clear = _runtime_semantics._structured_current_trade_date_blockers_are_clear
+_scheduler_failure_markers = _runtime_semantics._scheduler_failure_markers
+_validate_scheduler_status = _runtime_semantics._validate_scheduler_status
+_validate_scheduler_verification_status = _runtime_semantics._validate_scheduler_verification_status
+_validate_health_ok = _runtime_semantics._validate_health_ok
+_validate_collection_payload = _runtime_semantics._validate_collection_payload
+_validate_tdx_raw_kline = _runtime_semantics._validate_tdx_raw_kline
+_validate_object_liveness = _runtime_semantics._validate_object_liveness
+_validate_pipeline_overview = _runtime_semantics._validate_pipeline_overview
+_validate_advisory_entry_price_status = _runtime_semantics._validate_advisory_entry_price_status
+_validate_advisory_returns = _runtime_semantics._validate_advisory_returns
+_validate_advisory_trading_day_defaults = _runtime_semantics._validate_advisory_trading_day_defaults
+_validate_advisory_historical_operations = _runtime_semantics._validate_advisory_historical_operations
+_validate_advisory_sector_entry_original_list = _runtime_semantics._validate_advisory_sector_entry_original_list
+_validate_hmm_rotation_l2_overview = _runtime_semantics._validate_hmm_rotation_l2_overview
+_validate_hmm_daily_coefficient_jobs = _runtime_semantics._validate_hmm_daily_coefficient_jobs
+_validate_hmm_coefficient_extension = _runtime_semantics._validate_hmm_coefficient_extension
+_validate_hmm_workers = _runtime_semantics._validate_hmm_workers
+_validate_hmm_risk_l2_overview = _runtime_semantics._validate_hmm_risk_l2_overview
+_validate_research_pipeline_health = _runtime_semantics._validate_research_pipeline_health
+_validate_hmm_research_records = _runtime_semantics._validate_hmm_research_records
+_validate_selection_artifacts = _runtime_semantics._validate_selection_artifacts
+_validate_qe_dataset_profile = _runtime_semantics._validate_qe_dataset_profile
+_validate_openapi_document = _runtime_semantics._validate_openapi_document
+_validate_correlation_status = _runtime_semantics._validate_correlation_status
+_validate_factor_metrics_results = _runtime_semantics._validate_factor_metrics_results
+_validate_factor_lifecycle_detail = _runtime_semantics._validate_factor_lifecycle_detail
+_LOCALSIM_CUTOVER_REQUIRED_RELATIONS = _runtime_semantics._LOCALSIM_CUTOVER_REQUIRED_RELATIONS
+_validate_localsim_cutover_readiness = _runtime_semantics._validate_localsim_cutover_readiness
+_validate_local_data_freshness = _runtime_semantics._validate_local_data_freshness
+_validate_monthly_release_ready = _runtime_semantics._validate_monthly_release_ready
 
 
 _BUSINESS_SMOKE_SEMANTIC_CONTRACTS: tuple[tuple[re.Pattern[str], str, Any], ...] = (
+    (re.compile(r"^/api/v1/llm/deepseek-policy$"),
+     "deepseek_flash_policy", _runtime_semantics._validate_deepseek_flash_policy),
+    (re.compile(r"^/api/v1/multi-alpha/combine-backtest/runs/[^/]+/archive-status$"),
+     "qe_multi_alpha_archive_status", _runtime_semantics._validate_qe_multi_alpha_archive_status),
+    (re.compile(r"^/api/v1/advisory/workbench/programs/[^/]+/daily$"),
+     "advisory_workbench_daily_snapshot", _runtime_semantics._validate_advisory_workbench_daily),
+    (re.compile(r"^/api/v1/advisory/programs/[^/]+/reranking-shadow$"),
+     "advisory_lstm_shadow_capture", _runtime_semantics._validate_advisory_lstm_shadow_capture),
+    (re.compile(r"^/api/v1/simulation-runtime/localsim/replays/[^/]+/recovery$"),
+     "localsim_replay_recovery", _runtime_semantics._validate_localsim_replay_recovery),
+    (re.compile(r"^/api/v1/simulation-runtime/localsim/workbench/overview$"),
+     "localsim_workbench_valuation", _runtime_semantics._validate_localsim_workbench),
+    (re.compile(r"^/api/v1/advisory/trading-days/defaults$"),
+     "advisory_calendar_defaults_only", _validate_advisory_trading_day_defaults),
+    (re.compile(r"^/api/v1/advisory/historical-range-batches/[^/]+/operations$"),
+     "advisory_historical_operation_status_readback", _validate_advisory_historical_operations),
+    (re.compile(r"^/api/v1/strategy-packages/[^/]+/selection-artifacts$"),
+     "strategy_package_selection_artifact_readback", _validate_selection_artifacts),
+    (re.compile(r"^/api/v1/hmm-training/snapshots/[^/]+/daily-coefficients/jobs$"),
+     "hmm_database_daily_coefficient_jobs", _validate_hmm_daily_coefficient_jobs),
+    (re.compile(r"^/api/v1/hmm-training/configs/[^/]+/coefficient-extension$"),
+     "hmm_frozen_coefficient_extension", _validate_hmm_coefficient_extension),
+    (re.compile(r"^/api/kline-all/tdx$"), "tdx_raw_kline_facts", _validate_tdx_raw_kline),
     (re.compile(r"^/api/v1/hmm-evolution/workers$"), "hmm_worker_liveness", _validate_hmm_workers),
     (re.compile(r"^/api/v1/hmm-risk/risk-l2/overview$"), "hmm_risk_l2_overview", _validate_hmm_risk_l2_overview),
     (re.compile(r"^/api/v1/research-pipeline/health$"), "research_pipeline_readiness_only", _validate_research_pipeline_health),
@@ -4743,6 +3603,8 @@ _BUSINESS_SMOKE_SEMANTIC_CONTRACTS: tuple[tuple[re.Pattern[str], str, Any], ...]
     (re.compile(r"^/api/v1/advisory/forward/status$"), "scheduler_status", _validate_scheduler_status),
     (re.compile(r"^/api/v1/advisory/programs/[^/]+/sector-entry-price$"),
      "advisory_sector_entry_original_list", _validate_advisory_sector_entry_original_list),
+    (re.compile(r"^/api/v1/advisory/programs/[^/]+/returns$"),
+     "advisory_returns_metrics_v2", _validate_advisory_returns),
     (
         re.compile(r"^/api/v1/advisory/programs/[^/]+/entry-price/status$"),
         "advisory_entry_price_status",
@@ -4754,6 +3616,10 @@ _BUSINESS_SMOKE_SEMANTIC_CONTRACTS: tuple[tuple[re.Pattern[str], str, Any], ...]
         _validate_hmm_rotation_l2_overview,
     ),
     (re.compile(r"^/api/v1/quantevolver/dataset-profile$"), "qe_dataset_profile", _validate_qe_dataset_profile),
+    (re.compile(r"^/api/v1/quantevolver/evolution/execution-policy$"),
+     "qe_batch_execution_policy", _runtime_semantics._validate_qe_batch_execution_policy),
+    (re.compile(r"^/api/v1/quantevolver/evolution/workspace-preflight/[^/]+$"),
+     "qe_workspace_preflight", _runtime_semantics._validate_qe_workspace_preflight),
     (re.compile(r"^/api/v1/position-timing/intents$"), "collection", _validate_collection_payload),
     (re.compile(r"^/api/v1/quantevolver/evolution/correlations/status$"), "correlation_status", _validate_correlation_status),
     (re.compile(r"^/api/v1/factor-metrics/results$"), "factor_metrics_results", _validate_factor_metrics_results),
@@ -4767,7 +3633,7 @@ _BUSINESS_SMOKE_SEMANTIC_CONTRACTS: tuple[tuple[re.Pattern[str], str, Any], ...]
     (re.compile(r"^/api/v1/simulation-runtime/execution-plans/[^/]+$"), "run_terminal_success", _validate_run_terminal_success),
     (re.compile(r"^/api/v1/advisory/historical-range-batches/[^/]+$"), "run_terminal_success", _validate_run_terminal_success),
     (re.compile(r"^/api/v1/advisory/historical-range-operations/[^/]+$"), "run_terminal_success", _validate_run_terminal_success),
-    (re.compile(r"^/api/v1/advisory/historical-range-runs/[^/]+$"), "run_terminal_success", _validate_run_terminal_success),
+    (re.compile(r"^/api/v1/advisory/historical-range-runs/[^/]+$"), "advisory_run_terminal_readback", _validate_advisory_run_terminal),
     (re.compile(r"^/api/v1/quantevolver/evolution/tasks/[^/]+$"), "run_terminal_success", _validate_run_terminal_success),
     (re.compile(r"^/api/v1/multi-alpha/combine-backtest/runs/[^/]+$"), "run_terminal_success", _validate_run_terminal_success),
     (re.compile(r"^/api/v1/simulation-runtime/runs$"), "collection", _validate_collection_payload),
@@ -4781,6 +3647,7 @@ _BUSINESS_SMOKE_SEMANTIC_CONTRACTS: tuple[tuple[re.Pattern[str], str, Any], ...]
     (re.compile(r"^/api/ingestion/schedule$"), "collection", _validate_collection_payload),
     (re.compile(r"^/api/data-stats$"), "collection", _validate_collection_payload),
     (re.compile(r"^/api/v1/local-data/schedules$"), "collection", _validate_collection_payload),
+    (re.compile(r"^/api/v1/local-data/targets$"), "collection", _validate_collection_payload),
     (re.compile(r"^/api/v1/dispatch/nodes$"), "collection", _validate_collection_payload),
     (re.compile(r"^/api/v1/quantevolver/evolution/tasks/[^/]+/.+$"), "object_liveness", _validate_object_liveness),
     (re.compile(r"^/api/v1/advisory/historical-range-options$"), "object_liveness", _validate_object_liveness),
@@ -4789,6 +3656,7 @@ _BUSINESS_SMOKE_SEMANTIC_CONTRACTS: tuple[tuple[re.Pattern[str], str, Any], ...]
     (re.compile(r"^/api/v1/qlib/config$"), "object_liveness", _validate_object_liveness),
     (re.compile(r"^/api/v1/runtime-contracts/[^/]+$"), "object_liveness", _validate_object_liveness),
     (re.compile(r"^/api/v1/validation/plans/[^/]+$"), "object_liveness", _validate_object_liveness),
+    (re.compile(r"^/api/v1/validation/overview/snapshot$"), "pipeline_overview_observations", _validate_pipeline_overview),
     (re.compile(r"^/openapi\.json$"), "openapi_document", _validate_openapi_document),
 )
 
@@ -4882,6 +3750,7 @@ def _evaluate_business_smoke_semantics(
             return schema, semantic
         verdict, reason, facts = validator(payload, expectation=expectation)
     elif contract_id in {
+        "strategy_package_selection_artifact_readback",
         "hmm_worker_liveness",
         "hmm_risk_l2_overview",
         "hmm_research_records",
@@ -4889,8 +3758,16 @@ def _evaluate_business_smoke_semantics(
         "factor_lifecycle_detail",
         "factor_metrics_results",
         "hmm_rotation_l2_overview",
+        "hmm_database_daily_coefficient_jobs",
+        "hmm_frozen_coefficient_extension",
         "advisory_entry_price_status",
+        "advisory_lstm_shadow_capture",
+        "advisory_workbench_daily_snapshot",
         "advisory_sector_entry_original_list",
+        "advisory_returns_metrics_v2",
+        "advisory_calendar_defaults_only",
+        "advisory_historical_operation_status_readback",
+        "advisory_run_terminal_readback",
         "local_data_freshness",
         "monthly_release_ready",
     }:
@@ -5276,7 +4153,7 @@ def _git_fetch_with_transport_retry(
     attempts: int = 2,
     timeout: int = 60,
 ) -> str:
-    """Retry only transport-class failures for an idempotent git fetch."""
+    """Bound transport/remote-ref CAS retries to this idempotent fetch only."""
 
     total = max(1, int(attempts))
     for index in range(total):
@@ -5284,7 +4161,12 @@ def _git_fetch_with_transport_retry(
         if result.get("ok"):
             return str(result.get("stdout") or "").strip()
         message = str(result.get("stderr") or result.get("stdout") or "git fetch failed")
-        if not _looks_like_github_transport_failure(message) or index + 1 >= total:
+        ref_race = re.search(
+            r"(?:fetching ref|cannot lock ref) ['\"]?refs/remotes/[^'\"\s:]+['\"]?(?: failed)?: "
+            r"(?:incorrect old value provided|is at [0-9a-f]+ but expected [0-9a-f]+)",
+            message,
+        ) is not None
+        if not (ref_race or _looks_like_github_transport_failure(message)) or index + 1 >= total:
             raise WorkflowError(message)
         time.sleep(0.5 * (index + 1))
     raise AssertionError("unreachable git fetch retry state")
@@ -8351,6 +7233,7 @@ def _find_superseding_main_success(summary: dict[str, Any]) -> dict[str, Any] | 
     if not isinstance(runs, list):
         return None
     current_id = int(run_id)
+    receipt_checks = 0
     for item in runs:
         if not isinstance(item, dict):
             continue
@@ -8361,6 +7244,19 @@ def _find_superseding_main_success(summary: dict[str, Any]) -> dict[str, Any] | 
             continue
         if str(item.get("conclusion") or "").lower() != "success":
             continue
+        if workflow == ci_failure_summary.NIGHTLY_RESEARCH_WORKFLOW:
+            if receipt_checks >= ci_failure_summary.MAX_NIGHTLY_RECEIPT_CANDIDATES:
+                break
+            receipt_checks += 1
+            eligibility = ci_failure_summary.nightly_success_receipt_eligibility(
+                repo=GITHUB_REPO, run_id=candidate_id, source_head=str(item.get("headSha") or ""),
+                run_provider=lambda args, **kwargs: _run_command(args, cwd=REPO_ROOT, **kwargs),
+                required_job_names=ci_failure_summary.nightly_required_failure_jobs(summary),
+            )
+            if not eligibility["eligible"]:
+                if eligibility["reason"] == "receipt_index_unavailable":
+                    return None  # Do not infer recovery during an external evidence outage.
+                continue
         return {
             "run_id": candidate_id,
             "run_url": item.get("url"),
@@ -9769,13 +8665,14 @@ def build_task_card(
         "module": record.get("module"),
         "severity": record.get("severity"),
         "risk_level": fix_ready.get("risk_level"),
+        "execution_policy": _agent_execution_policy(record, root=root),
         "branch": branch,
         "planned_branch": planned_branch,
         "worktree": worktree,
         "planned_worktree": planned_worktree,
         "artifact_refs": {
             "context_pack_json": _repo_rel(context_pack_json_path, root),
-            "context_pack_md": _repo_rel(context_pack_md_path, root),
+            "context_pack_md": None,
             "fix_ready_json": _repo_rel(fix_ready_path, root),
             "state_json": _repo_rel(state_path, root),
             "events_jsonl": _repo_rel(events_path, root),
@@ -9798,6 +8695,7 @@ def build_task_card(
             runtime_contract,
             "schema_version",
             "runtime_impact",
+            "inferred_runtime_files",
             "backend_restart_required",
             "backend_restart_owner",
             "target_id",
@@ -9815,6 +8713,7 @@ def build_task_card(
                 "allowed_write_scope": fix_ready.get("allowed_write_scope") or [],
                 "required_verification": fix_ready.get("required_verification") or validation.get("required_plans") or [],
                 "verification_budget": verification_budget,
+                "execution_restrictions": record.get("execution_restrictions") or [],
             },
             root=root,
         ),
@@ -9841,6 +8740,8 @@ def build_task_card(
             "for backend/worker/scheduler fixes, attach persistent-source and fresh-process evidence before PR readiness",
             "edit only files under allowed_write_scope or stop for scope expansion",
             "run finish --plan-only before reporting the issue fixed",
+            "follow execution_policy: review correctness and completeness, repair findings and recheck the final revision; do not create review reports",
+            "when source_delivery is enabled, commit only task files and use existing PR/CI/merge commands without requesting the same authorization again; task restrictions win",
         ],
         "token_budget": {
             "context_pack_target_tokens": (context_pack.get("token_budget") or {}).get("target_tokens"),
@@ -9864,6 +8765,8 @@ def render_task_card_markdown(task_card: dict[str, Any]) -> str:
         resume_digest.get("validation_loop_budget") if isinstance(resume_digest.get("validation_loop_budget"), dict) else {}
     )
     runtime_contract = task_card.get("runtime_contract") if isinstance(task_card.get("runtime_contract"), dict) else {}
+    execution = task_card.get("execution_policy") or {}
+    delivery = execution.get("source_delivery") or {}
     lines = [
         f"# AIstock Agent Task Card {task_card.get('bug_id')}",
         "",
@@ -9877,6 +8780,14 @@ def render_task_card_markdown(task_card: dict[str, Any]) -> str:
         "",
         "## Start Here",
         *[f"- {item}" for item in task_card.get("next_client_steps") or []],
+        "",
+        "## Execution Policy",
+        "- extra narrative files: `0`; context Markdown: `on_demand`; required evidence: `preserved`",
+        "- review: correctness + completeness/regression; repair and recheck final revision; stop after 3 consecutive attempts without progress",
+        f"- authorized source actions: `{', '.join(delivery.get('actions') or []) or 'none'}`",
+        f"- source authorization: `{delivery.get('authorization_ref') or 'not_enabled'}`",
+        f"- task restrictions: `{', '.join(execution.get('execution_restrictions') or []) or 'none'}`",
+        "- source delivery never authorizes runtime, DB, training or cleanup; review execution belongs to the active agent, not this CLI",
         "",
         "## Problem",
         f"- title: {((task_card.get('problem') or {}).get('title') if isinstance(task_card.get('problem'), dict) else None) or 'n/a'}",
@@ -9893,6 +8804,11 @@ def render_task_card_markdown(task_card: dict[str, Any]) -> str:
         f"- backend_restart_required: `{str(bool(runtime_contract.get('backend_restart_required'))).lower()}`",
         f"- backend_restart_owner: `{runtime_contract.get('backend_restart_owner') or 'user'}`",
         f"- target_id: `{runtime_contract.get('target_id') or 'none'}`",
+        *[f"- runtime_source: `{path}`" for path in (runtime_contract.get("inferred_runtime_files") or [])[:10]],
+        *([f"- runtime_source_count: `{len(runtime_contract['inferred_runtime_files'])}` (at most 10 paths shown; full list in task-card.json)"]
+          if len(runtime_contract.get("inferred_runtime_files") or []) > 10 else []),
+        *(["- source_role_review: inferred source attribution only; suspected offline tools need call-closure review, not health/HTTP-200 substitution or automatic exemption."]
+          if runtime_contract.get("inferred_runtime_files") else []),
         f"- catalog_ref: `{runtime_contract.get('catalog_ref') or 'none'}`",
         f"- operator_runbook_ref: `{runtime_contract.get('operator_runbook_ref') or 'none'}`",
         f"- post_restart_effective_gate: `{runtime_contract.get('post_restart_effective_gate') or 'unknown'}`",
@@ -10693,17 +9609,21 @@ def build_batch_workflow_smoke_plan() -> dict[str, Any]:
             task_slug="batch-smoke",
             allow_missing_linkage=False,
             allow_closed=False,
+            context_markdown=True,
             record_pairs=list(zip(records, issue_paths, strict=True)),
         )
         finish_payload = build_finish_batch_plan(
+            persist_pr_body=True,
             batch_id=str(start_payload["batch_id"]),
             bug_ids=[],
             changed_files=["scripts/aistock_issue_workflow.py"],
             base="origin/main",
             head="HEAD",
             validation_evidence=[
+                # Synthetic receipts exercise coverage only; this smoke is not source acceptance.
                 "python scripts/aistock_issue_workflow.py batch-workflow-smoke -> passed",
                 "python -m nox -s l0 -> passed",
+                "python -m nox -s validation_workflow_automation -> passed",
                 "python -m nox -s guardrail_changed_files -> passed",
             ],
             issue_commit=["BUG-000=synthetic-shared-pr", "BUG-001=synthetic-shared-pr"],
@@ -10940,6 +9860,7 @@ def build_start_plan(
     allow_closed: bool,
     active_decision: dict[str, Any] | None = None,
     code_intelligence_summary_override: dict[str, Any] | None = None,
+    context_markdown: bool = False,
 ) -> dict[str, Any]:
     if not issue_json and active_decision and active_decision.get("registry_issue_json"):
         issue_json = str(active_decision["registry_issue_json"])
@@ -11038,7 +9959,9 @@ def build_start_plan(
     if not dry_run:
         _write_json(fix_ready_path, fix_ready)
         _write_json(context_json_path, context_pack)
-        _write_text(context_md_path, flow.render_context_pack_markdown(context_pack))
+        if context_markdown:
+            _write_text(context_md_path, flow.render_context_pack_markdown(context_pack))
+            task_card["artifact_refs"]["context_pack_md"] = _repo_rel(context_md_path, target_root)
         _write_json(task_card_json_path, task_card)
         _write_text(task_card_md_path, render_task_card_markdown(task_card))
         context_metrics = {
@@ -11060,11 +9983,12 @@ def build_start_plan(
             base=worktree_plan.get("base"),
             source_bug_json=_repo_rel(source_path),
             target_bug_json=_repo_rel(target_bug_path, target_root),
-            context_pack_md=_repo_rel(context_md_path, target_root),
+            context_pack_md=task_card["artifact_refs"]["context_pack_md"],
             context_pack_json=_repo_rel(context_json_path, target_root),
             fix_ready_path=_repo_rel(fix_ready_path, target_root),
             task_card_json=_repo_rel(task_card_json_path, target_root),
             task_card_md=_repo_rel(task_card_md_path, target_root),
+            execution_restrictions=record.get("execution_restrictions") or [],
             github_issue_number=record.get("github_issue_number"),
             github_issue_url=record.get("github_issue_url"),
             production_gates=fix_ready.get("validation_selection", {}).get("production_gates", {}),
@@ -11113,7 +10037,7 @@ def build_start_plan(
         "worktree_plan": worktree_plan,
         "fix_ready_path": _repo_rel(fix_ready_path, target_root),
         "context_pack_json": _repo_rel(context_json_path, target_root),
-        "context_pack_md": _repo_rel(context_md_path, target_root),
+        "context_pack_md": task_card["artifact_refs"]["context_pack_md"],
         "task_card_json": _repo_rel(task_card_json_path, target_root),
         "task_card_md": _repo_rel(task_card_md_path, target_root),
         "state_path": _repo_rel(_state_path(canonical_bug_id, target_root), target_root),
@@ -11163,6 +10087,7 @@ def build_finish_plan(
     allow_missing_evidence: bool,
     fresh_process_evidence: list[str] | None = None,
     code_intelligence_summary_override: dict[str, Any] | None = None,
+    persist_pr_body: bool = False,
 ) -> dict[str, Any]:
     _assert_task_git_identity(REPO_ROOT)
     if _TASK_GIT_IDENTITY is not None and _git(["rev-parse", head], cwd=REPO_ROOT) != _TASK_GIT_IDENTITY[1]:
@@ -11289,14 +10214,16 @@ def build_finish_plan(
     elif finish_plan_path.exists():
         with contextlib.suppress(OSError):
             finish_plan_path.unlink()
-    _write_text(pr_body_path, pr_body)
+    if persist_pr_body:
+        _write_text(pr_body_path, pr_body)
     next_state = "validation_passed" if closure_ready else ("validation_planned" if draft_ready else "blocked")
     _write_state(
         canonical_bug_id,
         state=next_state,
         changed_files=changed,
         validation_evidence=evidence,
-        pr_body_path=_repo_rel(pr_body_path),
+        pr_body_path=_repo_rel(pr_body_path) if persist_pr_body else None,
+        execution_restrictions=record.get("execution_restrictions") or [],
         allowed_write_scope=flow._as_list(record.get("allowed_write_scope")),
         required_verification=validation.get("required_plans") or [],
         verification_budget=record.get("verification_budget"),
@@ -11305,6 +10232,7 @@ def build_finish_plan(
                 "allowed_write_scope": flow._as_list(record.get("allowed_write_scope")),
                 "required_verification": validation.get("required_plans") or [],
                 "verification_budget": record.get("verification_budget"),
+                "execution_restrictions": record.get("execution_restrictions") or [],
             }
         ),
         production_gates=validation.get("production_gates") or {},
@@ -11412,7 +10340,7 @@ def build_finish_plan(
                 )
             )
         ),
-        "pr_body_path": _repo_rel(pr_body_path),
+        "pr_body_path": _repo_rel(pr_body_path) if persist_pr_body else None,
         "state_path": _repo_rel(_state_path(canonical_bug_id)),
         "events_path": _repo_rel(_events_path(canonical_bug_id)),
         "artifact_metrics": {
@@ -11907,6 +10835,7 @@ def build_start_batch_plan(
     allow_missing_linkage: bool,
     allow_closed: bool,
     record_pairs: list[tuple[dict[str, Any], Path]] | None = None,
+    context_markdown: bool = False,
 ) -> dict[str, Any]:
     if record_pairs is None:
         record_pairs = _records_for_bug_ids(
@@ -11961,7 +10890,8 @@ def build_start_batch_plan(
             context_pack["code_intelligence"] = batch_code_intelligence
             fix_ready["code_intelligence"] = batch_code_intelligence
             _write_json(context_dir / f"{bug_id}.json", context_pack)
-            _write_text(context_dir / f"{bug_id}.md", flow.render_context_pack_markdown(context_pack))
+            if context_markdown:
+                _write_text(context_dir / f"{bug_id}.md", flow.render_context_pack_markdown(context_pack))
             _write_json(fix_ready_dir / f"{bug_id}.json", fix_ready)
             context_metrics[bug_id] = {
                 "context_md": _size_and_token_estimate(context_dir / f"{bug_id}.md"),
@@ -12134,6 +11064,7 @@ def build_finish_batch_plan(
     plan_only: bool,
     allow_missing_evidence: bool,
     record_pairs: list[tuple[dict[str, Any], Path]] | None = None,
+    persist_pr_body: bool = False,
 ) -> dict[str, Any]:
     if not batch_id and not bug_ids and record_pairs is None:
         raise WorkflowError("finish-batch requires --batch-id or at least two --bug-id values")
@@ -12235,20 +11166,19 @@ def build_finish_batch_plan(
     _write_json(output_dir / "finish-plan.json", finish_plan)
     if evidence:
         _write_json(output_dir / "validation-evidence.json", {"batch_id": canonical_batch_id, "items": evidence})
-    _write_text(
-        pr_body_path,
-        render_batch_pr_body(
-            canonical_batch_id,
-            records,
-            changed,
-            validation,
-            evidence,
-            commit_map,
-            code_intelligence_summary,
-            closure_ready,
-            runtime_contracts,
-        ),
+    pr_body = render_batch_pr_body(
+        canonical_batch_id,
+        records,
+        changed,
+        validation,
+        evidence,
+        commit_map,
+        code_intelligence_summary,
+        closure_ready,
+        runtime_contracts,
     )
+    if persist_pr_body:
+        _write_text(pr_body_path, pr_body)
     next_state = "validation_passed" if closure_ready else ("validation_planned" if draft_ready else "blocked")
     _write_state(
         canonical_batch_id,
@@ -12257,7 +11187,7 @@ def build_finish_batch_plan(
         bug_ids=signature["bug_ids"],
         changed_files=changed,
         validation_evidence=evidence,
-        pr_body_path=_repo_rel(pr_body_path),
+        pr_body_path=_repo_rel(pr_body_path) if persist_pr_body else None,
         production_gates=validation.get("production_gates") or {},
         code_intelligence={
             "status": code_intelligence_summary.get("status"),
@@ -12306,7 +11236,7 @@ def build_finish_batch_plan(
             "fallback_used": code_intelligence_summary.get("fallback_used"),
         },
         "codegraph_suggested_tests": codegraph_tests,
-        "pr_body_path": _repo_rel(pr_body_path),
+        "pr_body_path": _repo_rel(pr_body_path) if persist_pr_body else None,
         "state_path": _repo_rel(_state_path(canonical_batch_id)),
         "events_path": _repo_rel(_events_path(canonical_batch_id)),
     }
@@ -13867,6 +12797,10 @@ def build_triage_ci_issue_plan(
     linked = _find_bug_by_github_issue(issue["number"])
     body = str(issue.get("body") or "")
     detected_run_id = run_id or _extract_run_id_from_issue_body(body)
+    try:
+        nightly_group = ci_failure_summary.nightly_issue_group(body)
+    except ValueError as exc:
+        raise WorkflowError(str(exc)) from exc
     summary: dict[str, Any]
     extraction_errors: list[str] = []
     if summary_json:
@@ -13877,6 +12811,7 @@ def build_triage_ci_issue_plan(
             run_id=detected_run_id,
             run_url=None,
             severity="P1",
+            **({"nox_sessions": nightly_group["sessions"]} if nightly_group else {}),
         )
     else:
         extraction_errors.append("No Actions run id was found in the GitHub Issue body.")
@@ -13894,6 +12829,11 @@ def build_triage_ci_issue_plan(
                 "extraction_errors": extraction_errors,
             }
         )
+    if nightly_group:
+        try:
+            summary = ci_failure_summary.bind_nightly_issue_group(summary, nightly_group)
+        except ValueError as exc:
+            raise WorkflowError(str(exc)) from exc
     summary = _merge_issue_body_regression_locator(summary, body)
     classification = _classify_ci_issue(summary, issue)
     superseding_run = _find_superseding_main_success(summary)
@@ -13948,6 +12888,7 @@ def build_triage_ci_issue_plan(
         context_pack["failure_event"] = failure_event
         handoff = context_pack.get("agent_handoff") if isinstance(context_pack.get("agent_handoff"), dict) else {}
         handoff["needs_bug_json"] = False
+        handoff["registry_intake"] = None
         handoff["handoff_mode"] = "triage_only"
         handoff["workflow_entrypoints"] = {
             "triage": f"python scripts/aistock_issue_workflow.py triage-ci-issue --issue {issue.get('number')}",
@@ -14247,13 +13188,24 @@ def build_ci_issue_janitor_plan(
         issue_value = int(issue_number) if str(issue_number).isdigit() else issue_number
         entry: dict[str, Any] = {"issue": issue_value, "action": "skip"}
         try:
+            if runner_recovered_only:
+                issue = _load_github_issue(issue_number)
+                group = ci_failure_summary.nightly_issue_group(str(issue.get("body") or ""))
+                if group and group["module"] != "validation.runner":
+                    entry["reason"] = "not_nightly_runner_recovery_scope"
+                    evaluated.append(entry)
+                    continue
             triage = build_triage_ci_issue_plan(
                 issue_number=issue_number,
                 skip_github_summary=skip_github_summary,
             )
-        except WorkflowError as exc:
+        except (WorkflowError, ValueError) as exc:
             entry.update({"action": "failed", "reason": str(exc)})
             failed.append(entry)
+            evaluated.append(entry)
+            continue
+        if runner_recovered_only and not _nightly_runner_infra_recovery_eligible(triage):
+            entry["reason"] = "not_nightly_runner_recovery_scope"
             evaluated.append(entry)
             continue
         entry["classification"] = triage.get("classification_recommendation")
@@ -14481,6 +13433,9 @@ def build_promote_ci_issue_plan(
                 "dry_run": False,
                 "triage": triage,
                 "registry_pr_capability": registry_pr_capability,
+                "local_intake": ci_failure_summary.build_agent_handoff(
+                    triage["summary"], github_issue_number=issue_number
+                )["registry_intake"],
                 "warnings": [
                     "Nightly failure remains an actionable GitHub Issue; BUG allocation is deferred until a registry PR can be persisted"
                 ],
@@ -14495,7 +13450,23 @@ def build_promote_ci_issue_plan(
     failed_tests = first_job.get("failed_tests") or []
     error_signature = first_job.get("error_signature")
     details = ci_failure_summary.render_issue_markdown(summary, github_issue_number=issue_number)
-    changed_files = list(suggested.get("allowed_write_scope") or [])
+    # Diagnostic module roots are context, not permission to recursively edit.
+    # Resolve only the bounded candidate list; submit-bug still validates every
+    # accepted file for repository containment and ownership before allocation.
+    scope = flow._unique_strings(suggested.get("allowed_write_scope") or [])
+    changed_files = [path for path in scope if (REPO_ROOT / path).is_file()]
+    excluded_scope_paths = [path for path in scope if path not in changed_files]
+    if not changed_files:
+        return {
+            "schema_version": "aistock_issue_workflow_promote_ci_issue_v1",
+            "generated_at": _utc_now(),
+            "workflow_gate": "blocked_exact_file_scope_required",
+            "dry_run": not apply,
+            "triage": triage,
+            "excluded_scope_paths": excluded_scope_paths,
+            "blocking": ["Diagnostic roots contain no existing exact files; triage must identify the repair files before BUG allocation."],
+            "next_command": f"python scripts/aistock_issue_workflow.py triage-ci-issue --issue {issue_number}",
+        }
     evidence_refs = flow._unique_strings(
         [
             str(summary.get("run_url") or ""),
@@ -14532,6 +13503,7 @@ def build_promote_ci_issue_plan(
         "dry_run": not apply,
         "triage": triage,
         "submit_bug": plan,
+        "excluded_scope_paths": excluded_scope_paths,
         "next_command": plan.get("next_command"),
     }
 
@@ -17231,6 +16203,7 @@ def _persist_superseded_cleanup_receipt(
         "authority_ref": verification.get("authority_ref"),
         "reason": verification.get("reason"),
         "authority_digest": verification.get("authority_digest"),
+        "authority": verification.get("authority"),
         "recorded_at": _utc_now(),
     }
     if cleanup_verification is not None:
@@ -17366,6 +16339,129 @@ def _owner_supersession_comment_profile(
     }
 
 
+def _disposal_bound_file(reference: dict[str, Any], *, root: Path, worktree: Path) -> Path:
+    """Read only exact, external, digest-bound evidence; never follow reparse ancestors."""
+    path = Path(str(reference.get("path") or ""))
+    digest = str(reference.get("sha256") or "")
+    if not path.is_absolute() or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("disposal evidence requires an absolute path and SHA256")
+    if any(_is_reparse_or_symlink(part) for part in (path, *path.parents)):
+        raise ValueError("disposal evidence has a reparse/symlink ancestor")
+    path = path.resolve()
+    if any(path == parent.resolve() or parent.resolve() in path.parents for parent in (root, worktree)):
+        raise ValueError("disposal evidence must survive outside source and canonical roots")
+    observed = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            observed.update(chunk)
+    if observed.hexdigest() != digest:
+        raise ValueError("disposal evidence missing or SHA256 mismatch")
+    return path
+
+
+def _reviewed_disposal_profile(
+    *, branch: str, expected_head: str, worktree: str | None, authority_ref: str,
+    manifest_path: str | None, manifest_sha256: str | None, root: Path,
+) -> dict[str, Any]:
+    """A user-reviewed abandonment is distinct from source merge or patch equivalence."""
+    try:
+        if not worktree or not Path(worktree).is_absolute():
+            raise ValueError("reviewed disposal requires an explicit absolute worktree")
+        target_root = Path(worktree)
+        if any(_is_reparse_or_symlink(part) for part in (target_root, *target_root.parents)):
+            raise ValueError("disposal target has a reparse/symlink ancestor")
+        target = {"branch": branch, "head": expected_head, "worktree": str(target_root.resolve())}
+        registered = _registered_worktree_for_branch(branch, cwd=root)
+        if (registered is None or registered.resolve() != target_root.resolve()
+                or _git(["rev-parse", "HEAD"], cwd=target_root, check=False).strip() != expected_head
+                or _git(["branch", "--show-current"], cwd=target_root, check=False).strip() != branch):
+            raise ValueError("disposal worktree is not registered at the exact branch HEAD")
+        bound: list[tuple[dict[str, Any], Path]] = []
+
+        def read_bound(ref: dict[str, Any]) -> dict[str, Any]:
+            path = _disposal_bound_file(ref, root=root, worktree=target_root)
+            if path.stat().st_size > 1024 * 1024:
+                raise ValueError("disposal JSON exceeds bounded evidence size")
+            value = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(value, dict):
+                raise ValueError("disposal evidence must be a JSON object")
+            bound.append((ref, path))
+            return value
+
+        manifest = read_bound({"path": manifest_path, "sha256": manifest_sha256})
+        if (manifest.get("schema_version") != "aistock_reviewed_disposal_v1"
+                or manifest.get("repository") != GITHUB_REPO or manifest.get("target") != target):
+            raise ValueError("disposal manifest repository/target identity mismatch")
+        authorization = read_bound(manifest["authorization"])
+        if (str(manifest["authorization"]["path"]) != authority_ref
+                or authorization.get("schema_version") != "aistock_cleanup_authorization_v1"
+                or not str(authorization.get("user_instruction") or "").strip()
+                or "discard_reviewed_unmerged_branch" not in authorization.get("actions", [])
+                or target not in authorization.get("targets", [])):
+            raise ValueError("explicit user disposal authorization does not cover this target")
+        review = manifest["review"]
+        if (review.get("decision") != "DISCARD_AFTER_ARCHIVE"
+                or len(str(review.get("reason") or "").strip()) < 12):
+            raise ValueError("disposal requires a completed value review")
+        successors = review.get("successor_commits")
+        if not isinstance(successors, list) or not successors or any(
+            not isinstance(commit, str) or not _FULL_GIT_COMMIT_RE.fullmatch(commit)
+            or not _git_commit_is_ancestor(commit, "origin/main", root=root) for commit in successors
+        ):
+            raise ValueError("reviewed successors are not contained in origin/main")
+        references = read_bound(review["reference_evidence"])
+        if (references.get("schema_version") != "aistock_disposal_reference_review_v1"
+                or references.get("target") != target
+                or references.get("remaining_dependencies") != []
+                or not references.get("reviewed_roots")
+                or references.get("status") != "NO_REMAINING_DEPENDENCIES"):
+            raise ValueError("frozen/current/unknown references still block disposal")
+        for ref in references.get("protected_files", []):
+            _disposal_bound_file(ref, root=root, worktree=target_root)
+            bound.append((ref, Path(ref["path"])))
+        bundle_ref = manifest["recovery_bundle"]
+        bundle = _disposal_bound_file(bundle_ref, root=root, worktree=target_root)
+        bound.append((bundle_ref, bundle))
+        # Self-contained v2 bundles can be recovered even after all source refs disappear.
+        with bundle.open("rb") as stream:
+            if stream.readline(64) != b"# v2 git bundle\n":
+                raise ValueError("recovery bundle must use the self-contained v2 format")
+            header_size = 0
+            while True:
+                line = stream.readline(4096)
+                header_size += len(line)
+                if not line or header_size > 1024 * 1024 or len(line) == 4096:
+                    raise ValueError("invalid recovery bundle header")
+                if line == b"\n":
+                    break
+                if line.startswith(b"-"):
+                    raise ValueError("recovery bundle must not require external prerequisites")
+        heads = _run_command(["git", "bundle", "list-heads", str(bundle)], cwd=root, timeout=60)
+        verify = _run_command(["git", "bundle", "verify", str(bundle)], cwd=root, timeout=60)
+        expected_ref = f"{expected_head} refs/heads/{branch}"
+        if (not heads.get("ok") or expected_ref not in str(heads.get("stdout") or "").splitlines()
+                or not verify.get("ok")):
+            raise ValueError("recovery bundle does not verify the exact branch HEAD")
+        recovered = read_bound(manifest["recovery_receipt"])
+        tree = _git(["rev-parse", f"{expected_head}^{{tree}}"], cwd=root, check=False).strip()
+        if (recovered.get("schema_version") != "aistock_bundle_restore_receipt_v1"
+                or recovered.get("bundle_sha256") != bundle_ref["sha256"]
+                or recovered.get("independent_object_store") is not True
+                or recovered.get("fsck_passed") is not True
+                or {"branch": branch, "head": expected_head, "tree": tree}
+                not in recovered.get("restored_targets", [])):
+            raise ValueError("independent bundle restore receipt does not bind the exact source tree")
+        for ref, _path in bound:
+            _disposal_bound_file(ref, root=root, worktree=target_root)
+        return {"verified": True, "reason": "user_reviewed_disposal_with_verified_recovery",
+                "manifest_path": str(manifest_path), "manifest_sha256": manifest_sha256,
+                "target": target, "authorization": manifest["authorization"],
+                "recovery_bundle": bundle_ref, "recovery_receipt": manifest["recovery_receipt"],
+                "review": review, "source_merged": False}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        return {"verified": False, "reason": "reviewed_disposal_evidence_invalid", "error": str(exc)}
+
+
 def _cleanup_supersession_verification(
     *,
     branch: str,
@@ -17378,6 +16474,9 @@ def _cleanup_supersession_verification(
     supersession_comment_url: str | None,
     remote_ref: str,
     root: Path,
+    worktree: str | None = None,
+    disposal_manifest: str | None = None,
+    disposal_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     normalized_head = expected_head.strip().lower()
     blocking: list[str] = []
@@ -17405,6 +16504,10 @@ def _cleanup_supersession_verification(
         blocking.append("owner comment mode does not accept --replacement-pr-url")
     elif mode == "patch_equivalent" and (replacement_pr_url or supersession_comment_url):
         blocking.append("patch-equivalent mode does not accept PR or comment authority arguments")
+    elif mode == "reviewed_disposal" and (replacement_pr_url or supersession_comment_url):
+        blocking.append("reviewed disposal does not accept PR or comment authority arguments")
+    if mode != "reviewed_disposal" and (disposal_manifest or disposal_manifest_sha256):
+        blocking.append("disposal evidence requires reviewed_disposal mode")
     if len(reason.strip()) < 12:
         blocking.append("superseded cleanup reason must contain at least 12 characters")
     if not authority_ref.strip():
@@ -17455,6 +16558,12 @@ def _cleanup_supersession_verification(
             )
     elif not blocking and mode == "patch_equivalent":
         authority = _git_patch_equivalence_profile(branch, root=root)
+    elif not blocking and mode == "reviewed_disposal":
+        authority = _reviewed_disposal_profile(
+            branch=branch, expected_head=normalized_head, worktree=worktree,
+            authority_ref=authority_ref, manifest_path=disposal_manifest,
+            manifest_sha256=disposal_manifest_sha256, root=root,
+        )
     if not authority.get("verified"):
         blocking.append(f"supersession authority is not verified: {authority.get('reason') or 'unknown'}")
     authority_digest = hashlib.sha256(
@@ -20673,6 +19782,8 @@ def build_run_plan(
             "next_command": f"python scripts/aistock_issue_workflow.py resume --bug-id {start['bug_id']}",
         }
     if mode == "pr":
+        if push or create_pr:
+            _assert_task_source_restrictions(canonical_bug_id, "pr", issue_json)
         finish = build_finish_plan(
             bug_id=canonical_bug_id,
             issue_json=issue_json,
@@ -20682,6 +19793,7 @@ def build_run_plan(
             validation_evidence=validation_evidence,
             plan_only=not validation_evidence,
             allow_missing_evidence=False,
+            persist_pr_body=True,
         )
         state_name = "validation_passed" if finish.get("validation_evidence") else "validation_planned"
         _write_state(
@@ -20712,6 +19824,7 @@ def build_run_plan(
             else f"python scripts/aistock_issue_workflow.py finish --bug-id {canonical_bug_id} --validation-evidence \"<command> -> passed\"",
         }
     if mode == "merge":
+        _assert_task_source_restrictions(canonical_bug_id, "merge", issue_json)
         if not pr_url:
             raise WorkflowError("run --mode merge requires --pr-url")
         if not merge:
@@ -21862,6 +20975,9 @@ def build_cleanup_after_merge_plan(
             ),
             remote_ref=remote_ref,
             root=root,
+            worktree=worktree,
+            disposal_manifest=supersession.get("disposal_manifest"),
+            disposal_manifest_sha256=supersession.get("disposal_manifest_sha256"),
         )
         if supersession_verification.get("verified"):
             merge_verification = {
@@ -22298,6 +21414,14 @@ def build_cleanup_after_merge_plan(
             if payload["git_object_mirror"].get("warning"):
                 payload.setdefault("warnings", []).append(payload["git_object_mirror"]["warning"])
         if supersession_verification:
+            if supersession_verification.get("mode") == "reviewed_disposal":
+                refreshed = _cleanup_supersession_verification(
+                    branch=branch, bug_id=evidence_bug_id, worktree=worktree,
+                    remote_ref=remote_ref, root=root, **supersession,
+                )
+                if (not refreshed.get("verified")
+                        or refreshed.get("authority_digest") != supersession_verification.get("authority_digest")):
+                    raise WorkflowError("reviewed disposal identity/evidence changed before deletion")
             payload["superseded_cleanup_receipt"] = _persist_superseded_cleanup_receipt(
                 supersession_verification,
                 status="authorized_pre_cleanup",
@@ -22335,6 +21459,9 @@ def build_cleanup_after_merge_plan(
                 }
             )
         if worktree_path and worktree_path.exists() and worktree_registered:
+            if supersession_verification and supersession_verification.get("mode") == "reviewed_disposal":
+                if _git(["rev-parse", "HEAD"], cwd=worktree_path, check=False).strip() != supersession_verification["expected_head"]:
+                    raise WorkflowError("reviewed disposal worktree HEAD changed before removal")
             applied.append({"command": f"git worktree remove {worktree_path}", "result": _remove_worktree_with_reparse_fallback(root=root, worktree_path=worktree_path)})
         elif worktree_path and worktree_path.exists() and (worktree_empty or (worktree_orphan_profile or {}).get("safe_reparse_or_empty_only")):
             removed = _remove_reparse_or_empty_tree(worktree_path)
@@ -22356,8 +21483,13 @@ def build_cleanup_after_merge_plan(
                     "profile": removed.get("profile"),
                 }
         if branch in local_branches:
-            delete_flag = "-d" if merged else "-D"
-            applied.append({"command": f"git branch {delete_flag} {branch}", "result": _execute_checked(["git", "branch", delete_flag, branch], cwd=root, timeout=120)})
+            if supersession_verification and supersession_verification.get("mode") == "reviewed_disposal":
+                expected = supersession_verification["expected_head"]
+                command = ["git", "update-ref", "-d", f"refs/heads/{branch}", expected]
+                applied.append({"command": " ".join(command), "result": _execute_checked(command, cwd=root, timeout=120)})
+            else:
+                delete_flag = "-d" if merged else "-D"
+                applied.append({"command": f"git branch {delete_flag} {branch}", "result": _execute_checked(["git", "branch", delete_flag, branch], cwd=root, timeout=120)})
         if remote_ref:
             applied.append(
                 {
@@ -22718,6 +21850,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         allow_missing_linkage=args.allow_missing_linkage,
         allow_closed=args.allow_closed,
         active_decision=None,
+        context_markdown=getattr(args, "context_markdown", False),
     )
     _emit_args(payload, args)
     return 0
@@ -22734,6 +21867,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
         plan_only=args.plan_only,
         allow_missing_evidence=args.allow_missing_evidence,
         fresh_process_evidence=list(args.fresh_process_evidence or []),
+        persist_pr_body=getattr(args, "write_pr_body", False),
     )
     _emit_args(payload, args)
     return 0 if payload.get("closure_ready") or payload.get("draft_ready") else 2
@@ -22782,6 +21916,7 @@ def cmd_start_batch(args: argparse.Namespace) -> int:
         task_slug=args.task_slug,
         allow_missing_linkage=args.allow_missing_linkage,
         allow_closed=args.allow_closed,
+        context_markdown=getattr(args, "context_markdown", False),
     )
     _emit_args(payload, args)
     return 0
@@ -22798,6 +21933,7 @@ def cmd_finish_batch(args: argparse.Namespace) -> int:
         issue_commit=list(args.issue_commit or []),
         plan_only=args.plan_only,
         allow_missing_evidence=args.allow_missing_evidence,
+        persist_pr_body=getattr(args, "write_pr_body", False),
     )
     _emit_args(payload, args)
     return 0 if payload.get("closure_ready") or payload.get("draft_ready") else 2
@@ -23227,6 +22363,8 @@ def cmd_cleanup_superseded(args: argparse.Namespace) -> int:
             "reason": args.reason,
             "replacement_pr_url": args.replacement_pr_url,
             "supersession_comment_url": args.supersession_comment_url,
+            "disposal_manifest": getattr(args, "disposal_manifest", None),
+            "disposal_manifest_sha256": getattr(args, "disposal_manifest_sha256", None),
         },
     )
     _emit_args(payload, args)
@@ -23499,6 +22637,7 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--task-slug")
     start.add_argument("--allow-missing-linkage", action="store_true")
     start.add_argument("--allow-closed", action="store_true")
+    start.add_argument("--context-markdown", action="store_true", help="Explicitly render the optional Context Pack Markdown; task-card.md is the default view.")
     add_output_options(start)
     start.set_defaults(func=cmd_start)
 
@@ -23516,6 +22655,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     finish.add_argument("--plan-only", action="store_true")
     finish.add_argument("--allow-missing-evidence", action="store_true")
+    finish.add_argument("--write-pr-body", action="store_true", help="Render a PR body for an explicit consumer; run --mode pr does this automatically.")
     add_output_options(finish)
     finish.set_defaults(func=cmd_finish)
 
@@ -23560,6 +22700,7 @@ def build_parser() -> argparse.ArgumentParser:
     start_batch.add_argument("--task-slug")
     start_batch.add_argument("--allow-missing-linkage", action="store_true")
     start_batch.add_argument("--allow-closed", action="store_true")
+    start_batch.add_argument("--context-markdown", action="store_true", help="Explicitly render per-issue Context Pack Markdown.")
     add_output_options(start_batch)
     start_batch.set_defaults(func=cmd_start_batch)
 
@@ -23573,6 +22714,7 @@ def build_parser() -> argparse.ArgumentParser:
     finish_batch.add_argument("--issue-commit", action="append", help="Per-issue commit map entry, e.g. BUG-123=<sha>.")
     finish_batch.add_argument("--plan-only", action="store_true")
     finish_batch.add_argument("--allow-missing-evidence", action="store_true")
+    finish_batch.add_argument("--write-pr-body", action="store_true", help="Render the batch PR body for an explicit consumer.")
     add_output_options(finish_batch)
     finish_batch.set_defaults(func=cmd_finish_batch)
 
@@ -23741,6 +22883,8 @@ def build_parser() -> argparse.ArgumentParser:
     superseded_cleanup.add_argument("--reason", required=True)
     superseded_cleanup.add_argument("--replacement-pr-url")
     superseded_cleanup.add_argument("--supersession-comment-url")
+    superseded_cleanup.add_argument("--disposal-manifest")
+    superseded_cleanup.add_argument("--disposal-manifest-sha256")
     superseded_cleanup.add_argument("--sync-root", action="store_true")
     superseded_cleanup.add_argument("--canonical-root")
     superseded_cleanup.add_argument("--apply", action="store_true")
@@ -23856,4 +23000,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

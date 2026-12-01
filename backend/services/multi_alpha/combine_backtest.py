@@ -35,7 +35,10 @@ import yaml
 from backend.db.pg_pool import get_conn
 from backend.infra.wsl_qlib_runner import win_to_wsl_path
 from backend.services.model_store import ModelStoreService, PredictionStoreError
-from backend.services.multi_alpha.combiner import CombinerLeg, MultiAlphaCombiner, MultiAlphaCombinerError
+from backend.services.multi_alpha.combiner import (
+    CombinerLeg, MultiAlphaCombiner, MultiAlphaCombinerError,
+    normalize_frozen_prediction_frame, validate_frozen_weights,
+)
 from backend.services.multi_alpha.orthogonality import MultiAlphaOrthogonalityError, normalize_prediction_frame
 from backend.services.multi_alpha.panels import MultiAlphaPanelBuilder, MultiAlphaPanelError, PanelLegSpec
 from backend.services.multi_alpha.qe_subprocess_env import (
@@ -49,7 +52,7 @@ COMBINE_BACKTEST_CONFIRM = "MULTI_ALPHA_COMBINE_BACKTEST_RUN"
 COMBINE_BACKTEST_STALE_FAIL_CONFIRM = "MULTI_ALPHA_COMBINE_BACKTEST_STALE_FAIL"
 DEFAULT_WEIGHTING_SCHEMES = ("equal", "orthogonality_aware", "ic_weighted", "risk_parity")
 RANK_FUSION_WEIGHTING_SCHEMES = ("rank_fusion_rrf", "rank_fusion_borda")
-SUPPORTED_WEIGHTING_SCHEMES = DEFAULT_WEIGHTING_SCHEMES + RANK_FUSION_WEIGHTING_SCHEMES
+SUPPORTED_WEIGHTING_SCHEMES = DEFAULT_WEIGHTING_SCHEMES + RANK_FUSION_WEIGHTING_SCHEMES + ("frozen_weighted",)
 LOGICAL_PARTIAL_FAILED_STATUS = "partial_failed"
 # A P0-2 successor can finish with preserved unavailable children, and a
 # controlled durable run can finish cancelled.  They are terminal business
@@ -124,6 +127,7 @@ class CombineBacktestRequest:
     normalize_method: str = "zscore"
     walk_forward: Mapping[str, Any] = field(default_factory=lambda: {"enabled": True, "window": 60, "min_periods": 2})
     rank_fusion: Mapping[str, Any] = field(default_factory=dict)
+    frozen_weights: Mapping[str, Any] = field(default_factory=dict)
     backtest_config: Mapping[str, Any] = field(default_factory=dict)
     prediction_task_selection: Mapping[str, bool] | None = None
     baseline_leg_id: str | None = None
@@ -2072,7 +2076,7 @@ class MultiAlphaCombineBacktestService:
             message="loading seed ensemble panels and validating node capacity",
             progress={"node_id": node_id, "node_parallelism": node_parallelism},
         )
-        needs_panel_metrics = any(not is_rank_fusion_scheme(scheme) for scheme in request.weighting_schemes)
+        needs_panel_metrics = any(requires_panel_metrics(scheme) for scheme in request.weighting_schemes)
         if needs_panel_metrics:
             panels = self._panel_builder.build_combiner_legs(
                 legs=request.roster,
@@ -2123,7 +2127,7 @@ class MultiAlphaCombineBacktestService:
         build_failures: list[_PredictionTaskOutcome] = []
         for scheme in request.weighting_schemes:
             self._raise_if_run_timed_out(run_id=run_id, request=request, started_monotonic=run_started, phase="combining_scores")
-            combine_input = prediction_legs if is_rank_fusion_scheme(scheme) else panels
+            combine_input = panels if requires_panel_metrics(scheme) else prediction_legs
             try:
                 result = combine_legs(legs=combine_input, scheme=scheme, request=request)
             except MultiAlphaCombineBacktestError as exc:
@@ -2245,7 +2249,7 @@ class MultiAlphaCombineBacktestService:
                 "failed_count": sum(1 for outcome in outcomes if not outcome.succeeded),
             },
         )
-        payload = self._persist_task_outcomes(run_id=run_id, outcomes=outcomes)
+        payload = self._persist_task_outcomes(run_id=run_id, outcomes=outcomes, baseline_only=is_baseline_only(request))
         self._heartbeat_run(
             run_id,
             request,
@@ -2509,7 +2513,7 @@ class MultiAlphaCombineBacktestService:
             pool.shutdown(wait=False, cancel_futures=True)
         return [outcomes_by_name[task.name] for task in tasks]
 
-    def _persist_task_outcomes(self, *, run_id: str, outcomes: Sequence[_PredictionTaskOutcome]) -> dict[str, Any]:
+    def _persist_task_outcomes(self, *, run_id: str, outcomes: Sequence[_PredictionTaskOutcome], baseline_only: bool = False) -> dict[str, Any]:
         baseline_metrics = next(
             (dict(outcome.metrics or {}) for outcome in outcomes if outcome.task.kind == "baseline" and outcome.succeeded),
             None,
@@ -2578,7 +2582,10 @@ class MultiAlphaCombineBacktestService:
 
         critical_failures = [outcome for outcome in failed if outcome.task.critical or outcome.task.kind == "baseline"]
         successful_scheme_count = sum(1 for outcome in outcomes if outcome.task.kind == "scheme" and outcome.succeeded)
-        if critical_failures or successful_scheme_count == 0:
+        sole_baseline_succeeded = (
+            baseline_only and len(outcomes) == 1 and outcomes[0].task.kind == "baseline" and outcomes[0].succeeded
+        )
+        if critical_failures or (successful_scheme_count == 0 and not sole_baseline_succeeded):
             status = "failed"
         elif failed_by_name:
             status = LOGICAL_PARTIAL_FAILED_STATUS
@@ -2660,15 +2667,47 @@ CallableUtc = Any
 
 def parse_request(payload: Mapping[str, Any]) -> CombineBacktestRequest:
     roster = tuple(_coerce_panel_spec(item) for item in payload.get("roster") or [])
-    if len(roster) < 2:
-        raise MultiAlphaCombineBacktestError("roster requires at least two legs", reason_code="roster_too_small")
-    schemes = tuple(_normalize_scheme(item) for item in (payload.get("weighting_schemes") or DEFAULT_WEIGHTING_SCHEMES))
-    if not schemes:
-        raise MultiAlphaCombineBacktestError("weighting_schemes cannot be empty", reason_code="scheme_missing")
     prediction_task_selection = _parse_prediction_task_selection(
         payload.get("prediction_task_selection")
     )
     selection = resolved_prediction_task_selection_value(prediction_task_selection)
+    if selection.get("baseline_only") is True:
+        if (len(roster) != 1 or not selection["include_baseline"] or selection["include_loo"]
+                or payload.get("weighting_schemes") != []
+                or not isinstance(payload.get("walk_forward"), Mapping)
+                or payload["walk_forward"].get("enabled") is not False
+                or payload.get("rank_fusion") or payload.get("frozen_weights")
+                or str(payload.get("baseline_leg_id") or roster[0].leg_id) != roster[0].leg_id):
+            raise MultiAlphaCombineBacktestError(
+                "baseline_only requires one leg, baseline enabled, LOO disabled, explicit empty schemes and disabled walk_forward, no fusion or weights",
+                reason_code="baseline_only_contract_invalid",
+            )
+        schemes = ()
+    else:
+        if len(roster) < 2:
+            raise MultiAlphaCombineBacktestError("roster requires at least two legs", reason_code="roster_too_small")
+        schemes = tuple(_normalize_scheme(item) for item in (payload.get("weighting_schemes") or DEFAULT_WEIGHTING_SCHEMES))
+        if not schemes:
+            raise MultiAlphaCombineBacktestError("weighting_schemes cannot be empty", reason_code="scheme_missing")
+    frozen_weights: dict[str, Any] = {}
+    if "frozen_weighted" in schemes:
+        if (schemes != ("frozen_weighted",) or payload.get("normalize_method") != "rank"
+                or not isinstance(payload.get("walk_forward"), Mapping)
+                or payload["walk_forward"].get("enabled") is not False
+                or payload.get("rank_fusion")
+                or (len(roster) > 2 and selection["include_loo"])):
+            raise MultiAlphaCombineBacktestError(
+                "frozen_weighted requires a sole scheme, rank, explicitly disabled walk_forward, no rank_fusion, and no multi-leg LOO",
+                reason_code="frozen_weights_contract_invalid",
+            )
+        try:
+            frozen_weights = validate_frozen_weights([leg.leg_id for leg in roster], payload.get("frozen_weights"))
+        except MultiAlphaCombinerError as exc:
+            raise MultiAlphaCombineBacktestError(str(exc), reason_code="frozen_weights_contract_invalid") from exc
+    elif payload.get("frozen_weights"):
+        raise MultiAlphaCombineBacktestError(
+            "frozen_weights requires the explicit frozen_weighted scheme", reason_code="frozen_weights_contract_invalid",
+        )
     baseline_leg_id = (
         str(payload.get("baseline_leg_id") or roster[0].leg_id)
         if selection["include_baseline"]
@@ -2719,6 +2758,7 @@ def parse_request(payload: Mapping[str, Any]) -> CombineBacktestRequest:
         normalize_method=str(payload.get("normalize_method") or "zscore"),
         walk_forward=dict(payload.get("walk_forward") or {"enabled": True, "window": 60, "min_periods": 2}),
         rank_fusion=dict(payload.get("rank_fusion") or {}),
+        frozen_weights=frozen_weights,
         backtest_config=backtest_config,
         prediction_task_selection=prediction_task_selection,
         baseline_leg_id=baseline_leg_id,
@@ -2732,6 +2772,10 @@ def parse_request(payload: Mapping[str, Any]) -> CombineBacktestRequest:
 
 def _replace_request(request: CombineBacktestRequest, **updates: Any) -> CombineBacktestRequest:
     return replace(request, **updates)
+
+
+def is_baseline_only(request: CombineBacktestRequest) -> bool:
+    return (request.prediction_task_selection or {}).get("baseline_only") is True
 
 
 def request_snapshot_for(request: CombineBacktestRequest) -> dict[str, Any]:
@@ -2755,6 +2799,8 @@ def request_snapshot_for(request: CombineBacktestRequest) -> dict[str, Any]:
     }
     if request.prediction_task_selection is not None:
         snapshot["prediction_task_selection"] = dict(request.prediction_task_selection)
+    if request.frozen_weights:
+        snapshot["frozen_weights"] = dict(request.frozen_weights)
     return snapshot
 
 
@@ -2782,7 +2828,7 @@ def _parse_prediction_task_selection(value: Any) -> dict[str, bool] | None:
             reason_code="prediction_task_selection_invalid",
             context={"value_type": type(value).__name__},
         )
-    supported = {"include_baseline", "include_loo"}
+    supported = {"include_baseline", "include_loo", "baseline_only"}
     unknown = sorted(str(key) for key in value if key not in supported)
     if unknown:
         raise MultiAlphaCombineBacktestError(
@@ -2792,6 +2838,10 @@ def _parse_prediction_task_selection(value: Any) -> dict[str, bool] | None:
         )
     result: dict[str, bool] = {}
     for key in sorted(supported):
+        # Preserve the exact legacy snapshot and identity when the new field
+        # was not requested. No additional default key is persisted.
+        if key == "baseline_only" and key not in value:
+            continue
         raw = value.get(key, True)
         if not isinstance(raw, bool):
             raise MultiAlphaCombineBacktestError(
@@ -3054,6 +3104,7 @@ def build_prediction_only_legs(
     model_store: ModelStoreService | None = None,
 ) -> list[CombinerLeg]:
     store = model_store or ModelStoreService()
+    strict_baseline = is_baseline_only(request)
     legs: list[CombinerLeg] = []
     for spec in request.roster:
         seed_frames: list[pd.DataFrame] = []
@@ -3062,10 +3113,12 @@ def build_prediction_only_legs(
                 raw = prediction_loader(run_id) if prediction_loader is not None else pd.read_pickle(
                     store.prediction_path(run_id=run_id)
                 )
-                seed_frames.append(normalize_prediction_frame(raw, run_id=run_id))
+                normalizer = normalize_frozen_prediction_frame if request.frozen_weights or strict_baseline else normalize_prediction_frame
+                seed_frames.append(normalizer(raw, run_id=run_id))
             except (
                 PredictionStoreError,
                 MultiAlphaOrthogonalityError,
+                MultiAlphaCombinerError,
                 OSError,
                 ValueError,
                 TypeError,
@@ -3077,6 +3130,13 @@ def build_prediction_only_legs(
                     leg_id=spec.leg_id,
                     context={"run_id": run_id},
                 ) from exc
+        if request.frozen_weights or strict_baseline:
+            reason = "baseline_only_contract_invalid" if strict_baseline else "frozen_weights_contract_invalid"
+            if len(set(spec.seed_run_ids)) != len(spec.seed_run_ids):
+                raise MultiAlphaCombineBacktestError("frozen seed sources must be unique", reason_code=reason)
+            reference_keys = seed_frames[0][["trade_date", "instrument"]]
+            if any(not reference_keys.equals(frame[["trade_date", "instrument"]]) for frame in seed_frames[1:]):
+                raise MultiAlphaCombineBacktestError("frozen seed prediction keys differ", reason_code=reason)
         ensemble = seed_ensemble_prediction_only(seed_frames, leg_id=spec.leg_id)
         ensemble = filter_prediction_window(
             ensemble,
@@ -3146,6 +3206,7 @@ def combine_legs(*, legs: Sequence[CombinerLeg], scheme: str, request: CombineBa
             weighting_scheme=scheme,
             normalize_method=request.normalize_method,
             walk_forward=request.walk_forward,
+            frozen_weights=request.frozen_weights,
         )
     except MultiAlphaCombinerError as exc:
         raise MultiAlphaCombineBacktestError(
@@ -3157,6 +3218,10 @@ def combine_legs(*, legs: Sequence[CombinerLeg], scheme: str, request: CombineBa
 
 def is_rank_fusion_scheme(scheme: str) -> bool:
     return scheme in RANK_FUSION_WEIGHTING_SCHEMES
+
+
+def requires_panel_metrics(scheme: str) -> bool:
+    return not is_rank_fusion_scheme(scheme) and scheme != "frozen_weighted"
 
 
 def rank_fusion_method_for_scheme(scheme: str) -> str:
@@ -3232,6 +3297,9 @@ def weights_payload(result: Any, *, scheme: str, request: CombineBacktestRequest
 
 
 def per_window_weights_payload(result: Any, *, scheme: str) -> list[dict[str, Any]]:
+    if scheme == "frozen_weighted":
+        return [{"weighting_scheme": scheme, "frozen_weights": dict(result.summary["frozen_weights"]),
+                 "normalization_scale": result.summary["normalization_scale"], "window_count": 0}]
     if not is_rank_fusion_scheme(scheme):
         return list(result.per_window_weights or [])
     summary = dict(getattr(result, "summary", {}) or {})

@@ -163,3 +163,50 @@ def test_preparation_is_exclusive_and_does_not_overwrite_completed_facts(sector)
     with pytest.raises((FileExistsError, ComponentPreparationError)):
         run(sector)
     assert (sector[4] / "sector_data.h5").read_bytes() == original
+
+
+def test_private_sector_appends_real_month_tail_to_pinned_sidecars(sector, monkeypatch):
+    import hashlib
+    import json
+
+    from backend.services.dataset_release import monthly_preparation_shared as subject
+    from backend.services.dataset_release.shared_sector_context import build_release_sw_l2_code_map_payload
+
+    cas, snapshot, audit, profile, output, _ = sector
+    start = date(2024, 7, 1)
+    prior = date(2026, 8, 31)
+    days = (date(2026, 9, 29), snapshot.official_cutoff)
+    prefix_root = output.parent / "prefix"
+    prefix_root.mkdir()
+    code_map = {f"801{number:03d}.SI": number for number in range(131)}
+    payload = build_release_sw_l2_code_map_payload(code_to_id=code_map, member_backed_codes=tuple(code_map),
+                                                    authority_id="fixture", authority_sha256="a" * 64)
+    (prefix_root / "map.json").write_text(json.dumps(payload), encoding="utf-8")
+    pd.DataFrame([["000001.SZ", start, prior, 0]],
+                 columns=["instrument", "start_date", "end_date", "l2_code_id"]).to_parquet(prefix_root / "member.parquet")
+    pd.DataFrame({"trade_date": [prior], "sw_daily_total_vol": [9.0]}).to_parquet(prefix_root / "market.parquet")
+    pins = {}
+    for key, filename in (("sector_code_map", "map.json"), ("market_context", "market.parquet"),
+                          ("sector_membership_spans", "member.parquet")):
+        data = (prefix_root / filename).read_bytes()
+        pins[key] = {"path": filename, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+    prefix = SimpleNamespace(root=prefix_root, cutoff=prior, manifest={"components": pins}, manifest_sha256="b" * 64)
+    enricher = SimpleNamespace(code_map=code_map, code_map_digest="c" * 64, membership_digest="d" * 64)
+    monkeypatch.setattr(subject, "_source_rows", lambda *_: ())
+    monkeypatch.setattr(subject, "frozen_sector_mapping_binding", lambda *_: {})
+    monkeypatch.setattr(subject, "build_bound_sector_enricher", lambda *_a, **_kw: enricher)
+    monkeypatch.setattr(subject, "build_quote_availability_payload", lambda **_kw: {})
+    monkeypatch.setattr(subject, "validate_sector_quote_availability",
+                        lambda *_a, **_kw: SimpleNamespace(entries={"801000.SI": ((days[0], days[-1]),)}))
+    output.mkdir()
+    _, counts = subject._sector_context_files(
+        cas=cas, snapshot=snapshot, audit=audit, profile=profile, root=output,
+        calendar=days, pit_rows=tuple((code, *days) for code in ("000001.SZ", "000002.SZ")),
+        start=start, bound=2, checkpoint=lambda: None, prefix=prefix,
+    )
+    members = pd.read_parquet(output / "sector_membership_spans.parquet")
+    assert members.start_date.tolist() == [start, days[0]] and members.end_date.tolist() == [days[-1]] * 2
+    market = pd.read_parquet(output / "market_context.parquet")
+    assert tuple(market.trade_date) == (prior, *days)
+    assert list(market.sw_daily_total_vol) == [9.0, 12.0, 12.0]
+    assert counts["historical_sector_values_read"] == 0 and counts["predecessor_manifest_sha256"] == prefix.manifest_sha256

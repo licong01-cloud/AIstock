@@ -3,7 +3,7 @@
 > 版本：v1.7；修订日期：2026-10-07；tier：F2；owner：HMM。
 > 父蓝图：`hmm_evolution_and_risk_management_system_design_20260716.md` v2.59及其后保持本L2方向的版本。
 > P0基线：`9640cf67c5c40884e0f99074224cff0f0270e1f6`。用户随后明确要求按本文开始P1完整实现，D1～D6因此作为本版本获准实施的精确合同；原P0/P1源码授权不包含生产DDL/DML、runtime activation、服务重启、QE实验及tail读取，后续动作按各自单独授权与实际结果记录。本次§7.4不执行上述动作。
-> 当前状态：原P1资金流基线已完成历史评价及持久化，mean Rank IC=`0.02973212294698707`（原10D/358评价日口径）；2026-10-07复用368预测日期/48,208条既有行，真实历史日期/API/无mock浏览器与文件记录登记已闭合，surface=`AVAILABLE_EXPERIMENTAL`、capability=`RESEARCH_PREDICTION_AVAILABLE_FORWARD_UNCONFIRMED`、forward=`NOT_STARTED`、advisory=`NOT_AVAILABLE`。2026-09-22的输入阻断只作历史。原冻结HMM效果IC=`0.009072776767716752 < 0.02`。§8.2设计#5433及源码/结果#5444均已合入，#5444 merge=`2fa41eab6b7efc76173ae3a0ced4143006b1671c`；R1双process零fit终态`BELOW_BINDING_MBE`，IC=`-0.009341302842128188`。独立risk双process共2fit达到development效果要求：precision lift=`0.1174666556015582`、recall=`0.4121112481161803`，仍`FORWARD_UNCONFIRMED`；其完整产品#5449已合入并完成DEV/生产55,544行和用户重启后真实API/UI，详见直接risk产品设计v1.3，不能代替本轮动run的surface验收。原标签经单独批准只重建一次并严格匹配`61600e85…`。两候选已停止，模型、§8.2公式和阈值不改；本次无新源码/fit/DB写入/数据准备/环境变量或进程动作，不推导新模型通过。
+> 2026-10-07 验收状态：原P1资金流基线已完成历史评价及持久化，mean Rank IC=`0.02973212294698707`（原10D/358评价日口径）；2026-10-07复用368预测日期/48,208条既有行，真实历史日期/API/无mock浏览器与文件记录登记已闭合，surface=`AVAILABLE_EXPERIMENTAL`、capability=`RESEARCH_PREDICTION_AVAILABLE_FORWARD_UNCONFIRMED`、forward=`NOT_STARTED`、advisory=`NOT_AVAILABLE`。2026-09-22的输入阻断只作历史。原冻结HMM效果IC=`0.009072776767716752 < 0.02`。§8.2设计#5433及源码/结果#5444均已合入，#5444 merge=`2fa41eab6b7efc76173ae3a0ced4143006b1671c`；R1双process零fit终态`BELOW_BINDING_MBE`，IC=`-0.009341302842128188`。独立risk双process共2fit达到development效果要求：precision lift=`0.1174666556015582`、recall=`0.4121112481161803`，仍`FORWARD_UNCONFIRMED`；其完整产品#5449已合入并完成DEV/生产55,544行和用户重启后真实API/UI，详见直接risk产品设计v1.3，不能代替本轮动run的surface验收。原标签经单独批准只重建一次并严格匹配`61600e85…`。两候选已停止，模型、§8.2公式和阈值不改；本次无新源码/fit/DB写入/数据准备/环境变量或进程动作，不推导新模型通过。
 > 完成定义：源码合入、模型评价、产品表面及生产状态分别核算。当前用户将QE验证后置，近期按父蓝图推进轮动改进与独立风险，不要求为模型结论执行DDL/DML或发布；真实API/UI仍不得由离线结果代报。
 
 ## 1. Background、目标与非目标
@@ -419,7 +419,7 @@ Risk终态为`DEVELOPMENT_RISK_EFFECT_REACHED_FORWARD_UNCONFIRMED`，canonical a
 |---|---|---|---|---|
 | F-011 | formal_state_effect.neutral_rescore/neutral_effect_repeat；risk_l2.fit_predict/evaluate；两个显式CLI | backend/tests/hmm_risk/test_formal_state_effect.py；backend/tests/hmm_risk/test_risk_l2.py；§8.4真实双process结果 | APPROVED_BY_USER_SOURCE_MERGED_R1_BELOW_MBE_RISK_DEVELOPMENT_EFFECT_REACHED | R1独立终态IC=-0.00934，不发布；risk lift=0.11747/recall=0.41211达development要求，未forward确认；源码#5444已合入，模型结果不自动推导产品或成本后增益 |
 | F-012 | formal_state_input._l2_stock_facts复用当前C-010/A5；risk_l2.prepare_file_inputs | backend/tests/hmm_risk/test_formal_state_input.py；test_risk_l2.py；§8.4完整file-only preflight和标签hash匹配 | APPROVED_BY_USER_FILE_ONLY_PREFLIGHT_PASS_V17_FROZEN | 131/20D及601/591/424/414完整；真实fit 74,144行；合法NA保留，原4个semantic不足不排除；DB/active/data写入=0，冻结identity未改 |
-| F-013 | 已有rotation_l2_prediction/router/dashboard与文件产品验证存储；§8.2不发布R1新版本 | backend/tests/hmm_risk/test_rotation_l2_prediction.py；§7.4真实日期/API/无mock浏览器及receipt业务身份读回；父蓝图§1.9 | APPROVED_BY_USER_L2_REAL_API_UI_VERIFIED_AVAILABLE_EXPERIMENTAL | P1既有资金流研究表面完成；368日期/48,208条既有行与完整目录保留，forward未确认/advisory不可用，不代报新HMM/R1/风险模型或场景净增益通过 |
+| F-013 | 已有rotation_l2_prediction/router/dashboard与文件产品验证存储；§8.2不发布R1新版本 | backend/tests/hmm_risk/test_rotation_l2_prediction.py；§7.4真实日期/API/无mock浏览器及receipt业务身份读回；父蓝图§1.1资金流基线行 | APPROVED_BY_USER_L2_REAL_API_UI_VERIFIED_AVAILABLE_EXPERIMENTAL | P1既有资金流研究表面完成；368日期/48,208条既有行与完整目录保留，forward未确认/advisory不可用，不代报新HMM/R1/风险模型或场景净增益通过 |
 
 ## 13. DESIGN-COMPLIANCE-001与审核记录
 
@@ -461,7 +461,7 @@ Risk终态为`DEVELOPMENT_RISK_EFFECT_REACHED_FORWARD_UNCONFIRMED`，canonical a
 
 ### 13.3 v1.7 P1结果同步两轮复审
 
-第一轮作者自审核对既有receipt、run/model/input/mapping/quote/row身份与真实overview及三个历史日期API/UI；保持368预测日与358评价日、131目录与130可用的语义分离，修正当前摘要和F-013旧pending，并保留所有历史审核与旧版本行。第二轮核对父蓝图§1.9/§7/Index/Matrix与本§7.4，确认本次仅复用既有结果、正式文件登记和真实交互验证；没有重训/重建标签/重新导入/读tail/DB写入/数据或源码修改，未绑定环境变量或控制进程。DESIGN-COMPLIANCE-001：全量目录不缩为展示子集；typed不可用与合法NA不补值；其他模块/旧模型不迁移；不新增模型/统计/资源/审批门。两轮为作者复审，非独立第三方；文档F2/diff检查不替代模型或经济验收。
+第一轮作者自审核对既有receipt、run/model/input/mapping/quote/row身份与真实overview及三个历史日期API/UI；保持368预测日与358评价日、131目录与130可用的语义分离，修正当前摘要和F-013旧pending，并保留所有历史审核与旧版本行。第二轮核对当时的父蓝图§1.9/§7/Index/Matrix与本§7.4，确认本次仅复用既有结果、正式文件登记和真实交互验证；没有重训/重建标签/重新导入/读tail/DB写入/数据或源码修改，未绑定环境变量或控制进程。DESIGN-COMPLIANCE-001：全量目录不缩为展示子集；typed不可用与合法NA不补值；其他模块/旧模型不迁移；不新增模型/统计/资源/审批门。两轮为作者复审，非独立第三方；文档F2/diff检查不替代模型或经济验收。
 
 ## 14. Production gates、参考与变更
 
