@@ -114,8 +114,8 @@
   },
   "first_seen_at": "2026-12-01T08:12:11.992634Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "92b1d110f4f1197c4c0ec7b37bfbcd677852723c",
+  "fixed_at": "2026-12-01T08:34:45Z",
   "github_issue_number": 7499,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7499",
   "last_seen_at": "2026-12-01T08:12:11.992634Z",
@@ -123,6 +123,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7500",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -149,6 +150,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -160,7 +162,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P2",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2295",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "4910a1731756f242",
+    "recorded_at": "2026-12-01T08:35:51.045045Z",
+    "runtime_contract_digest": "51f68baf253110d5a517f2835924549cd9f9e70a2f80336f16205bf2f24d5e3c",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "fee9f354bf565e3b547120f5bc405b351d65a449",
+    "source_merge_commit": "92b1d110f4f1197c4c0ec7b37bfbcd677852723c",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7500",
+    "validation_evidence": [
+      "python -m nox -s l0 -> passed",
+      "pytest -q backend/tests/hmm_data_source/test_coefficient_extension.py -m (not integration) -> 77 passed"
+    ],
+    "validation_evidence_digest": "cd6b3a52e64eea8b3397ed6c88f2ac6d61248f2d83e6537b7188fc69c4ce8e21"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "hmm"
   ],
@@ -169,6 +193,10 @@
     "fingerprint": "ba262bac4592cf314f95ee47",
     "source_event_id": "FE-20261201-ba262bac4592"
   },
+  "validation_evidence": [
+    "python -m nox -s l0 -> passed",
+    "pytest -q backend/tests/hmm_data_source/test_coefficient_extension.py -m (not integration) -> 77 passed"
+  ],
   "verification_budget": {
     "budget": "light",
     "ci_premerge_plans": [],
