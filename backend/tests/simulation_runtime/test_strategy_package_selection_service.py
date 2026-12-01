@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 
+from backend.services.advisory_program import AdvisoryProgramService, InMemoryAdvisoryProgramRepository
 from backend.services.canonical_equity_pit import (
     CANONICAL_PIT_AUTHORITY_ID,
     CANONICAL_PIT_RULE_VERSION,
@@ -15,7 +18,10 @@ from backend.services.canonical_equity_pit import (
 )
 from backend.services.selection_center.canonical_pit_runtime import (
     CANONICAL_PIT_RUNTIME_LEASE_KEY,
+    CANONICAL_PIT_RUNTIME_PROFILE_KEY,
     CanonicalPitGenerationDriftError,
+    CanonicalPitRuntimeError,
+    SelectionPitRuntimeLease,
     migrate_runtime_config_to_canonical_pointer,
 )
 from backend.services.selection_center.models import SelectionMode, SelectionRunStatus
@@ -224,7 +230,205 @@ class DriftingPitAuthorityResolver(StaticPitAuthorityResolver):
         return _pit_binding(4 if self.calls == 1 else 5)
 
 
-def test_strategy_package_selection_freezes_canonical_pit_generation_once() -> None:
+def _advisory_pit_clock_case():
+    from backend.services.selection_center.risk_policy import StPitRiskDecisionProvider, StockRiskPolicyService
+    d, t = date(2026, 11, 20), date(2026, 11, 23)
+    rows = [{"symbol": "000001.SZ", "score": .9, "rank": 1, "reference_price": 10.},
+            {"symbol": "000002.SZ", "score": .8, "rank": 2, "reference_price": 11.}]
+    packages, artifacts, manifest, runtime = _package_with_artifact(rows)
+    class Resolver(StaticPitAuthorityResolver):
+        binding = replace(_pit_binding(4), coverage_end=d)
+        def resolve_live_binding(self):
+            self.calls += 1
+            return self.binding
+    resolver = Resolver()
+    program = SimpleNamespace(package_mode="single_package", package_ids=[manifest.package_id],
+                              target_count=1, review_policy={"rank_exit_threshold": 1})
+    config = _runtime_config(top_k=1)
+    config["runtime_profile"]["risk_policy"] = {"enabled": True, "providers": ["st_pit"]}
+    config["selection_artifact_config"] = {"auto_generate": False}
+    config = AdvisoryProgramService._with_advisory_date_context(config, target_trade_date=t, selection_as_of_trade_date=d)
+    config = AdvisoryProgramService._review_runtime_config(program, config)
+    _seed_artifact(artifacts, manifest, rows, trade_date=t, runtime_config=config)
+    reads = []
+    def spans(symbols, day, key, *, rule_version):
+        reads.append(day)
+        assert day == d
+        return [(s, date(2018, 8, 1), d, "ipo_252td", "generation_end", rule_version, {}) for s in symbols]
+    risk = StockRiskPolicyService(providers={"st_pit": StPitRiskDecisionProvider(span_loader=spans,
+        target_event_loader=lambda symbols, day, target, lease: [(symbols[0], "st_negative", target, day, False, {})])})
+    repository = InMemorySimulationRuntimeRepository()
+    service = _selection_service(packages, runtime, repository, pit_authority_resolver=resolver)
+    service.risk_policy_service = risk
+    return SimpleNamespace(service=service, packages=packages, artifacts=artifacts, manifest=manifest, runtime=runtime,
+        resolver=resolver, repository=repository, config=config, program=program, reads=reads, d=d, t=t,
+        kwargs=dict(package_ids=[manifest.package_id], mode=SelectionMode.SINGLE_PACKAGE, trade_date=t,
+                    data_source="DB_HISTORICAL", runtime_config=config))
+
+
+def test_advisory_weekend_uses_d_pit_through_risk_and_t_evidence():
+    case = _advisory_pit_clock_case()
+    result = case.service.run_selection(**case.kwargs)
+    assert [item.symbol for item in result.aggregate_results] == ["000002.SZ"]
+    assert case.reads == [case.d]
+    lease = result.runtime_config[CANONICAL_PIT_RUNTIME_LEASE_KEY]
+    assert lease["coverage_end"] == "2026-11-20" and lease["activation_generation"] == 4
+    evidence = result.evidence_by_package[case.manifest.package_id]
+    assert evidence.target_trade_date == case.t and evidence.cutoff_date == case.d
+    assert evidence.evidence_payload_json[CANONICAL_PIT_RUNTIME_LEASE_KEY] == lease
+    assert result.runtime_config["advisory_date_context"]["target_trade_date"] == "2026-11-23"
+    assert case.resolver.calls == 2  # Admission and the unchanged final drift guard.
+
+
+def test_same_target_without_advisory_context_still_requires_t_coverage():
+    case = _advisory_pit_clock_case()
+    case.config.pop("advisory_date_context")
+    with pytest.raises(CanonicalPitRuntimeError, match="coverage does not include"):
+        case.service.run_selection(**case.kwargs)
+    assert not case.reads
+
+
+def test_advisory_d_not_covered_is_rejected_before_risk_or_evidence():
+    case = _advisory_pit_clock_case()
+    case.resolver.binding = replace(case.resolver.binding, coverage_end=date(2026, 11, 19))
+    with pytest.raises(CanonicalPitRuntimeError, match="coverage does not include"):
+        case.service.run_selection(**case.kwargs)
+    assert not case.reads
+
+
+def test_advisory_package_cannot_override_shared_observation_date():
+    case = _advisory_pit_clock_case()
+    override = deepcopy(case.config["advisory_date_context"])
+    override["selection_as_of_trade_date"] = "2026-11-19"
+    case.config[case.manifest.package_id] = {"advisory_date_context": override}
+    with pytest.raises(CanonicalPitRuntimeError, match="fixed D/T"):
+        case.service.run_selection(**case.kwargs)
+    assert not case.reads
+
+
+def test_advisory_pointer_drift_still_prevents_evidence(monkeypatch):
+    case = _advisory_pit_clock_case()
+    compute = case.service.selection_computation.compute
+    def drift(**kwargs):
+        result = compute(**kwargs)
+        case.resolver.binding = replace(case.resolver.binding, activation_generation=5)
+        return result
+    monkeypatch.setattr(case.service.selection_computation, "compute", drift)
+    monkeypatch.setattr(case.service, "_build_operational_evidence_by_package", lambda **_: pytest.fail("drift must block evidence"))
+    with pytest.raises(CanonicalPitGenerationDriftError):
+        case.service.run_selection(**case.kwargs)
+
+
+class RollingPitAuthorityResolver(StaticPitAuthorityResolver):
+    def __init__(self, *, verified=True):
+        super().__init__()
+        self.previous = replace(_pit_binding(4), coverage_end=date(2026, 10, 21))
+        self.binding = replace(self.previous, coverage_end=date(2026, 10, 23), state_source_digest="c" * 64)
+        self.verified = verified
+
+    def resolve_live_binding(self):
+        self.calls += 1
+        return self.binding
+
+    def verifies_rolling_predecessor(self, *, current, source_digest, coverage_start, coverage_end):
+        return (self.verified and current == self.binding
+                and (source_digest, coverage_start, coverage_end)
+                == (self.previous.state_source_digest, self.previous.coverage_start, self.previous.coverage_end))
+
+
+def _frozen_pit_release_case():
+    rows = [
+        {"symbol": "000001.SZ", "score": 0.9, "rank": 1, "reference_price": 10.0},
+        {"symbol": "000002.SZ", "score": 0.8, "rank": 2, "reference_price": 11.0},
+    ]
+    packages, artifacts, manifest, runtime = _package_with_artifact(rows)
+    repository = InMemorySimulationRuntimeRepository()
+    resolver = RollingPitAuthorityResolver()
+    config = migrate_runtime_config_to_canonical_pointer(_runtime_config())
+    config[CANONICAL_PIT_RUNTIME_LEASE_KEY] = SelectionPitRuntimeLease.from_binding(resolver.previous).as_dict()
+    _seed_artifact(artifacts, manifest, rows, runtime_config=config)
+    release = _release_for(manifest, config, repository, release_metadata={"selection_runtime_config": config})
+    computation = RecordingSelectionComputation()
+    service = _selection_service(packages, runtime, repository,
+        selection_computation=computation, pit_authority_resolver=resolver)
+    return SimpleNamespace(service=service, repository=repository, resolver=resolver,
+        release=release, config=config, computation=computation,
+        kwargs=dict(package_ids=[manifest.package_id], mode=SelectionMode.SINGLE_PACKAGE,
+            trade_date=date(2024, 1, 2), data_source="DB_HISTORICAL", runtime_config={}, runtime_release=release))
+
+
+def test_release_selection_inherits_verified_rolling_pit_without_rebinding():
+    case = _frozen_pit_release_case()
+    original = case.release.model_dump(mode="json")
+    result = case.service.run_selection(**case.kwargs)
+    lease = case.config[CANONICAL_PIT_RUNTIME_LEASE_KEY]
+    assert result.runtime_config[CANONICAL_PIT_RUNTIME_LEASE_KEY] == lease
+    assert case.release.model_dump(mode="json") == original
+    assert [(row.symbol, row.score) for row in result.aggregate_results] == [("000001.SZ", 0.9), ("000002.SZ", 0.8)]
+    evidence = next(iter(result.evidence_by_package.values()))
+    assert evidence.evidence_payload_json[CANONICAL_PIT_RUNTIME_LEASE_KEY] == lease
+    assert evidence.release_hash == case.release.release_hash
+    assert case.resolver.calls == 2
+
+
+@pytest.mark.parametrize("fault", ["unverified_prefix", "generation", "request_lease", "request_profile", "day_outside_lease"])
+def test_release_pit_inheritance_rejects_unproven_or_rebound_identity_before_compute(fault):
+    case = _frozen_pit_release_case()
+    if fault == "unverified_prefix":
+        case.resolver.verified = False
+    elif fault == "generation":
+        case.resolver.binding = replace(case.resolver.binding, activation_generation=5)
+    elif fault == "request_lease":
+        case.kwargs["runtime_config"] = {
+            CANONICAL_PIT_RUNTIME_LEASE_KEY: SelectionPitRuntimeLease.from_binding(case.resolver.binding).as_dict()}
+    elif fault == "request_profile":
+        case.kwargs["runtime_config"] = {"canonical_pit_authority_profile": {"authority_id": "other"}}
+    else:
+        case.kwargs["trade_date"] = date(2026, 10, 23)
+    error = CanonicalPitGenerationDriftError if fault in {"unverified_prefix", "generation"} else RuntimeConfigInvalidError
+    with pytest.raises(error):
+        case.service.run_selection(**case.kwargs)
+    assert not case.computation.calls
+
+
+def test_release_pit_drift_during_computation_still_blocks_evidence_write(monkeypatch):
+    case = _frozen_pit_release_case()
+    compute = case.computation.compute
+
+    def drift(**kwargs):
+        result = compute(**kwargs)
+        case.resolver.binding = replace(case.resolver.binding, activation_generation=5)
+        return result
+
+    monkeypatch.setattr(case.computation, "compute", drift)
+    monkeypatch.setattr(case.service, "_build_operational_evidence_by_package",
+        lambda **_: pytest.fail("evidence must not be written after PIT drift"))
+    with pytest.raises(CanonicalPitGenerationDriftError):
+        case.service.run_selection(**case.kwargs)
+
+
+@pytest.mark.parametrize("field", [CANONICAL_PIT_RUNTIME_PROFILE_KEY, CANONICAL_PIT_RUNTIME_LEASE_KEY])
+def test_package_config_cannot_replace_shared_pit_binding(field):
+    case = _frozen_pit_release_case()
+    package_id = case.kwargs["package_ids"][0]
+    case.kwargs["runtime_config"] = {package_id: {field: None}}
+
+    with pytest.raises(RuntimeConfigInvalidError, match="selection run's PIT binding"):
+        case.service.run_selection(**case.kwargs)
+
+    assert not case.computation.calls
+
+
+def test_unbound_new_selection_does_not_inherit_an_old_lease():
+    case = _frozen_pit_release_case()
+    case.kwargs.update(runtime_release=None, runtime_config=case.config)
+    with pytest.raises(CanonicalPitRuntimeError, match="supplied canonical PIT lease differs"):
+        case.service.run_selection(**case.kwargs)
+    assert not case.computation.calls
+
+
+@pytest.mark.parametrize("explicit_pointer_profile", [True, False])
+def test_strategy_package_selection_freezes_canonical_pit_generation_once(explicit_pointer_profile) -> None:
     rows = [
         {"symbol": "000001.SZ", "score": 0.9, "rank": 1, "reference_price": 10.0},
         {"symbol": "000002.SZ", "score": 0.8, "rank": 2, "reference_price": 11.0},
@@ -233,7 +437,11 @@ def test_strategy_package_selection_freezes_canonical_pit_generation_once() -> N
     runtime_repo = InMemorySimulationRuntimeRepository()
     resolver = StaticPitAuthorityResolver()
     recording = RecordingSelectionComputation()
-    config = migrate_runtime_config_to_canonical_pointer(_runtime_config(top_k=2))
+    config = _runtime_config(top_k=2)
+    if explicit_pointer_profile:
+        config = migrate_runtime_config_to_canonical_pointer(config)
+    else:
+        config["st_pit_authoritative"] = True
     _seed_artifact(artifact_repo, manifest, rows, runtime_config=config)
 
     result = _selection_service(
@@ -570,6 +778,45 @@ def test_selection_center_uses_shared_selection_evidence_service() -> None:
     assert runtime_repo.get_daily_selection_evidence(evidence_id).package_id == manifest.package_id
     assert evidence_refs["artifact_hash_by_package"][manifest.package_id]
     assert [item.symbol for item in run.aggregate_results] == ["000001.SZ", "000002.SZ"]
+
+
+def test_advisory_and_simulation_share_package_and_global_pit():
+    rows = [{"symbol": "000001.SZ", "score": 0.9, "rank": 1, "reference_price": 10.0}]
+    packages, artifacts, manifest, runtime = _package_with_artifact(rows)
+    repository = InMemorySimulationRuntimeRepository()
+    authority = StaticPitAuthorityResolver()
+    selection = _selection_service(packages, runtime, repository, pit_authority_resolver=authority)
+    center = SelectionCenterService(
+        repository=InMemorySelectionCenterRepository(),
+        package_repository=packages,
+        strategy_selection_service=selection,
+    )
+    advisory = AdvisoryProgramService(repository=InMemoryAdvisoryProgramRepository(), selection_service=center)
+    program = SimpleNamespace(
+        package_mode="single_package", package_ids=[manifest.package_id],
+        target_count=1, review_policy={"rank_exit_threshold": 1},
+    )
+    trade_date = date(2024, 1, 2)
+    config = _runtime_config(top_k=1)
+    config["selection_artifact_config"] = {"auto_generate": False, "pit_mode": "NONE", "inference_backend": "wsl"}
+    _seed_artifact(artifacts, manifest, rows, runtime_config=config)
+
+    advisory_run = advisory._selection_run_for_review(
+        program=program, trade_date=trade_date, selection_run_id=None, data_source="DB_HISTORICAL", runtime_config=config,
+    )
+    lease = advisory_run.runtime_config[CANONICAL_PIT_RUNTIME_LEASE_KEY]
+    simulation_config = migrate_runtime_config_to_canonical_pointer(config)
+    simulation_config[CANONICAL_PIT_RUNTIME_LEASE_KEY] = lease
+    release = _release_for(manifest, simulation_config, repository,
+        release_metadata={"selection_runtime_config": simulation_config})
+    simulation_run = selection.run_selection(
+        package_ids=[manifest.package_id], mode=SelectionMode.SINGLE_PACKAGE, trade_date=trade_date,
+        data_source="DB_HISTORICAL", runtime_release=release,
+    )
+    assert simulation_run.runtime_config[CANONICAL_PIT_RUNTIME_LEASE_KEY] == lease
+    assert simulation_run.manifest_sha256_by_package == advisory_run.manifest_sha256_by_package
+    assert [row.symbol for row in advisory_run.aggregate_results] == [row.symbol for row in simulation_run.aggregate_results]
+    assert authority.calls == 4
 
 
 def test_strategy_package_selection_refreshes_default_binding_after_pit_finalization() -> None:

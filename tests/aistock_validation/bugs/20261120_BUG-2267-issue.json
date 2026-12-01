@@ -1,0 +1,312 @@
+{
+  "actual": "11/20分区VALID且实际5229行，晚间增量因三只股票退市后无行情的旧因子行被全历史核对误阻塞。按明确退市生命周期隔离无交易且源端无记录的旧行，保留现有旧行和真实成交缺失的拒绝，避免误改历史基准。",
+  "allowed_write_scope": [
+    "backend/services/adj_factor_history_reconciler.py",
+    "backend/tests/services/test_adj_factor_history_reconciler.py",
+    "tests/aistock_validation/bugs/20261120_BUG-2267-issue.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2267",
+  "closed_at": "2026-12-01T03:37:36.949500Z",
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-11-20T16:05:08.696942Z",
+  "description": "11/20分区VALID且实际5229行，晚间增量因三只股票退市后无行情的旧因子行被全历史核对误阻塞。按明确退市生命周期隔离无交易且源端无记录的旧行，保留现有旧行和真实成交缺失的拒绝，避免误改历史基准。",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261120-524d5bb66784",
+      "timestamp": "2026-11-20T16:05:08.696925Z"
+    }
+  ],
+  "evidence_uris": [],
+  "expected": "Expected behavior should be restored.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/adj_factor_history_reconciler.py",
+      "backend/tests/services/test_adj_factor_history_reconciler.py",
+      "tests/aistock_validation/bugs/20261120_BUG-2267-issue.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/services/adj_factor_history_reconciler.py",
+      "backend/tests/services/test_adj_factor_history_reconciler.py",
+      "tests/aistock_validation/bugs/20261120_BUG-2267-issue.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/adj_factor_history_reconciler.py",
+        "backend/tests/services/test_adj_factor_history_reconciler.py"
+      ],
+      "impacted_modules": [
+        "local_data",
+        "qlib_data",
+        "qe.core",
+        "paper_v2",
+        "selection_center"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/adj_factor_history_reconciler.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2",
+            "selection_center"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_tushare_sync_engine"
+        },
+        {
+          "file": "backend/tests/services/test_adj_factor_history_reconciler.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2",
+            "selection_center"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_tushare_sync_engine"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/adj_factor_history_reconciler.py",
+        "backend/tests/services/test_adj_factor_history_reconciler.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/adj_factor_history_reconciler.py",
+      "backend/tests/services/test_adj_factor_history_reconciler.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/adj_factor_history_reconciler.py",
+      "backend/tests/services/test_adj_factor_history_reconciler.py"
+    ]
+  },
+  "first_seen_at": "2026-11-20T16:05:08.696942Z",
+  "fix_branch": null,
+  "fix_commit": "c2eb34a738a6c65064d23cb6c26794b00907a671",
+  "fixed_at": "2026-11-20T16:14:47Z",
+  "github_issue_number": 7399,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7399",
+  "last_seen_at": "2026-11-20T16:05:08.696942Z",
+  "module": "local_data",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7401",
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "data_sync_autonomy_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_contract_id": "local_data_freshness",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/local-data/overview",
+    "database_readback_ref": "http://127.0.0.1:8001/api/v1/local-data/integrity/days/2026-11-20",
+    "fresh_process_evidence": [
+      "Fresh worktree Python executed 45 focused adj-factor reconciler tests. Explicit past-delist dates preserve legacy rows both unchanged and during a legitimate restatement, missing in-scope history and contradictory trades fail. Read-only source SQL bound the three actual symbols to the checked delist dates with zero later traded-price dates. Production DML and collectors were not invoked."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_worktrees/BUG-2267-close-sync-20261120/tmp/issue_workflow/BUG-2267/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2267",
+      "business_smoke_semantic": {
+        "contract_id": "local_data_freshness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "f23ba2fea91167937b7ff2b852ba7811b3c98f9d4851b6f2049773e577d40a40",
+      "expected_identity": "c2eb34a738a6c65064d23cb6c26794b00907a671",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-11-21T15:38:55.604549Z",
+      "mode": "read_only",
+      "observed_identity": "fd8c4d6d5d855c847088ae12a78ef29de1bfae76",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "7392b0b0f80de2b54fda7fd8df12385478019c1ac2cbe02c054b11d1525be2ca",
+      "receipt_sha256": "00c2478b8286b3242ab95d9a7dafe000882a99345982ea8a71cbb8d4e689e105",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "3a77ede8eaff3396798787dde3238916c4798a6440dfc35a552a4553826dacc9",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
+    "provisional": false,
+    "runtime_identity_match": true,
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2267",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "7e949787025ce4b0",
+    "recorded_at": "2026-11-20T16:15:42.120383Z",
+    "runtime_contract_digest": "f23ba2fea91167937b7ff2b852ba7811b3c98f9d4851b6f2049773e577d40a40",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "a5efd3c6f44be1de32a517d93c925c6f46e5905a",
+    "source_merge_commit": "c2eb34a738a6c65064d23cb6c26794b00907a671",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7401",
+    "validation_evidence": [
+      "validation-receipt: id=46c4817f4c72821c commit=a5efd3c6f44be1de32a517d93c925c6f46e5905a kind=nox plan=l0 status=passed command=`python -m nox -s l0 -- --changed-only` result=`passed, 0 blocking`"
+    ],
+    "validation_evidence_digest": "b75f7c65a3bb411bb034acf57ec8e288d66eea972b795d51b015208878186a13"
+  },
+  "status": "verified",
+  "suspected_modules": [
+    "local_data"
+  ],
+  "title": "复权因子历史核对把退市后旧行误判为当日同步失败",
+  "trigger_condition": {
+    "fingerprint": "524d5bb66784061b14d174f3",
+    "source_event_id": "FE-20261120-524d5bb66784"
+  },
+  "validation_evidence": [
+    "validation-receipt: id=46c4817f4c72821c commit=a5efd3c6f44be1de32a517d93c925c6f46e5905a kind=nox plan=l0 status=passed command=`python -m nox -s l0 -- --changed-only` result=`passed, 0 blocking`"
+  ],
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "local_data",
+        "data_sync_autonomy"
+      ],
+      "plans": [
+        "data_sync_autonomy_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "local_data",
+          "data_sync_autonomy"
+        ],
+        "plans": [
+          "data_sync_autonomy_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

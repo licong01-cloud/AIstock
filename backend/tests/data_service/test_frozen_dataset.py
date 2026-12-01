@@ -2,6 +2,7 @@
 from datetime import date
 import hashlib
 import json
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -79,6 +80,223 @@ def make_dataset(root):
         "generation": "test-1", "controller_paths": {"candidate_root": str(root)},
         "components": {"dataset_manifest_file_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}}))
     return profile
+
+
+def add_static_projection(root, frame):
+    """Publish a real tiny projection through the fixture's existing manifest."""
+    target = root / "factors/static_factors.parquet"
+    frame.to_parquet(target)
+    manifest_path = root / "qe_dataset_manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["components"]["static_factors"] = {"path": "factors/static_factors.parquet",
+        "sha256": hashlib.sha256(target.read_bytes()).hexdigest(), "size": target.stat().st_size}
+    manifest_path.write_text(json.dumps(manifest))
+    profile_path = root / "active.json"
+    profile = json.loads(profile_path.read_bytes())
+    profile["components"]["dataset_manifest_file_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    profile_path.write_text(json.dumps(profile))
+    return profile_path
+
+
+def test_static_projection_extension_preserves_original_binding_and_exact_na(tmp_path):
+    from copy import deepcopy
+    from backend.data_service.frozen_dataset import extend_static_projection_binding
+    make_dataset(tmp_path)
+    index = pd.MultiIndex.from_product([pd.to_datetime(DAYS), [SYMBOL]], names=["datetime", "instrument"])
+    expected = pd.DataFrame({"original_derived": [0.5, np.nan, 1.25]}, index=index)
+    profile = add_static_projection(tmp_path, expected)
+    old = freeze_dataset_binding(profile)
+    before = deepcopy(old)
+    bound = extend_static_projection_binding(old)
+    assert old == before and bound["binding_hash"] != old["binding_hash"]
+    assert bound["profile"] == old["profile"] and bound["bin_stat_lease"] == old["bin_stat_lease"]
+    assert set(bound["files"]) - set(old["files"]) == {"static_factors"}
+    assert all(bound["files"][k] == v for k, v in old["files"].items())
+    dataset = FrozenDataset(bound, consumer_scope="ADVISORY", run_id="original-static")
+    pd.testing.assert_frame_equal(dataset.static_factors([SYMBOL], DAYS[0], DAYS[2]), expected)
+    assert dataset.read_receipts[-1]["component"] == "static_factors"
+
+
+def test_static_projection_extension_never_invents_a_producer_pin(tmp_path):
+    from backend.data_service.frozen_dataset import extend_static_projection_binding
+    old = freeze_dataset_binding(make_dataset(tmp_path))
+    with pytest.raises(FrozenDatasetError, match="producer pin"):
+        extend_static_projection_binding(old)
+
+
+def test_declared_static_projection_cannot_fall_back_after_content_changes(tmp_path):
+    from backend.data_service.frozen_dataset import extend_static_projection_binding
+    make_dataset(tmp_path)
+    index = pd.MultiIndex.from_product([pd.to_datetime(DAYS), [SYMBOL]], names=["datetime", "instrument"])
+    profile = add_static_projection(tmp_path, pd.DataFrame({"raw": 1.}, index=index))
+    bound = extend_static_projection_binding(freeze_dataset_binding(profile))
+    (tmp_path / "factors/static_factors.parquet").write_bytes(b"changed projection")
+    with pytest.raises(FrozenDatasetError, match="content hash"):
+        FrozenDataset(bound, consumer_scope="ADVISORY", run_id="changed").static_factors([SYMBOL], DAYS[0], DAYS[2])
+
+
+def add_daily_model_pins(root, *, omit_volume=False):
+    profile_path = make_dataset(root)
+    manifest_path = root / "qe_dataset_manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    for field in ("open", "high", "low", "close", "volume"):
+        relative = f"day/features/{SYMBOL.lower()}/{field}.day.bin"
+        path = root / relative
+        # Deliberately different from H5, and a genuine missing bin value.
+        np.array([0, 10., np.nan if field == "volume" else 20., 999.], dtype="<f4").tofile(path)
+        if not (omit_volume and field == "volume"):
+            manifest["components"][relative] = {"path": relative,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
+    manifest_path.write_text(json.dumps(manifest))
+    profile = json.loads(profile_path.read_bytes())
+    profile["components"]["dataset_manifest_file_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    profile_path.write_text(json.dumps(profile))
+    return profile_path
+
+
+def test_daily_model_history_uses_producer_bins_and_preserves_na_and_cutoff(tmp_path):
+    dataset = FrozenDataset(freeze_dataset_binding(add_daily_model_pins(tmp_path)),
+                            consumer_scope="ADVISORY", run_id="model-prices")
+    actual = dataset.daily_model_history([SYMBOL], DAYS[0], DAYS[1])
+    assert actual.index.tolist() == [(pd.Timestamp(d), SYMBOL) for d in DAYS[:2]]
+    assert actual.close.tolist() == [10., 20.]
+    assert pd.isna(actual.volume.iloc[-1])
+    assert (actual.close < 999.).all()
+    assert dataset.read_receipts[-1]["verified_file_count"] == 5
+    assert dataset.read_receipts[-1]["component"] == "day_model_bins"
+    path = tmp_path / f"day/features/{SYMBOL.lower()}/volume.day.bin"
+    np.array([0, 9., 8., 7.], dtype="<f4").tofile(path)
+    with pytest.raises(FrozenDatasetError, match="content hash"):
+        dataset.daily_model_history([SYMBOL], DAYS[0], DAYS[1])
+
+
+def test_daily_model_history_never_falls_back_to_h5_without_producer_pin(tmp_path):
+    dataset = FrozenDataset(freeze_dataset_binding(add_daily_model_pins(tmp_path, omit_volume=True)),
+                            consumer_scope="ADVISORY", run_id="model-missing")
+    with pytest.raises(FrozenDatasetError, match="producer pin missing"):
+        dataset.daily_model_history([SYMBOL], DAYS[0], DAYS[1])
+
+
+def test_model_history_obeys_each_days_original_pit_spans_before_sequence(tmp_path):
+    dataset = FrozenDataset(freeze_dataset_binding(make_dataset(tmp_path)),
+                            consumer_scope="ADVISORY", run_id="historical-membership")
+    dataset._pool = ((SYMBOL, str(DAYS[1]), str(DAYS[2])),
+                     (HALT, str(DAYS[0]), str(DAYS[0])), (HALT, str(DAYS[2]), str(DAYS[2])))
+    index = pd.MultiIndex.from_product([pd.to_datetime(DAYS), [SYMBOL, HALT]], names=["datetime", "instrument"])
+    frame = pd.DataFrame({"raw": [1., 2., 3., np.nan, 5., 6.]}, index=index)
+    before = frame.copy(deep=True)
+    actual = dataset.filter_model_history(frame)
+    assert actual.index.tolist() == [(pd.Timestamp(DAYS[0]), HALT), (pd.Timestamp(DAYS[1]), SYMBOL),
+                                     (pd.Timestamp(DAYS[2]), SYMBOL), (pd.Timestamp(DAYS[2]), HALT)]
+    assert actual.raw.tolist() == [2., 3., 5., 6.]
+    pd.testing.assert_frame_equal(frame, before)
+    assert dataset.read_receipts[-1]["read_purpose"] == "original_model_history"
+
+
+def make_monthly_dataset(root):
+    """Tiny real files in the monthly v4 producer's path-indexed layout."""
+    profile_path = make_dataset(root)
+    base = root / "components"
+    day, minute, factors = (base / name for name in (
+        "daily_bin_candidate", "minute_bin_candidate", "factor_h5_static_candidate_v2"))
+    for source, target in ((root / "day", day), (root / "minute", minute), (root / "factors", factors)):
+        shutil.copytree(source, target)
+    factor_meta = json.loads((factors / "meta.json").read_bytes())
+    factor_meta["universe_key"] = "TEST_PIT"
+    (factors / "meta.json").write_text(json.dumps(factor_meta))
+    (minute / "calendars/1min.txt").write_bytes((minute / "calendars/minute.txt").read_bytes())
+    (minute / "instruments").mkdir()
+    (minute / "instruments/all.txt").write_text(
+        f"{SYMBOL}\t{DAYS[0]}\t{DAYS[-1]}\n{HALT}\t{DAYS[0]}\t{DAYS[-1]}\n")
+    pool = root / "stock_pools/stock_universe.txt"
+    pool.parent.mkdir()
+    pool.write_text(f"{SYMBOL}\t{DAYS[0]}\t{DAYS[-1]}\n")
+    (day / "instruments/stock_universe.txt").write_bytes(pool.read_bytes())
+    bounds = {"start": str(DAYS[0]), "end": str(DAYS[-1])}
+    for provider in (day, minute):
+        (provider / "meta_export.json").write_text(json.dumps({**bounds, "universe_key": "TEST_PIT",
+            "rule_version": "test-v1", "source_freeze": True, "full_history_content_hash": True}))
+    suspend = base / "suspend_d_daily_candidate_v2"
+    suspend.mkdir()
+    shutil.copyfile(root / "suspend.parquet", suspend / "suspend_d.parquet")
+    (suspend / "meta.json").write_text(json.dumps(bounds))
+    sector = base / "sector_context_candidate_v1"
+    sector.mkdir()
+    shutil.copyfile(root / "sector.parquet", sector / "sector_membership_spans.parquet")
+    shutil.copyfile(root / "sector.json", sector / "sector_code_map.json")
+
+    def pin(path):
+        return {"path": path.relative_to(root).as_posix(),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
+
+    manifest = {"release_id": "test-release", "cutoff_trade_date": str(DAYS[-1]), "components": {
+        path.relative_to(root).as_posix().replace("/", "__"): pin(path)
+        for directory in (base, pool.parent) for path in directory.rglob("*") if path.is_file()},
+        "st_pit_manifest": {"universe_key": "TEST_PIT", "rule_version": "test-v1",
+            "cutoff_trade_date": str(DAYS[-1]), "selection_universe": pin(pool)}}
+    # A leftover internal writer view must never override the formal v4 roles.
+    manifest["components"]["day_selection_universe"] = pin(root / "day/instruments/stock_universe.txt")
+    manifest_path = root / "qe_dataset_manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    profile = {"schema_version": "aistock_active_dataset_profile_v4", "release_id": "test-release",
+        "generation": "test-monthly", "cutoff": str(DAYS[-1]), "controller_paths": {"candidate_root": str(root)},
+        "components": {"dataset_manifest_file_sha256": pin(manifest_path)["sha256"],
+            "day_pins": {"universe_key": "TEST_PIT", "rule_version": "test-v1",
+                "calendar_sha256": pin(day / "calendars/day.txt")["sha256"],
+                "meta_export_sha256": pin(day / "meta_export.json")["sha256"]},
+            "minute_pins": {"universe_key": "TEST_PIT", "rule_version": "test-v1",
+                "calendar_sha256": pin(minute / "calendars/1min.txt")["sha256"],
+                "meta_export_sha256": pin(minute / "meta_export.json")["sha256"],
+                "instruments_sha256": pin(minute / "instruments/all.txt")["sha256"]},
+            "factor_meta_sha256": pin(factors / "meta.json")["sha256"],
+            "suspend_pins": {"parquet_sha256": pin(suspend / "suspend_d.parquet")["sha256"],
+                "metadata_sha256": pin(suspend / "meta.json")["sha256"]},
+            "sector_context_pins": {"component_root": sector.relative_to(root).as_posix(),
+                "membership_file": "sector_membership_spans.parquet", "code_map_file": "sector_code_map.json",
+                "membership_start": str(DAYS[0]), "membership_end": str(DAYS[-1]),
+                "membership_sha256": pin(sector / "sector_membership_spans.parquet")["sha256"],
+                "code_map_sha256": pin(sector / "sector_code_map.json")["sha256"]}}}
+    profile_path.write_text(json.dumps(profile))
+    return profile_path
+
+
+@pytest.mark.parametrize("consumer", ["ADVISORY", "LOCALSIM"])
+def test_monthly_v4_uses_formal_pit_pool_and_keeps_broader_physical_facts(tmp_path, consumer):
+    binding = freeze_dataset_binding(make_monthly_dataset(tmp_path))
+    dataset = FrozenDataset(binding, consumer_scope=consumer, run_id="monthly-read")
+    try:
+        assert dataset.members(DAYS[0]) == [SYMBOL]
+        assert HALT in dataset.h5("daily_pv", [SYMBOL, HALT], DAYS[0], DAYS[0], ["close"]).index.get_level_values("instrument")
+        assert binding["files"]["day_selection_universe"]["path"] == "components/daily_bin_candidate/instruments/stock_universe.txt"
+        assert dataset.raw_minute_rows(SYMBOL, DAYS[0])
+    finally:
+        dataset.close()
+
+
+@pytest.mark.parametrize("drift", ["missing_formal_pool", "pool_identity", "profile_policy", "profile_pin", "cutoff", "fact_bytes"])
+def test_monthly_v4_rejects_missing_or_mixed_pins_instead_of_using_legacy_alias(tmp_path, drift):
+    profile_path = make_monthly_dataset(tmp_path)
+    profile = json.loads(profile_path.read_bytes())
+    path = tmp_path / "qe_dataset_manifest.json"
+    manifest = json.loads(path.read_bytes())
+    if drift == "missing_formal_pool":
+        manifest["components"].pop("components__daily_bin_candidate__instruments__stock_universe.txt")
+    elif drift == "pool_identity":
+        manifest["st_pit_manifest"]["selection_universe"]["sha256"] = "a" * 64
+    elif drift == "profile_policy":
+        profile["components"]["minute_pins"]["rule_version"] = "different"
+    elif drift == "profile_pin":
+        profile["components"]["suspend_pins"]["parquet_sha256"] = "a" * 64
+    elif drift == "cutoff":
+        manifest["cutoff_trade_date"] = str(DAYS[1])
+    else:
+        with (tmp_path / "components/factor_h5_static_candidate_v2/daily_pv.h5").open("ab") as handle:
+            handle.write(b"unpublished change")
+    path.write_text(json.dumps(manifest))
+    profile["components"]["dataset_manifest_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    profile_path.write_text(json.dumps(profile))
+    with pytest.raises(FrozenDatasetError):
+        freeze_dataset_binding(profile_path)
 
 
 def test_frozen_files_are_bounded_by_members_day_and_identity(tmp_path):

@@ -1,0 +1,339 @@
+{
+  "actual": "All raw versions exported without a resolved daily-close view or VIX publication-calendar reconciliation.",
+  "allowed_write_scope": [
+    "backend/data_service/shared_vix_inputs.py",
+    "scripts/reconcile_shared_vix_inputs.py",
+    "backend/tests/test_shared_vix_inputs.py",
+    "tests/aistock_validation/catalog/file_ownership.yaml",
+    "noxfile.py",
+    "tests/aistock_validation/bugs/20261108_BUG-2204-shared-vix-history-lacks-official-date-reconciliation-and-conflict-resol.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2204",
+  "closed_at": "2026-11-14T05:26:53.744052Z",
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-11-08T20:36:01.072306Z",
+  "description": "All raw versions exported without a resolved daily-close view or VIX publication-calendar reconciliation.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261108-3183cc3cf797",
+      "timestamp": "2026-11-08T20:36:01.072306Z"
+    }
+  ],
+  "evidence_uris": [
+    "X:/AIstock_temp/DATA_PREPARATION/vix-shared-reconciliation-20261109/initial-differences.json"
+  ],
+  "expected": "Explicit official VIX daily-close authority, US session dates and unknown historical publication clocks; one corrected daily series plus preserved raw versions and per-date reconciliation.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/data_service/shared_vix_inputs.py",
+      "backend/tests/test_shared_vix_inputs.py",
+      "noxfile.py",
+      "scripts/reconcile_shared_vix_inputs.py",
+      "tests/aistock_validation/bugs/20261108_BUG-2204-shared-vix-history-lacks-official-date-reconciliation-and-conflict-resol.json",
+      "tests/aistock_validation/catalog/file_ownership.yaml"
+    ],
+    "added_files": [
+      "backend/data_service/shared_vix_inputs.py",
+      "scripts/reconcile_shared_vix_inputs.py",
+      "backend/tests/test_shared_vix_inputs.py"
+    ],
+    "changed_files": [
+      "backend/data_service/shared_vix_inputs.py",
+      "backend/tests/test_shared_vix_inputs.py",
+      "noxfile.py",
+      "scripts/reconcile_shared_vix_inputs.py",
+      "tests/aistock_validation/bugs/20261108_BUG-2204-shared-vix-history-lacks-official-date-reconciliation-and-conflict-resol.json",
+      "tests/aistock_validation/catalog/file_ownership.yaml"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/data_service/shared_vix_inputs.py",
+        "scripts/reconcile_shared_vix_inputs.py",
+        "backend/tests/test_shared_vix_inputs.py"
+      ],
+      "impacted_modules": [
+        "local_data",
+        "qlib_data",
+        "qe.core",
+        "paper_v2",
+        "scripts",
+        "tests.backend"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/data_service/shared_vix_inputs.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "scripts/reconcile_shared_vix_inputs.py",
+          "impact_modules": [],
+          "primary_module": "scripts",
+          "risk_level": "medium",
+          "rule_id": "scripts_default"
+        },
+        {
+          "file": "backend/tests/test_shared_vix_inputs.py",
+          "impact_modules": [],
+          "primary_module": "tests.backend",
+          "risk_level": "medium",
+          "rule_id": "backend_tests_default"
+        }
+      ],
+      "risk_levels": [
+        "high",
+        "medium"
+      ],
+      "suggested_scope": [
+        "backend/data_service/shared_vix_inputs.py",
+        "scripts/reconcile_shared_vix_inputs.py",
+        "backend/tests/test_shared_vix_inputs.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/data_service/shared_vix_inputs.py",
+      "scripts/reconcile_shared_vix_inputs.py",
+      "backend/tests/test_shared_vix_inputs.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/data_service/shared_vix_inputs.py",
+      "scripts/reconcile_shared_vix_inputs.py",
+      "backend/tests/test_shared_vix_inputs.py"
+    ]
+  },
+  "first_seen_at": "2026-11-08T20:36:01.072306Z",
+  "fix_branch": null,
+  "fix_commit": "9eec4242638a6d85a0e407e924076a7abb58495b",
+  "fixed_at": "2026-11-08T21:01:46Z",
+  "github_issue_number": 7155,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7155",
+  "last_seen_at": "2026-11-08T20:36:01.072306Z",
+  "module": "local_data",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7156",
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "data_sync_autonomy_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_contract_id": "local_data_freshness",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/ingestion/schedule",
+    "database_readback_ref": "not_required",
+    "fresh_process_evidence": [
+      "Fresh-process CLI verified 2112 official daily closes against the pinned Cboe CSV; independent CSV/Arrow/hashlib readback verified zero missing/extra/close mismatches, all 2059 predecessor observations byte-preserved, and original manifest unchanged. X:/AIstock_temp/DATA_PREPARATION/vix-shared-reconciliation-20261109/independent-readback.json SHA256=498b82349033e102a75a80f68dbe43296e4942446579f249f46088cfba0875a3. No DB, profile, model or process actions."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "X:/AIstock_temp/DATA_PREPARATION/postrestart-aftercare-20261114/BUG-2204-runtime-current-catalog.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2204",
+      "business_smoke_semantic": {
+        "contract_id": "collection",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "3398eb43e9860372b1dfb29e7bd4137a1171cccc5c9274f049e6db388569f601",
+      "contract_digest": "43da59bead214315a418974d46d010f34a5bfd04d70e284bc47347637b3218a2",
+      "expected_identity": "9eec4242638a6d85a0e407e924076a7abb58495b",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-11-14T05:26:47.702557Z",
+      "mode": "read_only",
+      "observed_identity": "38289b56c04e0c22010e34a5d5980f3e74872265",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "a9f7b918029050885cbe6eb1773a6c72c6598d1fd45997404e910fa04061077a",
+      "receipt_sha256": "60197c9cc8037adeae0eca3aa0655154ae7a331f40534e4963c29f45863b97fd",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "81b4e21cbf53539194fe008528ecb6811dd9162452f2fa49530b0c6293ccc418",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
+    "provisional": false,
+    "runtime_identity_match": true,
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2204",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "dce9c0631ac34da6",
+    "recorded_at": "2026-11-08T21:02:49.168241Z",
+    "runtime_contract_digest": "43da59bead214315a418974d46d010f34a5bfd04d70e284bc47347637b3218a2",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "332f66416f452551c418c06093f8bebde97f6f9b",
+    "source_merge_commit": "9eec4242638a6d85a0e407e924076a7abb58495b",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7156",
+    "validation_evidence": [
+      "validation-receipt: id=de45487f47474862 commit=332f66416f452551c418c06093f8bebde97f6f9b kind=nox plan=l0 status=passed command=`python -m nox -s l0 validation_module_registry_l0 validation_catalog_integrity` result=`passed; module and catalog 8 tests each, guardrail blocking=0`",
+      "validation-receipt: id=3a1bd6cd44987d27 commit=332f66416f452551c418c06093f8bebde97f6f9b kind=nox plan=validation_module_registry_l0 status=passed command=`python -m nox -s l0 validation_module_registry_l0 validation_catalog_integrity` result=`passed; module and catalog 8 tests each, guardrail blocking=0`",
+      "validation-receipt: id=b092b2dae1e261a1 commit=332f66416f452551c418c06093f8bebde97f6f9b kind=nox plan=validation_catalog_integrity status=passed command=`python -m nox -s l0 validation_module_registry_l0 validation_catalog_integrity` result=`passed; module and catalog 8 tests each, guardrail blocking=0`",
+      "validation-receipt: id=7490e3fef6ab247f commit=332f66416f452551c418c06093f8bebde97f6f9b kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/test_shared_vix_inputs.py backend/tests/test_tushare_us_market_inputs.py backend/tests/test_tushare_phase1_inputs.py -q` result=`76 passed; independent CSV/Arrow file-only readback PASS with 2112 closes and retained 2059 raw rows, receipt SHA256=498b82349033e102a75a80f68dbe43296e4942446579f249f46088cfba0875a3`"
+    ],
+    "validation_evidence_digest": "0e3a9eacae48e8ce4f426872a1dcd3ccfc23f663d4098392d152bf4f4003fa13"
+  },
+  "status": "verified",
+  "suspected_modules": [
+    "local_data"
+  ],
+  "title": "Shared VIX history lacks official-date reconciliation and conflict resolution",
+  "trigger_condition": {
+    "fingerprint": "3183cc3cf7978310dabcdf37",
+    "source_event_id": "FE-20261108-3183cc3cf797"
+  },
+  "validation_evidence": [
+    "validation-receipt: id=de45487f47474862 commit=332f66416f452551c418c06093f8bebde97f6f9b kind=nox plan=l0 status=passed command=`python -m nox -s l0 validation_module_registry_l0 validation_catalog_integrity` result=`passed; module and catalog 8 tests each, guardrail blocking=0`",
+    "validation-receipt: id=3a1bd6cd44987d27 commit=332f66416f452551c418c06093f8bebde97f6f9b kind=nox plan=validation_module_registry_l0 status=passed command=`python -m nox -s l0 validation_module_registry_l0 validation_catalog_integrity` result=`passed; module and catalog 8 tests each, guardrail blocking=0`",
+    "validation-receipt: id=b092b2dae1e261a1 commit=332f66416f452551c418c06093f8bebde97f6f9b kind=nox plan=validation_catalog_integrity status=passed command=`python -m nox -s l0 validation_module_registry_l0 validation_catalog_integrity` result=`passed; module and catalog 8 tests each, guardrail blocking=0`",
+    "validation-receipt: id=7490e3fef6ab247f commit=332f66416f452551c418c06093f8bebde97f6f9b kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/test_shared_vix_inputs.py backend/tests/test_tushare_us_market_inputs.py backend/tests/test_tushare_phase1_inputs.py -q` result=`76 passed; independent CSV/Arrow file-only readback PASS with 2112 closes and retained 2059 raw rows, receipt SHA256=498b82349033e102a75a80f68dbe43296e4942446579f249f46088cfba0875a3`",
+    "User restart followed by canonical read-only post-restart verification PASS; merged-source descendant identity and native business smoke bound to receipt; production and services unchanged",
+    "Registry safely merged current origin/main; canonical current-catalog post-restart verification PASS; no repeated backend restart, production write or service action"
+  ],
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "local_data",
+        "data_sync_autonomy"
+      ],
+      "plans": [
+        "data_sync_autonomy_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "local_data",
+          "data_sync_autonomy"
+        ],
+        "plans": [
+          "data_sync_autonomy_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

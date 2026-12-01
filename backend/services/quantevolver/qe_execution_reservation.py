@@ -45,6 +45,8 @@ RESERVATION_TRANSITIONS: Mapping[str, frozenset[str]] = {
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _LOOP_ID_RE = re.compile(r"^Loop[1-9][0-9]*$")
 _RESERVATION_ID_RE = re.compile(r"^qer_[0-9a-f]{64}$")
+PREPARED_WORKSPACE_PARAM = "_qe_prepared_workspace"
+PREPARED_ABSOLUTE_TARGET_MODE = "ABSOLUTE_TARGET_REPLAY"
 
 
 def _transaction_connection() -> AbstractContextManager[Any]:
@@ -376,6 +378,8 @@ class QEExecutionReservationRepository:
         allow_same_task_backtest_parallelism: bool = False,
         allow_same_task_parallel_training: bool = False,
         allow_durable_prediction_replay_parallelism: bool = False,
+        prepared_workspace_contract: Mapping[str, Any] | None = None,
+        isolate_prepared_workspace_cohort: bool = False,
         owner_id: str,
         lease_seconds: int,
         claim_source: SourceClaim,
@@ -403,6 +407,11 @@ class QEExecutionReservationRepository:
                         allow_durable_prediction_replay_parallelism
                     ),
                 )
+                if prepared_workspace_contract is not None:
+                    effective_node_capacity = self._prepared_workspace_capacity(
+                        cur, spec, effective_node_capacity, prepared_workspace_contract,
+                        isolate_cohort=isolate_prepared_workspace_cohort,
+                    )
                 existing = self._find_source_reservation(cur, spec.source_kind, spec.source_execution_id)
                 if existing is not None:
                     self._assert_reservation_identity(existing, spec)
@@ -1160,6 +1169,62 @@ class QEExecutionReservationRepository:
         return int(cur.fetchone()["active_count"])
 
     @staticmethod
+    def _prepared_workspace_capacity(
+        cur: Any,
+        spec: QEExecutionReservationSpec,
+        capacity: int,
+        contract: Mapping[str, Any],
+        *,
+        isolate_cohort: bool,
+    ) -> int:
+        """Prove the prepared workspace was enrolled before writing a reservation."""
+        cur.execute(
+            """
+            SELECT custom_params -> %s AS prepared
+            FROM qe_experiments
+            WHERE experiment_id = %s AND custom_params ->> 'execution_node_id' = %s
+            """,
+            (PREPARED_WORKSPACE_PARAM, spec.source_execution_id, spec.node_id),
+        )
+        row = cur.fetchone()
+        if spec.source_kind != "qe_experiment" or not row or row["prepared"] != dict(contract):
+            raise QEExecutionReservationError(
+                "prepared QE workspace registration does not match its submission",
+                reason_code="qe_prepared_workspace_registration_mismatch",
+                context={"source_execution_id": spec.source_execution_id},
+            )
+        if not isolate_cohort or capacity <= 1:
+            return capacity
+        # The caller holds the node lock. Compare active worker identities, not
+        # merely the batch name, before admitting another managed WSL process.
+        cur.execute(
+            """
+            SELECT COUNT(*) AS incompatible_count
+            FROM infra.qe_execution_reservation AS r
+            LEFT JOIN qe_experiments AS e
+              ON r.source_kind = 'qe_experiment'
+             AND e.experiment_id = r.source_execution_id
+             AND e.custom_params ->> 'execution_node_id' = r.node_id
+             AND e.custom_params -> %s ->> 'task_id' = r.qe_task_id
+             AND e.custom_params -> %s ->> 'loop_id' = r.qe_loop_id
+             AND e.custom_params -> %s ->> 'intent_sha256' = r.submission_intent_hash
+            WHERE r.node_id = %s AND r.status = ANY(%s)
+              AND (
+                  e.custom_params -> %s ->> 'batch_sha256' IS DISTINCT FROM %s
+                  OR e.custom_params -> %s ->> 'workload' IS DISTINCT FROM %s
+                  OR e.custom_params -> %s ->> 'compute_kind' IS DISTINCT FROM %s
+                  OR e.custom_params -> %s ->> 'parallel_eligible' IS DISTINCT FROM 'true'
+              )
+            """,
+            (PREPARED_WORKSPACE_PARAM, PREPARED_WORKSPACE_PARAM, PREPARED_WORKSPACE_PARAM,
+             spec.node_id, list(ACTIVE_RESERVATION_STATUSES),
+             PREPARED_WORKSPACE_PARAM, contract["batch_sha256"],
+             PREPARED_WORKSPACE_PARAM, contract["workload"],
+             PREPARED_WORKSPACE_PARAM, contract["compute_kind"], PREPARED_WORKSPACE_PARAM),
+        )
+        return 1 if int(cur.fetchone()["incompatible_count"]) else capacity
+
+    @staticmethod
     def _effective_node_capacity_for_source(
         cur: Any,
         spec: QEExecutionReservationSpec,
@@ -1193,16 +1258,24 @@ class QEExecutionReservationRepository:
                 return 1
             cur.execute(
                 """
-                SELECT COUNT(*) AS eligible_count
+                SELECT attempt.attempt_id, child.run_id, attempt.child_id,
+                       attempt.attempt_no, attempt.retry_mode,
+                       attempt.retry_of_attempt_id, attempt.execution_kind,
+                       attempt.status, attempt.qe_task_id, attempt.qe_loop_id,
+                       attempt.submission_intent_hash, child.input_manifest_json,
+                       child.input_manifest_hash,
+                       run.execution_identity_json AS run_execution_identity_json,
+                       run.execution_identity_hash AS run_execution_identity_hash
                 FROM strategy_pkg.multi_alpha_combine_backtest_child_attempt AS attempt
+                JOIN strategy_pkg.multi_alpha_combine_backtest_child AS child
+                  ON child.child_id = attempt.child_id
+                JOIN strategy_pkg.multi_alpha_combine_backtest_run AS run
+                  ON run.id = child.run_id
                 WHERE attempt.attempt_id = %s AND attempt.node_id = %s
-                  AND attempt.qe_task_id = %s AND attempt.qe_loop_id = %s
-                  AND attempt.submission_intent_hash = %s
                 """,
-                (spec.source_execution_id, spec.node_id, spec.qe_task_id,
-                 spec.qe_loop_id, spec.submission_intent_hash),
+                (spec.source_execution_id, spec.node_id),
             )
-            if int(cur.fetchone()["eligible_count"]) != 1:
+            if not QEExecutionReservationRepository._durable_replay_source_matches(cur.fetchone(), spec):
                 return 1
             cur.execute(
                 """
@@ -1318,6 +1391,10 @@ class QEExecutionReservationRepository:
                       OR lower(
                           COALESCE(evolution_loop.config_json ->> 'prediction_replay', '')
                       ) = 'true'
+                      OR COALESCE(
+                          jsonb_typeof(evolution_loop.config_json -> 'absolute_target_replay'),
+                          ''
+                      ) = 'object'
                   )
               )
             """,
@@ -1330,6 +1407,61 @@ class QEExecutionReservationRepository:
         if int(cur.fetchone()["incompatible_count"]) > 0:
             return 1
         return requested_node_capacity
+
+    @staticmethod
+    def _durable_replay_source_matches(
+        attempt: Mapping[str, Any] | None, spec: QEExecutionReservationSpec,
+    ) -> bool:
+        """Prove a queued intent before the source-claim transaction binds its IDs.
+
+        Already-bound attempts retain exact identity matching. An unbound queued
+        attempt must reconstruct the existing adapter's deterministic task/Loop
+        and intent from its canonical frozen execution identity. Partial or
+        conflicting bindings never grant extra capacity.
+        """
+        if attempt is None:
+            return False
+        bound = tuple(attempt.get(key) for key in ("qe_task_id", "qe_loop_id", "submission_intent_hash"))
+        expected = (spec.qe_task_id, spec.qe_loop_id, spec.submission_intent_hash)
+        if bound == expected:
+            return True
+        if bound != (None, None, None):
+            return False
+        if attempt.get("status") != "queued" or attempt.get("execution_kind") != "remote_execution":
+            return False
+        from backend.services.multi_alpha.durable_identity import validate_execution_identity
+        from backend.services.multi_alpha.durable_models import (
+            artifact_manifest_hash_for, make_attempt_id, make_remote_task_id, submission_intent_hash_for,
+        )
+        try:
+            child_id = str(attempt["child_id"])
+            attempt_no = int(attempt["attempt_no"])
+            if make_attempt_id(child_id, attempt_no) != spec.source_execution_id:
+                return False
+            manifest = attempt["input_manifest_json"]
+            if artifact_manifest_hash_for(manifest) != attempt["input_manifest_hash"]:
+                return False
+            identity = validate_execution_identity(
+                payload=manifest["execution_identity"],
+                identity_hash=manifest["execution_identity_hash"],
+            )
+            if identity.payload["dataset"]["resolved_node_id"] != spec.node_id:
+                return False
+            if (attempt["run_execution_identity_hash"] != identity.identity_hash
+                    or attempt["run_execution_identity_json"] != identity.payload):
+                return False
+            task_id = make_remote_task_id(str(attempt["run_id"]), child_id, attempt_no)
+            # Same contract as QEWorkspacePredBacktestAdapter.prepare_submission_intent.
+            intent_hash = submission_intent_hash_for(
+                child_id=child_id, attempt_no=attempt_no,
+                retry_mode=str(attempt["retry_mode"]),
+                retry_of_attempt_id=attempt.get("retry_of_attempt_id"),
+                execution_identity_hash=identity.identity_hash,
+                node_id=spec.node_id, qe_task_id=task_id, qe_loop_id="Loop1",
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
+        return expected == (task_id, "Loop1", intent_hash)
 
     @staticmethod
     def _assert_reservation_identity(

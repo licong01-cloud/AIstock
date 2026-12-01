@@ -13,6 +13,27 @@ _WORKFLOW_BUDGET_NODE = (
     'test_workflow_automation_has_an_honest_production_denominator'
 )
 
+
+@pytest.mark.parametrize("path", [
+    "backend/services/manual_factor_service.py",
+    "scripts/register_manual_factor.py",
+    "backend/tests/test_manual_factor_service_wsl_output.py",
+])
+def test_manual_factor_registration_has_direct_ci_execution(path: str) -> None:
+    # Each path must route independently: a service change cannot conceal an
+    # unmapped CLI or a changed test that the selected nox session never runs.
+    payload = classifier.classify_changed_files([path])
+    assert payload["workflow_gate"] == "passed"
+    assert payload["backend_sessions"] == ["platform_api_backend"]
+    assert payload["unmapped_code_files"] == []
+    assert payload["unexecuted_test_files"] == []
+    targets, error = classifier._selected_nox_test_targets(
+        repo_root=classifier.ROOT, sessions=payload["backend_sessions"],
+    )
+    assert error is None
+    assert "backend/tests/test_manual_factor_service_wsl_output.py" in targets["platform_api_backend"]
+
+
 def _assert_fields(payload: dict, **expected) -> None:
     """Check each explicit field, retaining boolean/None identity contracts."""
     for field, value in expected.items():
@@ -317,31 +338,6 @@ def test_backend_change_selects_relevant_backend_matrix_slice(tmp_path: Path) ->
     _assert_fields(payload,
         classification='targeted_ci_required', backend_required=True, backend_sessions=['paper_v2_backend'],
     )
-
-    miniqmt_payload = classifier.classify_changed_files(
-        ["backend/services/miniqmt_execution_runtime/runtime.py"],
-        repo_root=tmp_path,
-    )
-
-    assert miniqmt_payload["backend_sessions"] == ["miniqmt_execution_runtime_l2"]
-
-    miniqmt_test_payload = classifier.classify_changed_files(
-        ["backend/tests/miniqmt_execution_runtime/test_runtime.py"],
-        repo_root=tmp_path,
-    )
-
-    assert miniqmt_test_payload["backend_sessions"] == ["miniqmt_execution_runtime_l2"]
-
-    miniqmt_quote_ingress_payload = classifier.classify_changed_files(
-        [
-            "backend/infra/realtime_quote_subscriber.py",
-            "backend/tests/infra/test_realtime_quote_subscriber_leases.py",
-        ],
-        repo_root=tmp_path,
-    )
-
-    assert miniqmt_quote_ingress_payload["backend_sessions"] == ["miniqmt_execution_runtime_l2"]
-    assert miniqmt_quote_ingress_payload["unmapped_code_files"] == []
 
     qe_payload = classifier.classify_changed_files(
         ["backend/services/quantevolver/qe_evolution_service.py"],
@@ -659,10 +655,10 @@ def test_unified_monthly_worker_selects_its_direct_qlib_data_test(tmp_path: Path
     )
 
 
-def test_qmt_strategy_ledger_and_vnpy_asset_changes_select_existing_execution_sessions(tmp_path: Path) -> None:
+def test_qmt_strategy_ledger_keeps_shared_contracts_when_retired_assets_change(tmp_path: Path) -> None:
     payload = classifier.classify_changed_files(
         [
-            "backend/tests/trading_core/test_vnpy_style_execution_assets.py",
+            "backend/execution_algos/vnpy_style/__init__.py",
             "backend/services/qmt_strategy_ledger/order_service.py",
             "backend/services/qmt_strategy_ledger/repository.py",
             "backend/tests/qmt_strategy_ledger/test_order_service_preflight.py",
@@ -673,8 +669,63 @@ def test_qmt_strategy_ledger_and_vnpy_asset_changes_select_existing_execution_se
 
     _assert_fields(payload,
         classification='targeted_ci_required', backend_required=True,
-        backend_sessions=['paper_v2_backend', 'miniqmt_execution_runtime_l2'], unmapped_code_files=[],
+        backend_sessions=['simulation_core_l2'], unmapped_code_files=[],
     )
+
+
+@pytest.mark.parametrize("path", [
+    "backend/services/miniqmt_execution_runtime/runtime.py",
+    "backend/services/simulation_runtime/miniqmt_quote_activation.py",
+    "backend/services/simulation_runtime/tca_eod_observation.py",
+    "backend/infra/realtime_quote_subscriber.py",
+    "scripts/miniqmt_b0_quote_v2_pilot.py",
+    "backend/execution_algos/vnpy_style/__init__.py",
+    "backend/tests/miniqmt_execution_runtime/test_miniqmt_quote_activation.py",
+    "backend/tests/miniqmt_execution_runtime/test_paper_v2_miniqmt_contracts.py",
+    "backend/tests/miniqmt_execution_runtime/test_realtime_quote_subscriber_leases.py",
+])
+def test_retired_miniqmt_paths_are_mapped_outside_validation(path: str) -> None:
+    result = classifier.classify_changed_files([path])
+
+    _assert_fields(
+        result, workflow_gate="passed", static_gate_required=True,
+        backend_required=False, backend_sessions=[], unmapped_code_files=[],
+        unexecuted_test_files=[], backend_changed_test_files=[],
+    )
+    assert result["retired_validation_files"] == [path]
+    assert result["selected_plan_keys"] == []
+
+
+def test_advisory_and_localsim_pr_keeps_automatic_contract_coverage() -> None:
+    paths = [
+        "backend/services/selection_center/canonical_pit_runtime.py",
+        "backend/services/selection_center/risk_policy.py",
+        "backend/services/selection_center/runtime_profile.py",
+        "backend/services/simulation_signal/strategy_package_selection.py",
+        "backend/tests/advisory_model_first/test_forward_publication.py",
+        "backend/tests/selection_center/test_canonical_pit_runtime.py",
+        "backend/tests/selection_center/test_risk_policy.py",
+        "backend/tests/simulation_runtime/test_strategy_package_selection_service.py",
+        "backend/tests/simulation_signal/test_alpha_signal_book_contract.py",
+        "backend/tests/simulation_runtime/test_daily_trading_context_recovery.py",
+        "backend/tests/qmt_strategy_ledger/test_repository.py",
+        "backend/tests/infra/test_qmt_client_contract.py",
+        "backend/tests/test_data_quality_smoke_env.py",
+        "backend/tests/miniqmt_execution_runtime/test_miniqmt_scheduler.py",
+    ]
+
+    result = classifier.classify_changed_files(paths)
+
+    _assert_fields(result, workflow_gate="passed", unmapped_code_files=[], unexecuted_test_files=[])
+    assert set(result["backend_sessions"]) == {
+        "paper_v2_backend", "simulation_core_l2", "advisory_modeling_backend",
+        "platform_api_backend", "qmt_client_contract",
+    }
+    coverage = result["changed_test_plan_coverage"]
+    assert set(coverage["coverage"]) == set(paths[4:-1])
+    assert all(coverage["coverage"].values())
+    assert result["backend_changed_test_files"] == paths[4:-1]
+    assert result["retired_validation_files"] == paths[-1:]
 
 
 def test_qmt_client_selects_its_direct_contract_instead_of_unrelated_matrix(tmp_path: Path) -> None:
@@ -725,6 +776,60 @@ def test_hmm_ui_catalog_matches_nox_directory_and_changed_spec_coverage(tmp_path
     assert payload['classification'] == ('frontend_ci_required' if covered else 'unmapped_code_blocked')
 
 
+@pytest.mark.parametrize('name', [
+    'qe-evolution-best-loop-ui.spec.ts', 'qe-evolution-read-only.spec.ts',
+    'qe-read-performance.spec.ts', 'unregistered.spec.ts',
+])
+def test_qe_read_contract_exact_mapping_preserves_unknown_block(tmp_path, name):
+    path = f'frontend/tests/qe/{name}'
+    _write_test_file(tmp_path, path)
+    payload = classifier.classify_changed_files([path], repo_root=tmp_path)
+    if name == 'unregistered.spec.ts':
+        assert payload['unexecuted_test_files'] == [path]
+        assert payload['workflow_gate'] == 'blocked'
+    else:
+        assert f'tests/qe/{name}' in payload['frontend_test_targets']
+        assert payload['unexecuted_test_files'] == []
+        assert payload['workflow_gate'] == 'passed'
+        assert payload['backend_required'] is False
+        assert payload['dev_db_required'] is False
+
+
+def test_qe_read_contract_runner_matches_catalog_and_keeps_live_scenario_delegated(monkeypatch):
+    import noxfile
+    import yaml
+
+    calls, directories = [], []
+    owners = classifier.flow.match_changed_files(['frontend/tests/qe-read-contract.config.ts', 'noxfile.py'])
+    assert {item['primary_module'] for item in owners['matched_rules']} == {'validation.runner'}
+    monkeypatch.setattr(noxfile, 'FRONTEND_DIRECT_ENTRYPOINTS', ())
+    keys = ('qe_best_loop_contract_ui', 'qe_terminal_poll_contract_ui', 'qe_read_performance_ui')
+    for key in keys:
+        getattr(noxfile, key)(SimpleNamespace(
+            posargs=[], chdir=directories.append,
+            run=lambda *args, **kwargs: calls.append(args)))
+    assert directories == [noxfile.ROOT / 'frontend'] * 3
+    assert all('--config=tests/qe-read-contract.config.ts' in call for call in calls)
+    plans = classifier.flow.validation_catalog_snapshot().plans
+    targets = [plans[key]['frontend_test_path'] for key in keys]
+    assert [call[4] for call in calls] == targets
+    for key in keys:
+        assert plans[key]['nox_session'] == key
+        assert plans[key]['command_key'] == f'nox_{key}'
+        assert plans[key]['requires_backend'] is False
+        assert plans[key]['writes_database'] is False
+    workflow = yaml.safe_load((noxfile.ROOT / '.github/workflows/test.yml').read_text(encoding='utf-8'))
+    run = next(step['run'] for job in workflow['jobs'].values()
+               for step in job.get('steps', []) if step.get('id') == 'frontend_validation')
+    assert all(f'"$target" == "{target}"' in run for target in targets)
+    assert '--config=tests/qe-read-contract.config.ts "$target"' in run
+    assert '--pass-with-no-tests' not in run
+    config = (noxfile.ROOT / 'frontend/tests/qe-read-contract.config.ts').read_text(encoding='utf-8')
+    assert 'grep: /QE dashboard stops automatic polling when task list has no active task$/' in config
+    assert 'reuseExistingServer: false' in config and 'needsFrontend && !isWorker ?' in config
+    assert 'qe_read_ui' in config  # Live task-detail readback is explicitly not CI acceptance.
+
+
 def test_paper_v2_frontend_page_and_spec_select_frontend_gate(tmp_path: Path, monkeypatch) -> None:
     _write_test_file(tmp_path, 'frontend/tests/paper-v2/paper-v2-advisory-ui.spec.ts')
     payload = classifier.classify_changed_files(
@@ -737,7 +842,7 @@ def test_paper_v2_frontend_page_and_spec_select_frontend_gate(tmp_path: Path, mo
 
     _assert_fields(payload,
         classification='frontend_ci_required', workflow_gate='passed', frontend_required=True,
-        backend_required=False, frontend_test_targets=['tests/paper-v2/paper-v2-advisory-ui.spec.ts'], unmapped_code_files=[],
+        backend_required=False, frontend_test_targets=['tests/paper-v2/paper-v2-advisory-ui.spec.ts', 'tests/paper-v2/advisory-workbench.spec.ts', 'tests/paper-v2/paper-v2-advisory-historical-range.spec.ts'], unmapped_code_files=[],
     )
     assert payload['unexecuted_test_files'] == []
     assert payload['dev_db_required'] is False
@@ -747,11 +852,26 @@ def test_paper_v2_frontend_page_and_spec_select_frontend_gate(tmp_path: Path, mo
     noxfile.advisory_mocked_ui(SimpleNamespace(run=lambda *args, **kwargs: calls.append(args)))
     assert len(calls) == 1 and '--config=frontend/tests/advisory-mocked.config.ts' in calls[0]
     plan = classifier.flow.validation_catalog_snapshot().plans['advisory_mocked_ui']
-    assert plan['frontend_test_path'] == payload['frontend_test_targets'][0]
+    assert plan['frontend_test_path'] in payload['frontend_test_targets']
     assert plan['requires_backend'] is False and plan['writes_database'] is False
     config = 'frontend/tests/advisory-mocked.config.ts'
     _write_test_file(tmp_path, config)
     assert classifier.classify_changed_files([config], repo_root=tmp_path)['frontend_test_targets'] == payload['frontend_test_targets']
+
+
+def test_advisory_workbench_new_tests_have_executable_direct_plans(monkeypatch) -> None:
+    changed = ["backend/services/advisory_workbench/service.py", "backend/tests/advisory_workbench/test_service.py",
+               "frontend/tests/paper-v2/advisory-workbench.spec.ts"]
+    payload = classifier.classify_changed_files(changed)
+    assert payload['workflow_gate'] == 'passed', payload
+    assert payload['unmapped_code_files'] == [] and payload['unexecuted_test_files'] == []
+    assert 'tests/paper-v2/advisory-workbench.spec.ts' in payload['frontend_test_targets']
+    assert payload['dev_db_required'] is False
+    import noxfile
+    calls = []
+    monkeypatch.setattr(noxfile, '_run_pytest', lambda _session, *args: calls.append(args))
+    noxfile.advisory_workbench_backend(SimpleNamespace())
+    assert calls[0][:2] == ('backend/tests/advisory_workbench', 'backend/tests/advisory_historical_range/test_program_performance.py')
 
 
 @pytest.mark.parametrize('path,targets,unexecuted', [

@@ -52,6 +52,7 @@ _CODE_FILES = (
     "artifact_ready_build_source.py",
     "build_stage.py",
     "canonical_stock_transformer.py",
+    "monthly_quote_population.py",
     "daily_minute_materializer.py",
     "index_materializer.py",
     "index_contract.py",
