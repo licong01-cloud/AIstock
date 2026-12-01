@@ -9,7 +9,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2068",
-  "closed_at": null,
+  "closed_at": "2026-12-01T06:09:29.672639Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -144,10 +144,32 @@
     "inference_basis": "actual_changed_files",
     "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
-    "post_restart_effective_gate": "pending_user_restart",
-    "post_restart_receipt_ref": null,
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_cleanup_receipts/hmm-retire-20261201-135541/BUG-2068-fresh-runtime.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2068",
+      "business_smoke_semantic": {
+        "contract_id": "hmm_risk_l2_overview",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "51084985982911a4051d381c15be5c641b53541271f1dad703657717eb0d4ba2",
+      "expected_identity": "a5db36604401c172e46d467294e8d1c6c7a35787",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-01T06:09:21.549459Z",
+      "mode": "read_only",
+      "observed_identity": "7929640dac0d68f6ac324b6545dd9bd97f1c9045",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "2d69e43c9f642255656d818068e687490c6668609a93d0e64cb8719b6b7701da",
+      "receipt_sha256": "8a560936bb50f92ebdf6505ae0b82602966ccfcaf24eff2a53d19abc65e477de",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "16a0390a44c792781ac2b7497035ae32261d92081363f16804fa0b09ae504581",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -179,7 +201,7 @@
     ],
     "validation_evidence_digest": "a5c3d1f541140479b52a11ec759c198b5e928358befa0d9292ecee2183b84ee8"
   },
-  "status": "fixed_source_pending_user_restart",
+  "status": "verified",
   "suspected_modules": [
     "hmm.risk"
   ],
