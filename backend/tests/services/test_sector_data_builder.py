@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+
 import datetime as dt
 import hashlib
 import json
@@ -22,6 +23,16 @@ from backend.services.industry_pit.contracts import (
     TaxonomyIdentity,
     make_candidate_interval,
 )
+
+
+def test_derived_sector_paths_use_same_versioned_history_with_explicit_tail_fallback():
+    for query in (module._PREFLIGHT_DAY_SQL, module._BUILD_DAY_SQL, module._DELETE_STALE_DAY_SQL):
+        assert "market.sw_industry_classification_history_v1" in query
+        assert "taxonomy_version = 'SW2021'" in query
+        assert "effective_from <= %(trade_date)s" in query
+        assert "effective_to >= %(trade_date)s" in query
+        assert "FROM dated_members AS member" in query
+        assert "NOT EXISTS (SELECT 1 FROM historical_members h WHERE h.ts_code = m.ts_code)" in query
 
 
 class _Cursor:
@@ -102,8 +113,8 @@ def test_build_date_uses_dynamic_industry_mapping_without_persisted_identity(mon
             "trade_date": dt.date(2026, 7, 22),
             "authority_id": "aistock_equity_pit_canonical",
         }
-    assert "sector_dependency_revision" in cursor.executed[5][0]
-    assert cursor.executed[5][1] == (dt.date(2026, 7, 22), 7, dt.date(2026, 7, 22))
+    clear = next(item for item in cursor.executed if "sector_dependency_revision" in item[0])
+    assert clear[1] == (dt.date(2026, 7, 22), 7, dt.date(2026, 7, 22))
     assert "market.stock_universe_pit_spans" in module._BUILD_DAY_SQL
     assert "JOIN authoritative_universes USING (universe_key, rule_version)" in module._BUILD_DAY_SQL
     assert "market.sw_index_member" in module._BUILD_DAY_SQL
@@ -152,6 +163,19 @@ def test_build_date_fails_loudly_before_mutation(monkeypatch, preflight, message
     assert [sql for sql, _ in cursor.executed][2:] == [module._PREFLIGHT_DAY_SQL]
 
 
+@pytest.mark.parametrize("preflight,pending", [((0, 0, 0, 0, 3, 0, 0), True),
+    ((0, 0, 0, 0, 0, 2, 0), True), ((0, 1, 0, 0, 3, 0, 0), False)])
+def test_source_waiting_uses_existing_single_preflight_without_hiding_pit_errors(monkeypatch, preflight, pending):
+    cursor = _Cursor(preflight=preflight)
+    connection = _Connection(cursor)
+    monkeypatch.setattr(module, "get_conn", lambda **kwargs: connection)
+    with pytest.raises(module.SectorDataBuildContractError) as raised:
+        module.SectorDataBuilder().build_date(dt.date(2026, 11, 4))
+    assert isinstance(raised.value, module.SectorDataSourcePending) is pending
+    assert [sql for sql, _ in cursor.executed].count(module._PREFLIGHT_DAY_SQL) == 1
+    assert connection.commits == 0 and connection.rollbacks == 1
+
+
 def test_preflight_exempts_unpublished_l2_from_sw_daily_contract():
     sql = module._PREFLIGHT_DAY_SQL
 
@@ -166,6 +190,18 @@ def test_preflight_exempts_unpublished_l2_from_sw_daily_contract():
     assert "sd.open, sd.high, sd.low, sd.close, sd.pct_change" in module._BUILD_DAY_SQL
     assert "sw2_close           = EXCLUDED.sw2_close" in module._BUILD_DAY_SQL
     assert "COALESCE(sd." not in module._BUILD_DAY_SQL
+
+
+def test_missing_provider_pe_does_not_discard_real_sector_quotes():
+    # 801952.SI: source quotes/volume are present while provider PE is NULL.
+    # Keep this nullable valuation field verbatim, not a missing-quote alarm.
+    assert "sd.pe IS NULL" not in module._PREFLIGHT_DAY_SQL
+    for field in ("open", "high", "low", "close", "pct_change", "vol", "amount"):
+        assert f"sd.{field} IS NULL" in module._PREFLIGHT_DAY_SQL
+    assert "sd.ts_code IS NULL" in module._PREFLIGHT_DAY_SQL
+    assert "sd.vol, sd.amount, sd.pe, sd.pb, sd.total_mv" in module._BUILD_DAY_SQL
+    assert "sw2_pe              = EXCLUDED.sw2_pe" in module._BUILD_DAY_SQL
+    assert "COALESCE(sd.pe" not in module._BUILD_DAY_SQL
 
 
 def test_failed_insert_rolls_back_delete_without_clearing_revision(monkeypatch):

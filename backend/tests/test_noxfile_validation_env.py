@@ -39,6 +39,36 @@ def test_offline_shards_cover_all_files_once_keep_fixtures_and_are_stable(tmp_pa
         noxfile._pytest_file_shards(("missing",))
 
 
+@pytest.mark.parametrize("workers", [1, 2, 6])
+def test_measured_long_tail_cost_balances_without_losing_files_or_module_fixtures(tmp_path, monkeypatch, workers):
+    monkeypatch.setattr(noxfile, "ROOT", tmp_path)
+    long_tail = "tests/test_long_tail.py"
+    paths = [long_tail, *[f"tests/test_fast_{i}.py" for i in range(9)]]
+    for index, relative in enumerate(paths):
+        path = tmp_path / relative
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("# fixture\n", encoding="utf-8")
+    costs = {long_tail: 12}
+    groups = noxfile._pytest_file_shards(("tests", "tests"), workers=workers, cost_multipliers=costs)
+    assert sorted(path for group in groups for path in group) == sorted(paths)
+    assert len(groups) == workers
+    assert groups == noxfile._pytest_file_shards(("tests",), workers=workers, cost_multipliers=costs)
+    if workers > 1:
+        assert [long_tail] in groups
+    with pytest.raises(RuntimeError, match="absent"):
+        noxfile._pytest_file_shards(("tests",), cost_multipliers={"tests/test_missing.py": 12})
+    with pytest.raises(ValueError, match="worker"):
+        noxfile._pytest_file_shards(("tests",), workers=0)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, float("nan"), 1.5])
+def test_invalid_shard_cost_is_rejected(tmp_path, monkeypatch, value):
+    monkeypatch.setattr(noxfile, "ROOT", tmp_path)
+    (tmp_path / "test_cost.py").touch()
+    with pytest.raises(ValueError, match="positive integer"):
+        noxfile._pytest_file_shards((".",), cost_multipliers={"test_cost.py": value})
+
+
 @pytest.mark.parametrize("fault", [None, "failed", "empty", "coverage_missing"])
 def test_offline_shards_isolate_receipts_preserve_failures_and_enforce_union_coverage(tmp_path, monkeypatch, fault):
     monkeypatch.setattr(noxfile, "ROOT", tmp_path)
@@ -109,6 +139,59 @@ def test_advisory_full_shards_keep_roots_workers_numeric_limits_and_X_output_con
     assert noxfile._offline_fixture_parent("hmm_risk_backend") == noxfile.ROOT.parent
 
 
+def test_simulation_full_matrix_shards_only_primary_roots_and_retains_tail_regression(monkeypatch):
+    monkeypatch.setattr(noxfile, "_env", lambda env: env)
+    shards, direct = [], []
+    monkeypatch.setattr(noxfile, "_run_nightly_pytest_shards", lambda *args, **kwargs: shards.append((args, kwargs)) or True)
+    class Session:
+        name = "simulation_core_l2"
+        def run(self, *args, **kwargs):
+            direct.append((args, kwargs))
+    noxfile.simulation_core_l2(Session())
+    assert len(shards) == 1
+    args, options = shards[0]
+    assert args[1] == (
+        "backend/tests/simulation_runtime", "backend/tests/simulation_architecture",
+        "backend/tests/simulation_data", "backend/tests/simulation_signal",
+        "backend/tests/simulation_execution",
+    )
+    assert args[2] == ("-q", "-p", "no:cacheprovider") and options == {"workers": 4}
+    assert args[3] == {"AISTOCK_TEST_PLAN": "simulation_core_l2"}
+    assert direct[0][0][:3] == ("python", "-m", "compileall")
+    tail = direct[1][0]
+    assert tail[:3] == ("python", "-m", "pytest")
+    assert "backend/tests/e2e/test_paper_v2_qe_candidate_platform_devdb.py" in tail
+    assert "backend/tests/trading_core/sim_gateway/test_sim_gateway_unit.py" in tail
+    assert "backend/tests/advisory_phase1/test_stage_trace.py" in tail
+    assert "backend/tests/qmt_strategy_ledger/test_repository.py" in tail
+    assert "backend/tests/qmt_strategy_ledger/test_order_service_preflight.py" in tail
+    assert "backend/tests/test_data_quality_smoke_env.py" in tail
+    assert not any("miniqmt" in target for target in tail)
+    assert len(direct) == 2
+
+
+def test_retired_broker_has_no_nox_or_validation_catalog_entry():
+    from backend.services.validation.catalog_integrity import CatalogIntegrityChecker
+    from backend.tests.conftest import collect_ignore
+    from scripts import ci_change_classifier as classifier
+    from scripts.nightly_adaptive_scheduler import RETIRED_SIMULATION_PLANS
+
+    plans = classifier.flow.validation_catalog_snapshot().plans
+    sessions = CatalogIntegrityChecker(repo_root=classifier.ROOT)._collect_nox_sessions()
+    retired = RETIRED_SIMULATION_PLANS - {"paper_v2_live"}
+    assert set(plans).isdisjoint(retired)
+    assert sessions.isdisjoint(retired)
+    assert "miniqmt_execution_runtime" in collect_ignore
+    targets, error = classifier._selected_nox_test_targets(
+        repo_root=classifier.ROOT, sessions=sorted(sessions),
+    )
+    assert error is None
+    assert all(
+        not target.startswith("backend/tests/miniqmt_execution_runtime")
+        for session_targets in targets.values() for target in session_targets
+    )
+
+
 def test_offline_shards_real_processes_combine_branch_coverage(tmp_path, monkeypatch):
     monkeypatch.setattr(noxfile, "ROOT", tmp_path)
     monkeypatch.setenv(noxfile.NIGHTLY_SESSION_RUNNER_ENV, "1")
@@ -122,7 +205,7 @@ def test_offline_shards_real_processes_combine_branch_coverage(tmp_path, monkeyp
         def run(self, *args, **kwargs):
             subprocess.run(args, cwd=tmp_path, env=kwargs["env"], check=True, capture_output=True, text=True, timeout=60)
     env = {**os.environ, "AISTOCK_TEST_PLAN": "hmm_risk_backend", "PYTHONPATH": str(tmp_path)}
-    assert noxfile._run_nightly_pytest_shards(Session(), (".",), ("--cov=sample", "--cov-branch", "-q"), env,
+    assert noxfile._run_nightly_pytest_shards(Session(), (".",), ("--cov=sample", "--cov-branch", "-q", "-p", "no:cacheprovider"), env,
                                               coverage_file=tmp_path / ".coverage")
     assert (tmp_path / "coverage.xml").is_file() and (tmp_path / "junit.xml").is_file()
 
@@ -756,6 +839,30 @@ def test_observed_authority_pr_slice_rejects_missing_direct_contract(monkeypatch
         noxfile._hmm_risk_pr_test_targets()
 
 
+@pytest.mark.parametrize("sources", [
+    ["backend/services/hmm_risk/earnings_information_input.py"],
+    ["backend/services/hmm_risk/risk_l2_earnings_information.py"],
+    ["scripts/hmm_risk/run_risk_l2_earnings_information.py"],
+    ["backend/services/hmm_risk/earnings_information_input.py",
+     "backend/services/hmm_risk/risk_l2_earnings_information.py",
+     "scripts/hmm_risk/run_risk_l2_earnings_information.py"],
+])
+def test_earnings_pr_slice_selects_one_real_contract_and_rejects_its_loss(monkeypatch, tmp_path, sources):
+    direct = "backend/tests/hmm_risk/test_earnings_information.py"
+    _configure_hmm_pr_targets(monkeypatch, tmp_path, changed_files=sources,
+                              existing_paths=[*sources, direct])
+    assert noxfile._hmm_risk_pr_test_targets() == [*noxfile.HMM_RISK_PR_SMOKE_TESTS, direct]
+    _configure_hmm_pr_targets(monkeypatch, tmp_path, changed_files=[*sources, direct],
+                              existing_paths=[*sources, direct])
+    assert noxfile._hmm_risk_pr_test_targets() == [*noxfile.HMM_RISK_PR_SMOKE_TESTS, direct]
+    (tmp_path / direct).unlink()
+    with pytest.raises(ValueError, match="mapped direct-neighbor test is missing"):
+        noxfile._hmm_risk_pr_test_targets()
+    _configure_hmm_pr_targets(monkeypatch, tmp_path, changed_files=[direct], existing_paths=sources)
+    with pytest.raises(ValueError, match="deleted HMM direct-neighbor test still covers live source"):
+        noxfile._hmm_risk_pr_test_targets()
+
+
 def test_hmm_risk_pr_targets_map_router_and_schema_to_direct_contracts(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1014,6 +1121,7 @@ def test_frontend_sessions_invoke_direct_entrypoints_without_npm_bin_shims(
     monkeypatch.setattr(noxfile, "_is_port_open", lambda *_args: False)
     noxfile.validation_center_ui(DummySession())  # type: ignore[arg-type]
 
+    assert calls.pop(0) == ("node", "--test", "scripts/next-config-3100.test.mjs")
     assert calls[0] == (
         "node",
         "node_modules/typescript/bin/tsc",
@@ -1034,6 +1142,44 @@ def test_frontend_sessions_invoke_direct_entrypoints_without_npm_bin_shims(
         "node", "node_modules/@playwright/test/cli.js", "test",
         "tests/validation-center/validation-center.spec.ts",
     )
+
+
+@pytest.mark.parametrize("runner_temp", ["F:/runner/_temp", "C:/runner/_temp", "X:/other-job/tmp"])
+def test_local_data_ui_preserves_verified_temp_over_runner_temp(monkeypatch, tmp_path, runner_temp):
+    for relative in noxfile.FRONTEND_DIRECT_ENTRYPOINTS:
+        entry = tmp_path / "frontend/node_modules" / relative
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.touch()
+    monkeypatch.setattr(noxfile, "ROOT", tmp_path)
+    monkeypatch.setattr(noxfile, "_VALIDATION_ENV_LOADED", True)
+    monkeypatch.setenv("RUNNER_TEMP", runner_temp)
+    verified = dict.fromkeys(("TEMP", "TMP", "TMPDIR"), "X:/AIstock-CI/job-6782/tmp")
+    for key, value in verified.items():
+        monkeypatch.setenv(key, value)
+    calls = []
+
+    class Session:
+        def run(self, *args, **kwargs):
+            calls.append((args, {key: kwargs["env"][key] for key in verified}))
+
+    noxfile.local_data_integrity_ui(Session())
+    assert calls == [(("node", "frontend/node_modules/@playwright/test/cli.js", "test",
+                      "--config=frontend/tests/local-data-integrity.config.ts"), verified)]
+    assert {key: os.environ[key] for key in verified} == verified
+
+
+def test_local_data_ui_missing_prebuilt_dependencies_fails_before_execution(monkeypatch, tmp_path):
+    monkeypatch.setattr(noxfile, "ROOT", tmp_path)
+
+    class Session:
+        def error(self, message):
+            raise RuntimeError(message)
+
+        def run(self, *args, **kwargs):
+            pytest.fail("missing dependencies must not trigger install or frontend execution")
+
+    with pytest.raises(RuntimeError, match="prebuilt dependencies"):
+        noxfile.local_data_integrity_ui(Session())
 
 
 def test_mcp_gateway_phase5_invokes_prebuilt_frontend_entrypoints_directly(

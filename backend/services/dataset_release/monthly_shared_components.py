@@ -302,6 +302,9 @@ def _build_suspend(
     suspension_binding: Mapping[str, Any] | None = None,
 ) -> tuple[Path, Path, set[tuple[str, date]], int]:
     import pandas as pd
+    from .monthly_legacy_prefix import (
+        LegacyMonthlyPrefixError, require_preceding_month_prefix, resolve_legacy_component_pin,
+    )
 
     month_start = cutoff.replace(day=1)
     effective_calendar = tuple(day for day in calendar if month_start <= day <= cutoff) if prefix is not None else tuple(calendar)
@@ -315,8 +318,12 @@ def _build_suspend(
     old = None
     old_raw, old_resolutions, reviewed_keys, legacy_inputs = [], [], [], []
     if prefix is not None:
-        if prefix.cutoff != month_start - date.resolution or not effective_calendar:
-            raise MonthlySharedComponentsError("suspend prefix is not the preceding month")
+        try:
+            require_preceding_month_prefix(prefix, month_start=month_start)
+        except LegacyMonthlyPrefixError as exc:
+            raise MonthlySharedComponentsError(str(exc)) from exc
+        if not effective_calendar:
+            raise MonthlySharedComponentsError("suspend target month calendar is empty")
         old = pd.read_parquet(io.BytesIO(_read_prefix_sidecar(prefix, "suspend_data")))
         old_meta = json.loads(_read_prefix_sidecar(prefix, "suspend_meta"))
         old_counts = old_meta.get("daily_row_counts")
@@ -373,7 +380,7 @@ def _build_suspend(
         lineage = {
             "validation_scope": "month_delta", "historical_values_validated": 0,
             "predecessor_manifest_sha256": prefix.manifest_sha256,
-            "inherited_suspend_sha256": prefix.manifest["components"]["suspend_data"]["sha256"],
+            "inherited_suspend_sha256": resolve_legacy_component_pin(prefix, "suspend_data")["sha256"],
             "historical_authority_reprojected_keys": reviewed_keys,
             "historical_projection_legacy_normalized_inputs": legacy_inputs,
         }
@@ -760,8 +767,8 @@ def _append_sector_month_sidecars(
 
 def _read_prefix_sidecar(prefix, key: str) -> bytes:
     """Read a small declared metadata file, not an inherited data component."""
-    from .monthly_legacy_prefix import _plain_chain, _relative, _signature
-    pin = prefix.manifest["components"].get(key)
+    from .monthly_legacy_prefix import _plain_chain, _relative, _signature, resolve_legacy_component_pin
+    pin = resolve_legacy_component_pin(prefix, key)
     if (not isinstance(pin, Mapping) or type(pin.get("size")) is not int
         or not 0 < pin["size"] <= 16 * 1024 * 1024):
         raise MonthlySharedComponentsError("inherited shared sidecar pin is missing or invalid")
@@ -783,7 +790,7 @@ def _native_sector_summary(
     """Use the same formal sector validator, restricted to the actual new tail."""
     import pandas as pd
     from .monthly_preparation_shared import summarize_sector_context
-    from .monthly_legacy_prefix import _plain_chain, _signature
+    from .monthly_legacy_prefix import _plain_chain, _signature, resolve_legacy_component_pin
 
     old_code_map = validate_release_sw_l2_code_map(json.loads(_read_prefix_sidecar(prefix, "sector_code_map")))
     if old_code_map.id_to_code != code_map.id_to_code:
@@ -825,8 +832,8 @@ def _native_sector_summary(
     )
     return member, market, {**counts, "validation_scope": "month_delta",
         "historical_sector_values_read": 0, "predecessor_manifest_sha256": prefix.manifest_sha256,
-        "inherited_membership_sha256": prefix.manifest["components"]["sector_membership_spans"]["sha256"],
-        "inherited_market_context_sha256": prefix.manifest["components"]["market_context"]["sha256"]}
+        "inherited_membership_sha256": resolve_legacy_component_pin(prefix, "sector_membership_spans")["sha256"],
+        "inherited_market_context_sha256": resolve_legacy_component_pin(prefix, "market_context")["sha256"]}
 
 
 @dataclass(frozen=True, slots=True)

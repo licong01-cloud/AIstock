@@ -1659,6 +1659,11 @@ def _nightly_group_summaries(summary: dict[str, Any]) -> list[dict[str, Any]]:
                 "deferred_when_multiple_issues" if multiple_groups else "allowed_for_single_issue"
             ),
         }
+        own_jobs = [
+            copy.deepcopy(item) for item in summary.get("failed_jobs") or []
+            if item.get("nox_session") in sessions
+            and item.get("nightly_diagnostic_session") == item.get("nox_session")
+        ]
         job = copy.deepcopy(_primary_failed_job(scoped))
         job["suspected_module"] = module
         job["nox_session"] = sessions[0] if len(sessions) == 1 else None
@@ -1669,7 +1674,9 @@ def _nightly_group_summaries(summary: dict[str, Any]) -> list[dict[str, Any]]:
         failure_label = ", ".join(sessions) or ", ".join(failure_kinds) or "missing session identity"
         job["error_signature"] = errors[0] if errors else "Nightly failed sessions: " + failure_label
         job["key_log_excerpt"] = _unique([*job.get("key_log_excerpt", []), *errors])
-        scoped["failed_jobs"] = [job]
+        scoped["failed_jobs"] = (
+            own_jobs if own_jobs and {item.get("nox_session") for item in own_jobs} == set(sessions) else [job]
+        )
         # A module group must keep one durable Issue while its failing session
         # membership changes between Nightly runs.  Session identities remain
         # in the title/body, but they must not be part of the dedupe identity.
@@ -1700,23 +1707,121 @@ def _nightly_group_summaries(summary: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _test_plan_module_for_nox_session(session: str) -> str | None:
+    return _test_plan_metadata_for_nox_session(session).get("module")
+
+
+def _test_plan_metadata_for_nox_session(session: str) -> dict[str, str]:
     catalog = Path(__file__).resolve().parents[1] / "tests" / "aistock_validation" / "catalog" / "test_plans.yaml"
     try:
         lines = catalog.read_text(encoding="utf-8").splitlines()
     except OSError:
-        return None
-    module: str | None = None
+        return {}
+    entry: dict[str, str] = {}
     for raw_line in lines:
         line = raw_line.strip()
         if line.startswith("- plan_key:"):
-            module = None
-        elif line.startswith("module:"):
-            module = line.split(":", 1)[1].strip().strip("'\"") or None
-        elif line.startswith("nox_session:"):
-            nox_session = line.split(":", 1)[1].strip().strip("'\"")
-            if nox_session == session:
-                return module
-    return None
+            if entry.get("nox_session") == session:
+                return entry
+            entry = {}
+        elif ":" in line:
+            key, value = line.split(":", 1)
+            if key in {"module", "nox_session", "frontend_test_path"}:
+                entry[key] = value.strip().strip("'\"")
+    return entry if entry.get("nox_session") == session else {}
+
+
+def nightly_issue_group(body: str) -> dict[str, Any] | None:
+    """Recover one published module group, never infer it from a mixed job title."""
+    markers = re.findall(r"<!-- aistock-nightly-failure:(nightly-group-[0-9a-f]{16}) -->", body)
+    if not markers:
+        if "aistock-nightly-failure:nightly-group-" in body:
+            raise ValueError("Nightly Issue has a malformed failure-group fingerprint")
+        return None
+    if len(markers) != 1:
+        raise ValueError("Nightly Issue must identify exactly one failure-group fingerprint")
+    groups = re.findall(r"^- module=`([^`]+)`; sessions=`([^`]+)`", body, re.MULTILINE)
+    if len(groups) != 1:
+        raise ValueError("Nightly Issue must identify exactly one failure group")
+    module, raw_sessions = groups[0]
+    sessions = sorted(set(item.strip() for item in raw_sessions.split(",")))
+    # Infrastructure/overflow Issues have no executable module-session identity;
+    # retain their existing infrastructure-only triage instead of inventing one.
+    if module == "validation.runner" and sessions == ["unknown"]:
+        return None
+    expected = "nightly-group-" + hashlib.sha256(f"module={module}|group_kind=module".encode()).hexdigest()[:16]
+    if markers[0] != expected or any(_test_plan_module_for_nox_session(item) != module for item in sessions):
+        raise ValueError("Nightly Issue fingerprint/session/module identity mismatch")
+    runs = re.findall(r"<!-- aistock-issue-on-test-fail:(\d+) -->", body)
+    commits = re.findall(r"^- Commit: `([0-9a-f]{40})`", body, re.MULTILINE)
+    if len(runs) != 1 or len(commits) != 1:
+        raise ValueError("Nightly Issue lacks exact run/commit identity")
+    return {"module": module, "sessions": sessions, "nightly_fingerprint": markers[0],
+            "run_id": runs[0], "commit": commits[0]}
+
+
+def _nightly_session_log(log_text: str, sessions: Sequence[str]) -> str:
+    selected = set(sessions)
+    active = False
+    retained: list[str] = []
+    lines = normalize_log(log_text)
+    # Nox stderr may be buffered separately from pytest stdout. Prefer the
+    # runner's stdout boundaries; otherwise a last stderr session can swallow
+    # earlier sessions' buffered failures and recreate cross-group attribution.
+    marker = (r"NIGHTLY_SESSION_START session=([\w.-]+)"
+              if any("NIGHTLY_SESSION_START session=" in line for line in lines)
+              else r"nox > Running session ([\w.-]+)")
+    for line in lines:
+        start = re.search(marker, line)
+        if start:
+            active = start[1] in selected
+        if active:
+            retained.append(line)
+        if re.search(r"NIGHTLY_SESSION_END session=[\w.-]+", line):
+            active = False
+    return "\n".join(retained)
+
+
+def bind_nightly_issue_group(summary: dict[str, Any], group: dict[str, Any]) -> dict[str, Any]:
+    if str(summary.get("run_id")) != group["run_id"] or summary.get("commit") != group["commit"]:
+        raise ValueError("Nightly summary run/commit does not match the Issue")
+    sessions = set(group["sessions"])
+    groups = summary.get("nightly_failure_groups") or []
+    matching = [g for g in groups if g.get("module") == group["module"] and set(g.get("sessions") or []) == sessions]
+    if groups and len(matching) != 1:
+        raise ValueError("Nightly summary does not contain the Issue failure group")
+    jobs = []
+    for job in summary.get("failed_jobs") or []:
+        if job.get("nox_session") not in sessions:
+            continue
+        if job.get("nightly_diagnostic_session") != job.get("nox_session"):
+            raise ValueError("Nightly diagnostics lack session-isolated log provenance; collect scoped logs")
+        source = job.get("nightly_diagnostic_source")
+        if source is not None and (
+            not isinstance(source, dict) or source.get("kind") != "same_run_session_receipt"
+            or source.get("run_id") != group["run_id"] or source.get("commit") != group["commit"]
+            or source.get("session") != job.get("nox_session")
+        ):
+            raise ValueError("Nightly session receipt provenance does not match the Issue")
+        if not (job.get("failed_tests") or job.get("error_signature")):
+            raise ValueError("Nightly session lacks failure diagnostics; collect scoped logs")
+        row = copy.deepcopy(job)
+        row["suspected_module"] = group["module"]
+        row["suspected_files"] = _module_files(group["module"], row.get("failed_tests") or [])
+        for session in group["sessions"]:
+            path = _test_plan_metadata_for_nox_session(session).get("frontend_test_path", "")
+            if path.startswith("tests/") and ".." not in Path(path).parts:
+                row["suspected_files"] = _unique([*row["suspected_files"], "frontend/" + path])
+        jobs.append(row)
+    if {job.get("nox_session") for job in jobs} != sessions:
+        raise ValueError("Nightly diagnostics do not isolate the Issue sessions; collect scoped logs")
+    scoped = finalize_summary({**copy.deepcopy(summary), "failed_jobs": jobs})
+    scoped.update(nightly_failure_groups=[matching[0] if matching else {"module": group["module"], "sessions": group["sessions"]}],
+                  nightly_failed_sessions=group["sessions"], nightly_fingerprint=group["nightly_fingerprint"],
+                  fingerprint=group["nightly_fingerprint"].replace("nightly-group-", "ci-"),
+                  nightly_issue_scope=group)
+    scoped["failure_event"] = build_failure_event(scoped)
+    scoped["agent_handoff"] = build_agent_handoff(scoped)
+    return scoped
 
 
 def _nightly_job_from_statuses(
@@ -1884,6 +1989,53 @@ def _build_nightly_llm_triage_advice(
     return advice
 
 
+def _nightly_receipt_jobs(
+    payload: dict[str, Any], *, run_id: str, commit: str | None,
+    statuses: dict[str, str], run_url: str | None,
+) -> list[dict[str, Any]]:
+    """Use completed same-run session witnesses without reading an active Actions run."""
+    if not run_id.isdigit() or not re.fullmatch(r"[0-9a-f]{40}", str(commit or "")):
+        return []
+    raw = payload.get("nightly_session_results")
+    rows = raw if isinstance(raw, list) else [raw] if isinstance(raw, dict) else []
+    jobs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or _status_value(row.get("result")) not in NIGHTLY_FAILURE_STATUSES:
+            continue
+        session = str(row.get("session") or "").strip()
+        kind = row.get("failure_kind")
+        # Legacy status-only rows remain unscoped and cannot authorize intake.
+        if not session or kind not in {"timeout", "nonzero_exit"}:
+            continue
+        if session in seen or not _test_plan_module_for_nox_session(session):
+            raise ValueError("Nightly session receipt has duplicate or unregistered identity")
+        duration = row.get("duration_seconds")
+        budget = row.get("timeout_seconds")
+        code = row.get("return_code")
+        if (not isinstance(duration, (int, float)) or isinstance(duration, bool)
+                or not 0 <= duration < float("inf")
+                or not isinstance(budget, (int, float)) or isinstance(budget, bool)
+                or not 0 < budget < float("inf")):
+            raise ValueError("Nightly session receipt lacks finite duration/budget evidence")
+        if kind == "timeout" and (code is not None or duration < budget):
+            raise ValueError("Nightly timeout receipt contradicts its duration or return code")
+        if kind == "nonzero_exit" and (not isinstance(code, int) or isinstance(code, bool) or code == 0):
+            raise ValueError("Nightly failed-exit receipt lacks a nonzero return code")
+        seen.add(session)
+        job = _nightly_job_from_statuses(statuses, run_url=run_url, failed_sessions=[session])
+        evidence = (f"NIGHTLY_SESSION_END session={session} result=failure failure_kind={kind} "
+                    f"return_code={code} duration_seconds={duration} timeout_seconds={budget}")
+        job.update(
+            nightly_diagnostic_session=session,
+            nightly_diagnostic_source={"kind": "same_run_session_receipt", "run_id": run_id,
+                                       "commit": commit, "session": session},
+            error_signature=evidence, key_log_excerpt=[evidence],
+        )
+        jobs.append(job)
+    return jobs
+
+
 def summarize_nightly_status(
     payload: dict[str, Any],
     *,
@@ -1930,6 +2082,27 @@ def summarize_nightly_status(
         failure_groups=failure_groups,
         runner_health=runner_health,
     )
+    receipt_jobs = _nightly_receipt_jobs(
+        payload, run_id=effective_run_id, commit=effective_commit,
+        statuses=statuses, run_url=effective_run_url,
+    ) if statuses.get("nightly_l3") in NIGHTLY_FAILURE_STATUSES else []
+    # The status aggregate is not a second session witness. In a single-session
+    # failure it has the same nox_session as the scoped receipt, which makes
+    # exact Issue intake reject the valid receipt on the preceding unscoped row.
+    failed_jobs = [job]
+    if receipt_jobs:
+        failed_jobs = list(receipt_jobs)
+        witnessed = {row["nox_session"] for row in receipt_jobs}
+        missing_sessions = [session for session in failed_sessions if session not in witnessed]
+        if missing_sessions:
+            failed_jobs.append(_nightly_job_from_statuses(
+                statuses, run_url=effective_run_url, failed_sessions=missing_sessions,
+            ))
+        other_statuses = {key: value for key, value in statuses.items() if key != "nightly_l3"}
+        if _nightly_failed_keys(other_statuses):
+            failed_jobs.insert(0, _nightly_job_from_statuses(
+                other_statuses, run_url=effective_run_url, runner_health=runner_health,
+            ))
     summary = finalize_summary(
         {
             "schema_version": "aistock_ci_failure_summary_v1",
@@ -1942,7 +2115,7 @@ def summarize_nightly_status(
             "branch": effective_branch,
             "commit": effective_commit,
             "manual_summary": title,
-            "failed_jobs": [job] if failed_keys else [],
+            "failed_jobs": failed_jobs if failed_keys else [],
             "extraction_errors": [] if failed_keys else ["nightly status payload did not include a failing stage"],
             "nightly_statuses": statuses,
             "nightly_fingerprint": fingerprint,
@@ -1976,6 +2149,37 @@ def summarize_nightly_status(
     return summary
 
 
+def _consume_nightly_llm_summary(summary: dict[str, Any], path: str, mode: str | None) -> None:
+    """Consume an immutable same-run advisor result without another API call."""
+    if mode == "off":
+        return
+    try:
+        source = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        if (not isinstance(source, dict)
+                or source.get("run_id") != summary.get("run_id")
+                or source.get("commit") != summary.get("commit")
+                or not re.fullmatch(r"[0-9a-f]{40}", str(source.get("commit") or ""))
+                or set(source.get("nightly_failed_sessions") or []) != set(summary.get("nightly_failed_sessions") or [])):
+            raise ValueError("Nightly LLM summary run/commit/session identity mismatch")
+        advice = source.get("llm_triage_advice")
+        refs = source.get("code_intelligence_refs")
+        if not isinstance(advice, dict) or not isinstance(refs, dict) or not refs:
+            raise ValueError("Nightly LLM summary lacks advice or code intelligence references")
+        evidence = advice.get("llm_invocation_evidence")
+        if not isinstance(evidence, dict) or not isinstance(evidence.get("invoked"), bool):
+            raise ValueError("Nightly LLM summary lacks invocation evidence")
+        summary["code_intelligence_refs"] = refs
+        summary["llm_triage_advice"] = advice
+    except (OSError, ValueError, TypeError) as exc:
+        summary["llm_triage_advice"] = {
+            "workflow_gate": "warning", "blocking_for_issue_creation": False,
+            "fallback_used": True, "fallback_reason": str(exc),
+            "llm_invocation_evidence": {
+                "invoked": False, "reason": "same_run_llm_advice_unavailable", "redaction_applied": True,
+            },
+        }
+
+
 def summarize_actions_run(
     *,
     repo: str,
@@ -1988,6 +2192,7 @@ def summarize_actions_run(
     wait_seconds: float = 20.0,
     log_attempts: int = 1,
     log_wait_seconds: float = 10.0,
+    nox_sessions: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     run_view_args = [
         "gh",
@@ -2093,10 +2298,16 @@ def summarize_actions_run(
                         extraction_errors.append(f"{job.get('name')}: {rest_log.get('stderr') or rest_log.get('stdout')}")
                 else:
                     extraction_errors.append(f"{job.get('name')}: {log_error}")
-        parsed = parse_job_log(log_text, job_name=str(job.get("name") or ""), job_url=job.get("url"))
-        parsed["conclusion"] = job.get("conclusion")
-        parsed["database_id"] = job.get("databaseId")
-        failed_jobs.append(parsed)
+        logs = [(session, _nightly_session_log(log_text, [session])) for session in nox_sessions] if nox_sessions else [(None, log_text)]
+        for session, scoped_log in logs:
+            if session and not scoped_log:
+                continue
+            parsed = parse_job_log(scoped_log, job_name=str(job.get("name") or ""), job_url=job.get("url"))
+            if session:
+                parsed.update(nox_session=session, failed_step=session, nightly_diagnostic_session=session)
+            parsed["conclusion"] = job.get("conclusion")
+            parsed["database_id"] = job.get("databaseId")
+            failed_jobs.append(parsed)
     finalized = finalize_summary(
         {
             "schema_version": "aistock_ci_failure_summary_v1",
@@ -2540,6 +2751,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--context-markdown-output")
     parser.add_argument("--github-issue-payload-output")
     parser.add_argument("--code-intelligence-json")
+    parser.add_argument("--llm-triage-summary-json", help="Consume the exact same-run self-hosted advisor receipt; never re-invoke from the publisher.")
     parser.add_argument("--llm-triage-mode", choices=["off", "warning_only", "opt_in_auto_file"])
     parser.add_argument("--llm-auto-file-opt-in", action="store_true", default=None)
     parser.add_argument(
@@ -2704,7 +2916,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--run-id, --manual-summary, --nightly-status-json, or --log-file is required")
 
     summary["code_intelligence_refs"] = _code_intelligence_refs_from_file(args.code_intelligence_json)
-    if summary["code_intelligence_refs"]:
+    if args.llm_triage_summary_json:
+        _consume_nightly_llm_summary(summary, args.llm_triage_summary_json, args.llm_triage_mode)
+    elif summary["code_intelligence_refs"]:
         invoke_llm_triage = args.llm_triage_mode in {"warning_only", "opt_in_auto_file"} or bool(args.llm_auto_file_opt_in)
         summary["llm_triage_advice"] = _build_nightly_llm_triage_advice(summary, invoke_llm=invoke_llm_triage)
     if "llm_guarded_rollout_gate" not in summary or args.llm_triage_mode or args.llm_auto_file_opt_in:

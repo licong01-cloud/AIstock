@@ -1,9 +1,41 @@
-# AIstock 荐股策略条件化模型体系 F2 架构蓝图 v5.46
+# AIstock 荐股策略条件化模型体系 F2 架构蓝图 v5.69
+
+> 2026-11-19路线更新：现行状态和唯一后续入口见§16.0。分钟回撤修复及P9保留既有结论。新增[盘中退出风险提醒](#advisory-intraday-exit-roadmap)。首版[固定规则提醒](advisory_minute_stop_alert_f1_20261119.md)进入源码交付。执行时机复用择时窗口，重新进入单列后置。训练额度0。
+>
+> 以下页首日期记录及§16.0.1保留各阶段历史；其中“当前”“下一步”“等待确认”和旧fit数只对其当时有效，不覆盖§16.0。经济结果、工程交付、自然观察和生产启用分别报告。
+
+> 2026-11-08单信号真实实验完成：[ID1272增量F1§12](advisory_lstm_overnight_increment_v1_f1_design_20261108.md)按用户授权完成恰好3fit，真实训练KEY/目标/共同编码匹配和独立24,400分数/排名、488日日表、费用及4组区间通过，完整新进程复用0fit。相对原生Top10开发+46.714083bps、压力−75.666671bps；相对原54字段Ridge开发增量亦负，按事前规则`STOP_EXACT_OVERNIGHT_INCREMENT_CANDIDATE`，只关闭该精确候选，累计269实际fit＋1旧index、追加预算0。没有新上线模型、历史PIT或独立经济确认；保留全部原人口/26NA、Top50→Top10/5TD/费用/100bps、原生/V2和暂停方向，不自动另开模型/信号或等待新D。源码文档/CI合入与经济负面分态，最终证据入口见[接续计划](../analysis/advisory_lstm_next_research_plan_20261107.md)；下方P0/P1未执行训练段落为阶段历史。
+
+> 2026-11-08单信号P0/P1实施：沿[ID1272增量F1](advisory_lstm_overnight_increment_v1_f1_design_20261108.md)交付独立新叶/CLI及44项直接合同，原21,150行/423D、26NA和旧54字段Ridge完整来源/阶段链预检通过。随机合成三折程序验证包括不可变预测、预算和完整0fit复用，不是历史经济成果。真实标签数组/金融fit/推荐排序均0，完整真实训练目标匹配留在获准P2各折fit前；P2/P3尚未执行，原生Top50→Top10/5TD/费用/100bps、累计266＋1、旧负面终态和暂停方向保持。唯一后续为该候选明确授权后的最多3fit及一次经济评审，无需后端重启或数据等待，源码CI/合入以[接续计划](../analysis/advisory_lstm_next_research_plan_20261107.md)中的最终回执为准。
+
+> 2026-11-08单信号接续：原人口输入接收完成后，编制[ID1272单一隔夜价格坐标增量F1](advisory_lstm_overnight_increment_v1_f1_design_20261108.md)，执行与证据入口见[当前接续计划](../analysis/advisory_lstm_next_research_plan_20261107.md)。仅固定原54字段同Ridge B/B+F、未来最多3fit提案、原生Top10/5TD/100bps主目标及明确停止条件；本轮0金融fit、0收益标签读取、0新排序，三旧B只完成元数据验收，完整控制匹配须在未来fit前核验。该设计不恢复下列已结束模型搜索，不宣称历史PIT/独立经济确认或可上线模型；实施/训练/生产状态分别报告，当前金融fit授权仍0，累计266实际Advisory fit＋1旧index保持。
+
+> 2026-11-06跨期尺度审查已完成零拟合负分支：[原计划](../analysis/advisory_lstm_crosssection_scale_research_plan_20261106.md)及[结果报告](../analysis/advisory_lstm_crosssection_scale_review_20261106.md)。原21150行/423D、三旧Ridge身份和阶段链通过；68,526条统计、972,900秩坐标及162阈值独立核算PASS。开发没有满足尺度/贡献联合条件的因子；压力仅波动因子4D和既知VSTD5单日，没有两个因子达到20D且跨两个月。行支持97%以上，但开发/压力完整50股票D仅36/126、51/118，未达事前80%。终态NO_SCALE_CANDIDATE_EVIDENCE，P2/P3不执行，0新候选/金融fit/收益标签/推荐排序，累计266＋1保持；无新上线模型，不自动放宽门槛或恢复模型轮换。原生/V2、Top50→Top10/5TD/100bps及暂停方向保持；NON_VINTAGE和已消费历史不成为PIT或独立经济证明。
+
+> 2026-11-06冻结LSTM表示任务已完成P0～P4：[F1](advisory_lstm_frozen_representation_v1_f1_design_20261106.md)及[结果](../analysis/advisory_lstm_frozen_representation_review_20261106.md)。原21150行提取h64、独立LSTM递推通过；设计#7062先合入后真实3fit，旧54字段Ridge直接复用。原生主开发101D为+25.740525bps、压力108D为−70.472897bps，描述性区间均跨零；辅助对控制101/107D为−25.236428/+19.103408bps，不能异分母相减。STOP_EXACT_REPRESENTATION_CANDIDATE/CLOSED_NEGATIVE，累计266实际fit＋1旧index、追加预算0、无新上线模型。38直接项及独立24400分数/排名、488日表、费用/区间通过，新进程复用0fit；源码CI/合入与经济分态。原生/V2/Top50→Top10/5TD/100bps及暂停方向不变，历史PIT/原张量parity与经济独立确认未成立。
+
+> 2026-11-06关系上下文任务已完成真实6fit：[局部关系F1](advisory_lstm_pool_relation_v1_f1_design_20261106.md)及[研究报告](../analysis/advisory_lstm_pool_relation_review_20261106.md)。候选相对原生开发101D为+42.502494bps、压力108D为−67.070940bps，区间均跨零，按事前规则STOP_EXACT_CONTEXT_CANDIDATE；累计263实际fit＋1旧index、追加预算0，没有可上线的新模型。14直接项、独立24400分数/排名、每臂11111费用及244D损益、6组区间通过，新进程复用0fit。既存VSTD5有限极值导致一日分数尺度异常，原数据/主结果保持，独立相对容差和排名通过不等于源含义或原张量parity成立。设计#7033已合入，源码CI/合入分态；原生/V2/Top50→Top10/5TD/100bps与暂停方向不变，不自动恢复其它候选。
 
 > 初始日期：2026-07-10
-> 修订日期：2026-10-25
+> 修订日期：2026-11-18
 
-> 2026-10-25最新断点：P15[单一新信息输入评审](../analysis/advisory_p15_new_information_review_20261025.md)完成三族元数据盘点、50份父动态源码hash及原52,400身份双实现核验。现金兑现只保留一个条件问题，限定范围未定位版本化面板，探索NOT_READY、数值支持未评价、未立新F1；数据库现有采集状态UNKNOWN，不冒称全库缺失。新增0fit/收益列读取，累计237＋1旧index；P14 INNER_INCONCLUSIVE及P11阴性不改，无自动训练/采集/生产/服务任务。
+> 2026-11-05最新路线评审已完成：[三模型零拟合报告](../analysis/advisory_lstm_three_model_route_review_20261105.md)保留原126/118D、12200评价行和三模型36600既存预测。三模型共同开发101D、压力108D，压力SPO+/Ridge/HGB相对原生为−78.096451/−81.637570/−45.696415bps；HGB原109D主终点仍−46.389696，不替换。三者压力平均一致换出原生6.4167只、一致换入1.9630只，共同部分净贡献−65.022346bps；这是权重不平衡子集的事后损益分解，不是新组合收益或缺信息的因果证明。独立732模型对日/209共同日/12区间与34源角色hash核对通过。终态NO_NEW_CANDIDATE_EVIDENCE_MAINTAIN_PAUSE，新增候选/fit/预测/政策均0，累计257＋1旧index不变。保留当前54字段有限模型轮换暂停，不从分歧或已知压力结果自动立项；原生/V2、暂停方向及资源规则不变，CI/合入另列。
+
+> 2026-11-05最新终态：[固定54字段受限非线性F1](advisory_lstm_factor_nonlinear_v1_f1_design_20261102.md)真实6fit与独立审核已完成。HGB相对原生主开发101D为+28.742680bps、95%[−37.351650,91.482719]；压力主109D为−46.389696、95%[−128.778334,39.935410]，按事前规则STOP_NONLINEAR_CANDIDATE_PAUSE_CURRENT_FACTOR_MODEL_SEARCH，累计257实际fit＋1旧index、追加预算0。辅助压力108D对同MSE/54字段Ridge为+35.941156、区间跨零，不能替代原生主端点或与不同分母主均值相减。38直接项、24400分数/排名、每臂11111费用/244D损益、6组区间及71来源角色hash通过。原生/V2/生产及暂停方向不变；没有新可上线模型，源码CI/合入分态见[报告](../analysis/advisory_lstm_factor_nonlinear_review_20261102.md)。
+>
+> 同日资源规则已按用户指令纠正并真实验证：远端QE不阻断，本机资源足够也可训练；原协议不覆盖，仅追加零fit资源修订。本研究18.54秒完成6fit，13个本机快照的最小可用内存12.37GiB、最小空闲CPU线程估计19.14；对应QE查询12次读到running，最后一次在全部fit完成后超时并保留UNKNOWN，不冒称13次全验证running。QE状态/接口未知只记录、不作否决；不操作QE或等待新交易日。下方11月2日的0fit/等待状态均为历史检查点，不再作为当前队列。
+
+> 2026-11-02当前执行检查点：[固定54字段受限非线性F1](advisory_lstm_factor_nonlinear_v1_f1_design_20261102.md)已获最多6次新金融fit授权，采用同平方损失Ridge对照及一个固定浅树HGB候选；不扩数据/包/窗口，原生Top10成本后100bps主端点保持。源码与28项直接合同测试完成，真实研究尚未开始：公共QE训练owner活跃，按既有互斥在读取训练标签前停止，0新金融fit/0新经济结论，累计仍251＋1旧index。现有历史输入已足够，不等待新交易日；后续继续同一协议，未追加预算或操作QE。真实评价、独立审核、F1终审及PR/CI/合入均pending，不将源码检查点当完整交付或上线模型；详见[状态报告](../analysis/advisory_lstm_factor_nonlinear_review_20261102.md)。下方#7017仍是最近已完成研究终态。
+
+> 2026-11-02最新主线终态：[LSTM逐因子信息F1](advisory_lstm_factor_information_v1_f1_design_20261102.md)已按六阶段长任务完成查重、46历史因子输入评审、唯一候选设计/开发、3次新fit及独立算术审核。21150原行保留，八字段＋46父包定义坐标、线性SPO+，复用3份训练身份相同的旧基线。开发主101D为+35.434324bps/5TD、95%[−19.975200,93.135248]；压力主108D为−78.096451、95%[−204.020480,55.359484]，STOP_THIS_FACTOR_CANDIDATE、追加预算0。辅助压力105D对八字段+50.345522不能替代原生主端点，不与旧106D做非配对相减。输入为NON_VINTAGE版本化重构，不声称原父张量逐位复现/PIT；仅停止该精确候选，不否定所有因子信息。累计251真实fit＋1旧index，当前无达100bps的新上线模型或自动排队实验；V2/原生包/生产与暂停方向不变。详[结果报告](../analysis/advisory_lstm_factor_information_review_20261102.md)。下方旧日期段落记录历史检查点，不重新排已完成任务。
+
+> 2026-11-02最新研究终态：[冻结专属模型跨期压力F1](advisory_lstm_frozen_specialist_stress_v1_f1_design_20261102.md)已完成一次0fit/新候选检验。当前P19第3折在P18原118D/5900行的106个完整配对D，相对原生Top10为−136.023748bps，描述性95%[−245.235493,−24.895916]；相对共享−18.266291bps且区间跨零。原生/共享/专属均值+96.451572/−21.305886/−39.572176bps。按事前分支STOP_ADDITIONAL_DEVELOPMENT_THIS_FROZEN_MODEL，不再为此冻结模型追加主动开发；原V2/P20自然观察、100bps目标及生产Top20不改，不停原生LSTM包。此次用户明确授权已消费历史压力范围，不作独立确认或PIT，详[结果报告](../analysis/advisory_lstm_frozen_specialist_stress_20261102.md)。
+
+> 2026-11-02工程主线调整：按用户要求，程序开发、修复和验收不等待下一交易日。新增[历史工程回放F1](advisory_lstm_historical_engineering_replay_v1_f1_design_20261102.md)，使用原P19三折模型与2025年全126D/6300行，通过当前公共推理、原5TD估值投影和现有业务页验证；完整配对102D复现旧57.277530bps，未达到100bps目标，不是新增独立经济证据。真实UNKNOWN/IMMATURE/CASH保留，0fit/新候选/DB写/生产替换。原V2协议、源码闭包和自然前向观察不改，研报/现金流/价格/Exit仍暂停。真实历史回放、故障注入、页面与正式经济判断分态；详见[结果报告](../analysis/advisory_lstm_historical_engineering_replay_20261102.md)。
+
+> 2026-11-01最新断点：[LSTM-BUSINESS-1 F2](advisory_lstm_top10_business_review_v1_f2_design_20261101.md)明确精确LSTM的Top10辅助观察，用户选择100bps/5TD批次净增量目标；旧开发57.28bps低于目标，不宣称达标。新增两臂/UNKNOWN/CASH/换股/逐股与损益贡献纯投影及现有页，原生产Top20保持；新版V2协议已事前冻结，沿原150D/唯一经济判断/有限截止，收益无关地提前识别不可恢复漏捕获，UNKNOWN修复宽限不删。V1物理工件及Git producer原样归档，不再作第二次确认。真实50行换入9/移出9/共同1、0成熟/0评价文件打开，新进程源hash不变；53后端相关项和浏览器合同通过，0新fit/经济确认/生产替换。源码合入/CI和用户重启后的运行加载分态，详见[结果报告](../analysis/advisory_lstm_top10_business_review_20261101.md)。研报/现金流/价格/Exit继续暂停。
+> 2026-11-01上一轮确认断点：新增[LSTM-CONFIRM-1 F1](advisory_lstm_prospective_confirmation_v1_f1_design_20261101.md)固定前向确认与预算能力已真实冻结、零收益预检完成。未来2026-11-02起首150个预定D，单一原生Top10对照、一次正式判断、固定宽限及绝对最晚2027-08-31结束；不能漏日换日或无限扩样。旧噪声条件下识别旧57.28bps情景约需144D；150D的MDE约55.96bps，噪声1.5倍则83.94bps，不保证未来功效。真实日历只到2026年底，预检WAITING_CALENDAR，0评价文件读取；这不阻断原荐股。唯一study_root、固定模型/5TD/成本/UNKNOWN不变，0fit/0经济确认/0生产替换。原P20的1D捕获/0成熟和先行10月30日预测保持，本次确认从未来D另起，详见[结果报告](../analysis/advisory_lstm_prospective_confirmation_20261101.md)。本轮长任务完成，不挂起等待未来数据，不自动恢复研报/现金流/价格/Exit。
+> 2026-11-01上一轮诊断断点：P20固定P19第3折的日常影子观察已完成用户重启后的运行验收，BUG-2159/#6961修复与#6964关闭同步完成；首个D=10月30日/T=11月2日开盘前预测已保存，1D捕获/0D成熟，最早H=11月6日收盘且数据就绪后评价。新增[LSTM-VALUE-1 F1](advisory_lstm_rank_value_review_v1_f1_design_20261101.md)离线长任务已真实完成：原15,250特征/6,300历史预测/50当前行、50,800边界对及三折训练KEY匹配，第二算术路径通过；决定KEEP_FROZEN_OBSERVATION、候选0/fit0。开发增量非单点支撑但71.29%净增量集中第三折，不据此改权重或新增拟合。累计248fit＋1旧index，0独立经济确认/榜单替换；原Top50→双Top10/5TD及生产Top20不变。结果见[诊断报告](../analysis/advisory_lstm_rank_value_review_20261101.md)，PR/CI/合入见X根delivery_receipt.json；下方旧日期的运行pending条目是当时检查点，不再作为当前队列。研报/现金流/价格/Exit继续暂停。
 
 > 2026-10-23 P9历史断点：用户另行授权的P9[分钟级留一同群同步F1](advisory_intraday_peer_synchrony_top10_5td_v1_f1_design_20261023.md)完成一次六fit内层研究。305D/30,500原行保留，30,417可算；100共同D相对原生+15.682701bps、描述性95%[-22.066937,51.997402]、两折正，按事前产品门INNER_SUPPORTED；相对matched−2.223706bps，不证明同步特征本身增值。累计225实际研究fit＋1旧index，0经济确认/激活/outer。当时report_rc全方向DEFERRED_BY_USER，数据窗口完成不自动恢复；本次用户批准的有限恢复见§6.3.29，P9结果及停止边界不改。
 
@@ -17,7 +49,7 @@
 
 > 现行方向（2026-10-24）：唯一主线仍为原两包Top50→Top10、T开盘至T+4收盘及原费用后的原生Top10增量。P11 EPS精确候选停止；P12盘点/P13设计之后，P14频率代理一次六fit已完成但证据不足。低覆盖/低相关、工程PASS或正点估计不证明Alpha；不默认进入新表示→六fit循环，不把两个候选的结果外推为全部研报无价值。NON_VINTAGE仅探索；评级、正文、目标价、价格/Exit/仓位、公告、QE/HMM不并行。
 
-> 当前进展：P15 INPUT_REVIEW_COMPLETE_NO_F1，原人口完整、现金兑现源面板未定位；不是经济阴性，也不是数值输入通过。P14已实现并完成唯一六fit，INNER_INCONCLUSIVE；P4～P11历史结论保留，累计237＋1旧index。下一入口仅在取得实际来源交付后重新评审输入与5TD机制，不自动重跑、扩候选或采集。0生产写库、数据切换、激活或服务控制，本轮文档无需重启。
+> 当前进展：P15方法与确认决策完成，NO_CANDIDATE_NOMINATED / CONFIRMATION_NOT_EXECUTABLE。原FILE_PASS / INPUT_NOT_READY事件证据不改；1TD解释已勘误，状态用途暂缓而非经济否定。P14及P4～P11历史分类保留，累计237＋1旧index。没有新F1、拟合、收益标签或QE任务；0生产写库、数据切换、激活或服务控制，本轮文档无需重启。
 
 > 2026-10-19用户调整：#6330、公告标题设计#6341已合入并清理；[公告标题方向](advisory_announcement_title_value_v1_f1_design_20261019.md)改为`DEFERRED_BY_USER / 待执行`，不作为主线前置、不继续补采或等待。随后完成[独立Top50→Top10同日中心化排序](advisory_group_centered_rank_5td_v1_f1_design_20261019.md)：只读已有两包文件，固定五会话、两Ridge对照，检验去除日期共同项是否改善原Top10；不预测买价或决定弃权。旧M1/M5/P0-I已做过排名，此次是不同人口/政策下的明确学习合同测试，不冒称全新信息或独立OOS。该精确候选已停止，源码/真实研究/经济确认分态，结果见§6.3.12/§16.0。
 
@@ -117,7 +149,7 @@
 
 M0-M5C 已完成模型组件、固定日期推理和三轮负面质量实验。自2026-09-02起，所有工作必须先归入以下四类，只有第一类默认获得研发和算力：
 
-1. **主动业务主线**：稳定日频基线继续运行；两新包回放/成熟统计已完成。固定Top50→Top10/5TD目标不变；§16.0的B0～B3及后续各有界候选已结束，P15新信息评审完成但现金兑现源面板未定位、未立F1，不重新启动B0训练或自动接续其它来源。取得实际来源变化后先评审输入及5TD机制，有可信排序增量后才形成经济价格区间。不为旧未达标模型补跑确认，不等待QE新训练或自然20日才开发。历史全量复验、多seed、LOO、因子/模型组合Alpha审计和新组合搜索由QE统一规划，Advisory不建立平行Alpha实验线；QE已交付策略包直接消费，不重训上游、不设置包二次准入。
+1. **主动业务主线**：日频基线业务逻辑保持，本轮不核验运行健康；两新包回放/成熟统计的既有成果保留。固定Top50→Top10/5TD目标不变；§16.0的B0～B3及后续各有界候选已结束，P15方法收口完成，事件合同NOT_READY、状态用途暂缓。无新合格确认交付，候选提名0、确认不可执行，不重新启动B0训练或自动接续其它来源。输入评审与经济评价分别记账，有可信排序增量后才形成经济价格区间。不为旧未达标模型补跑确认，不等待QE新训练或自然20日来制造确认资格。历史全量复验、多seed、LOO、因子/模型组合Alpha审计和新组合搜索由QE统一规划，Advisory不建立平行Alpha实验线；QE已交付策略包直接消费，不重训上游、不设置包二次准入。
 2. **被动业务观察**：每日自然 forward observation/outcome 按现有调度形成，不回填、不等待、不派生独立开发项目。
 3. **条件性阻塞修复**：只修直接阻碍主动主线或每日荐股正确性的 BUG；H0 只有满足该条件时才执行最小范围。
 4. **零工作约束与历史事实**：研究族冻结、已完成实验、已消费窗口、trial registry 身份和旧 artifact 只防止重复犯错，不构成待办；历史分析、证据固化、归档和旧任务清理分配零主动工时。
@@ -254,6 +286,10 @@ H0 的权威详细设计为
 
 为避免把“代码存在”“单点可调用”“持续运行”和“模型有效”混为同一完成状态，本蓝图固定使用以下独立维度，不再汇总成单一百分比：
 
+当前以§16.0为准。累计287实际fit＋1旧index，剩余预算0。尚无达到100bps目标且获得独立确认的可交付重排序模型。原生荐股、比较/历史展示及自然观察属于业务能力，经济确认单独报告。
+
+下表保留历史能力与运行检查点。其中“新路线”和“后续优先级”以§16.0为准。
+
 本表早期上游QE/HMM及相邻模块条目仍为其注明日期的最后观察，不重新断言其运行态；两包20D回放、既存汇总及只读文件诊断已于2026-10-18核对，日频scheduler/角色配置和运行身份已于2026-10-21 01:40:50+08只读刷新；当日发布/结算仍按各阶段实际状态报告。共享评分、运行可调用、完整回放与经济确认是不同进度；不为刷新无关历史状态占用本轮研发资源。
 
 | 维度 | 当前进度 | 准确含义 |
@@ -268,7 +304,7 @@ H0 的权威详细设计为
 | 模型质量升级 | `0 ACTIVATED SELECTOR CHALLENGERS` | M5A/M5B/M5C及P0-D至P0-L均未证明可以替换Selection；P0-D只作为experimental shadow；历史M4实现开盘分布参考而非盈利区间，当前Program未配置该角色 |
 | 长期趋势模型 | `NOT_STARTED` | 长期趋势原生多 Alpha 父包尚未形成可训练输入 |
 | 旧研究族状态 | `P0-D..P0-L FROZEN` | 研究事实完整但无可激活winner；不以同族新变体继续消耗相同开发证据 |
-| 新路线实现状态 | `P15_INPUT_REVIEW_COMPLETE_NO_F1 / SOURCE_NOT_READY / ECONOMIC_CONFIRMED_0` | §6.3.33完成原身份与源码查重，现金兑现版本化面板未定位、数值/经济未测；P14已结束，不补fit。累计237＋1，无生产接入依据 |
+| 新路线实现状态 | `P15_METHOD_DECISION_COMPLETE / NO_CANDIDATE_NOMINATED / ECONOMIC_CONFIRMED_0` | §6.3.35完成解释勘误、有限确认事实核查和单一方案停止分支；原§6.3.34事件输入NOT_READY不改，状态用途暂缓。无新F1/收益标签/fit，累计237＋1，无生产接入依据 |
 | 研报文件与信号准备 | `FILE_PASS / P12_ARRIVAL_INPUT_SUPPORTED / NON_VINTAGE` | §6.3.31 P12机构日频率3,773/30,500可算，18检查通过；P10 EPS输入与P11结果保留，不是历史PIT或经济确认 |
 | 固定5TD日频交付 | `SOURCE_MERGED_ROUTE_RESTART_VERIFIED / PRODUCTION_COMPUTED_NOT_VERIFIED` | #5722只读DB来源与#5732 API已合入；43合同、原次日EOD及两个Program本地ASGI真实DB读回完成，用户重启后health/identity与路由200通过。生产接口仍为NOT_CONFIGURED、无DB读，未宣称生产COMPUTED或盈利；仅路由验收不等于模型已启用 |
 | 已有模型的可用价值 | `ENGINEERING_AND_DIAGNOSTIC_VALUE / NO_CONFIRMED_PROFIT_MODEL` | 基线选股、通用输入/回放/API可以复用；OPEN_DISTRIBUTION仅为价格分布参考，liability相关性仅为负担诊断。没有确认的Advisory盈利型模型，不等于所有QE包无Alpha，也不等于源码和统计诊断毫无价值 |
@@ -357,7 +393,9 @@ PR #3346 已于 2026-08-12 合入 `main`，merge commit 为 `034ccd36dd94441ec8c
 
 ### 1.4 方向一致性复核
 
-2026-10-25现行复核：P15只做三族元数据盘点及一个条件输入问题评审。现金兑现与旧财务事件/父包财务代理有区别，但不证明残差Alpha；版本化源面板在限定范围未定位，覆盖/支持/重排均未评价，不立新F1。融资旧frontier不重做，质押时钟未就绪；不新增其它候选。继续固定5TD重排序目标，先定位真实交付再评审，不把数据需求当成功果或让日期字段冒充PIT。
+2026-10-26现行复核：§6.3.35方法和确认决策已完成。1TD是执行者选择的事件规则，不能由“不前填”必然推出；原delivery-v2文件PASS和事件合同NOT_READY证据保留，未改TTL或重算。状态引用概念上可成立，当前没有新状态合同；单位和历史时钟缺口仍在。有限登记入口没有新合格确认交付，复用P5，候选提名0/确认不可执行；不重采、拼值、拟合或改窗，原Top50/5TD保持，不否定现金流整个方向。
+
+2026-10-25历史复核：P15完成三族元数据盘点及一个条件输入问题评审。当时版本化源面板在限定范围未定位，覆盖/支持/重排未评价；来源状态已由§6.3.34的真实交付更新。父包/历史机制查重仍复用，融资旧frontier和质押不重做。
 
 2026-10-24历史复核：P10/P11已完成且EPS阴性不改；P12/P13后用户授权P14按设计开发。频率代理3,773/30,500可算，28直接项与一次六fit完成；101共同D主增量+1.101690bps但仅一折正、对matched−0.535244bps，INNER_INCONCLUSIVE。累计237＋1；本候选停止，不据此否定全部研报。NON_VINTAGE、低覆盖、补录及反复消费窗口限制仍在，不恢复其它研报或价格方向。
 
@@ -371,7 +409,7 @@ PR #3346 已于 2026-08-12 合入 `main`，merge commit 为 `034ccd36dd94441ec8c
 - 均值/分位数预测是合法估计方法，但两个边际头和统一阈值不保证决策价值；需在新设计中明确预测对象、价格情景与可识别动作、成本后盈利幅度/损失尾部及相对原基线的增量。不能只换标签名字或扩大模型证明“创新”。
 - 样本结构优先于再次加字段：优先研究QE已交付、已有历史候选的不同包/指数池/行情时期；跨包同stock/date不重复计独立样本，固定5TD标签按实际label end净化。只扩展新研究人口，不为旧负模型扩窗、回选或追补确认。
 - 原始基线保持，未确认收益型模型只能作为明确标记的研究/解释输出，不新增生产强制拒买。允许0荐股的业务目标不变，但少买、避损、高胜率或区间覆盖均不能单独替代成本后增量。
-- 下一新研究仍按学习问题与设计→有界人口准备→一个新候选→收益验证→有条件业务接入；此前先完成已交付原包基线的连续回放与成熟统计，这是当前业务验证，不是旧负模型确认。尾风险/父分数/共识均已结束，不重fit、调800或叠加旧score救结果。仅推理/回放按CPU、内存、GPU和I/O余量决定自身并发，可与QE实验共存，不启动/停止QE；真正训练仍遵守既有资源互斥合同。UI、归档、自然20日等待和旧负补证不前置，模块及用户重启边界不变。
+- 下一新研究仍按学习问题与设计→有界人口准备→一个新候选→收益验证→有条件业务接入；此前先完成已交付原包基线的连续回放与成熟统计，这是当前业务验证，不是旧负模型确认。尾风险/父分数/共识均已结束，不重fit、调800或叠加旧score救结果。训练、推理及回放均按实际CPU、内存、GPU和I/O余量决定自身并发；2026-11-05用户修订后，远端QE不阻断，本机资源足够也可与QE训练共存。单owner与自身资源上限保持，不以QE状态一律互斥，不启动/停止QE。UI、归档、自然20日等待和旧负补证不前置，模块及用户重启边界不变。
 
 2026-10-03以下复核为历史检查点；其“下一步/R2”不是本版任务授权或当前队列：
 
@@ -386,7 +424,9 @@ PR #3346 已于 2026-08-12 合入 `main`，merge commit 为 `034ccd36dd94441ec8c
 
 ## 2. Scope / 当前实施范围
 
-本蓝图当前只覆盖直接产生真实模型和荐股能力的工作；过去专门研究的固定预算不自动约束新B0～B5，生产原生政策不因文档更新而改变：
+本章列出架构能力边界，具体当前执行范围只以§16.0和接续计划§11为准；下列模型族、数据输入和角色不是自动待办或训练授权。历史预算不结转，新实验的物理fit预算另行明确，生产原生政策不因文档更新而改变。
+
+本轮方向调整只允许在后续获准任务中研究D日已收盘分钟路径，仍于下一交易日T开盘进入固定5TD评价；不使用T日上午数据决定同一笔T开盘入场，不恢复分钟择时、价格/Exit、拆单或执行策略。分钟输入来自已有冻结行情，新增候选派生特征不等于新增数据集或改写共享资产。
 
 - 读取已有 QE H5/Parquet/Qlib Bin 基础数据和已有模型预测 PKL，并核对可用于训练的字段。
 - 从现有文件构造候选级训练矩阵、标签和时间切分。
@@ -1293,6 +1333,8 @@ T+1 open or explicit point-in-time snapshot: ACCEPT | REDUCE | SKIP | WAITING
 
 ### 6.8 Exit-label oracle与独立Exit能力
 
+现行队列只新增[分钟级持仓退出风险提醒](#advisory-intraday-exit-roadmap)这一项任务，首版实现见[盘中止损提醒 F1](advisory_minute_stop_alert_f1_20261119.md)。以下日频Exit建模路线保留原暂停状态。
+
 P0-H/P0-K的liability Spearman约0.25只证明当前policy下的持有/换手负担可预测，不证明最佳退出时机可预测。Exit首步是标签与action oracle，不直接训练正式模型：
 
 - 在每个持有决策时点构造“下一可交易时点退出”相对“继续执行冻结baseline exit policy”的剩余净价值；同一shadow-policy模拟器生成两臂并绑定policy hash。
@@ -1311,6 +1353,8 @@ PR #4361已实现QE活动数据集/PIT股票池入口。QE负责活动profile、
 旧P0失败权重不直接回选为ensemble。新组合只使用同clock/estimand、训练内OOF预测，在训练内比较收缩权重与简单平均并固定选择；成员不必各自成为独立盈利产品，整体必须验证成本后增量、残差/种子稳定性、LOO与跨时段表现。SHAP只解释预测，不证明因果或新Alpha；额外种子仅在详细设计预算内运行。return/rank可以进入alpha组合；liability进入risk/日频Exit；M4 gap归属于日级价格角色，并可作为日频Entry Guard的输入；HMM进入regime/risk。禁止把不同决策时钟的输出任意加成一个总分，也不得把M4 gap转换为分钟择时动作。
 
 ### 6.10 有限研究选择、确认与证据使用
+
+当前主终点固定为Top50→Top10、T开盘至T+4收盘、买0.95/卖5.95bps一次扣费，相对同包同日原生Top10的净增量100bps；旧候选自己的阈值、分类和负面终态保持。扩展历史只用于事前定义的新问题，不用更长窗口翻案旧候选。原V2已经终止，不沿旧150D继续等待、补捕获或读取受保护收益；新候选如值得确认，须有自己的完整确认设计。
 
 统一沿用 `frontier -> candidate -> confirmation -> activation`，明确训练内选择与开发外层筛选两个层级：
 
@@ -1346,10 +1390,13 @@ HMM/rotation是可选上下文，不是必经网关。raw-market必须保留为c
 
 ### 6.12 技术路线选择、文献依据与适用限制
 
+2026-11-18唯一优先评审的是**已有分钟路径对日频父排序的条件增量**，详见接续计划§11；下表其他路线保留为历史或条件选项，不自动并行恢复。先比较新表示与旧分钟摘要的构造差异，再研究固定5TD的产品价值；分钟频率、低相关或日内可预测性本身均不构成5TD增益证据。
+
 §6.3.4多时段、§6.3.16成熟更新、§6.3.17原生锚定、§6.3.18成交量条件化及§6.3.21同群残差均已真实完成且未确认；相关精确候选停止。§6.3.22先导—滞后设计、源码/全inner与6fit完成，INNER_INCONCLUSIVE，未进outer；下一仅筛选不同的新经济假设，不同族换lag/符号/参数。文献、相关性和损失缩小不证明AIstock超额，不派生旧同族参数搜索或重做R1诊断。
 
 | 路线 | 优先级与触发 | 最小对照及边界 |
 |---|---|---|
+| 已有分钟路径的回撤修复与保持 | 当前唯一待审方向，尚未实验；先零fit查重、时钟与跨期覆盖 | 保留父排名/分数、日频与旧分钟摘要的匹配对照；只增加一个事前定义的路径信息块，不预设修复越快越好，不从OHLCV推断机构行为；具体任务见接续计划§11 |
 | 多时段条件收益/Top10能力基准 | B0～B3已完成，当前候选停止 | 原生Top10仍为经济基线；旧六配置不重新选择outer赢家，新的有限研究必须有实质不同假设 |
 | 选择边界的净优势/决策感知学习 | 有预测技能但动作价值损耗后 | 同人口/政策/成本对照普通预测；明确与旧P0-F/G/J utility/residual的实质差异，不改loss名称重跑 |
 | 市场共同项—行业—个股残差 | 跨期漂移/公共风险确为瓶颈后 | 原始市场控制与条件化预测；HMM因果概率仅作可选信息，不默认BEAR全拒绝、不训练HMM |
@@ -1490,6 +1537,70 @@ clean producer `f17dd87bd256749865e9d0a644e16e7f5a06373a`，implementation SHA `
 
 限定的冻结binding、交付目录和源码中未定位现金流版本化面板；数据库未查，既有采集状态UNKNOWN。探索NOT_READY、数值覆盖/支持/区分性null、经济NOT_TESTED，INPUT_REVIEW_COMPLETE_NO_F1；不是机制无效，也不是数据完全不存在。没有新增金融数值/收益列读取、fit、收集或库写；累计237＋1不变。收到实际来源与版本/口径/时钟证据后才另行评审输入及5TD理由，不自动生成F1/采集/训练；NON_VINTAGE不能升级PIT，无生产持久化或重启需要。
 
+### 6.3.34 P15现金流交付接续：文件PASS，输入未就绪（2026-10-26）
+
+[验收报告](../analysis/advisory_p15_cashflow_input_acceptance_20261026.md)实际消费用户指定delivery-v2，manifest SHA `4760b806e953d0f6293745a74405b82ca565db84b1488b12e35f3a75d899d48f`。8文件hash及26,102原始/标准化行逐项一致，2,182股票有源记录；原52,400身份hash及30,500开发行顺序完整，0收益标签/父分数/价格解码。
+
+先冻结合同SHA `a849431ca9088434e9ad63351a63a34d50a76b9109626f22eac00cd3b208e52c`：只消费同一类型1合并YTD源行，明确NON_VINTAGE；不以4/5或旧期补缺，不用update_flag选赢家；两公告日较晚日期后首个交易日假设可得，执行者选择仅当天有效、下一交易日失效的保守事件规则。1TD是输入有效期，原5TD目标不变；不是用户指定期限，也不能由“不前填”必然推出，后续解释勘误见§6.3.35。单位和币种无来源证据均UNKNOWN，不凭无量纲比值或数量级推断同口径。
+
+源端14,825行有限金额对，19内容差异/8金额冲突发生项保留，季度净利润大量缺失。30,500开发行中414匹配事件，单位前有限/无版本歧义/一般工商业225行；全体单位未知使合法可用0行。两个包首窗数量上限54/55、三折14/13、0/1、48/40，均低于冻结200/100最低行数，仅补单位也不能通过。文件PASS、探索NOT_READY、历史PIT未证明、经济NOT_TESTED分别报告，不将输入不足当经济阴性。
+
+14合成断言与第二PyArrow/纯Python实现全行复核通过，原rank不变，无真实特征计算、F1或fit；累计237＋1。证据根`X:/AIstock_temp/ADVISORY/p15-cashflow-input-support-20261026`，input receipt SHA `bb1687b946f5c44c87c441936cb14b8cb9be69c2c1cb0e27508e8e6d29dad103`、audit SHA `55469768dbd5515d6b1f7d044159c2e27e742ab1b8800df2d6f60a911f3673d0`。同窗口两轮自审，不冒称独立OOS/外审；不为此重采同版、拼补季报、扩大有效期或启动第二候选。当前只完成输入评审，后续开发/训练和生产不由文件交付授权。
+
+### 6.3.35 P15方法收口与单一确认决策（2026-10-26）
+
+[完整报告](../analysis/advisory_p15_method_and_confirmation_decision_20261026.md)区分缺值填补、公告事件与完整报表状态引用。旧1TD合同及数量结论仅适用于原事件问题，状态引用概念上可成立但本轮未批准/执行；未选择新TTL、未重算覆盖。原比值只需有证据的共同正尺度和可比币种，不必知道共同尺度绝对名称；目前证据仍缺，UNKNOWN保持。NON_VINTAGE不升级为历史PIT，长期盈利持续性文献不直接证明A股5TD增量。
+
+指定13文件hash和有限目录/日频元数据核对完成，父计划、消费registry、原inputs及日历身份未变，复用P5而不重算。旧五包Top20发布/结算状态收据不能证明原两包Top50完整新确认交付；没有核验当前运行健康，不作全项目无数据断言。P4/P9原INNER_SUPPORTED保留，matched只作归因，不增加新产品硬门或因P9旧点值较高就选它。
+
+终态`METHOD_AND_CONFIRMATION_DECISION_COMPLETE / NO_CANDIDATE_NOMINATED / NOT_EXECUTABLE`：现金流事件停止、状态用途暂缓；未来单一候选必须填实冻结模型/人口/时钟/未消费窗口/样本资源和唯一揭盲安排，当前相关字段显式null。原生主终点、原费用、5TD及旧外层参考保持，不把方案当可运行F1，不启动采集/观察服务或第二候选。重新进入只由具体新事实驱动，不反复轮询、重做旧评审或延长历史抢救候选。
+
+证据根`X:/AIstock_temp/ADVISORY/p15-method-confirmation-20261026`；evidence receipt SHA `39d581ae2342cd2ee519fe46b831ec967d9d0d6bf9342ad418e43cfcc2ea15e2`。本窗口多轮自审，0新fit/收益标签数组/金额或覆盖重算/SQL/QE与服务控制；累计237实际fit＋1旧index。方法决策已完成，模型开发、经济确认与生产均未完成，无需后端重启。
+
+### 6.3.36 P16单一SPO+决策损失模型（2026-10-26）
+
+用户继续模型研发后，接续P8明确未评价的SPO+集合决策损失；[F1](advisory_spo_top10_5td_v1_f1_design_20261026.md)限定原八字段、共同成熟完整组、训练编码和线性类，L2=0.01、标签100bps数值尺度，两臂仅损失不同。真实收益读取前完成数值求解修复，19直接项及既存WSL合成压力检查通过；clean producer `ec390355371cbd96f13a2fc41c22704a79f65418`一次执行7fit，无真实调参/重试。
+
+原305D/30,500输入逐字段一致，原126评价D/12,600行保留、111成熟D/100共同D，主增量+16.570982bps、95%[-27.102135,53.497117]，三折+3.830020/+6.309883/+34.879004bps；matched+7.921422bps、区间跨零。LSTM+54.033435、TCN−20.891471bps，两包异向不择包；111成熟D全干预，覆盖90.0901%、尾部改善110.233129bps。原规则INNER_SUPPORTED，条件final一次完成，累计244实际fit＋1旧index。最终27,350成熟完整训练行、模型文件SHA `79299027fd4158bb92316ceb83364e752f80872cc4668742e5f8364074249ac0`，100行新进程探针一致，11阶段/7开始与结束claims及第二算术复核PASS。
+
+实验`advspotop10_3d3ab33104b1ccfeb86139a7`，证据根`X:/AIstock_temp/ADVISORY/p16-spo-top10-20261026`。EXPLORATORY_SCREEN/NAVIGATION_ONLY，原父历史PIT未补证；模型冻结不等于独立确认/业务接入。当时下一步为本冻结候选独立确认设计；用户随后授权先核查所有启用包，最新调整见§6.3.37，不复用旧outer冒称独立，不自动新增实验或择包上线。研报/现金流继续暂停，0outer/sealed读取、生产写入/激活/QE及服务控制。
+
+### 6.3.37 P17全部启用包零fit适用性验证（2026-10-27）
+
+[F1](advisory_spo_all_packages_validation_v1_f1_design_20261027.md)及[完整报告](../analysis/advisory_spo_all_packages_validation_20261027.md)：5个ENABLED对应5包，DRAFT重复父包不计；LSTM/TCN复用P16，LGB/multi原评分SHA绑定后新增12,600原Top50行。原三折模型同权重/编码用于各自训练截止后的126D，先冻结25,200两臂预测，再按原5TD/费用/UNKNOWN评价；最终模型不做训练期自测。旧单包候选→原实验身份查清，但登记预测工件不可读、同版本存量selection仅2026年，保留NOT_EVALUABLE，不恢复QE或重建人口。
+
+四包共同95D主增量分别LSTM+60.425208、TCN−27.743502、LGB−40.810762、multi−33.580636bps；四包先包后日等权−10.427423bps，描述性95%[−45.072984,21.504028]，全五包均值不计算。每包各自共同D为101/105/104/107，三包三折均负；原P16共同100D结果及INNER_SUPPORTED不改。平均换股4.91～6.54只/成熟D，尾部改善而三包错失盈利更多，非无干预；不临时改为风险目标或挑LSTM上线。
+
+4阶段与25,200预测第二算术路径核查、1,743个重叠stock-D六输入容差一致，0新fit、累计244＋1。当前四single包已有D=10-26的完整评分数量元数据，multi仍止于D=10-08；原binding市场文件止于8月，当前前向特征/时钟交付未完成。现SPO+停止全包推广和大规模确认排期；后续先准备全五包固定人口前向输入，缺包显式保留，再以已完成差异归因为依据提出一个事前包适用性假设。没有独立确认、生产接入或新候选拟合；原生业务名单继续原流程，历史PIT不升级。
+
+### 6.3.38 P18父模型互补性与LSTM定向验证（2026-10-27）
+
+[F1](advisory_lstm_complementarity_v1_f1_design_20261027.md)及[完整报告](../analysis/advisory_lstm_complementarity_20261027.md)：用户要求继续研究包间适用性，P17不推广不能被解释为停止LSTM方向。只读父manifest与哈希绑定源码，LSTM/TCN均声明20日标签、不同网络/动态因子，而下游目标为5TD；目前仅一个精确LSTM包，不能据其收益差异推断架构因果。
+
+原2025四包126D/25,200行三折预测复用，LSTM/TCN/LGB/multi偏RankIC +0.073085/+0.038713/−0.000597/+0.035231；分别93/100/103/101完整50行组，四包共同80D仍LSTM最高但非唯一正相关。按原50行计算、UNKNOWN组保留，偏秩相关只是控制父评分后的描述性信息，不等同Top10经济收益。
+
+事前固定精确LSTM manifest与P16最终模型，在2026-03-11～08-28原118D/5,900行先预测后读目标收益。该窗是旧已消费开发资料，避开旧跨包2025-10-09～2026-02-02及父2026-08-31起sealed，不读其它包新期收益。113成熟D/106共同D，原生+96.451572、候选−21.305886、增量−117.757457bps/5TD，描述性95%[−213.653621,−22.406272]；三季度段均负，目标偏RankIC−0.007815。按固定规则STRESS_NOT_SUPPORTED_CURRENT_PAIR，不停原生LSTM包，也不直接上线当前组合。
+
+四不可变阶段、10直接测试与第二算术路径通过，5,900预测/106D均值区间/502组相关独立复算，1,004次描述性投影单列；0新模型fit，累计244＋1。2025折模型与2026最终模型同时改变，不能把差异只归因时间；下尾改善不能代替原ALPHA_RANKING端点。唯一后续研究提案为同一SPO+仅改LSTM训练人口，保持8字段/编码规则/正则/折/Top10/5TD，单候选最多3fit，待另冻结F1；本轮未新增拟合或阈值扫描。前向输入仍是未来确认所需交付，不能伪称已运行影子；原P16/P17分类不回改，生产/DB/服务不变。
+
+### 6.3.39 P19 LSTM专属SPO+训练人口研究（2026-10-27）
+
+[F1](advisory_lstm_specialist_spo_v1_f1_design_20261027.md)及[完整报告](../analysis/advisory_lstm_specialist_spo_20261027.md)：仅训练人口由原LSTM＋TCN改为精确LSTM包，沿同八字段/编码规则/SPO+损失/L2/三折及50→10/5TD。原305D/15,250行不重建；中位数/尺度及训练组权重随人口改变，不能声称已隔离纯网络架构或跨包干扰因果。共享三折模型和预测直接复用、0重fit。
+
+三折监督8,300/9,750/11,850行、166/195/237完整组，均有原精度证书；126D/6,300原评价预测全部保留，111成熟D/102三臂共同D。原生/共享/专属均值86.587407/135.736665/143.864937bps；专属−原生+57.277530、三折+5.422010/+40.436152/+109.599000，描述性95%[4.884461,110.711660]。专属−共享+8.128272，两折正，区间[−6.665815,22.444802]跨零；原生INNER_SUPPORTED与机制SPECIALIZATION_SUPPORTED_DESCRIPTIVE分开，不冒称已确认专属更优。
+
+候选/原生/共享未知163/168/164槽，各150未成熟槽；原生111成熟D全部有干预，下尾改善132.197730bps。三臂原D和前序共享/原生逐D值不变；旧101D统计包含MSE完整要求，本轮替为专属得到102D，不是回选日期。开发重复消费和NON_VINTAGE保留，未读2026/outer/sealed，不修改P18负结果。
+
+初始工程发布失败1 STARTED/0 FINISHED保留；用户明确允许额外1次恢复后，独立recovery-v2完成3 STARTED/3 FINISHED，本轮实际4fit、累计248＋1，无最终模型fit。15直接项、真实七阶段发布/读回、独立6,300预测/训练编码与目标/十槽收益/区间复算通过。恢复实验`advlstmspecialist_465873ce59c88e06d60e13f5`。下一仅设计一个精确LSTM最终模型和新前向文件确认合同；不按开发期正结果直接上线、不添加新候选或恢复其它支线。
+
+### 6.3.40 P20 LSTM零拟合每日并行观察（2026-10-27）
+
+用户批准复用现有模型推进日常观察，取代P19当时提出的额外最终fit设计。仅精确LSTM包及既有program/binding，固定第3折原文件SHA 8c915844002eab8b2dde0f8bc91f176ee7768b16ba5089520f106167bdf48813；参数、训练编码、八字段、Top50→Top10、5TD和费用不变，0fit。详[P20 F2](advisory_lstm_spo_shadow_v1_f2_design_20261027.md)和[交付报告](../analysis/advisory_lstm_spo_shadow_20261027.md)。
+
+核查生产原生Selection仅40候选，但同配置v2分数资产有4918行；读取原配置唯一资产且核对全部40行消费分数/原rank，再固定原始Top50，不改原生Top20持仓政策。V1 DSE hash不是score hash，不冒称直接资产指针或历史PIT。真实D=10月26日预览50行八字段均有值，换入7只，独立NumPy与新进程复算通过；T已开盘，不计入前向，0收益读取。
+
+新D=10月27日起接既有forward调度的后置独立观察，T开盘前保存；重启补查全部本次已发布日期，漏采记MISS不倒填，H后固定十槽估值、UNKNOWN保留版本、首次完整结果固定。只读reranking-shadow API与forward/status可看状态。原native始终继续，失败不影响其已完成动作。源码、release绑定、进程加载、前向预测和经济支持分别报告；后端用户重启，无DB/数据集/QE/服务控制或其它方向任务。
+
 ## 7. 荐股产品行为
 
 ### 7.1 多策略包
@@ -1575,7 +1686,7 @@ evidence_level = HISTORICAL_REPLAY or SEALED_HOLDOUT or PROSPECTIVE_OOS
 
 ## 9. Implementation Plan / 历史进展与当前唯一后续顺序
 
-本章M/P/N及早期H0记录历史合同和有条件远期选项，不是并行任务；旧“下一步”不覆盖§16.0。既往研究/回放及P0～P3已完成，E2不接跑outer；先导—滞后源码与6fit也按INNER_INCONCLUSIVE停止于inner，详§6.3.22/F1。下一筛选一个不同经济假设，未确认前不扩价格/Exit平台，QE负责上游，不复跑本章失败实验。
+本章M/P/N及早期H0记录历史合同和有条件远期选项，不是并行任务；旧“下一步”不覆盖§16.0。当前具体执行顺序统一引用[接续计划§11](../analysis/advisory_lstm_next_research_plan_20261107.md#minute-path-long-task)：已有分钟结构查重与覆盖、单一F1、离线实现，训练授权后才进行一次冻结的跨期实验与终态审核。既往研究不重做，E2不接跑outer，先导—滞后保留INNER_INCONCLUSIVE；不扩价格/Exit平台或代QE研发上游Alpha。
 
 ### M0：QE文件可训练性核对
 
@@ -2231,6 +2342,24 @@ H0不是当前主动任务，也不与N3并行占用开发、审核或算力。�
 | F-296 | §6.3.31～32/P13 F1与P14实现：固定30/90日代理、同支持8/9字段、成熟训练、真实六fit及原生三分类；源码/直接测试/结果算术审计完整 |
 | F-297 | 页首/§1.2/1.4/16.0一致记录P11停止、P12/P13完成、P14证据不足；累计237fit，NON_VINTAGE/生产与服务边界不扩张 |
 | F-298 | P15三族元数据盘点、唯一现金兑现条件问题、50份父动态源码与52,400原身份核验；未定位源面板则NOT_READY/无F1，数值未测与经济未测分报，不自动采集或换候选 |
+| F-299 | P15现金流交付接续：精确manifest/raw-panel/原人口核验，数值前冻结版本/时钟/单位/1TD事件规则，完整UNKNOWN支持及二次算术复核；文件PASS与探索NOT_READY分态，0收益标签/fit，不自动续接开发或重采 |
+| F-300 | P15方法收口：纠正1TD解释而不覆写旧证据；区分事件/状态/填补和共同尺度要求；有限确认元数据核对并复用P5，单候选决策为0，未来确认方案与当前不可执行分态，0fit/标签/业务变更 |
+| F-301 | P16单一SPO+目标：原八字段/人口和5TD，同线性类/正则/监督支持，两臂只改损失；有证书求解、六折内fit及条件一次冻结、原生主端点与完整停止分支 |
+| F-302 | P17全部启用五包冻结核查：原三折模型零fit扩包、缺源包保留，原P16复用，逐包经济/风险/UNKNOWN、先预测后评价及前向缺口与方向调整 |
+| F-303 | P18父包互补与精确LSTM压力检验：条件秩相关、原人口/模型/消费窗固定、0fit、预测先于目标收益、完整经济分支和包专属方向不冒称架构因果 |
+| F-304 | P19仅LSTM训练人口SPO+：同三折/特征/损失、原生主端点和共享机制分态，初始失败保留及明确恢复授权，完整原人口/UNKNOWN、模型证书与算术审核 |
+| F-305 | P20精确LSTM第3折零fit每日观察：原生分数Top50、开盘前不可变预测/漏采、5TD成熟评价、原生动作隔离及源码/绑定/运行/经济分态 |
+| F-306 | LSTM-VALUE-1冻结模型价值诊断：精确文件角色与训练KEY、16维贡献/数学边界、原126D/102共同D增量依赖性、0fit及唯一处理决定，不冒称独立经济确认 |
+| F-307 | LSTM-CONFIRM-1固定前向150预定D与有限期限、单一原生Top10对照/一次统计判断、原模型和估值复核、条件预算及零收益真实预检，不改变生产门禁 |
+| F-308 | LSTM-BUSINESS-1精确Top10辅助对象/用户100bps目标、两臂和换股损益只读业务视图、V2归档来源与漏捕获提前失效、原模型/统计/生产Top20不变 |
+| F-309 | 历史数据独立完成工程验收：原三折126D/6300行、公共推理及5TD投影逐项对账、模拟成熟/恢复时钟、真实历史页面、0fit与原V2隔离 |
+| F-310 | 当前P19第3折固定118D跨期压力：一次零fit、预测先于估值、复用共享结果、双臂/三臂分母、事前三分支与100bps分报，原V2/生产不变 |
+| F-311 | 逐因子信息长任务：查重/原21150行/46字段来源、重构与NON_VINTAGE边界、同算法旧基线训练身份匹配、唯一3fit候选、主辅分母/100bps/独立算术审核及停止 |
+| F-312 | 固定54字段同MSE的Ridge/受限HGB一次6fit研究：同输入/时钟/资格、原生100bps主端点、实际资源准入/预算、独立复算及事前停止；负面分支完整验收 |
+| F-313 | 三模型零拟合路线评审：复用旧诊断、原244D/12200行与三模型共同分母、集合/排序分歧、共同损益、独立算术及不凭分歧自动提名；既有暂停/资源/生产边界保持 |
+| F-314 | 当前入口统一：ID1272/269fit/零预算与V2漏捕获终态据实接续，旧日期检查点不恢复为队列，工程与经济完成度分开 |
+| F-315 | 分钟研究证据边界：区分历史输入、训练、开发与压力评价，原分钟100共同D不冒称跨年验证；时间扩展、成熟时钟、旧窗消费及UNKNOWN完整披露 |
+| F-316 | 单一长任务：已有分钟回撤修复问题、与旧摘要的条件增量、零fit先行与条件训练、固定费用/100bps、预算/停止/性能/确认边界及可核验交付 |
 
 
 ## 11. Design Acceptance Matrix
@@ -2411,6 +2540,24 @@ H0不是当前主动任务，也不与N3并行占用开发、审核或算力。�
 | F-296 | report_arrival F1七项验收、三研究叶/直接测试及§6.3.32 | artifact: X:/AIstock_temp/ADVISORY/p14-report-arrival-20261024/research_audit_receipt.json、validation_receipt.json | RESEARCH_COMPLETE_INCONCLUSIVE | none |
 | F-297 | 页首/§1.2/1.4/16.0、F1 Scope/Production Gates | artifact: X:/AIstock_temp/ADVISORY/p14-report-arrival-20261024/review_receipt.md | EXECUTION_BOUNDARIES_VERIFIED | none |
 | F-298 | §6.3.33/§16.0、`docs/analysis/advisory_p15_new_information_review_20261025.md` | artifact: X:/AIstock_temp/ADVISORY/p15-new-information-review-20261025/input_audit_receipt.json; source_catalog_review.json | REVIEW_COMPLETE_INPUT_SOURCE_NOT_READY_NO_F1 | none |
+| F-299 | §6.3.34/§16.0、`docs/analysis/advisory_p15_cashflow_input_acceptance_20261026.md` | artifact: X:/AIstock_temp/ADVISORY/p15-cashflow-input-support-20261026/input_review_receipt.json; input_audit_receipt.json | FILE_PASS_INPUT_REVIEW_COMPLETE_NOT_READY_NO_F1 | none |
+| F-300 | §6.3.35/§16.0、`docs/analysis/advisory_p15_method_and_confirmation_decision_20261026.md` | artifact: X:/AIstock_temp/ADVISORY/p15-method-confirmation-20261026/evidence_receipt.json; method_contract.json; review_receipt.md | METHOD_DECISION_COMPLETE_NO_CANDIDATE_CONFIRMATION_NOT_EXECUTABLE | none |
+| F-301 | §6.3.36/§16.0、`docs/architecture/advisory_spo_top10_5td_v1_f1_design_20261026.md` | backend/tests/advisory_model_first/test_spo_top10_5td_v1.py; artifact: X:/AIstock_temp/ADVISORY/p16-spo-top10-20261026/research_audit_receipt.json | COMPLETE_INNER_SUPPORTED_MODEL_FROZEN_NOT_CONFIRMED | none |
+| F-302 | §6.3.37/§16.0、`docs/architecture/advisory_spo_all_packages_validation_v1_f1_design_20261027.md` | backend/tests/advisory_model_first/test_spo_all_packages_validation_v1.py; artifact: X:/AIstock_temp/ADVISORY/p17-spo-all-packages-20261027/research_audit_receipt.json | COMPLETE_FIVE_INPUT_REVIEWS_FOUR_EVALUATED_NO_UNIVERSAL_PROMOTION | none |
+| F-303 | §6.3.38/§16.0、`docs/architecture/advisory_lstm_complementarity_v1_f1_design_20261027.md` | backend/tests/advisory_model_first/test_lstm_complementarity_v1.py; artifact: X:/AIstock_temp/ADVISORY/p18-lstm-complementarity-20261027/research_audit_receipt.json | COMPLETE_COMPLEMENTARITY_REVIEW_LSTM_STRESS_NOT_SUPPORTED_CURRENT_PAIR | none |
+| F-304 | §6.3.39/§16.0、`docs/architecture/advisory_lstm_specialist_spo_v1_f1_design_20261027.md` | backend/tests/advisory_model_first/test_lstm_specialist_spo_v1.py; artifact: X:/AIstock_temp/ADVISORY/p19-lstm-specialist-20261027/research_audit_receipt.json | COMPLETE_INNER_AND_DESCRIPTIVE_SPECIALIZATION_SUPPORTED_NOT_CONFIRMED | none |
+| F-305 | §6.3.40/§16.0、`docs/architecture/advisory_lstm_spo_shadow_v1_f2_design_20261027.md` | backend/tests/advisory_model_first/test_lstm_spo_shadow_v1.py; tests/aistock_validation/bugs/20261031_BUG-2159-lstm-300.json; artifact: F:/Dev/AIstock/tmp/issue_workflow/BUG-2159/aftercare-final-20261031.json | VERIFIED_RUNTIME_FIRST_CAPTURE_NOT_ECONOMIC_CONFIRMATION | none |
+| F-306 | §16.0、`docs/architecture/advisory_lstm_rank_value_review_v1_f1_design_20261101.md` | backend/tests/advisory_model_first/test_lstm_rank_value_review.py; artifact: X:/AIstock_temp/ADVISORY/lstm-value-20261101/portable-v2/research_audit_receipt.json | VERIFIED_DIAGNOSTICS_KEEP_FROZEN_MODEL_ZERO_FIT | none |
+| F-307 | §16.0、`docs/architecture/advisory_lstm_prospective_confirmation_v1_f1_design_20261101.md` | backend/tests/advisory_model_first/test_lstm_prospective_confirmation.py; artifact: X:/AIstock_temp/ADVISORY/lstm-confirmation-20261101/independent_audit_receipt.json | VERIFIED_FROZEN_PROTOCOL_AND_ZERO_OUTCOME_PREFLIGHT | none |
+| F-308 | §16.0、`docs/architecture/advisory_lstm_top10_business_review_v1_f2_design_20261101.md` | backend/tests/advisory_model_first/test_lstm_top10_business_review.py; backend/tests/advisory_model_first/test_lstm_business_protocol.py; frontend/tests/paper-v2/advisory-workbench.spec.ts; artifact: X:/AIstock_temp/ADVISORY/lstm-business-review-20261101/independent_audit_receipt.json | VERIFIED_BUSINESS_VIEW_V2_SOURCE_AND_BROWSER | approved_by_user：用户拥有后端重启；运行加载在重启后只读验证，当前不宣称已激活 |
+| F-309 | §16.0、`docs/architecture/advisory_lstm_historical_engineering_replay_v1_f1_design_20261102.md`；工程验收使用已消费历史，不升级为PIT或独立经济确认 | backend/tests/advisory_model_first/test_lstm_historical_engineering_replay.py; frontend/tests/paper-v2/advisory-workbench.spec.ts; artifact: X:/AIstock_temp/ADVISORY/lstm-historical-engineering-replay-20261102/independent_readback.json | VERIFIED_REAL_HISTORY_ENGINEERING_REPLAY | none |
+| F-310 | §16.0、`docs/architecture/advisory_lstm_frozen_specialist_stress_v1_f1_design_20261102.md` | backend/tests/advisory_model_first/test_lstm_frozen_specialist_stress_v1.py; artifact: X:/AIstock_temp/ADVISORY/lstm-frozen-specialist-stress-20261102/independent_audit_receipt.json | VERIFIED_NEGATIVE_FIXED_SPECIALIST_STRESS_ZERO_FIT | none |
+| F-311 | §16.0、`docs/architecture/advisory_lstm_factor_information_v1_f1_design_20261102.md`；按重构与已消费历史合同验收，不构成生产或独立经济确认 | backend/tests/advisory_model_first/test_lstm_factor_information_v1.py; artifact: X:/AIstock_temp/ADVISORY/lstm-factor-information-20261102/independent_audit_receipt.json | VERIFIED_FACTOR_INFORMATION_NEGATIVE_BOUNDED_STUDY | none |
+| F-312 | §16.0、`docs/architecture/advisory_lstm_factor_nonlinear_v1_f1_design_20261102.md`、新叶/CLI；用户授权资源修订只改执行准入，模型与经济合同不变 | backend/tests/advisory_model_first/test_lstm_factor_nonlinear_v1.py; artifact: X:/AIstock_temp/ADVISORY/lstm-factor-nonlinear-20261102/independent_audit_receipt.json | VERIFIED_NONLINEAR_NEGATIVE_BOUNDED_STUDY | none |
+| F-313 | §16.0、`docs/analysis/advisory_lstm_three_model_route_review_20261105.md`；原生主结果与共同诊断分账，旧已消费历史仅描述、不作因果或独立确认 | artifact: X:/AIstock_temp/ADVISORY/lstm-three-model-route-review-20261105/independent_audit_receipt.json | VERIFIED_ZERO_FIT_ROUTE_REVIEW_NO_NOMINATION | none |
+| F-314 | §1.2/§9/§16.0、接续计划§11.1 | artifact: X:/AIstock_temp/ADVISORY/lstm-overnight-increment-20261108-v1/delivery_receipt.json; artifact: X:/AIstock_temp/ADVISORY/top10-research-evidence-20261109-v1/confirmation-viability-20261112.json | VERIFIED_DOCUMENTED_TERMINALS | none |
+| F-315 | 接续计划§11.2/§11.5；只核对历史覆盖与新范围提案，新增分钟覆盖尚未验收 | artifact: X:/AIstock_temp/ADVISORY/lstm-overnight-increment-20261108-v1/delivery_receipt.json; artifact: X:/AIstock_temp/ADVISORY/p9-intraday-peer-synchrony-20261023/audit-receipt.json | VERIFIED_DOCUMENTATION_ONLY | none |
+| F-316 | §2/§6.10/§6.12/§16.0、接续计划§11.3～§11.8；仅规划交付，具体F1/代码/研究未执行、训练另需授权 | artifact: docs/analysis/advisory_lstm_next_research_plan_20261107.md; `python scripts/aistock_feature_workflow.py validate --design docs/architecture/advisory_strategy_conditioned_model_blueprint_v1_20260710.md --tier F2`; `git diff --check` | VERIFIED_DOCUMENTATION_ONLY_RESEARCH_NOT_RUN | none |
 
 
 ## 12. Verification Plan
@@ -2707,9 +2854,62 @@ blueprint_revision_v5_21 = docs only; zero fit / research run / DB operation / r
 
 ## 16. 当前下一步
 
-### 16.0 当前唯一任务队列与真实断点（2026-10-25 接续）
+### 16.0 当前唯一任务队列与真实断点（2026-11-19 接续）
 
-本节是2026-10-25唯一队列。原两包Top50→Top10、T开盘至T+4收盘及原费用后增量固定。P11 EPS阴性和P14 INNER_INCONCLUSIVE保持停止；P15已完成新信息评审，现金兑现源面板在限定范围未定位，探索NOT_READY，无新F1。当前累计237实际fit＋1旧index、0经济确认/激活。下一入口只在实际来源交付变化后重新评审输入与5TD机制；没有自动排队的采集、训练、第二候选或历史补证任务，不把输入身份PASS当收益或PIT通过。
+本节是现行路线的唯一入口。原生Top50→Top10、T开盘至T+4收盘、买0.95/卖5.95bps及相对同包同日原生Top10净增量100bps仍是排序研究目标。原生生产Top20、UNKNOWN/CASH语义保持。累计287实际fit＋1旧index，训练预算0，尚无可激活模型。
+
+- **已结案**：[接续计划§11](../analysis/advisory_lstm_next_research_plan_20261107.md#minute-path-long-task)的P0～P7整体完成。分钟回撤修复精确候选为`CLOSED_NEGATIVE_EXACT_CANDIDATE`，经济结论见[分钟回撤修复F1§14](advisory_minute_recovery_v1_f1_design_20261118.md)。P9保留原`INNER_SUPPORTED`开发段判定，后续零fit去留结论为停止推进。ID1272、旧54字段模型轮换、同伴、h64、尺度等已结束研究直接引用终态，禁止再做任何证据审计、重跑、换窗或改名接续。普通异动近7日仍为`USER_HANDOFF_ONLY`。
+- **观察与确认**：旧V2因2026-11-10、11-11不可恢复漏捕获，终态为`NOT_EVALUABLE_CAPTURE_GAP`，原150D研究关闭。P20保留原自然描述性用途，旧材料不得借给新候选作确认。
+- **待办与边界**：新增下述单一盘中风险提醒目标。研报、公告、现金流、ETF、新数据集、价格模型、其他Exit与盘中重新进入保持暂停。本次文档交付只登记路线。详细设计、研究验证和生产启用各按其实际范围执行，当前训练预算为0。
+
+<a id="advisory-intraday-exit-roadmap"></a>
+#### 近期新研究目标：分钟级持仓退出风险提醒
+
+**首版固定规则提醒进入源码交付，新增 fit 预算 0。** [F1 设计与验收](advisory_minute_stop_alert_f1_20261119.md)记录只读提醒的规则、覆盖及运行边界。现行日频复评沿用已发布排名，按目标日价格和持有规则判断。唯一新假设是对仍在跟踪、已确认进入、且没有有效退出决定的策略持仓，沿用现行止损规则、阈值和进入基准，使用决策时已闭合且已可见的分钟收盘价，研究能否提早识别风险并改善扣费后的尾部结果。本次交付影子提醒，离线经济对照另行设计与授权。第一轮只研究首次有效止损触发，不扫参数、不引入止盈、时间退出或买回分支。
+
+- **对象与动作**：当日荐股范围内、范围外待复评两组均可提供候选身份，实际范围按同一Program/绑定下已确认进入且活跃的跟踪过程确定。仅因移出而被页面补列、尚未确认进入或身份不明的记录不进入卖出建议人口。影子输出列出触发原因、可见时点、参考价和可卖状态，区分未触发、已触发且可卖、已触发但不可卖和待核验。分开识别策略跟踪过程与账户持仓，无账户可卖事实时标待核验，仅显示风险提醒。研究模拟使用实际可卖证据或能核验的冻结模拟持仓及批次约束，分别报告。已有日频退出继续优先，每个持仓过程首次有效触发去重。
+- **职责**：荐股研究是否应新增退出信号。已存在明确SELL计划时，由[择时窗口](position_timing_intraday_advice_localsim_blueprint_f2_20261023.md)判断等待、执行机会与分批。荐股沿用原日频复评，影子提示不生成委托。退出后重新进入待独立设计。
+- **公平比较**：对照为原仓位和原日频复评。两臂使用相同的原入选、原已确认入场、起始账户与批次、费用和共同评价终点，盘中臂只增加分钟触发机会。提前退出后剩余现金纳入同一终点评价。区分触发观察时点、建议可用时点和首个可交易时点，按T+1、停牌、方向性涨跌停与流动性约束模拟。触发K线的最低价不得回填为成交，跳价、未成交及数据缺失按各自状态保留。执行使用同一规则，避免把更换执行器的收益混入退出信号收益。
+- **评价与去留**：事前冻结一条规则、共同日期及持仓分母、成本、主风险指标和可接受净收益劣化上限。报告净值变化、尾部损失、避免损失、错过反弹、触发/可卖/成交分母和跨日期块差异。该风控目标独立于固定5TD排序100bps目标。缺既有可追溯分钟或可卖证据，结束为不可评价。扣费后尾部未改善或净收益低于事前边界，关闭该精确规则。提前看见风险、测试通过和单期影子反馈按各自事实报告。
+
+#### 收益潜力、落地速度与建议顺序
+
+以下排序是规划判断，现有结果不足以量化未来可兑现的增量。
+
+| 方向 | 收益机制与现有证据 | 优先级 |
+| --- | --- | --- |
+| 正式上游QE/StrategyPackage的独立排序增量 | 对整个入选集合产生影响，**长期净收益潜力最大**。已有下游研究没有交付达标模型，新增益尚待上游交付和Advisory同口径验证。 | 战略优先。由QE owner交付，Advisory按§6.9消费。 |
+| 盘中退出风险提醒 | 覆盖实际触发风险的既有持仓，预期价值首先在尾部。可复用分钟和止损规则，**是最快可设计扣费对照的新方向**，尚无本场景的经济证明。 | 近期唯一新研究。先做有界0-fit设计，具备证据再验证。 |
+| 待复评状态与执行衔接 | 直接显示最近复评、等待原因、可卖性，并把有明确BUY/SELL计划时复用择时窗口。**最快可以落地改善使用体验**，增量收益尚未证明。 | 有具体页面任务时复用现有字段和入口。直接采用既有择时研究结论。 |
+| 盘中重新进入、价格模型、研报/公告/现金流等 | 重新进入增加往返成本与持有路径差异。其他信息源依赖来源与可用时钟。当前无已明确的合格近期方案。 | 暂缓。 |
+
+建议近期先设计一条可停止的盘中退出风险规则，有页面需求时优先改善待复评解释。中长期优先争取独立、可追溯的上游排序增量。现阶段没有已验证可快速上线的收益提升。
+
+下方保留历史检查点。
+
+#### 16.0.1 历史队列与阶段事实（保留原结论）
+
+2026-11-06[跨期尺度失配计划](../analysis/advisory_lstm_crosssection_scale_research_plan_20261106.md)已按条件分支执行至完成，[结果](../analysis/advisory_lstm_crosssection_scale_review_20261106.md)为NO_SCALE_CANDIDATE_EVIDENCE。P0/P1及独立审核完成，尺度持续性门和完整D支持门均失败；开发0联合事件，压力两因子分别4D/1D，不满足各20D/跨两月。全部423D/21150行保留，原输入/控制/阶段链不变；68,526统计、972,900秩坐标及162阈值独立PASS，新进程复用0fit。P2候选F1和P3最多三fit的前置条件未成立，因此未创建候选、模型、预测或金融评价；累计266实际fit＋1旧index，未用预算不自动结转。完整D支持门仅适用于此研究，不阻断原荐股。当前长任务所有适用阶段结束，无自动下一模型或等待新交易日；原生/V2及暂停方向不变。后续需明确不同机制证据才另行立项，不能依据少数极值或本负结果调整门槛继续训练。以下为保留的历史完成记录。
+
+2026-11-06冻结LSTM表示任务已完成P0～P4：[F1](advisory_lstm_frozen_representation_v1_f1_design_20261106.md)及[结果](../analysis/advisory_lstm_frozen_representation_review_20261106.md)。原21150行提取h64、独立LSTM递推通过；设计#7062先合入后真实3fit，旧54字段Ridge直接复用。原生主开发101D为+25.740525bps、压力108D为−70.472897bps，描述性区间均跨零；辅助对控制101/107D为−25.236428/+19.103408bps，不能异分母相减。STOP_EXACT_REPRESENTATION_CANDIDATE/CLOSED_NEGATIVE，累计266实际fit＋1旧index、追加预算0、无新上线模型。38直接项及独立24400分数/排名、488日表、费用/区间通过，新进程复用0fit；源码CI/合入与经济分态。原生/V2/Top50→Top10/5TD/100bps及暂停方向不变，历史PIT/原张量parity与经济独立确认未成立。 当前本长任务所有适用阶段完成，没有自动排队的新模型或fit；精确候选不再等待新交易日，不追加参数/维度/头搜索，不恢复已关闭局部关系候选。237上下文缺行、43原负无穷与冻结变换另账保留。正分支独立确认不执行，CONFIRMATION_SOURCE_NOT_READY也不作为开发阻断；原V2自然协议不改。后续只有明确不同机制及可检验证据，或已复现的源正确性问题，才另行界定任务；本报告不自动授权下一研究。以下日期记录保留历史，不恢复旧队列。
+
+2026-11-06[局部关系上下文F1](advisory_lstm_pool_relation_v1_f1_design_20261106.md)已完成：P1/P2输入准入、设计#7033先合入、源码、三折两臂真实6fit、原预测冻结后评价及独立审核/新进程复用均完成。原21150输入行、评价126/118D及5TD费用不变；候选主101/108完整D增量+42.502494/−67.070940bps，辅助对排名同伴−4.214454/+14.312235bps，各区间跨零。STOP_EXACT_CONTEXT_CANDIDATE，累计263＋1旧index、追加预算0，不自动换模型/阈值/窗口或恢复LSTM隐藏状态备用线。首窗95.9218%输入支持与关系差异不等于经济增量。14直接项及独立24400分数/排名、每臂11111费用/244D损益、6区间通过；发现原VSTD5一日有限极值，前序也存在，原输入/研究结果不删改。若继续研究，优先另行界定该精确源特征的零fit来源/尺度正确性审计，未经确认不追加研究；本任务不自动创建修复或新候选。NON_VINTAGE、原张量parity/PIT未证明、已消费窗口限制保持。源码CI/合入分态见[报告](../analysis/advisory_lstm_pool_relation_review_20261106.md)和X根交付回执；原生/V2/生产、暂停数据方向不变，不等待新交易日、不控制QE。以下段落仅保留各自历史事实。
+
+2026-11-05后续零拟合路线任务已完成：三模型共同101/108D，各臂原生主结果保持，原126/118D与全部12200评价行保留。SPO+/Ridge/HGB虽有排名分歧，三对压力Top10平均交集为6.4915/3.0932/4.2034只，但共同换出/换入的净贡献为−65.022346bps；模型间其它差异不足以把任一压力主端点推到100bps目标。新12组区间均跨零，描述性分歧/共亏不自动转化为新的可部署机制。复用旧VALUE-1贡献/边界/依赖诊断、因子输入验收和旧锚定/组合/净替换路径，不重跑、不为旧方案改名救活。独立12200股票行/36600既存预测/732模型对日/209共同日/12区间与34源角色hash一致。NO_NEW_CANDIDATE_EVIDENCE_MAINTAIN_PAUSE，候选/fit/预测/政策/新窗口均0，累计257＋1不变。当前任务结束、无自动下一模型；只有明确新信息/实质不同机制及可追溯输入依据才提出一个有限候选设计，或有精确可复现错误时处理正确性BUG。NON_VINTAGE探索允许如实声明，不新增历史PIT或未来交易日的开发门禁；研报/现金流/价格/Exit保持暂停，原生和旧V2不改。以下均为历史完成记录，不能恢复为新队列。
+
+2026-11-05本轮长任务完成真实研究：[固定54字段受限非线性F1](advisory_lstm_factor_nonlinear_v1_f1_design_20261102.md)只做3折Ridge/HGB共6fit，原21150输入行、开发126D及压力118D保持。HGB原生主101/109共同D分别+28.742680/−46.389696bps，区间均跨零，未达100bps目标；辅助101/108D对同信息Ridge为−22.234272/+35.941156bps，分母单列，不为候选改判。开发三折−102.344874/+75.688938/+68.038233，压力三季度均负；成熟日干预111/111和113/113，非模型未生效。事前终态STOP_NONLINEAR_CANDIDATE_PAUSE_CURRENT_FACTOR_MODEL_SEARCH，累计257＋1旧index、追加fit预算0。38直接项、两臂24400评分/排名、每臂11111费用/244D损益、6组区间和71来源角色/44唯一路径hash独立复核通过；原协议及核心模型闭包不改，追加资源修订只放行本CLI执行规则。QE仍running时资源充足，研究18.54秒真实完成；不再以远端或本机QE状态一律阻断。当前完成该精确候选交付并暂停当前54字段有限模型轮换，不自动新增算法/子集/阈值/数据支线。所有结论仍NON_VINTAGE/已消费探索证据，不外推所有ML无效。生产、原生荐股和旧V2自然协议不变；不等待新交易日来完成开发，不消费旧V2成熟结果为本候选补证。来源/源码/CI/合入分态见结果报告与X根回执。以下带日期段落只记录对应历史事实。
+
+2026-11-02最新长任务已完成：逐因子信息候选3次新fit、原3份八字段模型复用，训练人口/编码身份匹配，原21150行不筛选。开发主101D+35.434324bps，压力主108D−78.096451bps；压力辅助105D相对旧八字段+50.345522仅描述性，不能掩盖未达原生100bps目标。112/113成熟压力日发生干预，净避亏+31.134891仍不足抵消净盈利机会−109.231343。25直接项、独立12200评分/11111费用/244D四项损益/四组区间与34源保护通过；新进程STUDY_REUSED且0fit。终态STOP_THIS_FACTOR_CANDIDATE，累计251真实fit＋1旧index；无额外恢复、final-fit、参数/字段/日期搜索或自动下一候选。文件消费PASS、探索输入READY不等于原张量parity/PIT或生产模型READY。后续研发不等待新交易日；原V2只按既定协议自然记录与唯一正式经济判断，不改原生LSTM/生产Top20；研报/现金流/价格/Exit继续暂停。来源/源码/CI/合入与经济分态见新设计、报告及X根回执。下列带日期条目保留此前事实，不覆盖本段最新资源去留决定。
+
+2026-11-02当前主动研究已结束：P19 fold3原模型在原118D/5900行跨期压力失败，主双臂/辅助三臂恰好同为106完整D，−136.023748bps，季度段+2.994465/−63.915469/−291.471431bps。净避亏+10.992128与净盈利机会−147.015876闭合；113成熟D均干预、平均换入8.407080只，非未生效或删未知。23直接项、独立5900预测/5623费用/三组区间及来源保护通过，首次字面轴比较失败在金融读取前停止并保留，恢复仍0fit/同规则。按事前决定停止为此冻结模型追加开发，不救参数/重读其它窗；原P18/P19旧结论、V2正式观察与生产不改。现无新候选提名/拟合预算，研报/现金流/价格/Exit继续暂停；未来只在实质不同机制与有限预算明确时另评单一研究，不能以占满长任务或等待行情替代模型进展。
+
+2026-11-02现行任务：开发验收与未来真实收益积累解除等待关系。原126个heldout D全部完成离线工程回放，当前推理与原6300行预测/排名一致，原111个可到期批次估值和15个原截止限制批次完整保留；102个完整配对、9个UNKNOWN和15个IMMATURE均不删。原5TD费用审计显式计入D参考锚至T开盘的observed_gap，禁止将D锚毛价格比直接当作T开盘收益。当前页面消费真实回放包并显示原折/截止与模拟时钟，历史模式不请求实时行情。子设计全部七项、独立对账及验证状态见新F1/结果报告。原V2后续仅承担自然前向与唯一正式经济判断，不再作为程序开发门禁；禁止根据本回放重新训练、选日期或宣称新OOS收益。
+
+2026-10-28 产品界面并行交付：用户已确认卡片总览、策略详情及当日推荐效果图，授权[荐股工作台详细设计](advisory_recommendation_workbench_f2_design_20261028.md)先审核合入，再开发审核合入。该任务统一已保存推荐事实的只读业务视图，复用每日数据完整性共享合同，不更改下述研究队列、原生推荐/持仓、模型或运行调度；不自动恢复研报/现金流/价格研究。源码与运行激活分别验收，后端重启仍由用户执行。
+
+本节是2026-11-01唯一后续队列：LSTM-BUSINESS-1明确Top10辅助对象和用户100bps目标，业务视图/V2事前冻结/真实零收益预检已交付；原LSTM模型与P20、原Top50→双Top10/5TD/费用/UNKNOWN/CASH及生产Top20不变。正式后续仅V2，V1完整归档；2026-11-02起首150预定D、固定一次经济判断和有限截止保持，候选漏捕获日期在既有页可见，health只用官方日历/预测/MISS识别不可恢复缺口并可提前结束正式研究，不停止P20，不解读为无alpha。UNKNOWN沿原宽限，到期不全不可评价，不换日/补零/扩样；100bps点目标与μ>0统计支持分别报告。真实1D先行捕获/0成熟，本次正式确认0D；当前日历仅至年底，WAITING_CALENDAR不阻断荐股。下一步是用户重启后只读核对新增API/页面和原调度，然后沿自然数据检查两臂/干预解释；无新fit或恢复其它研究。所有运行、统计、业务上线状态分开，不把工具完成当目标已达成。
+2026-11-01上一轮确认完成事实：LSTM-CONFIRM-1的设计/工具/真实冻结/预检已交付；未来150个预定D只沿原P20日常保存和成熟评价，原生Top20不变。确认协议从2026-11-02起，不能重用先行10月30日为本次确认；模型第3折、Top50→Top10、5TD/费用固定，0新候选/fit。已有日历快照仅至2026-12-31，保留WAITING_CALENDAR，真实新日历到位后另存快照，不猜未来交易日。最后H后5会话才做唯一正式判断，绝对最晚2027-08-31结束；全人口不齐NOT_EVALUABLE，不删UNKNOWN/MISS、不以第151D替换、不因未显著扩样。正式研究约需数月，不承诺几天证实小增量，也不把150D当荐股发布门。当前窗口的长任务已完成，后续仅在具体新机制证据出现时规划唯一候选，不进行填充式多线研究。
+2026-11-01上一轮完成事实：P19及其失败1次/恢复3次已完成，累计248实际fit＋1旧index；P20固定第3折、用户重启后加载、首份开盘前预测和BUG-2159关闭同步已验，不再排重启/首次捕获任务。用户批准的不等新交易日长任务LSTM-VALUE-1已完成文件型工具、真实分析及多轮审核：三折训练KEY匹配；6,350行分数贡献、50,800边界对和原126D/102共同D逐股对账通过。当前50只无缺失/无逐字段训练范围越界，但价格特征偏训练尾部；当前数学边界未比相同第3折历史更窄。历史正增量不依赖单日/单5D块，71.29%净增量集中第三折，时间泛化仍未知。终态KEEP_FROZEN_OBSERVATION，新增候选0/fit0，原P20模型/预测/Top50→Top10/5TD及原生Top20不变；本轮离线任务结束，不挂起等行情。后续仅沿原自然调度保存新预测、成熟后评价；具体新事实支持不同机制时再设计唯一候选和预算，禁止从单日输赢调参。P18负结果、旧分类与UNKNOWN/MISS保留；研报/现金流/价格/Exit暂停，无新收益窗口、sealed、QE、DB或服务控制。详细结果与证据见新F1及报告，源码CI/合入分态见delivery_receipt。
 
 | 优先级 | 具体任务及交付 | 完成条件与分支 |
 |---|---|---|
@@ -2741,7 +2941,12 @@ blueprint_revision_v5_21 = docs only; zero fit / research run / DB operation / r
 | P12 / 已完成无标签输入审查 | §6.3.31；只盘点其它信息族，唯一机构日频率代理3,773/30,500可算，13合成/18支持及128stock-D/2534引用复核通过 | SUPPORTS_ONE_FUTURE_F1_PROPOSAL_ONLY；0fit/收益标签，不把相关性低当增益；无重采或先入库要求 |
 | P13 / 设计完成并合入 | §6.3.31/report_arrival F1，PR #6673；固定30/90自然日计数、同支持8/9字段、三折最多六fit、UNKNOWN原槽与native主终点 | 设计时0fit；后继P14已执行，设计预算不重复计数 |
 | P14 / 完整实现与一次六fit结束 | §6.3.32/F1 v1.1；28直接项、30,500跨节点输入核对、十stage及六claims审计；101共同D原生+1.101690、matched−0.535244bps | INNER_INCONCLUSIVE，仅一折正、两包异向；累计237＋1，0outer/确认/激活。本候选预算终止，不变窗/择包/加fit或自动切换研报支线 |
-| P15 / 已完成评审，不立F1 | §6.3.33；三族元数据盘点、50份源码及52,400身份双实现核验；一个现金兑现条件问题 | SOURCE_NOT_READY，覆盖/支持/经济未测；仅实际版本化交付变化后重开输入评审，不自动采集、扩候选或训练；新增0fit/收益列读取 |
+| P15 / 交付验收和输入评审完成，不立F1 | §6.3.33历史查重复用；§6.3.34现金流8文件/26,102源行及30,500开发人口完整，14合成断言和第二实现通过 | FILE_PASS / INPUT_NOT_READY；单位未知，事件支持上限也不足；NON_VINTAGE、经济未测，新增0fit/收益标签。精确候选不推进，不重采同版/拼值/改有效期或自动接续其它方向 |
+| P15方法/确认决策 / 已完成停止分支 | §6.3.35及方法报告；13指定文件hash、事件/状态/单位解释复核和有限确认元数据核查，三轮自审 | NO_CANDIDATE_NOMINATED / CONFIRMATION_NOT_EXECUTABLE；保留旧结果，财务状态暂缓，无新TTL或覆盖试算；未来方案字段与终止分支已明示，无自动执行任务 |
+| P16 / 实现与一次7fit研究完成 | §6.3.36/F1；19直接项、11阶段/7claims审计、全部预测及算术复核；100共同D原生+16.570982bps/三折正，matched+7.921422bps | INNER_SUPPORTED保留；最终探索模型冻结，累计244＋1。用户后续先授权P17扩包，不把本内层结果当全包有效 |
+| P17 / 五包输入核查、四包评价与差异分析完成 | §6.3.37/F1；新增0fit，12,600新原行/25,200预测；四包95共同D−10.427423bps，全部区间跨零；旧单缺历史源 | 保留不全包推广结论；用户后续要求继续LSTM互补研究，见P18。0激活，multi日频缺口交原owner |
+| P18 / 四包关系诊断和LSTM压力检验完成 | §6.3.38/F1；0fit、1,004统计投影、10直接项/第二路径审计；2025条件信息正，后续106D增量−117.757457bps | STRESS_NOT_SUPPORTED_CURRENT_PAIR保留，当前共享组合不接入；用户后续授权专属人口研究，见P19，旧sealed/其它包新期收益未读 |
+| P19 / LSTM专属SPO+三折完成 | §6.3.39/F1；失败1＋授权恢复3，本轮4fit；102D原生+57.277530/共享+8.128272bps，15直接项及独立算术复核 | INNER_SUPPORTED / SPECIALIZATION_SUPPORTED_DESCRIPTIVE；仅下一最终模型与新前向确认设计，未final fit/独立确认/激活，累计248＋1 |
 | B4 / 本候选不启动 | 仅未来确实值得确认的新candidate才冻结并一次读取真正未消费历史 | 本轮sealed收益未读；禁止将已消费outer改称确认，不等待自然天数抢救当前失败 |
 | B5 / 本候选不启动 | 仅确认通过的新角色才做最小集成，再逐项研究价格条件集合/退出价值 | 不先造多角色平台；LocalSIM由其owner实施、重启用户所有；未配置角色不阻原包日频 |
 | 条件辅线 | 直接影响日频基线或本次研究的正确性BUG/可复现性能阻塞 | 仅本模块精确修复；共享三模式生产行为若业务需要再按已有接口验证，不为已加载源码重复重启，不代LocalSIM操作 |

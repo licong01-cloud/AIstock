@@ -182,6 +182,20 @@ def _run_pytest(session: nox.Session, *args: str) -> None:
         "backend/tests/advisory_modeling", "backend/tests/advisory_model_first"
     ) and _run_nightly_pytest_shards(session, selected[:2], selected[2:], _env(extra_env), workers=6):
         return
+    simulation_roots = (
+        "backend/tests/simulation_runtime", "backend/tests/simulation_architecture",
+        "backend/tests/simulation_data", "backend/tests/simulation_signal",
+        "backend/tests/simulation_execution",
+    )
+    if plan == "simulation_core_l2" and selected[:5] == simulation_roots and _run_nightly_pytest_shards(
+        session, simulation_roots, selected[5:], _env(extra_env), workers=4,
+    ):
+        return
+    assistant_roots = ("backend/tests/research_assistant",)
+    if plan == "research_assistant_backend" and selected[:1] == assistant_roots and _run_nightly_pytest_shards(
+        session, assistant_roots, selected[1:], _env(extra_env), workers=2,
+    ):
+        return
     session.run(
         "python",
         "-m",
@@ -192,18 +206,36 @@ def _run_pytest(session: nox.Session, *args: str) -> None:
     )
 
 
-def _pytest_file_shards(roots: tuple[str, ...], workers: int = 4) -> list[list[str]]:
+def _pytest_file_shards(
+    roots: tuple[str, ...], workers: int = 4, *, cost_multipliers: dict[str, int] | None = None,
+    cost_overrides: dict[str, int] | None = None,
+) -> list[list[str]]:
     """Assign every pytest file once, keeping module fixtures in one process."""
     files = {path for root in roots for pattern in ("test_*.py", "*_test.py")
              for path in (ROOT / root).rglob(pattern) if path.is_file()}
     if not files:
         raise RuntimeError("offline regression has no test files")
-    groups: list[list[str]] = [[] for _ in range(min(workers, len(files)))]
+    if workers < 1:
+        raise ValueError("offline regression requires at least one worker")
+    multipliers = {ROOT / path: value for path, value in (cost_multipliers or {}).items()}
+    overrides = {ROOT / path: value for path, value in (cost_overrides or {}).items()}
+    if not (multipliers.keys() | overrides.keys()) <= files:
+        raise RuntimeError("weighted regression file is absent from the complete test roster")
+    if any(type(value) is not int or value < 1 for value in multipliers.values()):
+        raise ValueError("regression cost multiplier must be a positive integer")
+    if any(type(value) is not int or value < 1 for value in overrides.values()):
+        raise ValueError("regression cost override must be a positive integer")
+    count = min(workers, len(files))
+    groups: list[list[str]] = [[] for _ in range(count)]
     loads = [0] * len(groups)
-    for path in sorted(files, key=lambda p: (-p.stat().st_size, p.as_posix())):
+    def cost(path: Path) -> int:
+        if path in overrides:
+            return overrides[path]
+        return max(1, path.stat().st_size) * multipliers.get(path, 1)
+    for path in sorted(files, key=lambda p: (-cost(p), p.as_posix())):
         index = min(range(len(groups)), key=lambda i: (loads[i], i))
         groups[index].append(path.relative_to(ROOT).as_posix())
-        loads[index] += path.stat().st_size
+        loads[index] += cost(path)
     return [sorted(group) for group in groups]
 
 
@@ -214,7 +246,45 @@ def _run_nightly_pytest_shards(
     if os.environ.get(NIGHTLY_SESSION_RUNNER_ENV) != "1":
         return False
     plan = env["AISTOCK_TEST_PLAN"]
-    groups = _pytest_file_shards(roots, workers=workers)
+    # 2026-11-06 complete JUnit timing: these six files cost 105/46/27/25/22/20s.
+    # Byte-only placement co-located the first two and exceeded 180s. Calibrate
+    # their byte costs against the remaining roster, preserving all six workers,
+    # every test file and module fixture scope. JUnit receipts expose future drift.
+    multipliers = {
+        f"backend/tests/advisory_model_first/{name}.py": multiplier
+        for name, multiplier in (
+            ("test_strategy_package_batch_prediction", 21),
+            ("test_qe_alpha_mve_pipeline", 46),
+            ("test_independent_package_alpha_audit_pipeline", 8),
+            ("test_economic_moneyflow_price_pipeline_v1", 5),
+            ("test_risk_tail_calibrated_price_5td_study_v1", 13),
+            ("test_generic_population_price_5td_pipeline_v1", 8),
+        )
+    } if plan == "advisory_modeling_backend" else {}
+    if plan == "research_assistant_backend":
+        # The first two-worker replay timed out in test_service.py after its
+        # peer finished in 178s. Keep the long service module on its own worker.
+        multipliers = {"backend/tests/research_assistant/test_service.py": 3}
+    # 2026-11-20 Nightly JUnit timings show large files with fast tests and
+    # small files with expensive LocalSIM replays. Use measured costs in the
+    # same approximate units as byte-based estimates for unmeasured files.
+    overrides = {
+        f"backend/tests/{path}.py": seconds * 8_000
+        for path, seconds in (
+            ("simulation_runtime/test_lifecycle_scheduler", 7),
+            ("simulation_execution/test_localsim_replay_performance", 62),
+            ("simulation_execution/test_localsim_period_research", 141),
+            ("simulation_execution/test_localsim_dual_mode_comparison", 64),
+            ("simulation_execution/test_localsim_adverse_wait_research", 16),
+            ("simulation_execution/test_localsim_wait_budget_research", 85),
+            # Isolated fixture timings and the replay watermark show that the
+            # continuation module dominates the remaining shard wall time.
+            ("simulation_execution/test_localsim_period_continuation", 440),
+        )
+    } if plan == "simulation_core_l2" else {}
+    groups = _pytest_file_shards(
+        roots, workers=workers, cost_multipliers=multipliers, cost_overrides=overrides,
+    )
     # The complete Advisory matrix also exercises producers whose existing
     # output contract requires X. Synthetic scratch must satisfy that contract.
     scratch_parent = _offline_fixture_parent(plan)
@@ -232,11 +302,11 @@ def _run_nightly_pytest_shards(
                 worker = destination.with_name(f"{destination.stem}.shard-{directory.name}-{index}{destination.suffix}")
                 worker_env[key] = str(worker)
                 receipts.append((destination, worker))
-        worker_args = list(args)
+        worker_args = [*args, "--durations=10", f"--junitxml={directory / f'shard-{index}.xml'}"]
         if coverage_file is not None:
             worker_env["COVERAGE_FILE"] = str(directory / f".coverage.{index}")
             # Enforce the original threshold on the union, never on a partial shard.
-            worker_args.extend(("--cov-report=", "--cov-fail-under=0", f"--junitxml={directory / f'shard-{index}.xml'}"))
+            worker_args.extend(("--cov-report=", "--cov-fail-under=0"))
         log = directory / f"shard-{index}.log"
         started = time.monotonic()
         # A short sibling path satisfies repo-external artifact contracts and
@@ -246,6 +316,8 @@ def _run_nightly_pytest_shards(
             if temporary_path.parent != scratch_parent.resolve():
                 raise RuntimeError("offline fixture scratch escaped its owner directory")
             worker_env.update(dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(temporary_path)))
+            if plan == "research_assistant_backend":
+                worker_env["AISTOCK_ASSISTANT_PROMPT_CACHE_DIR"] = str(temporary_path / "assistant-prompts")
             worker_args.append(f"--basetemp={temporary_path / 'tests'}")
             result = subprocess.run(
                 [sys.executable, "-m", "pytest", *files, *worker_args],
@@ -570,7 +642,8 @@ def _validate_in_tree_codex_skill(session: nox.Session, skill_path: str) -> None
     """Validate the checked-in skill even when hosted CI lacks Codex system skills."""
     quick_validate = _codex_quick_validate_script()
     if quick_validate.exists():
-        session.run("python", str(quick_validate), skill_path, external=True)
+        # The external validator uses read_text() without an explicit encoding.
+        session.run("python", str(quick_validate), skill_path, env={"PYTHONUTF8": "1"}, external=True)
         return
 
     root = ROOT / skill_path
@@ -740,6 +813,24 @@ def localsim_workbench_ui(session: nox.Session) -> None:
 
 
 @nox.session(venv_backend="none")
+def localsim_dual_mode_ui(session: nox.Session) -> None:
+    """Run read-only native/human comparison UI contracts."""
+    _run_localsim_frontend_target(session, "tests/paper-v2/localsim-dual-mode-comparison.spec.ts")
+
+
+@nox.session(venv_backend="none")
+def local_data_integrity_ui(session: nox.Session) -> None:
+    """Calendar UI with existing prebuilt dependencies and X-only test runtime."""
+    if any(not (ROOT / "frontend/node_modules" / path).is_file() for path in FRONTEND_DIRECT_ENTRYPOINTS):
+        session.error("Calendar UI requires prebuilt dependencies; no installation is authorized")
+    # CI already verified job-owned X-only TEMP/TMP/TMPDIR. RUNNER_TEMP can
+    # reside on F; replacing these values would violate the frontend contract.
+    session.run("node", "frontend/node_modules/@playwright/test/cli.js", "test",
+                "--config=frontend/tests/local-data-integrity.config.ts",
+                env=_env(), external=True)
+
+
+@nox.session(venv_backend="none")
 def frontend_type_lint(session: nox.Session) -> None:
     """Run the direct shared-frontend compile and lint contract."""
 
@@ -747,6 +838,7 @@ def frontend_type_lint(session: nox.Session) -> None:
     old_cwd = Path.cwd()
     os.chdir(ROOT / "frontend")
     try:
+        session.run("node", "--test", "scripts/next-config-3100.test.mjs", external=True)
         session.run(
             "node",
             "node_modules/typescript/bin/tsc",
@@ -804,6 +896,13 @@ def hmm_risk_ui(session: nox.Session) -> None:
     """Run only the HMM Risk mocked UI contracts."""
 
     _run_mocked_frontend_target(session, "tests/hmm-risk")
+
+
+@nox.session(venv_backend="none")
+def advisory_workbench_backend(session: nox.Session) -> None:
+    """Read-only workbench projection, query and canonical performance contracts."""
+    _run_pytest(session, "backend/tests/advisory_workbench",
+                "backend/tests/advisory_historical_range/test_program_performance.py", "-q", "-p", "no:cacheprovider")
 
 
 @nox.session(venv_backend="none")
@@ -928,6 +1027,7 @@ def qlib_data_backend(session: nox.Session) -> None:
     """Run Qlib exporter and PIT-universe regressions only."""
 
     full_targets = [
+        "backend/tests/dataset_release/test_dataset_release_industry_audit.py",
         "backend/tests/qlib_exporter",
         "backend/tests/test_qlib_export_stock_universe_filters.py",
         "backend/tests/core_index_membership",
@@ -1003,6 +1103,7 @@ def qlib_data_backend(session: nox.Session) -> None:
         "backend/tests/dataset_release/test_shared_consumer_coverage.py",
         "backend/tests/dataset_release/test_canonical_pit_w6_contracts.py",
         "backend/tests/test_canonical_equity_pit.py",
+        "backend/tests/test_canonical_pit_release.py",
         "backend/tests/scripts/test_activate_canonical_pit_default.py",
         "backend/tests/dataset_release/test_monthly_source_producer.py",
         "backend/tests/dataset_release/test_monthly_unified_v2.py",
@@ -1048,6 +1149,7 @@ def qlib_data_backend(session: nox.Session) -> None:
         test_globs=(
             "backend/tests/qlib_exporter/test_*.py",
             "backend/tests/test_canonical_equity_pit.py",
+            "backend/tests/test_canonical_pit_release.py",
             "backend/tests/scripts/test_activate_canonical_pit_default.py",
             "backend/tests/dataset_release/test_*.py",
             "backend/tests/services/dataset_release/test_adj_factor_candidate_repair.py",
@@ -1060,6 +1162,8 @@ def qlib_data_backend(session: nox.Session) -> None:
         ),
         overrides={
             "backend/services/canonical_equity_pit.py": "backend/tests/test_canonical_equity_pit.py",
+            "backend/services/canonical_pit_release.py": "backend/tests/test_canonical_pit_release.py",
+            "scripts/manage_canonical_pit_release.py": "backend/tests/test_canonical_pit_release.py",
             "scripts/activate_canonical_pit_default.py": "backend/tests/scripts/test_activate_canonical_pit_default.py",
             "scripts/build_dataset_release_successor.py": "backend/tests/dataset_release/test_release_successor.py",
             "scripts/repair_qe_adj_factor_candidate.py": "backend/tests/services/dataset_release/test_adj_factor_candidate_repair.py",
@@ -1090,13 +1194,12 @@ def qlib_data_backend(session: nox.Session) -> None:
 
 @nox.session(venv_backend="none")
 def qmt_client_contract(session: nox.Session) -> None:
-    """Run the direct QMT client diagnostics and timeout contracts."""
+    """Run QMT compatibility and read-side diagnostics without broker calls."""
 
     _run_pytest(
         session,
-        "backend/tests/paper_trading_v2/test_minqmtsim_backend.py::test_build_qmt_order_diagnostic_marks_stale_cancelable_and_bad_status_msg",
-        "backend/tests/paper_trading_v2/test_minqmtsim_backend.py::test_xtquant_place_order_timeout_default_is_independent_from_query_timeout",
-        "backend/tests/paper_trading_v2/test_minqmtsim_backend.py::test_xtquant_place_order_timeout_diagnostic_includes_retry_identity",
+        "backend/tests/infra/test_qmt_client_contract.py",
+        "backend/tests/routers/test_qmt_route_retirement.py",
         "-q",
         "-p",
         "no:cacheprovider",
@@ -1161,10 +1264,16 @@ def advisory_dev_input_onboarding_backend(session: nox.Session) -> None:
 @nox.session(venv_backend="none")
 def advisory_historical_range_backend(session: nox.Session) -> None:
     """Run the isolated Advisory Phase 1R historical-range foundation tests."""
+    temp_args: list[str] = []
+    if os.name == "nt":
+        temp_root = Path("X:/AIstock_temp/DATA_PREPARATION/advisory-validation")
+        temp_root.mkdir(parents=True, exist_ok=True)
+        temp_args = ["--basetemp", str(temp_root / uuid4().hex)]
     _run_pytest(
         session,
         "backend/tests/advisory_historical_range",
         "backend/tests/test_inference_engine_historical_readonly.py",
+        *temp_args,
         "-q",
         "-p",
         "no:cacheprovider",
@@ -1262,7 +1371,6 @@ def paper_v2_backend(session: nox.Session) -> None:
         "backend/tests/trading_core/test_minute_execution.py",
         "backend/tests/trading_core/test_v25_1_small_cap_contract.py",
         "backend/tests/trading_core/test_v25_execution_contract.py",
-        "backend/tests/trading_core/test_vnpy_style_execution_assets.py",
     ]
     if _hosted_ci():
         # Hosted Linux runners have an ephemeral DB, not the pre-seeded local
@@ -1330,6 +1438,9 @@ def local_data_management_audit(session: nox.Session) -> None:
         session,
         "backend/tests/test_dataset_refresh_audit.py",
         "backend/tests/test_data_sync_targets.py",
+        "backend/tests/test_daily_data_integrity.py",
+        "backend/tests/test_daily_data_integrity_api.py",
+        "backend/tests/test_daily_data_integrity_inputs.py",
         "backend/tests/test_data_quality_smoke_env.py",
         "-q",
         "-p",
@@ -1358,6 +1469,9 @@ def data_sync_autonomy_backend(session: nox.Session) -> None:
         "-m",
         "compileall",
         "backend/services/tushare_sync_engine.py",
+        "backend/data_service/shared_vix_inputs.py",
+        "scripts/reconcile_shared_vix_inputs.py",
+        "backend/services/data_integrity",
         "backend/services/tushare_dataset_specs.py",
         "backend/services/report_rc_data.py",
         "backend/services/report_rc_data_delivery.py",
@@ -1396,6 +1510,7 @@ def data_sync_autonomy_backend(session: nox.Session) -> None:
         session,
         "backend/tests/data_service/test_frozen_dataset.py",
         "backend/tests/scripts/test_ingest_tushare_daily_basic.py",
+        "backend/tests/scripts/test_daily_integrity_writers.py",
         "backend/tests/scripts/test_backfill_tushare_daily_basic_fields.py",
         "backend/tests/scripts/test_backfill_raw_volume_precision.py",
         "backend/tests/scripts/test_repair_historical_daily_fact_absence.py",
@@ -1403,8 +1518,14 @@ def data_sync_autonomy_backend(session: nox.Session) -> None:
         "backend/tests/test_stock_universe_pit_service.py",
         "backend/tests/test_stock_universe_pit_spans.py",
         "backend/tests/test_tushare_sync_engine.py",
+        "backend/tests/event_signal/test_tushare_event_raw_sync.py",
+        "backend/tests/test_tushare_phase1_inputs.py",
+        "backend/tests/test_tushare_us_market_inputs.py",
+        "backend/tests/test_shared_vix_inputs.py",
+        "backend/tests/test_tushare_event_inputs.py",
         "backend/tests/test_report_rc_data.py",
         "backend/tests/scripts/test_repair_stk_limit_pre_close.py",
+        "backend/tests/ingestion/test_repair_minute_via_minute_api.py",
         "backend/tests/scripts/test_repair_local_sync_incident.py",
         "backend/tests/test_sw_industry_history_store.py",
         "backend/tests/test_etf_share_size_source.py",
@@ -1412,6 +1533,10 @@ def data_sync_autonomy_backend(session: nox.Session) -> None:
         "backend/tests/scripts/test_prepare_etf_share_size_deployment.py",
         "backend/tests/test_local_data_management_facade.py",
         "backend/tests/test_data_sync_targets.py",
+        "backend/tests/test_daily_data_integrity.py",
+        "backend/tests/test_daily_data_integrity_api.py",
+        "backend/tests/test_daily_data_integrity_inputs.py",
+        "backend/tests/test_daily_data_integrity_dev.py",
         "backend/tests/ingestion/test_tdx_scheduler_cyq_engine_routing.py",
         "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
         "backend/tests/ingestion/test_daily_sync_recovery.py",
@@ -1558,9 +1683,10 @@ def simulation_core_l2(session: nox.Session) -> None:
         "backend/tests/advisory_phase1/test_stage_trace.py",
         "backend/tests/e2e/test_paper_v2_qe_candidate_platform_devdb.py",
         "backend/tests/qmt_strategy_ledger/test_router_summary.py",
-        "backend/tests/qmt_strategy_ledger/test_tca_phase0a2.py",
-        "backend/tests/scripts/test_miniqmt_b0_quote_v2_pilot.py",
+        "backend/tests/qmt_strategy_ledger/test_order_service_preflight.py",
+        "backend/tests/qmt_strategy_ledger/test_repository.py",
         "backend/tests/scripts/test_strategy_package_binding_refreeze.py",
+        "backend/tests/test_data_quality_smoke_env.py",
         "backend/tests/trading_core/sim_gateway/test_sim_gateway_unit.py",
         "-q",
         "-p",
@@ -1585,52 +1711,12 @@ def localsim_successor_core_dev_db(session: nox.Session) -> None:
 
 
 @nox.session(venv_backend="none")
-def miniqmt_execution_runtime_l2(session: nox.Session) -> None:
-    """Run the canonical MiniQMT event-loop runtime and durable tick-driver regression suite."""
-    session.run(
-        "python",
-        "-m",
-        "compileall",
-        "backend/infra/realtime_quote_subscriber.py",
-        "backend/services/miniqmt_execution_runtime",
-        "backend/services/qmt_strategy_ledger/order_service.py",
-        "backend/services/qmt_strategy_ledger/repository.py",
-        external=True,
-    )
-    _run_pytest(
-        session,
-        "backend/tests/infra/test_realtime_quote_subscriber_leases.py",
-        "backend/tests/miniqmt_execution_runtime",
-        "backend/tests/qmt_strategy_ledger/test_order_service_preflight.py",
-        "backend/tests/qmt_strategy_ledger/test_repository.py",
-        "-q",
-        "-p",
-        "no:cacheprovider",
-    )
-
-
-@nox.session(venv_backend="none")
 def localsim_unattended_l3(session: nox.Session) -> None:
     """Run current LocalSim scheduler/restart regression slice."""
     _run_pytest(
         session,
         "backend/tests/simulation_runtime/test_lifecycle_scheduler.py",
         "backend/tests/simulation_runtime/test_target_rebalance_shared.py",
-        "-q",
-        "-p",
-        "no:cacheprovider",
-    )
-
-
-@nox.session(venv_backend="none")
-def miniqmt_sim_stub_l3(session: nox.Session) -> None:
-    """Run fake MiniQMT SIM order/sync/reconcile validation without real MiniQMT."""
-    _run_pytest(
-        session,
-        "backend/tests/simulation_runtime/test_lifecycle_scheduler.py",
-        "backend/tests/qmt_strategy_ledger/test_order_service_submit_fake_qmt.py",
-        "backend/tests/qmt_strategy_ledger/test_sync_service.py",
-        "backend/tests/qmt_strategy_ledger/test_reconciliation.py",
         "-q",
         "-p",
         "no:cacheprovider",
@@ -1682,39 +1768,6 @@ def simulation_runtime_ops_ui(session: nox.Session) -> None:
         )
     finally:
         os.chdir(old_cwd)
-
-
-@nox.session(venv_backend="none")
-def simulation_dual_backend_l4(session: nox.Session) -> None:
-    """Run dual-backend backend oracle coverage; UI/soak remains a separate gate."""
-    session.run(
-        "python",
-        "-m",
-        "compileall",
-        "backend/services/simulation_runtime",
-        "backend/routers/qmt_strategy_ledger.py",
-        "backend/db/init_trading_core_v2_schema.py",
-        external=True,
-    )
-    _run_pytest(
-        session,
-        "backend/tests/simulation_runtime",
-        "backend/tests/qmt_strategy_ledger/test_order_service_submit_fake_qmt.py",
-        "backend/tests/qmt_strategy_ledger/test_sync_service.py",
-        "backend/tests/qmt_strategy_ledger/test_reconciliation.py",
-        "-q",
-        "-p",
-        "no:cacheprovider",
-    )
-
-
-@nox.session(venv_backend="none")
-def miniqmt_sim_trading_hours_l5(session: nox.Session) -> None:
-    """Manual controlled MiniQMT SIM trading-hours gate."""
-    session.skip(
-        "MiniQMT SIM L5 is a manual trading-hours gate and must use a separately approved runbook with real "
-        "MiniQMT SIM evidence; this nox entry is catalog-only and never fabricates success."
-    )
 
 
 @nox.session(venv_backend="none")
@@ -1831,6 +1884,8 @@ def qe_sector_risk_overlay_backend(session: nox.Session) -> None:
 def qe_read_backend(session: nox.Session) -> None:
     """Run QE read-path and authoritative factor-metric contract regressions."""
     targets = [
+        "backend/tests/test_compute_node_client_direct_transport.py",
+        "backend/tests/test_dispatch_observer_quiet.py",
         "backend/tests/quantevolver/test_qe_l2_risk_consumer.py",
         "backend/tests/unified_engine/test_qe_l2_risk_strategy.py",
         "backend/tests/unified_engine/test_qe_terminal_interval_executor.py",
@@ -1898,10 +1953,14 @@ def qe_read_backend(session: nox.Session) -> None:
             "backend/tests/quantevolver/test_*.py",
             "backend/tests/unified_engine/test_*.py",
             "backend/tests/test_multi_alpha*.py",
+            "backend/tests/test_compute_node_client_direct_transport.py",
+            "backend/tests/test_dispatch_observer_quiet.py",
             "backend/tests/test_dispatch_service_env.py",
             "backend/tests/test_correlation_compute_independence.py",
         ),
         overrides={
+            "backend/infra/compute_node_client.py": "backend/tests/test_compute_node_client_direct_transport.py",
+            "backend/services/dispatch_service.py": "backend/tests/test_dispatch_observer_quiet.py",
             "backend/routers/multi_alpha.py": "backend/tests/multi_alpha/test_durable_router.py",
         },
     )
@@ -2089,6 +2148,7 @@ def qe_archive_backend(session: nox.Session) -> None:
         "scripts/aistock_qe_archive_mcp_server.py",
         "scripts/qe_archive_backfill.py",
         "scripts/qe_archive_data_quality_smoke.py",
+        "scripts/reconcile_qe_multi_alpha_archive.py",
     ]
     handlers_dir = ROOT / "backend" / "services" / "qe_archive" / "handlers"
     if handlers_dir.exists():
@@ -2106,6 +2166,8 @@ def qe_archive_backend(session: nox.Session) -> None:
         "backend/tests/test_qe_archive_repository_static.py",
         "backend/tests/qe_archive/test_qe_asset_lifecycle.py",
         "backend/tests/qe_archive/test_multi_alpha_archive_handler.py",
+        "backend/tests/qe_archive/test_multi_alpha_result_evidence.py",
+        "backend/tests/qe_archive/test_multi_alpha_archive_reconcile.py",
         "backend/tests/qe_templates/test_template_validator.py",
         "backend/tests/test_aistock_qe_mcp_servers.py",
         "backend/tests/unified_engine/test_qe_completion_contract.py",
@@ -3346,6 +3408,7 @@ def platform_api_backend(session: nox.Session) -> None:
         session,
         "backend/tests/platform_api",
         "backend/tests/test_pg_pool_audit.py",
+        "backend/tests/infra/test_deepseek_config.py",
         "backend/tests/test_manual_factor_service_wsl_output.py",
         "-q",
         "-p",
@@ -4050,11 +4113,14 @@ HMM_RISK_PR_NEIGHBOR_OVERRIDES = {
     "backend/db/init_hmm_risk_schema.py": "backend/tests/hmm_risk/test_schema.py",
     "backend/routers/hmm_risk.py": "backend/tests/hmm_risk/test_rotation_l1_api.py",
     "backend/services/hmm_risk/b3_mixed_dimension.py": "backend/tests/hmm_risk/test_b3_training.py",
+    "backend/services/hmm_risk/earnings_information_input.py": "backend/tests/hmm_risk/test_earnings_information.py",
+    "backend/services/hmm_risk/risk_l2_earnings_information.py": "backend/tests/hmm_risk/test_earnings_information.py",
     "scripts/hmm_risk/aggregate_transition_dwell_evidence.py": "backend/tests/hmm_risk/test_b3_evidence_aggregation.py",
     "scripts/hmm_risk/build_observed_industry_authority.py": "backend/tests/hmm_risk/test_observed_industry_authority.py",
     "scripts/hmm_risk/build_rotation_l1_input_bundle.py": "backend/tests/hmm_risk/test_rotation_l1_input_bundle.py",
     "scripts/hmm_risk/prepare_state_model_set.py": "backend/tests/hmm_risk/test_prepare_state_model_set_b3.py",
     "scripts/hmm_risk/repair_b3_stock_fact_gaps.py": "backend/tests/hmm_risk/test_stock_fact_gap_repair.py",
+    "scripts/hmm_risk/run_risk_l2_earnings_information.py": "backend/tests/hmm_risk/test_earnings_information.py",
     "scripts/hmm_risk/run_rotation_l1_g2a.py": "backend/tests/hmm_risk/test_rotation_l1_gbdt.py",
     "scripts/hmm_risk/run_rotation_l1_product.py": "backend/tests/hmm_risk/test_run_rotation_l1_product.py",
 }
