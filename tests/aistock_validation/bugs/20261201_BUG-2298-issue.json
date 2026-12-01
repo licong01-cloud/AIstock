@@ -29,15 +29,15 @@
   "expected": "复用月更前序月份检查，沿用SOURCE的正式交易日证据，合并当月因子增量。",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261201_BUG-2298-issue.json",
       "backend/services/dataset_release/build_stage.py",
-      "backend/tests/dataset_release/test_monthly_legacy_factor.py"
+      "backend/tests/dataset_release/test_monthly_legacy_factor.py",
+      "tests/aistock_validation/bugs/20261201_BUG-2298-issue.json"
     ],
     "added_files": [],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261201_BUG-2298-issue.json",
       "backend/services/dataset_release/build_stage.py",
-      "backend/tests/dataset_release/test_monthly_legacy_factor.py"
+      "backend/tests/dataset_release/test_monthly_legacy_factor.py",
+      "tests/aistock_validation/bugs/20261201_BUG-2298-issue.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -96,8 +96,8 @@
   },
   "first_seen_at": "2026-12-01T19:50:46.122476Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "9c3e412d35f0516a3fd85b3f7a775101308760e0",
+  "fixed_at": "2026-12-01T19:55:52Z",
   "github_issue_number": 7513,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7513",
   "last_seen_at": "2026-12-01T19:50:46.122476Z",
@@ -105,6 +105,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7514",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -129,6 +130,7 @@
       "worker-scheduler"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
@@ -140,7 +142,30 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2298",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "ba8282469a18968c",
+    "recorded_at": "2026-12-01T19:56:34.873289Z",
+    "runtime_contract_digest": "030e3dda72008edb83703df558ad43b6fa93b39b9343a3cb6f86efaa0a17af9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "338761ca722e2c8f41193578ffecc8d1ff9cdc4c",
+    "source_merge_commit": "9c3e412d35f0516a3fd85b3f7a775101308760e0",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7514",
+    "validation_evidence": [
+      "rtk pytest -q backend/tests/dataset_release/test_monthly_legacy_factor.py backend/tests/dataset_release/test_monthly_shared_components.py backend/tests/dataset_release/test_monthly_build_resume.py backend/tests/dataset_release/test_monthly_postgres_source.py -> 363 passed",
+      "python -m nox -s l0 -- @files backend/services/dataset_release/build_stage.py backend/tests/dataset_release/test_monthly_legacy_factor.py -> passed",
+      "git diff --check -> passed"
+    ],
+    "validation_evidence_digest": "5aa7bdb1fdb2208c48ee1175f854eec072e903c94807fac92cd28ebadb9c44e4"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "qlib_data"
   ],
@@ -149,6 +174,11 @@
     "fingerprint": "3224d0a5901f0c2ff1a3e823",
     "source_event_id": "FE-20261201-3224d0a5901f"
   },
+  "validation_evidence": [
+    "rtk pytest -q backend/tests/dataset_release/test_monthly_legacy_factor.py backend/tests/dataset_release/test_monthly_shared_components.py backend/tests/dataset_release/test_monthly_build_resume.py backend/tests/dataset_release/test_monthly_postgres_source.py -> 363 passed",
+    "python -m nox -s l0 -- @files backend/services/dataset_release/build_stage.py backend/tests/dataset_release/test_monthly_legacy_factor.py -> passed",
+    "git diff --check -> passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
