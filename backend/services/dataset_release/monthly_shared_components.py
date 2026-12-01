@@ -302,7 +302,9 @@ def _build_suspend(
     suspension_binding: Mapping[str, Any] | None = None,
 ) -> tuple[Path, Path, set[tuple[str, date]], int]:
     import pandas as pd
-    from .monthly_legacy_prefix import resolve_legacy_component_pin
+    from .monthly_legacy_prefix import (
+        LegacyMonthlyPrefixError, require_preceding_month_prefix, resolve_legacy_component_pin,
+    )
 
     month_start = cutoff.replace(day=1)
     effective_calendar = tuple(day for day in calendar if month_start <= day <= cutoff) if prefix is not None else tuple(calendar)
@@ -316,8 +318,12 @@ def _build_suspend(
     old = None
     old_raw, old_resolutions, reviewed_keys, legacy_inputs = [], [], [], []
     if prefix is not None:
-        if prefix.cutoff != month_start - date.resolution or not effective_calendar:
-            raise MonthlySharedComponentsError("suspend prefix is not the preceding month")
+        try:
+            require_preceding_month_prefix(prefix, month_start=month_start)
+        except LegacyMonthlyPrefixError as exc:
+            raise MonthlySharedComponentsError(str(exc)) from exc
+        if not effective_calendar:
+            raise MonthlySharedComponentsError("suspend target month calendar is empty")
         old = pd.read_parquet(io.BytesIO(_read_prefix_sidecar(prefix, "suspend_data")))
         old_meta = json.loads(_read_prefix_sidecar(prefix, "suspend_meta"))
         old_counts = old_meta.get("daily_row_counts")

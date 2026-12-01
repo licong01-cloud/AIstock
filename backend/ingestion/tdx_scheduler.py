@@ -179,6 +179,8 @@ def _is_auto_retry_excluded_dataset(dataset: str) -> bool:
 
 
 def _terminal_adj_factor_history(outcome: Dict[str, Any]) -> bool:
+    if outcome.get("status") == "success":
+        return False
     history = outcome.get("history_reconciliation") or {}
     failures = history.get("failures") or []
     return bool(failures) and all(f.get("retryable") is False for f in failures)
@@ -1069,9 +1071,17 @@ class TDXScheduler:
 
     @staticmethod
     def _run_daily_integrity():
+        from backend.services.data_integrity.repository import IntegrityRepository, schema_installed
         from backend.services.data_integrity.worker import DailyIntegrityWorker
         try:
-            return DailyIntegrityWorker().run_once()
+            repository = IntegrityRepository()
+            try:
+                with repository.transaction() as conn:
+                    if schema_installed(conn):
+                        repository.wake_adj_factor_history(conn)
+            except Exception:
+                _logger.exception("adj_factor history wakeup failed")
+            return DailyIntegrityWorker(repository=repository).run_once()
         except Exception:
             _logger.exception("daily integrity maintenance unavailable; existing collection continues")
             return {"status": "ERROR"}
@@ -1338,14 +1348,23 @@ class TDXScheduler:
                        WHEN 'sw_sector' THEN 'sw_daily' ELSE t.dataset END
                   AND p.trade_date=t.target_date AND p.data_source='canonical_db'
                 WHERE (target_status = 'final_blocked'
-                    OR (target_status = 'reconciled' AND EXISTS (
+                    OR ((target_status = 'reconciled' OR (t.dataset='adj_factor'
+                         AND t.data_source='integrity_repair' AND t.target_status IN ('pending','retry'))) AND EXISTS (
                         SELECT 1 FROM market.data_alerts AS a
                         WHERE a.dataset=t.dataset AND NOT a.acknowledged
+                          AND (t.target_status='reconciled' OR (a.alert_type='retry_exhausted'
+                               AND a.details->>'alert_gate'='data_sync_targets_final_state'))
                           AND (a.alert_type IN ('retry_exhausted','retry_pending')
                             OR (a.alert_type='gap' AND a.details->>'retry_result'='pending'
                               AND a.details->>'alert_gate'='data_sync_targets_final_state'))
                           AND a.details->>'target_id'=t.target_id)))
                   AND t.data_source IN ('readiness_gate','tushare','integrity_repair')
+                  AND NOT (t.dataset='adj_factor' AND t.data_source='integrity_repair'
+                      AND COALESCE(p.metadata#>>'{validation,reason}',t.last_error_message,'')='adj_factor_history_evidence_pending'
+                      AND NOT EXISTS (SELECT 1 FROM market.data_alerts e WHERE e.dataset=t.dataset
+                          AND NOT e.acknowledged AND e.details->>'target_id'=t.target_id)
+                      AND NOT COALESCE(p.validation_status IN ('VALID','NOT_APPLICABLE')
+                          AND p.data_revision=p.validated_revision,FALSE))
                   AND target_date IS NOT NULL
                 ORDER BY t.dataset, target_date DESC, t.updated_at DESC)
                 SELECT * FROM candidates
@@ -1701,43 +1720,80 @@ class TDXScheduler:
         Unproven/obsolete verdicts go back to validation, never to a full scan.
         """
         day = self._coerce_target_date(target.get("target_date"))
-        records = self._fetchall("""SELECT data_revision,validated_revision,validation_status,
+        if day is None:
+            return False
+        records = self._fetchall("""SELECT data_revision,validated_revision,validation_status,validation_id,
             metadata->'validation' AS validation FROM market.dataset_date_refresh_audit
             WHERE dataset='adj_factor' AND trade_date=%s AND data_source='canonical_db'""", (day,))
         row = records[0] if records else {}
         verdict = row.get("validation") or {}
+        current = row.get("data_revision") is not None and row["data_revision"] == row.get("validated_revision")
+        historical = (_now().astimezone(_CN_TZ).date() - day).days >= 7
         gaps = verdict.get("gaps") or []
+        actionable = {"MISSING", "INVALID", "HISTORY_CONFLICT"}
         from ..services.data_integrity.stock_scope import is_supported_stock_code
-        symbols = sorted({str(code).strip() for gap in gaps for code in gap.get("symbols", [])
-                          if is_supported_stock_code(str(code).strip())})
-        if (row.get("validation_status") == "INCOMPLETE"
-                and row.get("data_revision") == row.get("validated_revision") and symbols
-                and all(gap.get("classification") in {"MISSING", "INVALID"} for gap in gaps)):
-            # Match the existing reconciler's input contract before spawning
-            # it. A listed IPO is independent collection scope even when BOTH
-            # local feeds missed its first day. Ended unknown histories keep
-            # their existing bounded deferral, not failing subprocess loops.
-            observed = self._fetchall("""SELECT code AS ts_code FROM unnest(%s::character(9)[]) AS code
-                WHERE EXISTS (SELECT 1 FROM market.adj_factor f
-                    WHERE f.ts_code=code::text AND f.trade_date<=%s)
-                   OR EXISTS (SELECT 1 FROM market.kline_daily_raw p
-                    WHERE p.ts_code=code AND p.trade_date<=%s
-                      AND (p.volume_hand>0 OR p.amount_li>0))
-                   OR EXISTS (SELECT 1 FROM market.stock_basic b WHERE b.ts_code=code
-                      AND b.list_date<=%s AND (b.delist_date IS NULL OR b.delist_date>%s))""",
-                (symbols, day, day, day, day))
-            available = {str(item["ts_code"]).strip() for item in observed}
-            missing = sorted(set(symbols)-available)
+        symbols = sorted({str(code).strip() for gap in gaps if gap.get("classification") in actionable
+                          for code in gap.get("symbols", []) if is_supported_stock_code(str(code).strip())})
+        validation_key = {"adj_factor_validation_id": row.get("validation_id")}
+        if current and verdict.get("reason") == "adj_factor_history_evidence_pending":
+            DataSyncTargetRepository().park_adj_factor_repair(str(target["target_id"]),
+                reason="adj_factor_history_evidence_pending", validation_id=row.get("validation_id"))
+            return False
+        if (row.get("validation_status") == "INCOMPLETE" and current and symbols
+                and all(gap.get("classification") in actionable | {"UNVERIFIED"} for gap in gaps)):
+            from ..data_service.security_source_identity import load_default_security_source_identity_manifest
+            authority = load_default_security_source_identity_manifest()
+            quote_codes = [authority.resolve(code, day, "market.kline_daily_raw").source_ts_code for code in symbols]
+            observed = self._fetchall("""WITH requested AS (
+                SELECT code, quote_code, %s::date AS day
+                FROM unnest(%s::character(9)[], %s::character(9)[]) AS code_pairs(code, quote_code)
+            )
+            SELECT r.code AS ts_code,
+                (b.list_date<=r.day AND (b.delist_date IS NULL OR b.delist_date>r.day))
+                OR EXISTS (SELECT 1 FROM market.adj_factor f
+                    WHERE f.ts_code=r.code::text AND f.trade_date<=r.day)
+                OR EXISTS (SELECT 1 FROM market.kline_daily_raw p
+                    WHERE p.ts_code=r.code AND p.trade_date<=r.day
+                      AND (p.volume_hand>0 OR p.amount_li>0)) AS collectable,
+                b.list_status='D' AND b.delist_date<=r.day
+                AND NOT EXISTS (SELECT 1 FROM market.kline_daily_raw p
+                    WHERE p.ts_code IN (r.code,r.quote_code) AND p.trade_date=r.day
+                      AND (p.volume_hand>0 OR p.volume_shares>0 OR p.amount_li>0)) AS retired_on_date,
+                EXISTS (SELECT 1 FROM market.kline_daily_raw p WHERE p.ts_code IN (r.code,r.quote_code)
+                    AND p.trade_date=r.day AND p.adjust_type='none' AND p.close_li>0
+                    AND (p.volume_hand>0 OR p.volume_shares>0)) AS traded_on_date
+            FROM requested r LEFT JOIN market.stock_basic b ON b.ts_code=r.code""",
+                (day, symbols, quote_codes))
+            retired = {str(item["ts_code"]).strip() for item in observed if item["retired_on_date"]}
+            available = {str(item["ts_code"]).strip() for item in observed if item["collectable"]} - retired
+            missing = sorted(set(symbols) - available - retired)
             symbols = sorted(set(symbols) & available)
-            if not symbols:
+            if historical and "adj_factor_raw_revision" not in (verdict.get("checks") or {}):
+                # A legacy verdict did not separate physical absence from dated
+                # applicability. Retain existing INVALID/HISTORY_CONFLICT keys.
+                non_missing = {str(code).strip() for gap in gaps if gap.get("classification") != "MISSING"
+                               for code in gap.get("symbols", [])}
+                traded = {str(item["ts_code"]).strip() for item in observed if item.get("traded_on_date")}
+                unknown = (set(symbols) | set(missing)) - traded - non_missing
+                symbols = [code for code in symbols if code not in unknown]
+                if unknown and not symbols:
+                    from ..services.data_integrity.repository import enqueue_validation
+                    with get_conn(autocommit=False, manage_transaction=True) as conn:
+                        enqueue_validation(conn, "adj_factor", day, source_completed=True)
+                    DataSyncTargetRepository().park_adj_factor_repair(str(target["target_id"]),
+                        reason="adj_factor_history_evidence_pending", validation_id=row.get("validation_id"))
+                    return False
+            if not symbols and missing:
                 DataSyncTargetRepository().mark_retry(str(target["target_id"]),
                     retry_after=_now() + dt.timedelta(days=1),
                     reason="factor_repair_local_history_unavailable",
                     context={"source_gap_preserved": True, "missing_symbols": missing})
                 return False
-            target["metadata"] = {**(target.get("metadata") or {}),
-                "history_reconcile_symbols": symbols, "history_unavailable_symbols": missing}
-            return True
+            if symbols:
+                target["metadata"] = {**(target.get("metadata") or {}),
+                    **validation_key, "history_reconcile_symbols": symbols, "history_unavailable_symbols": missing}
+                return True
+            # A retired-only gap needs a fresh canonical verdict, not a fetch.
         from ..services.data_integrity.repository import enqueue_validation
         with get_conn(autocommit=False, manage_transaction=True) as conn:
             enqueue_validation(conn, "adj_factor", day)
@@ -2459,7 +2515,28 @@ class TDXScheduler:
         # TushareSyncEngine path.
         elif ds_lower == "adj_factor":
             cmd_opts = options.copy()
+            stdin_payload = ()
+            symbols = cmd_opts.get("history_reconcile_symbol")
+            if (
+                mode_lower == "incremental"
+                and symbols is not None
+                and not cmd_opts.get("args")
+                and Path(cmd_opts.get("script") or DEFAULT_INGEST_TUSHARE_ADJ_FACTOR).resolve()
+                == DEFAULT_INGEST_TUSHARE_ADJ_FACTOR.resolve()
+            ):
+                cmd_opts.pop("history_reconcile_symbol")
+                if not isinstance(symbols, (list, tuple)):
+                    symbols = [symbols]
+                stdin_payload = (json.dumps(symbols),)
             cmd = self._build_ingestion_command(dataset, mode, cmd_opts)
+            if stdin_payload:
+                cmd.append("--history-reconcile-symbols-stdin")
+            elif (mode_lower == "incremental" and triggered_by in {"schedule", "auto_retry", "data_sync_target_due"}
+                    and symbols is None and not cmd_opts.get("args")
+                    and not cmd_opts.get("history_reconcile_dry_run")
+                    and Path(cmd_opts.get("script") or DEFAULT_INGEST_TUSHARE_ADJ_FACTOR).resolve()
+                    == DEFAULT_INGEST_TUSHARE_ADJ_FACTOR.resolve()):
+                cmd.append("--scheduled-daily")
             future = self._executor.submit(
                 self._run_ingestion_process,
                 run_id,
@@ -2468,6 +2545,7 @@ class TDXScheduler:
                 mode,
                 triggered_by,
                 cmd,
+                *stdin_payload,
             )
         # Route engine-supported datasets through TushareSyncEngine
         elif ds_lower in _ENGINE_DATASETS and not options.get("script"):
@@ -2585,6 +2663,7 @@ class TDXScheduler:
             if not isinstance(symbols, list) or not symbols:
                 raise ValueError("exact adj_factor repair requires validated gap symbols")
             retry_opts["history_reconcile_symbol"] = symbols
+            retry_opts["adj_factor_validation_id"] = (target.get("metadata") or {}).get("adj_factor_validation_id")
         if target_date is not None:
             target_date_text = target_date.isoformat()
             retry_opts.update(
@@ -2672,13 +2751,18 @@ class TDXScheduler:
         recovered = False
         failure_category = "not_ready_after_retry"
         history_failed = False
+        factor_history = {}
+        factor_job_succeeded = False
         if health_dataset == "adj_factor" and options.get("job_id"):
             try:
                 outcome = self._job_update_outcome(uuid.UUID(str(options["job_id"])))
-                history_failed = bool((outcome.get("history_reconciliation") or {}).get("failures"))
+                factor_history = outcome.get("history_reconciliation") or {}
+                factor_job_succeeded = outcome.get("status") == "success"
+                history_failed = not factor_job_succeeded and bool(factor_history.get("failures"))
                 if _terminal_adj_factor_history(outcome):
                     context = {"job_id": options["job_id"], "failure_category": "adj_factor_history_conflict",
-                               "history_reconciliation": outcome["history_reconciliation"]}
+                               "history_reconciliation": factor_history,
+                               "adj_factor_validation_id": options.get("adj_factor_validation_id")}
                     repo.mark_final_blocked(target_id, reason="adj_factor_history_conflict", context=context)
                     repo.record_attempt(DataSyncAttemptRecord(target_id=target_id, status="final_blocked",
                         job_id=options["job_id"], trigger_source="data_sync_target_retry", finished_at=now,
@@ -2734,6 +2818,15 @@ class TDXScheduler:
                     finished_at=now,
                     context=metadata,
                 )
+                return
+
+            if (health_dataset == "adj_factor" and options.get("integrity_repair") is True
+                    and target_date is not None and (now.astimezone(_CN_TZ).date() - target_date).days >= 7
+                    and options.get("adj_factor_validation_id") and error_message is None
+                    and factor_job_succeeded and factor_history.get("status") == "unchanged"
+                    and factor_history.get("written_row_count") == 0 and factor_history.get("completed_symbols")):
+                repo.park_adj_factor_repair(target_id, reason="adj_factor_history_source_unchanged",
+                                            validation_id=options["adj_factor_validation_id"])
                 return
 
             if error_message is None and self._defer_completed_event_fetch({
@@ -2975,9 +3068,12 @@ class TDXScheduler:
         for target in targets:
             status = str(target.get("target_status") or target.get("status") or "").lower()
             failure_category = str(target.get("failure_category") or "retry_exhausted")
-            if status not in {"final_blocked", "reconciled"} and failure_category not in {"db_unavailable", "provider_contract_error"}:
-                continue
             dataset = str(target.get("dataset") or "?")
+            reopened = (dataset == "adj_factor" and target.get("data_source") == "integrity_repair"
+                        and status in {"pending", "retry"})
+            if (not reopened and status not in {"final_blocked", "reconciled"}
+                    and failure_category not in {"db_unavailable", "provider_contract_error"}):
+                continue
             target_date = target.get("target_date")
             recovery_ids = []
             if target_date is not None:
@@ -2991,13 +3087,13 @@ class TDXScheduler:
                     (SELECT to_jsonb(p) FROM market.dataset_date_refresh_audit p
                      WHERE dataset=%s AND trade_date=%s AND data_source='canonical_db') AS partition,
                     ARRAY(SELECT target_id FROM market.data_sync_targets t
-                        WHERE dataset=ANY(%s) AND target_date=%s AND target_id IS DISTINCT FROM %s
+                        WHERE dataset=ANY(%s) AND target_date=%s AND (target_id IS DISTINCT FROM %s OR %s)
                           AND target_status IN ('pending','retry')
                           AND COALESCE(target_scope->>'operation','FETCH')<>'VALIDATE_ONLY'
                           AND (data_source='integrity_repair' OR required_before IS NULL
                                OR required_before>clock_timestamp() OR dataset=ANY(%s))) AS recovery_target_ids""",
                     (canonical, target_date, sorted(family), target_date, target.get("target_id"),
-                     list(LATE_PUBLICATION_TAIL_DAYS)))
+                     reopened, list(LATE_PUBLICATION_TAIL_DAYS)))
                 context = observed[0] if observed else {}
                 partition = effective_partition(context.get("partition"),
                     scope_version=SCOPE_VERSION, rule_version=RULE_VERSION)
@@ -3006,9 +3102,22 @@ class TDXScheduler:
                         target_date=target_date, trigger_source="final_alert_readback",
                         context={"canonical_validation_id": partition["validation_id"]})
                     continue
+                if dataset == "adj_factor" and target.get("data_source") == "integrity_repair" and (
+                    (partition.get("current") and partition.get("state") == "UNVERIFIED"
+                     and ((partition.get("metadata") or {}).get("validation") or {}).get("reason")
+                     == "adj_factor_history_evidence_pending")
+                    or failure_category == "adj_factor_history_evidence_pending"
+                ):
+                    # The dated issue stays visible as unverified. Retire the
+                    # superseded automatic-fetch alarm for this exact target.
+                    self._execute("""UPDATE market.data_alerts SET acknowledged=TRUE,ack_at=NOW()
+                        WHERE dataset='adj_factor' AND NOT acknowledged
+                          AND details->>'target_id'=%s
+                          AND details->>'alert_gate'='data_sync_targets_final_state'""", (target.get("target_id"),))
+                    continue
                 recovery_ids = context.get("recovery_target_ids") or []
-            if status == "reconciled":
-                continue  # success of a fetch target alone is not a validated partition
+            if status == "reconciled" or (reopened and not recovery_ids):
+                continue  # a reopened alarm may only be replaced by observed pending repair
             alerts.append(
                 classify_retry_alert(dataset, "exhausted", original_status=failure_category,
                                      attempt_count=target.get("attempt_count"))
@@ -4972,7 +5081,8 @@ class TDXScheduler:
                                     DataSyncTargetRepository().mark_final_blocked(target_id,
                                         reason="adj_factor_history_conflict", context={"job_id": str(retry_job_id)})
                                 break
-                            history_failed = bool((outcome.get("history_reconciliation") or {}).get("failures"))
+                            history_failed = outcome.get("status") != "success" and bool(
+                                (outcome.get("history_reconciliation") or {}).get("failures"))
                             r = None if history_failed else self._check_dataset_recovered(ds)
                             if r is not None:
                                 if r.status == "ok":
@@ -5577,6 +5687,7 @@ class TDXScheduler:
         mode: str,
         triggered_by: str,
         cmd: List[str],
+        stdin_text: Optional[str] = None,
     ) -> None:
         start_ts = _now()
         log_lines: List[str] = []
@@ -5594,7 +5705,10 @@ class TDXScheduler:
         except Exception as exc:
             _logger.error("unexpected error: %s", exc)
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, encoding="utf-8", errors="replace")
+            proc = subprocess.run(
+                cmd, input=stdin_text, capture_output=True, text=True,
+                check=False, encoding="utf-8", errors="replace",
+            )
             log_lines.append(proc.stdout)
             log_lines.append(proc.stderr)
             status = "success" if proc.returncode == 0 else "failed"
