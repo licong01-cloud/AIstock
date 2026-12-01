@@ -262,7 +262,7 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/hmm-training/snapshots/ecee7c40-6764-49ad-bc0f-1c6c6b390504/daily-coefficients/jobs",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/hmm-training/snapshots/ecee7c40-6764-49ad-bc0f-1c6c6b390504/daily-coefficients/jobs?job_id=9c97a277-9ab3-4373-9b9d-ff4b034dcf01&config_id=fc0683a9-6ca0-4d55-b053-17c2360c3c40&signal_preset=preset_A&as_of_trade_date=2026-10-14&effective_trade_date=2026-10-15&daily_key=76f8741b4e613607d0b2b495a5500b34f20b5f33c349d8edcb4bc769adc549fa&model_sha256=7223c32648792443020cbc02e9ded3102e81d30330640e623d4c2ef0ddf8f665&input_sha256=26d75df000d49f6ebf559c31ad0be238dd64e0da7a68e76c2ce39545b4e48b49&artifact_sha256=66602de8dc6c9aa0db6d9522df0da67db4b7e027e292c9c965c7ce2a957f6b06",
     "fresh_process_evidence": [
       "PYTHONPATH=<own worktree> python tmp/handoff/BUG-1862/fresh_import_smoke.py -> PASS; HMM training/risk/health routers imported without process control",
       "PYTHONPATH=<own worktree> Conda AIstock python tmp/handoff/BUG-1862/fresh_import_smoke.py -> PASS; no dependency installation",
