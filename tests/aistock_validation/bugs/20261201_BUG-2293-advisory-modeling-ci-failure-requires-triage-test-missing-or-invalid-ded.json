@@ -25,8 +25,8 @@
     {
       "action": "scoped_root_cause_review",
       "actor": "Codex",
-      "timestamp": "2026-12-01T05:23:46.824830+00:00",
-      "note": "Before: exact failing node reproduced under synthetic app-ready env. After: 1 failed-node regression and final 67-test file matrix passed in the same environment. Four delivery checks: full fixture isolation; no silent success; no runtime semantic changes; no extra gate/RBAC/manual controls. fit=0, DB writes=0, sends=0."
+      "note": "Before: exact failing node reproduced under synthetic app-ready env. After: 1 failed-node regression and final 67-test file matrix passed in the same environment. Four delivery checks: full fixture isolation; no silent success; no runtime semantic changes; no extra gate/RBAC/manual controls. fit=0, DB writes=0, sends=0.",
+      "timestamp": "2026-12-01T05:23:46.824830+00:00"
     }
   ],
   "evidence_uris": [
@@ -37,11 +37,16 @@
   ],
   "expected": "Completion-webhook unit tests are independent of host app-bot detail configuration, and all network stays blocked.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/tests/advisory_model_first/test_advisory_notifications.py",
+      "tests/aistock_validation/bugs/20261201_BUG-2293-advisory-modeling-ci-failure-requires-triage-test-missing-or-invalid-ded.json"
+    ],
     "added_files": [],
     "changed_files": [
-      "backend/tests/advisory_model_first/test_advisory_notifications.py"
+      "backend/tests/advisory_model_first/test_advisory_notifications.py",
+      "tests/aistock_validation/bugs/20261201_BUG-2293-advisory-modeling-ci-failure-requires-triage-test-missing-or-invalid-ded.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/tests/advisory_model_first/test_advisory_notifications.py"
@@ -77,6 +82,7 @@
   "first_seen_at": "2026-12-01T05:15:28.302735Z",
   "fix_branch": null,
   "fix_commit": null,
+  "fix_description": "Clear both dedicated webhook and application detail configuration in the existing monkeypatch fixture; production notification code and credentials are unchanged.",
   "fixed_at": null,
   "github_issue_number": 7363,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7363",
@@ -95,13 +101,16 @@
     "advisory_modeling_backend"
   ],
   "risk_area": "regression",
+  "root_cause": "Autouse fixture cleared webhook configuration but retained DETAILS_ENABLED and APP_ID/APP_SECRET/CHAT_ID from the host environment.",
   "runtime_contract": {
     "backend_restart_owner": "user",
     "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "inference_basis": "actual_changed_files",
     "persistence_basis": "not_required",
+    "planned_target_ids": [],
     "post_restart_effective_gate": "not_required",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "not_required",
     "runtime_impact": "none",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": null,
@@ -225,7 +234,5 @@
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-45%"
     }
-  },
-  "root_cause": "Autouse fixture cleared webhook configuration but retained DETAILS_ENABLED and APP_ID/APP_SECRET/CHAT_ID from the host environment.",
-  "fix_description": "Clear both dedicated webhook and application detail configuration in the existing monkeypatch fixture; production notification code and credentials are unchanged."
+  }
 }
