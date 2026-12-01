@@ -25,6 +25,12 @@
       "actor": "issue_flow",
       "note": "Promoted from IC-20260813-8f8d901334a2",
       "timestamp": "2026-08-13T20:11:35.131194Z"
+    },
+    {
+      "action": "bind_existing_postfix_runtime_witness",
+      "actor": "Codex",
+      "timestamp": "2026-12-01T17:18:45.143281+00:00",
+      "note": "Witness receipts and original failure remain distinct. Frozen result hashes and runtime source ancestry verified. No runtime validator or success criteria changed."
     }
   ],
   "evidence_uris": [
@@ -129,7 +135,7 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-batches/ahrb_f522c07b48aaf1d0980f3df36b3c8f6b",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-batches/ahrb_5810d6c3882f41f34b702ebd2f803736",
     "fresh_process_evidence": [
       "Fresh Python process reproduced the ordinal-3 failure with exact traceback, then loaded patched source and validated the same three-day cached predecessor chain successfully",
       "fresh Python process reproduced ordinal-3 traceback and patched source passed the same cached predecessor chain",
@@ -263,5 +269,17 @@
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-45%"
     }
+  },
+  "runtime_acceptance_witness": {
+    "schema_version": "advisory_existing_witness_rebinding_v1",
+    "previous_probe_retained_as_failure": "http://127.0.0.1:8001/api/v1/advisory/historical-range-batches/ahrb_f522c07b48aaf1d0980f3df36b3c8f6b",
+    "current_probe": "http://127.0.0.1:8001/api/v1/advisory/historical-range-batches/ahrb_5810d6c3882f41f34b702ebd2f803736",
+    "contract_id_unchanged": "run_terminal_success",
+    "proof_path": "X:\\AIstock_temp\\ADVISORY\\advisory-three-runtime-closeout-20261201T1708Z\\existing-success-proof.json",
+    "proof_sha256": "7167be2a19113202b1cfdd767a41d0630a18c489865d099c21f6752091feed30",
+    "source_fix_reimplemented": false,
+    "business_database_written": false,
+    "replay_started": false,
+    "reason": "Use an already-committed post-fix native execution covering the original defect. This verifies the fix without relaunching obsolete failed research or rewriting its state."
   }
 }
