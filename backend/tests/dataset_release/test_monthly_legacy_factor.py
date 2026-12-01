@@ -63,7 +63,16 @@ def test_legacy_rolling_state_uses_real_raw_anchor_and_rebases_price_seed(tmp_pa
 
 
 @pytest.mark.parametrize("deferred_financing_tail", [False, True])
-def test_official_factor_stage_produces_only_month_and_appends_all_native_aggregates(tmp_path, deferred_financing_tail):
+@pytest.mark.parametrize(
+    ("prior_cutoff", "first_session", "financing_session", "month_cutoff"),
+    [
+        ("2026-08-31", "2026-09-01", "2026-09-29", "2026-09-30"),
+        ("2026-10-30", "2026-11-02", "2026-11-27", "2026-11-30"),
+    ],
+)
+def test_official_factor_stage_produces_only_month_and_appends_all_native_aggregates(
+    tmp_path, deferred_financing_tail, prior_cutoff, first_session, financing_session, month_cutoff,
+):
     from backend.data_service.security_source_identity import DEFAULT_MANIFEST_PATH, load_security_source_identity_manifest
     from backend.services.dataset_release.build_stage import _patch_factor_component
     from backend.services.dataset_release.canonical_stock_transformer import build_qfq_denominator_authority
@@ -72,13 +81,15 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
     from backend.services.dataset_release.factor_materializer import FACTOR_SOURCE_SCHEMAS
     from backend.services.dataset_release.pit import FrozenPitSnapshot, FrozenPitSpan
 
-    prefix, _, _, _, old_path, _, _ = _inputs(tmp_path, "daily_pv", legacy_layout=True)
+    prefix, _, _, _, old_path, _, _ = _inputs(
+        tmp_path, "daily_pv", legacy_layout=True, old_day=prior_cutoff, new_day=first_session,
+    )
     factor = old_path.parent
     inventory_path = prefix.root / "factor-inventory.json"
     inventory = json.loads(inventory_path.read_text())
     for dataset in ("daily_basic", "moneyflow", "bak_basic", "cyq_perf", "sector_data", "margin_detail", "static_factors"):
         path = factor / f"{dataset}.{'parquet' if dataset == 'static_factors' else 'h5'}"
-        frame = _frame(dataset, "2026-08-31")
+        frame = _frame(dataset, prior_cutoff)
         if dataset == "static_factors":
             frame.to_parquet(path)
         else:
@@ -90,19 +101,19 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
     prefix.manifest["components"]["factor_content_manifest"].update(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
     provider = prefix.root / "components/day"
     (provider / "instruments").mkdir(parents=True)
-    (provider / "instruments/all.txt").write_text("000001.SZ\t2026-08-31\t2026-08-31\n")
+    (provider / "instruments/all.txt").write_text(f"000001.SZ\t{prior_cutoff}\t{prior_cutoff}\n")
     (provider / "meta_export.json").write_bytes(b"{}\n")
     prefix.manifest["components"]["day_meta_export"] = {"path": "components/day/meta_export.json", "size": 3, "sha256": hashlib.sha256(b"{}\n").hexdigest()}
     prefix.manifest.pop("dataset_manifest_sha256")
     prefix.manifest["dataset_manifest_sha256"] = hashlib.sha256(canonical_json_bytes(prefix.manifest)).hexdigest()
     raw = canonical_json_bytes(prefix.manifest) + b"\n"
     (prefix.root / "qe_dataset_manifest.json").write_bytes(raw)
-    day = date(2026, 9, 30) if deferred_financing_tail else date(2026, 9, 1)
+    day = date.fromisoformat(month_cutoff if deferred_financing_tail else first_session)
     month_start = day.replace(day=1)
     pit = FrozenPitSnapshot("aistock_equity_pit_canonical_v2", "shsz_a_252td_st_delist_asof_v2", date(2018, 8, 1), day,
         "a" * 64, "b" * 64, "c" * 64, "d" * 64,
-        (FrozenPitSpan("000001.SZ", date(2026, 8, 31), day, None, None),))
-    facts = {"adj_factor": [{"ts_code": "000001.SZ", "trade_date": date(2026, 8, 31), "adj_factor": 2.0},
+        (FrozenPitSpan("000001.SZ", prefix.cutoff, day, None, None),))
+    facts = {"adj_factor": [{"ts_code": "000001.SZ", "trade_date": prefix.cutoff, "adj_factor": 2.0},
                             {"ts_code": "000001.SZ", "trade_date": day, "adj_factor": 8.0}]}
     for dataset, columns in FACTOR_SOURCE_SCHEMAS.items():
         if dataset == "adj_factor":
@@ -113,7 +124,7 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
                           "volume_hand": 1, "amount_li": 600000}]
     facts["sector_data"][0]["l2_code_id"] = 1
     if deferred_financing_tail:
-        facts["margin_detail"][0]["trade_date"] = date(2026, 9, 29)
+        facts["margin_detail"][0]["trade_date"] = date.fromisoformat(financing_session)
     calls = []
     def frames(dataset, partition_key, *, start, end, max_rows, instruments):
         calls.append((dataset, start, end))
@@ -124,7 +135,7 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
     source = SimpleNamespace(iter_factor_frames=frames, ordered_partitions=ordered,
         security_source_identity=load_security_source_identity_manifest(DEFAULT_MANIFEST_PATH),
         qfq_authority=build_qfq_denominator_authority(facts["adj_factor"], pit_snapshot=pit, cutoff=day),
-        factor_partition_plan=lambda *, start: ({"partition_key": "2026-09", "start": month_start, "end": day},),
+        factor_partition_plan=lambda *, start: ({"partition_key": f"{month_start:%Y-%m}", "start": month_start, "end": day},),
         qfq_source_summary={"source_precedence": "db_then_tushare_missing_keys_conflict_fail_v1", "overlap_mismatch_cells": 0},
         factor_overlay_summary={"source_precedence": "database_then_provider_missing_keys_conflict_fail_v1", "overlap_mismatch_cells": 0, "provider_override_rows": 0})
     staging = tmp_path / "staging"
@@ -133,7 +144,7 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
         pressure_ladder={"row_group_rows": (3,)}, resource_policy=SimpleNamespace(validation_read_chunk_rows=100_000))
     invocation = SimpleNamespace(staging_root=staging, pressure_rung=0, profile=profile,
         build_inputs={"source_bundle_sha256": "e" * 64, "monthly_legacy_predecessor": {
-            "predecessor": {"candidate_root": str(prefix.root), "cutoff": "2026-08-31", "release_id": "august", "dataset_manifest_sha256": prefix.manifest["dataset_manifest_sha256"]},
+            "predecessor": {"candidate_root": str(prefix.root), "cutoff": prior_cutoff, "release_id": prefix.release_id, "dataset_manifest_sha256": prefix.manifest["dataset_manifest_sha256"]},
             "predecessor_manifest_ref": {"id": "qe_dataset_manifest.json", "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "dataset_manifest_sha256": prefix.manifest["dataset_manifest_sha256"]}}},
         plan={"actions": [{"component": Component.FACTOR_H5_STATIC.value, "action": ComponentAction.INCREMENTAL.value}]})
     old_bytes = old_path.read_bytes()
@@ -153,11 +164,11 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
     assert verification["historical_values_read"] == 0
     assert (staging / "factor_bundle/security_source_identity.json").read_bytes() == DEFAULT_MANIFEST_PATH.read_bytes()
     assert receipt["alias_coverage"]["validation_scope"] == "month_delta"
-    assert receipt["alias_coverage"]["month_start"] == "2026-09-01"
+    assert receipt["alias_coverage"]["month_start"] == month_start.isoformat()
     assert not (staging / ".factor-month/factor_source_chunks/.alias-month-readback.h5").exists()
     if deferred_financing_tail:
         margin = pd.read_hdf(staging / "factor_bundle/margin_detail.h5", "data")
-        assert margin.index.get_level_values("datetime").max() == pd.Timestamp("2026-09-29")
+        assert margin.index.get_level_values("datetime").max() == pd.Timestamp(financing_session)
         assert day not in margin.index.get_level_values("datetime").date
     import copy
     drifted = copy.deepcopy(receipt)

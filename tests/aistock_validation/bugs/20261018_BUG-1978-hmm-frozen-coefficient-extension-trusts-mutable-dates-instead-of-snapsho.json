@@ -7,7 +7,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-1978",
-  "closed_at": null,
+  "closed_at": "2026-12-01T17:20:37.292048Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -96,8 +96,8 @@
   },
   "first_seen_at": "2026-10-18T18:31:19.973027Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "461441ce7729f38aedff1c2307ba3024759b2ea7",
+  "fixed_at": "2026-10-19T03:46:41Z",
   "github_issue_number": 6329,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/6329",
   "last_seen_at": "2026-10-18T18:31:19.973027Z",
@@ -105,6 +105,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/6345",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -117,7 +118,7 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/hmm-training/configs/fc0683a9-6ca0-4d55-b053-17c2360c3c40/coefficient-extension",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/hmm-training/configs/fc0683a9-6ca0-4d55-b053-17c2360c3c40/coefficient-extension?job_id=0b8bb408-298d-4340-8654-96f689ecfb2d",
     "fresh_process_evidence": [
       "C:/Users/lc999/miniconda3/envs/AIstock/python.exe isolated stdin socket-poison smoke -> PASS; imported backend.routers.hmm_training, backend.routers.health and HMM coefficient_extension from task worktree; valid forward origin unchanged; 3 missing/malformed/overlapping authorities rejected; network/database attempts=0; fits=0; no service start; runtime_verified=false"
     ],
@@ -128,9 +129,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_cleanup_receipts/hmm-postrestart-20261202-010738/BUG-1978-final-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-1978",
+      "business_smoke_semantic": {
+        "contract_id": "hmm_frozen_coefficient_extension",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "51f68baf253110d5a517f2835924549cd9f9e70a2f80336f16205bf2f24d5e3c",
+      "expected_identity": "461441ce7729f38aedff1c2307ba3024759b2ea7",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-01T17:20:29.872849Z",
+      "mode": "read_only",
+      "observed_identity": "0c89a8378b1c8f421e1c917f3ba23cf68beb2510",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "2bda62d1dc5a3e9932c9d9528bac5114f95a11ad2111ee19e4d1729ec323fdf9",
+      "receipt_sha256": "2eb081a4134e1e291848af68e2460c6dd85d83aeb0fccbea3f4ddd069878fef1",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "c6b415f4415a73b089e455da8e6e0f2e2b590b6e96fc464e9cfb105c57e54b22",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -140,7 +164,31 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-1978",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "7ce96afece1fd483",
+    "recorded_at": "2026-10-19T03:47:16.725162Z",
+    "runtime_contract_digest": "4465e83de2ee615eebbe00140d32f4051ba0a973050e5846074b88b1d715ac74",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "69735cdab316fce55e7378dfa1bb39e328390561",
+    "source_merge_commit": "461441ce7729f38aedff1c2307ba3024759b2ea7",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/6345",
+    "validation_evidence": [
+      "rtk pytest -q backend/tests/hmm_data_source/test_coefficient_extension.py -k temporal -> 9 passed",
+      "python -m py_compile backend/services/hmm_data_source/coefficient_extension.py backend/tests/hmm_data_source/test_coefficient_extension.py -> passed",
+      "python -m nox -s l0 -> passed, zero findings and zero blocking",
+      "git diff --check -> passed"
+    ],
+    "validation_evidence_digest": "79414721ac4168c7c4d377fae2b2aef225fa57b4f558745d451a8e49446bb5a4"
+  },
+  "status": "verified",
   "suspected_modules": [
     "hmm"
   ],
@@ -149,6 +197,12 @@
     "fingerprint": "5dd3454fa16277c219132011",
     "source_event_id": "FE-20261018-5dd3454fa162"
   },
+  "validation_evidence": [
+    "rtk pytest -q backend/tests/hmm_data_source/test_coefficient_extension.py -k temporal -> 9 passed",
+    "python -m py_compile backend/services/hmm_data_source/coefficient_extension.py backend/tests/hmm_data_source/test_coefficient_extension.py -> passed",
+    "python -m nox -s l0 -> passed, zero findings and zero blocking",
+    "git diff --check -> passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
