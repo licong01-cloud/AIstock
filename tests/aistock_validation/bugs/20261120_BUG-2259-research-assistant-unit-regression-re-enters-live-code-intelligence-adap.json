@@ -7,7 +7,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2259",
-  "closed_at": null,
+  "closed_at": "2026-11-20T06:46:24Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -103,8 +103,8 @@
   },
   "first_seen_at": "2026-11-20T06:12:05.614414Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "17a039b6b7977ad44c8e015b814e0ebb1ad76445",
+  "fixed_at": "2026-11-20T06:46:24Z",
   "github_issue_number": 7364,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7364",
   "implementation_and_review": "Keep all 446 cases. Chat, route and memory contract tests isolate their graph query dependency. Dedicated code-context injection and cache tests keep the real contract. Nightly uses two deterministic file shards and separate scratch prompt caches. Catalog budget 300s and normal CI/local test entry are unchanged.",
@@ -113,6 +113,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7383",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -130,6 +131,7 @@
     "persistence_basis": "not_required",
     "planned_target_ids": [],
     "post_restart_effective_gate": "not_required",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "not_required",
     "runtime_impact": "none",
@@ -141,7 +143,29 @@
   "schema_version": "aistock_validation_bug_v1",
   "scope_expansion_evidence": "The offline fixture removes repeated query subprocesses without affecting graph tests. At about 300s the serial full suite was still near 80 percent, so complete Nightly RA must use two file shards with separate temporary prompt caches. Keep normal CI/local route and 300s unchanged.",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2259",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "16584dd106a813bf",
+    "recorded_at": "2026-12-01T08:44:17.490162Z",
+    "runtime_contract_digest": "4df999da60cd8921d14e1dad10cfc9aae6898b731f8600555a45daa0bae4c538",
+    "runtime_identity_match": "not_required",
+    "runtime_verification": "not_required",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "f92232f76633144a6104760559b3f1d081c4954f",
+    "source_merge_commit": "17a039b6b7977ad44c8e015b814e0ebb1ad76445",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7383",
+    "validation_evidence": [
+      "Scheduled Nightly https://github.com/licong01-cloud/AIstock/actions/runs/44799137171 repository_dispatch on main, head=23dd1be0c41cf0f394c36ac5d15632968a85c11d, run conclusion=success; plan=research_assistant_backend actual session success (179.81s); verified Nightly summary artifact 14660599492 sha256:da9fe08d833cdfb7e124eb34886498f446224af9adac398f30e027053b295630 and L3 shard artifact 14661069314 sha256:600b5ea90f6fe8e9d63280692fec8c90dc69cd2d1d6786cb788847945c390a4d; scheduled commit contains source merge 17a039b6b7977ad44c8e015b814e0ebb1ad76445.",
+      "Source PR https://github.com/licong01-cloud/AIstock/pull/7383 merged, source head=f92232f76633144a6104760559b3f1d081c4954f, merge=17a039b6b7977ad44c8e015b814e0ebb1ad76445; head-bound CI verdict SUCCESS, https://github.com/licong01-cloud/AIstock/actions/runs/44689272750."
+    ],
+    "validation_evidence_digest": "f69ca24c0fdeba5857df7a9e341e962980f801f1c49496bd995287ff2fec96e3"
+  },
+  "status": "fixed",
   "suspected_modules": [
     "research_assistant"
   ],
@@ -150,6 +174,10 @@
     "fingerprint": "20555f082a3779379eb9e72b",
     "source_event_id": "FE-20261120-20555f082a37"
   },
+  "validation_evidence": [
+    "Scheduled Nightly https://github.com/licong01-cloud/AIstock/actions/runs/44799137171 repository_dispatch on main, head=23dd1be0c41cf0f394c36ac5d15632968a85c11d, run conclusion=success; plan=research_assistant_backend actual session success (179.81s); verified Nightly summary artifact 14660599492 sha256:da9fe08d833cdfb7e124eb34886498f446224af9adac398f30e027053b295630 and L3 shard artifact 14661069314 sha256:600b5ea90f6fe8e9d63280692fec8c90dc69cd2d1d6786cb788847945c390a4d; scheduled commit contains source merge 17a039b6b7977ad44c8e015b814e0ebb1ad76445.",
+    "Source PR https://github.com/licong01-cloud/AIstock/pull/7383 merged, source head=f92232f76633144a6104760559b3f1d081c4954f, merge=17a039b6b7977ad44c8e015b814e0ebb1ad76445; head-bound CI verdict SUCCESS, https://github.com/licong01-cloud/AIstock/actions/runs/44689272750."
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
