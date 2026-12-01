@@ -1,5 +1,13 @@
 schema_version: aistock_module_registry_v1
 modules:
+  - module_id: advisory.workbench
+    display_name: Advisory recommendation workbench
+    module_type: product_feature
+    risk_level: medium
+    description: Read-only published recommendation and episode projections.
+    description_zh: 荐股工作台只读名单、成员变化、荐股过程、来源和参考绩效合同。
+    test_plans:
+      required_on_change: [advisory_workbench_backend]
   - module_id: advisory.ui
     display_name: Advisory mocked UI
     module_type: product_feature
@@ -7,7 +15,7 @@ modules:
     description: Exact Advisory page and mocked browser contracts; no legacy Paper backend chain.
     description_zh: 荐股页面与隔离模拟 API 的浏览器合同，不运行旧 Paper 后端或数据库测试链。
     test_plans:
-      required_on_change: [advisory_mocked_ui]
+      required_on_change: [advisory_mocked_ui, advisory_workbench_ui, advisory_historical_range_ui]
   - module_id: advisory.model_first
     display_name: Advisory model-first WSL training
     module_type: data_pipeline
@@ -170,14 +178,14 @@ modules:
       required_on_change: [l0, qe_archive_backend]
       recommended: [qe_archive_l3, qe_archive_data_quality]
   - module_id: miniqmt_execution_runtime
-    display_name: MiniQMT Execution Runtime
+    display_name: MiniQMT Execution Runtime (retired broker lane)
     module_type: product_feature
     risk_level: critical
-    description: Canonical MiniQMT event-loop execution, durable parent and child state, real tick driving, and broker synchronization.
-    description_zh: 覆盖 MiniQMT 唯一 event-loop 执行链路、持久化 parent/child 状态、真实 tick 驱动和 broker 同步。
+    description: Retired MiniQMT broker execution, tick driving and broker synchronization. No active validation plans.
+    description_zh: MiniQMT 券商执行、tick 驱动和券商同步已退出验证范围，专属用例归档。
+    validation_retired: true
     test_plans:
-      required_on_change: [l0, miniqmt_execution_runtime_l2]
-      recommended: [miniqmt_sim_stub_l3]
+      required_on_change: [l0]
   - module_id: simulation_runtime
     display_name: Unified simulation runtime
     parent_module: paper_v2
@@ -187,7 +195,7 @@ modules:
     description_zh: Unified LocalSim and MiniQMT simulation lifecycle, operations, scheduling, and backend contracts.
     test_plans:
       required_on_change: [l0, simulation_core_l2]
-      recommended: [localsim_unattended_l3, simulation_runtime_ops_ui, simulation_dual_backend_l4, miniqmt_sim_trading_hours_l5]
+      recommended: [localsim_unattended_l3, simulation_runtime_ops_ui]
   - module_id: simulation.localsim_successor_core
     display_name: LocalSIM successor account and replay core
     parent_module: simulation_runtime
@@ -198,7 +206,7 @@ modules:
     ui_routes: [/simulation/localsim]
     test_plans:
       required_on_change: [l0, simulation_core_l2, localsim_successor_core_dev_db]
-      recommended: [localsim_control_plane_ui, localsim_workbench_ui]
+      recommended: [localsim_control_plane_ui, localsim_workbench_ui, localsim_dual_mode_ui]
   - module_id: simulation.layer_foundation
     display_name: Simulation data signal execution layer foundation
     parent_module: simulation_runtime
@@ -337,7 +345,7 @@ modules:
     ui_routes: [/local-data, /qlib]
     test_plans:
       required_on_change: [l0, data_sync_autonomy_backend]
-      recommended: [data_sync_autonomy_backend, frontend_type_lint]
+      recommended: [data_sync_autonomy_backend, frontend_type_lint, local_data_integrity_ui]
   - module_id: analysis
     display_name: Stock analysis
     module_type: product_feature

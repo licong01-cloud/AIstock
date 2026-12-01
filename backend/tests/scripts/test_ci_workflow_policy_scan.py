@@ -49,7 +49,10 @@ def test_nightly_dr_failure_does_not_suppress_research_or_disappear_from_summary
     assert "needs.dr-snapshot.result == 'failure'" in failure["if"]
     assert "needs.dr-validate.result == 'failure'" in failure["if"]
     for key, job in (("L3_RESULT", "nightly-l3"), ("DR_RESULT", "dr-snapshot"), ("DR_VALIDATE_RESULT", "dr-validate")):
-        assert failure["env"][key] == ("${{ needs." + job + ".outputs.background_admitted == 'false' && 'deferred' || needs."
+        # L3 additionally preserves exhausted artifact transport as a failure.
+        transport = "steps.exhausted_nightly_transport.outcome == 'failure' && 'failure' || " if key == "L3_RESULT" else ""
+        assert failure["env"][key] == ("${{ " + transport + "needs." + job
+                                      + ".outputs.background_admitted == 'false' && 'deferred' || needs."
                                       + job + ".result }}")
 
 
@@ -702,6 +705,22 @@ def test_codeql_is_nightly_only_before_runner_allocation() -> None:
     assert codeql["jobs"]["security-runner-preflight"]["runs-on"] == "ubuntu-latest"
     assert codeql["jobs"]["codeql-nightly"]["needs"] == "security-runner-preflight"
     assert codeql["jobs"]["codeql-nightly"]["name"] == "CodeQL nightly full scan"
+
+
+def test_nightly_failure_advisor_runs_with_local_context_and_publisher_only_consumes() -> None:
+    jobs = yaml.safe_load(Path(".github/workflows/nightly.yml").read_text(encoding="utf-8"))["jobs"]
+    advisor, upload = [next(s for s in jobs["nightly-l3"]["steps"] if s.get("name") == name) for name in
+                       ("Build same-run Nightly failure LLM advice", "Upload same-run Nightly failure LLM advice")]
+    assert "always()" in advisor["if"] and "steps.execute_sessions.outcome == 'failure'" in advisor["if"]
+    assert advisor["timeout-minutes"] == 4 and "if ($env:LLM_TRIAGE_MODE -eq 'off') { exit 0 }" in advisor["run"]
+    assert "conda run -n AIstock-CI python scripts/code_intelligence_adapter.py summary" in advisor["run"]
+    assert "conda run -n AIstock-CI python scripts/ci_failure_issue_summary.py" in advisor["run"]
+    publisher = jobs["full-summary"]["steps"]
+    download = next(s for s in publisher if s.get("name") == "Download same-run Nightly failure LLM advice")
+    build = next(s for s in publisher if s.get("name") == "Build Nightly failure issue context")
+    assert download["with"]["name"] == upload["with"]["name"] == "nightly-failure-advice-${{ github.run_id }}"
+    assert download["with"]["path"] == "tmp/" and "tmp/issue_workflow/nightly-" in upload["with"]["path"]
+    assert '--llm-triage-summary-json "tmp/validation/code-intelligence/' in build["run"]
 
 
 def test_code_intelligence_and_nightly_do_not_schedule_the_same_refresh() -> None:

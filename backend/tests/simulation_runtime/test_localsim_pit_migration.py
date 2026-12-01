@@ -79,6 +79,26 @@ def test_policy_migration_keeps_immutable_assets_and_complete_execution_configur
     assert frozen_localsim_profile(release) == frozen_localsim_profile(base)
 
 
+def test_replay_source_replacement_keeps_frozen_clocks_and_validates_dataset(tmp_path, monkeypatch):
+    from backend.services.advisory_historical_range import input_source_plan as sources
+    from backend.tests.advisory_historical_range.test_input_source_plan import CALENDAR, _plan, _snapshot
+
+    before = _plan(consumer="LOCALSIM", run="original")
+    file_source = _snapshot(tmp_path)
+    after = _plan("FILE_THEN_DATABASE", file_source, consumer="LOCALSIM", run="successor")
+    migration._validate_replay_source_replacement(before, after)
+    assert after["first_database_day"] == CALENDAR[-1]
+
+    shifted = _plan("FILE_THEN_DATABASE", file_source, days=after["days"][1:],
+                    consumer="LOCALSIM", run="successor")
+    with pytest.raises(InvalidStateTransitionError, match="original days, clocks and PIT policy"):
+        migration._validate_replay_source_replacement(before, shifted)
+
+    monkeypatch.setattr(sources, "freeze_file_source", lambda **_: {**file_source, "minute_days": []})
+    with pytest.raises(InvalidStateTransitionError, match="differs from the pinned dataset"):
+        migration._validate_replay_source_replacement(before, after)
+
+
 @pytest.mark.parametrize("tamper", ["top_k", "policy", "missing_lease"])
 def test_effective_policy_does_not_relax_source_profile_or_selection_identity(tamper):
     repository, original = _old_bundle()
@@ -151,6 +171,26 @@ def test_daily_roll_forward_freezes_new_day_but_never_silently_changes_pit_rules
     with pytest.raises(InvalidStateTransitionError, match="explicit policy migration"):
         SimulationLifecycleScheduler._roll_forward_release_metadata(source_release=release,
             source_binding=binding, trade_date=date(2026, 10, 20), authoritative_manifest_sha256=release.manifest_sha256)
+
+
+def test_native_canonical_daily_renewal_retains_full_frozen_profile(monkeypatch):
+    from backend.tests.simulation_runtime.test_localsim_native_context import _bundle, _canonical_profile
+    from backend.services.selection_center.canonical_pit_runtime import require_canonical_pit_runtime_binding
+
+    _, _, profile, _, _, release, _ = _bundle(_canonical_profile(), pit_authority_resolver=_canonical_resolver())
+    original = deepcopy(release.release_config_json)
+    old_metadata = original['metadata']
+    monkeypatch.setattr(migration, 'CanonicalPitAuthorityResolver',
+                        lambda: _canonical_resolver(coverage_end=date(2026, 10, 20)))
+    new_metadata = migration.refresh_daily_pit(old_metadata, trade_date=date(2026, 10, 20))
+    assert POLICY_KEY not in new_metadata
+    assert require_canonical_pit_runtime_binding(new_metadata['selection_runtime_config'],
+        trade_date=date(2026, 10, 20)).coverage_end == date(2026, 10, 20)
+    with pytest.raises(CanonicalPitRuntimeError):
+        require_canonical_pit_runtime_binding(old_metadata['selection_runtime_config'], trade_date=date(2026, 10, 20))
+    renewed = release.model_copy(update={'release_config_json': {**original, 'metadata': new_metadata}})
+    assert frozen_localsim_profile(renewed) == profile
+    assert release.release_config_json == original
 
 
 @pytest.mark.parametrize("changes", [{"coverage_start": date(2026, 8, 28)},

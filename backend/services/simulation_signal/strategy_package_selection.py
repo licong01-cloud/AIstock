@@ -24,11 +24,13 @@ from backend.services.advisory_phase1.stage_trace import (
 )
 from backend.services.simulation_data.trading_calendar import TradeCalendarProvider
 from backend.services.selection_center.canonical_pit_runtime import (
+    canonical_pit_observation_date,
     CANONICAL_PIT_RUNTIME_LEASE_KEY,
     CANONICAL_PIT_RUNTIME_PROFILE_KEY,
     freeze_canonical_pit_runtime_binding,
     has_canonical_pit_runtime_profile,
     inherit_canonical_pit_runtime_binding,
+    migrate_runtime_config_to_canonical_pointer,
     require_canonical_pit_generation_current,
     require_canonical_pit_runtime_binding,
 )
@@ -53,6 +55,7 @@ from backend.services.selection_center.runtime_profile import (
     normalize_selection_runtime_config,
     parse_selection_runtime_profile,
     refresh_generated_runtime_profile_binding,
+    runtime_config_has_version_binding,
     runtime_profile_config_sha256,
     validate_runtime_profile_binding,
 )
@@ -315,6 +318,12 @@ class StrategyPackageSelectionService:
                 reason="selection center non-trading preview",
             )
         else:
+            if (
+                self._st_pit_authoritative(raw_config)
+                and not has_canonical_pit_runtime_profile(raw_config)
+                and not runtime_config_has_version_binding(raw_config)
+            ):
+                raw_config = migrate_runtime_config_to_canonical_pointer(raw_config)
             raw_config = attach_default_runtime_profile_binding(raw_config)
         if has_canonical_pit_runtime_profile(raw_config):
             raw_config, _pit_runtime_lease = self.resolve_pit_runtime_config(
@@ -329,13 +338,14 @@ class StrategyPackageSelectionService:
             context=behavior_context,
             require_trade_enabled=not is_non_trading_runtime_config(config),
         )
-        config = self._apply_point_in_time_selection_config(config, trade_date=trade_date)
-        config = refresh_generated_runtime_profile_binding(config)
-        validate_runtime_profile_binding(
-            config,
-            context={**behavior_context, "phase": "post_pit_selection_config"},
-            require_trade_enabled=not is_non_trading_runtime_config(config),
-        )
+        point_in_time_config = self._apply_point_in_time_selection_config(config, trade_date=trade_date)
+        if point_in_time_config is not config:
+            config = refresh_generated_runtime_profile_binding(point_in_time_config)
+            validate_runtime_profile_binding(
+                config,
+                context={**behavior_context, "phase": "post_pit_selection_config"},
+                require_trade_enabled=not is_non_trading_runtime_config(config),
+            )
         self._validate_request_shape(package_ids=package_ids, mode=mode)
         weights = (
             package_weights_from_runtime_config(config, package_ids) if mode == SelectionMode.WEIGHTED_FUSION else None
@@ -352,7 +362,6 @@ class StrategyPackageSelectionService:
             config["package_health"] = package_health
 
         global_profile = parse_selection_runtime_profile(config)
-        self._require_data_ready(trade_date=trade_date, runtime_config=config)
         artifact_by_package: dict[str, Any] = {}
         prepared_signals: dict[str, PreparedPackageSignalV1] = {}
         package_profiles: dict[str, SelectionRuntimeProfile] = {}
@@ -698,6 +707,7 @@ class StrategyPackageSelectionService:
         date scope. The public generation contract verifies the old prefix;
         requests cannot replace either part of the release's PIT binding.
         """
+        observation_date = canonical_pit_observation_date(runtime_config, trade_date=trade_date)
         if runtime_release is not None:
             frozen = StrategyPackageSelectionService.release_selection_runtime_config(runtime_release)
             if has_canonical_pit_runtime_profile(frozen):
@@ -708,11 +718,11 @@ class StrategyPackageSelectionService:
                             context={"reason_code": "SELECTION_FROZEN_PIT_BINDING_CONFLICT",
                                      "release_id": runtime_release.release_id},
                         )
-                config, lease = inherit_canonical_pit_runtime_binding(runtime_config, trade_date=trade_date)
+                config, lease = inherit_canonical_pit_runtime_binding(runtime_config, trade_date=observation_date)
                 require_canonical_pit_generation_current(config, authority_resolver=authority_resolver)
                 return config, lease
         return freeze_canonical_pit_runtime_binding(
-            runtime_config, trade_date=trade_date, authority_resolver=authority_resolver,
+            runtime_config, trade_date=observation_date, authority_resolver=authority_resolver,
         )
 
     @staticmethod
@@ -782,19 +792,6 @@ class StrategyPackageSelectionService:
         ):
             raise RuntimeConfigInvalidError("package aggregation requires at least two packages")
 
-    def _require_data_ready(self, *, trade_date: date, runtime_config: dict[str, Any]) -> None:
-        if parse_selection_runtime_profile(runtime_config).tradability.exclude_suspended:
-            self.refresh_audit.require_success(dataset="suspend_d", trade_date=trade_date)
-        artifact_config = self.selection_artifact_config(runtime_config)
-        for dataset in artifact_config.get("required_cutoff_audit_datasets") or []:
-            cutoff = artifact_config.get("cutoff_date")
-            if not cutoff:
-                raise RuntimeConfigInvalidError(
-                    "required_cutoff_audit_datasets requires selection_artifact_config.cutoff_date",
-                    context={"required_cutoff_audit_datasets": artifact_config.get("required_cutoff_audit_datasets")},
-                )
-            self.refresh_audit.require_success(dataset=str(dataset), trade_date=date.fromisoformat(str(cutoff)))
-
     def _prepare_package_runtime_configs(
         self,
         *,
@@ -813,6 +810,21 @@ class StrategyPackageSelectionService:
             variant = self._resolve_runtime_variant(record, raw_package_config)
             raw_package_config = apply_runtime_variant_config(raw_package_config, variant)
             raw_package_config.pop("runtime_variant_id", None)
+            if has_canonical_pit_runtime_profile(config) and (
+                canonical_pit_observation_date(raw_package_config, trade_date=trade_date)
+                != canonical_pit_observation_date(config, trade_date=trade_date)
+            ):
+                raise RuntimeConfigInvalidError("package configuration conflicts with the selection run's PIT observation date")
+            for key in (CANONICAL_PIT_RUNTIME_PROFILE_KEY, CANONICAL_PIT_RUNTIME_LEASE_KEY):
+                if (key in raw_package_config, raw_package_config.get(key)) != (key in config, config.get(key)):
+                    raise RuntimeConfigInvalidError(
+                        "package configuration conflicts with the selection run's PIT binding",
+                        context={
+                            "reason_code": "SELECTION_PACKAGE_PIT_BINDING_CONFLICT",
+                            "package_id": package_id,
+                            "field": key,
+                        },
+                    )
             package_config = self._normalize_package_runtime_config(
                 manifest=manifest,
                 runtime_config=raw_package_config,
@@ -1413,7 +1425,7 @@ class StrategyPackageSelectionService:
         if CANONICAL_PIT_RUNTIME_LEASE_KEY in runtime_config:
             payload[CANONICAL_PIT_RUNTIME_LEASE_KEY] = require_canonical_pit_runtime_binding(
                 runtime_config,
-                trade_date=trade_date,
+                trade_date=canonical_pit_observation_date(runtime_config, trade_date=trade_date),
             ).as_dict()
         assert_selection_only_payload_boundary(payload, context={"package_id": package_id})
         artifact_hash = canonical_json_sha256(payload)

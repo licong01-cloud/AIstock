@@ -6,6 +6,7 @@ Historical current-revision input is never labelled historical-as-known.
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime
@@ -18,7 +19,6 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from backend.services.data_refresh_audit import DataRefreshAuditRepository
 from backend.services.hmm_risk import risk_l2_date_inference as core
 from backend.services.hmm_risk.contracts import canonical_sha256
 from backend.services.hmm_risk.formal_state_input import SOURCE_START, _collect_domains, _fact_identity
@@ -71,10 +71,7 @@ def validate_request(request):
     require(
         isinstance(source, dict) and set(source) == SOURCE_FIELDS, "database source fields differ; no release fallback"
     )
-    require(
-        isinstance(assets, dict) and set(assets) == {"source_request_path", "sealed_path", "acceptance_path"},
-        "model locators differ",
-    )
+    locators = core.model_locators(assets)
     target = source["database_target"]
     require(
         isinstance(target, dict)
@@ -115,7 +112,7 @@ def validate_request(request):
     )
     for key in ("security_identity_sha256", "provider_absence_sha256"):
         core.reader._require_sha256(source[key], key)
-    for value in [*assets.values(), source["security_identity_manifest"], source["provider_absence_manifest"]]:
+    for value in [*locators, source["security_identity_manifest"], source["provider_absence_manifest"]]:
         require(isinstance(value, str) and Path(value).is_absolute(), "explicit absolute authority locator required")
         require(
             not any(core.inputs.reader._is_link(p) for p in (Path(value), *Path(value).parents)),
@@ -211,37 +208,13 @@ def _read_plan(request, connection):
 
 
 def _completion(request, connection, plan):
-    if request["source"]["knowledge_mode"] == "historical_current_revision":
-        return {"authority": "bounded_fact_validation", "historical_as_known_verified": False, "statuses": []}
-    repository = DataRefreshAuditRepository(conn_factory=lambda: nullcontext(connection))
-    statuses = []
-    for day in sorted(set(plan["as_of"].values())):
-        for dataset in REQUIRED_DATASETS:
-            try:
-                status = repository.require_success(dataset=dataset, trade_date=core._day(day))
-            except RuntimeError as exc:
-                raise core.risk.fail(f"completion not ready: {dataset}/{day}", "database_data_waiting") from exc
-            require(
-                status.row_count >= (0 if dataset == "suspend_d" else 1)
-                and _timestamp(status.refreshed_at.isoformat()) <= _timestamp(plan["read_cutoff_at"]),
-                f"completion invalid: {dataset}/{day}",
-                "database_data_waiting",
-            )
-            statuses.append(
-                {
-                    "dataset": dataset,
-                    "trade_date": day,
-                    "status": status.status,
-                    "quality_status": status.quality_status,
-                    "row_count": status.row_count,
-                    "refreshed_at": status.refreshed_at.isoformat(),
-                    "job_id": None if status.job_id is None else str(status.job_id),
-                }
-            )
+    # The existing bounded fact readers below enforce actual required fields.
+    # Do not demand producer receipts for every historical decision day.
     return {
-        "authority": "market.dataset_date_refresh_audit",
+        "authority": "database_fact_snapshot",
         "historical_as_known_verified": False,
-        "statuses": statuses,
+        "source_acceptance_required": False,
+        "statuses": [],
     }
 
 
@@ -333,6 +306,7 @@ def _aggregates(request, connection, frozen, plan):
         security_identity_manifest=security,
         provider_absence_manifest=provider,
         industry_pit_adapter=_BoundedIndustryProjection(adapter, window),
+        preserve_unavailable_classification=True,
     )
     source_identity = reader.validate_source()
     pit_preflight = reader.run_industry_pit_preflight(
@@ -341,26 +315,72 @@ def _aggregates(request, connection, frozen, plan):
     aggregates = {"L2": []}
     evidence = {"l2_domain_receipts": [], "l2_invalid_price_domain": []}
     day_hashes = []
+    classification_unavailable = []
+    classification_reasons = {}
 
     # Both sources are date ordered; C-013 projection need not preserve the old
     # SQL L1 ordering. Canonicalize within the day before arithmetic and hashing.
     rows = heapq.merge(reader.iter_stock_fact_rows(), reader.iter_missing_price_rows(), key=lambda r: r["trade_date"])
     for day, group in itertools.groupby(rows, key=lambda row: row["trade_date"]):
-        values = sorted(group, key=lambda r: (r["l1_code"], r["symbol"], r["l2_code"]))
+        values = sorted(group, key=lambda r: (r["l1_code"] or "", r["symbol"], r["l2_code"] or ""))
         require(day in window, "stock facts outside bounded context")
         require(len({r["symbol"] for r in values}) == len(values), "duplicate stock/date input")
+        unresolved = []
+        projected = []
+        for row in values:
+            projection = row.get("industry_pit_resolution")
+            if isinstance(projection, dict) and projection.get("status") == "unavailable":
+                require(
+                    row["l1_code"] is None
+                    and row["l2_code"] is None
+                    and projection.get("l1_code") is None
+                    and projection.get("l2_code") is None
+                    and projection.get("canonical_symbol") == row["symbol"]
+                    and projection.get("trade_date") == day.isoformat()
+                    and isinstance(projection.get("reason_code"), str)
+                    and bool(projection["reason_code"]),
+                    "classification NA must retain its exact authority reason and cannot carry fallback industry",
+                )
+                unresolved.append(row)
+            else:
+                projected.append(row)
         require(
-            all(r["l2_code"] in frozen["catalog"] for r in values), "stock industry identity outside official catalog"
+            all(r["l2_code"] in frozen["catalog"] for r in projected),
+            "stock industry identity outside official catalog",
         )
-        values = _align_provider_previous_close(connection, day, values)
+        if unresolved:
+            classification_unavailable.append(
+                {
+                    "trade_date": day.isoformat(),
+                    "count": len(unresolved),
+                    "symbol_sha256": canonical_sha256(sorted(r["symbol"] for r in unresolved)),
+                    "reason_counts": dict(
+                        sorted(Counter(r["industry_pit_resolution"]["reason_code"] for r in unresolved).items())
+                    ),
+                }
+            )
+            if not projected:
+                # The trading day exists. No stock can be assigned to any sector;
+                # leave the original feature kernel to propagate natural NA.
+                classification_reasons.update(
+                    {
+                        (day.isoformat(), code): "hmm_risk_industry_pit_classification_unavailable"
+                        for code in frozen["catalog"]
+                    }
+                )
+        projected = _align_provider_previous_close(connection, day, projected)
         _collect_domains(
-            day, values, eligibility=frozen["eligibility"], aggregates=aggregates, evidence=evidence, levels=("L2",)
+            day, projected, eligibility=frozen["eligibility"], aggregates=aggregates, evidence=evidence, levels=("L2",)
         )
-        day_hashes.append([day.isoformat(), canonical_sha256(_fact_identity(values))])
+        # Include excluded, unclassified facts and their authority provenance in
+        # lineage without ever assigning them a synthetic industry.
+        facts = sorted([*projected, *unresolved], key=lambda r: (r["l1_code"] or "", r["symbol"], r["l2_code"] or ""))
+        day_hashes.append([day.isoformat(), canonical_sha256(_fact_identity(facts))])
     require([d for d, _ in day_hashes] == [d.isoformat() for d in window], "stock-fact calendar has an internal gap")
     reasons = {
         (r["trade_date"], r["sector_code"]): r["price_domain_reason_code"] for r in evidence["l2_invalid_price_domain"]
     }
+    reasons.update(classification_reasons)
     return (
         window,
         aggregates["L2"],
@@ -370,6 +390,7 @@ def _aggregates(request, connection, frozen, plan):
             "pit_preflight_sha256": canonical_sha256(pit_preflight),
             "source_facts_sha256": canonical_sha256(day_hashes),
             "domain_lineage_sha256": canonical_sha256(evidence),
+            "classification_unavailable": classification_unavailable,
         },
     )
 
@@ -468,28 +489,31 @@ def validate_bundle(request, bundle, expected_sha256):
         core.reader._require_sha256(identity[field], field)
     completion = identity["completion"]
     require(completion["historical_as_known_verified"] is False, "historical knowledge claim forbidden")
-    if source["knowledge_mode"] == "historical_current_revision":
+    if completion.get("authority") == "database_fact_snapshot":
+        require(
+            completion == {
+                "authority": "database_fact_snapshot",
+                "historical_as_known_verified": False,
+                "source_acceptance_required": False,
+                "statuses": [],
+            },
+            "database fact snapshot carrier differs",
+            "identity_mismatch",
+        )
+    elif source["knowledge_mode"] == "historical_current_revision":
         require(
             completion
             == {"authority": "bounded_fact_validation", "historical_as_known_verified": False, "statuses": []},
             "historical source cannot claim forward completion",
         )
     else:
-        expected = [(day, dataset) for day in sorted(set(plan["as_of"].values())) for dataset in REQUIRED_DATASETS]
-        statuses = completion["statuses"]
+        # Legacy frozen carriers retain their original provenance and digest.
+        # Their producer quality verdict is not a permission to read facts.
         require(
             completion["authority"] == "market.dataset_date_refresh_audit"
-            and [(s["trade_date"], s["dataset"]) for s in statuses] == expected
-            and all(
-                s["status"] == "success"
-                and s["quality_status"] not in {"error", "empty_invalid", "low_coverage"}
-                and type(s["row_count"]) is int
-                and s["row_count"] >= (0 if s["dataset"] == "suspend_d" else 1)
-                and _timestamp(s["refreshed_at"]) <= _timestamp(plan["read_cutoff_at"])
-                for s in statuses
-            ),
+            and isinstance(completion["statuses"], list),
             "database completion carrier differs",
-            "database_data_waiting",
+            "identity_mismatch",
         )
     core.validate_feature_rows(request, bundle, plan["as_of"])
 
