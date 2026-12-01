@@ -30,7 +30,9 @@
     }
   ],
   "evidence_uris": [
-    "R8 sector_data SHA256 399213873b096d015e241dc5603948330504afabfb068545b0af998538780440"
+    "R8 sector_data SHA256 399213873b096d015e241dc5603948330504afabfb068545b0af998538780440",
+    "https://github.com/licong01-cloud/AIstock/issues/4948",
+    "https://github.com/licong01-cloud/AIstock/pull/4951"
   ],
   "expected": "Quote-unavailable sector dates reject finite quote columns but accept real finite moneyflow; quote-available dates require all formal quote fields; coefficient sectors follow quote authority without changing membership.",
   "file_scope_contract": {
