@@ -118,7 +118,7 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/hmm-training/configs/fc0683a9-6ca0-4d55-b053-17c2360c3c40/coefficient-extension",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/hmm-training/configs/fc0683a9-6ca0-4d55-b053-17c2360c3c40/coefficient-extension?job_id=0b8bb408-298d-4340-8654-96f689ecfb2d",
     "fresh_process_evidence": [
       "C:/Users/lc999/miniconda3/envs/AIstock/python.exe -B -I - isolated stdin smoke -> PASS on Python 3.12.12; task-root sys.path and module-path assertions loaded backend.routers.hmm_training, backend.routers.health, HMM coefficient_extension and the real producer; canonical membership crop/readback passed; reader SHA256=038e63911abf56a94c0ac8e295a49d0aaedb5454b3eb37afb09a28f2939831be; poisoned database/network, attempts=0; fits=0; production writes=0; runtime_verified=false",
       "wsl.exe -d Ubuntu --cd /mnt/f/Dev/AIstock_worktrees/BUG-2004-hmm-frozen-coefficient-extension-rejects-canonic-20261020 --exec /home/lc999/miniconda3/envs/rdagent-gpu/bin/python -B -I - producer-only stdin smoke -> PASS on Python 3.10.19; real canonical membership builder, entrant and interval readback; database/network attempts=0; fits=0; writes=0"
