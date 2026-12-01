@@ -18,6 +18,7 @@ from ..db.init_tushare_schedules import get_default_schedule_catalog
 from ..db.pg_pool import get_conn
 from ..ingestion.tdx_scheduler import scheduler  # 1:1 复用现有调度器实现
 from ..services.tushare_dataset_specs import DATASET_REGISTRY
+from ..services.tushare_event_inputs import EVENT_DATASETS
 from ..services.trading_calendar_status import TradingCalendarStatusService
 from ..services.trading_core.errors import DataUnavailableError
 
@@ -153,6 +154,32 @@ def _merge_data_stats_extra_info(existing: Any, overlay: Dict[str, Any]) -> Dict
     return info
 
 
+def _data_gap_presence_query(
+    data_kind: str, table_name: str, date_column: str, start: dt.date, end: dt.date,
+) -> tuple[str, tuple]:
+    """Day presence only, not symbol/bar completeness; leave the time key bare."""
+    table = _qualified_table_name(table_name)
+    column = _quote_identifier(date_column)
+    params = (start, end)
+    predicate = f"{column}::date = cal_date"
+    if data_kind == KLINE_MINUTE_RAW_KIND:
+        if date_column != "trade_time":
+            raise ValueError("minute gap query requires trade_time")
+        # Fixed bounds permit chunk pruning before the correlated EXISTS probe.
+        # Explicit exchange timezone makes results independent of pool timezone.
+        predicate = f"""{column} >= (cal_date::timestamp AT TIME ZONE 'Asia/Shanghai')
+            AND {column} < ((cal_date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+            AND {column} >= (%s::date::timestamp AT TIME ZONE 'Asia/Shanghai')
+            AND {column} < (%s::date::timestamp AT TIME ZONE 'Asia/Shanghai')"""
+        params += (start, end + dt.timedelta(days=1))
+    return f"""
+        SELECT cal_date AS d FROM market.trading_calendar
+         WHERE is_trading = TRUE AND cal_date >= %s AND cal_date <= %s
+           AND EXISTS (SELECT 1 FROM {table} WHERE {predicate})
+         ORDER BY cal_date
+    """, params
+
+
 # Per-statement budget for stats queries inside the refresh loop (BUG-960).
 # The default checkout timeout is sized for API requests; full-table/windowed
 # COUNT/MAX scans on heavy hypertables legitimately need more headroom. The
@@ -170,6 +197,7 @@ def _refresh_one_data_stats(cfg: Dict[str, Any]) -> Dict[str, Any]:
             table_name = _qualified_table_name(cfg.get("table_name"))
             date_column = str(cfg.get("date_column") or "").strip()
             updated_column = str(cfg.get("updated_column") or "").strip()
+            last_updated_at = None
 
             if data_kind == KLINE_MINUTE_RAW_KIND:
                 if date_column != "trade_time":
@@ -177,17 +205,21 @@ def _refresh_one_data_stats(cfg: Dict[str, Any]) -> Dict[str, Any]:
                         "reason_code=data_stats_minute_window_invalid_config "
                         f"data_kind={data_kind} date_column={date_column!r}"
                     )
+                updated_projection = (
+                    f"MAX({_quote_identifier(updated_column)})" if updated_column else "NULL::timestamptz"
+                )
                 cur.execute(
                     f"""
                     SELECT COUNT(*),
                            MIN({_quote_identifier(date_column)})::date,
-                           MAX({_quote_identifier(date_column)})::date
+                           MAX({_quote_identifier(date_column)})::date,
+                           {updated_projection} AS last_updated_at
                       FROM {table_name}
                      WHERE {_quote_identifier(date_column)} >= CURRENT_DATE - (%s::text)::interval
                     """,
                     (f"{KLINE_MINUTE_RAW_STATS_WINDOW_MONTHS} months",),
                 )
-                row_count, min_date, max_date = cur.fetchone()
+                row_count, min_date, max_date, last_updated_at = cur.fetchone()
                 extra_info = _merge_data_stats_extra_info(
                     cfg.get("extra_info"),
                     {
@@ -219,24 +251,16 @@ def _refresh_one_data_stats(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 extra_info = _merge_data_stats_extra_info(cfg.get("extra_info"), {})
                 stats_scope = "full_table"
 
-            last_updated_at = None
-            if updated_column:
-                if data_kind == KLINE_MINUTE_RAW_KIND:
-                    cur.execute(
-                        f"""
-                        SELECT MAX({_quote_identifier(updated_column)})
-                          FROM {table_name}
-                         WHERE {_quote_identifier(date_column)} >= CURRENT_DATE - (%s::text)::interval
-                        """,
-                        (f"{KLINE_MINUTE_RAW_STATS_WINDOW_MONTHS} months",),
-                    )
-                else:
-                    cur.execute(f"SELECT MAX({_quote_identifier(updated_column)}) FROM {table_name}")
+            if updated_column and data_kind != KLINE_MINUTE_RAW_KIND:
+                cur.execute(f"SELECT MAX({_quote_identifier(updated_column)}) FROM {table_name}")
                 last_updated_at = cur.fetchone()[0]
 
             cur.execute(
-                "SELECT pg_total_relation_size(%s::regclass), pg_indexes_size(%s::regclass)",
-                (str(cfg.get("table_name") or "").strip(), str(cfg.get("table_name") or "").strip()),
+                """SELECT COALESCE(h.total_bytes, pg_total_relation_size(t.rel)),
+                          COALESCE(h.index_bytes, pg_indexes_size(t.rel))
+                     FROM (VALUES (%s::regclass)) AS t(rel)
+                     LEFT JOIN LATERAL hypertable_detailed_size(t.rel) AS h ON TRUE""",
+                (str(cfg.get("table_name") or "").strip(),),
             )
             table_bytes, index_bytes = cur.fetchone()
 
@@ -596,6 +620,11 @@ def _infer_source(dataset: Optional[str]) -> Optional[str]:
         "stock_st_events",
         "bak_basic",
         "daily_basic",
+        "vix_index",
+        "index_global",
+        "us_tradecal",
+        "stock_daily_afterhours",
+        *EVENT_DATASETS,
         "stk_limit",
         "suspend_d",
         "margin_detail",
@@ -1227,6 +1256,18 @@ def start_ingestion_init(payload: IngestionInitRequest) -> Dict[str, Any]:
     if dataset not in {"kline_minute_raw", "kline_daily_raw_go"}:
         raise HTTPException(status_code=400, detail="unsupported dataset for init")
     options = dict(payload.options or {})
+    try:
+        population_start = dt.date.fromisoformat(str(options.get("start_date") or "1990-01-01"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="invalid start_date for Go init")
+    population_end = _latest_trading_day_on_or_before()
+    if population_end is None:
+        raise HTTPException(status_code=400, detail="no trading_calendar rows; please sync calendar first")
+    codes = scheduler._go_provider_codes(
+        population_start, population_end, requested_codes=options.get("codes") or None,
+    )
+    if not codes:
+        raise HTTPException(status_code=400, detail="no non-B-share TDX provider codes requested")
     summary = {"datasets": [dataset], **options}
     job_id = _create_init_job(summary)
 
@@ -1245,7 +1286,6 @@ def start_ingestion_init(payload: IngestionInitRequest) -> Dict[str, Any]:
         workers = int(options.get("workers") or 1)
         truncate_before = bool(options.get("truncate"))
         max_rows_per_chunk = int(options.get("max_rows_per_chunk") or 500_000)
-        codes = options.get("codes") or []
 
         go_payload: Dict[str, Any] = {
             "job_id": str(job_id),
@@ -1328,7 +1368,6 @@ def start_ingestion_init(payload: IngestionInitRequest) -> Dict[str, Any]:
         workers = int(options.get("workers") or 1)
         truncate_before = bool(options.get("truncate"))
         max_rows_per_chunk = int(options.get("max_rows_per_chunk") or 500_000)
-        codes = options.get("codes") or []
 
         go_payload: Dict[str, Any] = {
             "job_id": str(job_id),
@@ -1568,6 +1607,11 @@ def batch_create_ingestion_schedules(payload: BatchCreateSchedulesRequest) -> Di
 
 # 每日定时调度目标数据集
 _DAILY_PRESETS = [
+    ("vix_index", "incremental"),
+    ("index_global", "incremental"),
+    ("us_tradecal", "incremental"),
+    ("stock_daily_afterhours", "incremental"),
+    *((name, "incremental") for name in sorted(EVENT_DATASETS)),
     ("kline_daily_raw", "incremental"),
     ("kline_minute_raw", "incremental"),
     ("daily_basic", "incremental"),
@@ -1822,6 +1866,8 @@ def list_tushare_datasets() -> Dict[str, Any]:
             "target_table": spec.target_table,
             "query_mode": spec.query_mode.value,
             "supports_incremental": spec.supports_incremental,
+            "required_for_daily_complete": spec.required_for_daily_complete,
+            "initial_start_date": spec.initial_start_date,
         }
         if row:
             entry["last_job_id"] = str(row["job_id"])
@@ -1893,12 +1939,12 @@ def trigger_ingestion_run(payload: IngestionRunRequest) -> Dict[str, Any]:
             raise HTTPException(status_code=400, detail="bak_basic init requires start_date")
         if mode == "init" and not options.get("end_date"):
             raise HTTPException(status_code=400, detail="bak_basic init requires end_date")
-    elif dataset == "daily_basic":
+    elif dataset in {"daily_basic", "vix_index", "index_global", "us_tradecal", "stock_daily_afterhours", *EVENT_DATASETS}:
         # init: 需要 start_date/end_date；incremental: start_date 可选
         if mode == "init" and not options.get("start_date"):
-            raise HTTPException(status_code=400, detail="daily_basic init requires start_date")
+            raise HTTPException(status_code=400, detail=f"{dataset} init requires start_date")
         if mode == "init" and not options.get("end_date"):
-            raise HTTPException(status_code=400, detail="daily_basic init requires end_date")
+            raise HTTPException(status_code=400, detail=f"{dataset} init requires end_date")
     elif dataset == "stk_limit":
         # init: 需要 start_date/end_date；incremental: start_date 可选
         if mode == "init" and not options.get("start_date"):
@@ -2037,19 +2083,37 @@ def trigger_ingestion_run(payload: IngestionRunRequest) -> Dict[str, Any]:
 def list_ingestion_schedules() -> Dict[str, Any]:
     rows = _fetchall(
         """
+        WITH job_keys AS MATERIALIZED (
+            -- Extract JSON identities once, not once per schedule. Keep every
+            -- status/date: a failed or old job is still the latest job.
+            SELECT job_id, created_at, summary->>'dataset' AS dataset,
+                   summary->>'schedule_id' AS schedule_id
+              FROM market.ingestion_jobs
+        ), latest_dataset AS (
+            SELECT DISTINCT ON (dataset) dataset, job_id, created_at
+              FROM job_keys WHERE dataset IS NOT NULL
+             ORDER BY dataset, created_at DESC, job_id DESC
+        ), latest_schedule AS (
+            SELECT DISTINCT ON (schedule_id) schedule_id, job_id, created_at
+              FROM job_keys WHERE schedule_id IS NOT NULL
+             ORDER BY schedule_id, created_at DESC, job_id DESC
+        )
         SELECT s.schedule_id, s.dataset, s.mode, s.enabled, s.frequency, s.options,
                s.last_run_at, s.next_run_at, s.last_status, s.last_error,
                s.created_at, s.updated_at,
                j.summary AS last_job_summary
           FROM market.ingestion_schedules s
+          LEFT JOIN latest_dataset d ON d.dataset = s.dataset
+          LEFT JOIN latest_schedule i ON i.schedule_id = s.schedule_id::text
           LEFT JOIN LATERAL (
-              SELECT summary
-                FROM market.ingestion_jobs
-               WHERE summary->>'schedule_id' = s.schedule_id::text
-                  OR summary->>'dataset' = s.dataset
-               ORDER BY created_at DESC
+              -- Preserve the original OR: newest of either matching identity.
+              SELECT job_id FROM (VALUES (d.job_id, d.created_at),
+                                        (i.job_id, i.created_at)) AS matches(job_id, created_at)
+               WHERE job_id IS NOT NULL
+               ORDER BY created_at DESC, job_id DESC
                LIMIT 1
-          ) j ON TRUE
+          ) newest ON TRUE
+          LEFT JOIN market.ingestion_jobs j ON j.job_id = newest.job_id
          ORDER BY s.dataset, s.mode
         """,
     )
@@ -2445,6 +2509,13 @@ def list_data_stats() -> Dict[str, Any]:
             "quality_blocked" if row.get("audit_quality_status") in {"error", "empty_invalid", "low_coverage", "unproven"}
             else "audit_success"
         )
+        if row.get("data_kind") in {'vix_index', 'index_global', 'us_tradecal'}:
+            row["session_calendar_authority"] = "tushare.us_tradecal"
+            row["session_calendar_completeness"] = "NOT_EVALUATED" if row.get("audit_quality_status") == "unknown" else "SOURCE_AUDITED"
+            row["query_completed_through"] = _date_iso(audit_ready_date)
+            if row.get("audit_quality_status") == "unknown":
+                row["ready_date"] = None
+                row["readiness_status"] = "query_complete_calendar_not_evaluated"
         row["audit_refreshed_at"] = _isoformat(row.get("audit_refreshed_at"))
         row["stats_scope"] = extra_info.get("stats_scope") or "full_table"
         row["stats_window_months"] = extra_info.get("window_months")
@@ -2516,6 +2587,41 @@ def get_data_gaps(
     """
 
     # 0) 如果不强制刷新且没有指定日期范围（即查全量），尝试读缓存
+    if data_kind in {'index_global', 'us_tradecal', 'vix_index'}:
+        from backend.services.tushare_us_market_inputs import default_end, gap_report
+        try:
+            last = dt.date.fromisoformat(end_date) if end_date else default_end(data_kind)
+            first = dt.date.fromisoformat(start_date) if start_date else last-dt.timedelta(days=6)
+            if last < first:
+                raise ValueError('inverted US range')
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail='invalid US date range') from exc
+        with get_conn() as conn:
+            return gap_report(conn, DATASET_REGISTRY[data_kind], first, last)
+    if data_kind in EVENT_DATASETS:
+        if bool(start_date) != bool(end_date):
+            raise HTTPException(status_code=400, detail='start_date and end_date must both be provided')
+        try:
+            end = dt.date.fromisoformat(end_date) if end_date else dt.date.today()
+            start = dt.date.fromisoformat(start_date) if start_date else end-dt.timedelta(days=6)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail='invalid event query dates') from exc
+        if end < start:
+            raise HTTPException(status_code=400, detail='event query dates are inverted')
+        queries = _fetchall("SELECT trade_date,status,metadata FROM market.dataset_date_refresh_audit "
+            "WHERE dataset=%s AND data_source='tushare' AND trade_date BETWEEN %s AND %s",
+            (data_kind, start, end))
+        complete = {row['trade_date'] for row in queries if row['status'] == 'success'
+                    and _json_load(row['metadata']).get('event_scan', {}).get('complete') is True
+                    and not _json_load(row['metadata']).get('event_scan', {}).get('parameters', {}).get('ts_code')}
+        missing = [str(start+dt.timedelta(days=n)) for n in range((end-start).days+1)
+                   if start+dt.timedelta(days=n) not in complete]
+        return {'data_kind': data_kind, 'date_sequence': 'calendar',
+                'coverage_basis': 'completed_provider_queries_not_daily_event_count',
+                'status': 'QUERY_COVERED' if not missing else 'QUERY_INCOMPLETE',
+                'start_date': str(start), 'end_date': str(end), 'unqueried_dates': missing,
+                'covered_query_days': len(complete), 'expected_calendar_dates': (end-start).days+1,
+                'missing_event_count': None, 'historical_PIT': False}
     # 缓存有效期 1 小时，过期后重新计算
     _CACHE_TTL_SECONDS = 3600
     if not refresh and not start_date and not end_date:
@@ -2670,22 +2776,8 @@ def get_data_gaps(
         with conn.cursor() as cur:
             cur.execute("SET statement_timeout = '300s'")
             
-            # Efficiently find which trading days have data
-            # 注意：date_column 在分钟/日线表中通常是 timestamp/timestamptz，需要按日期比较。
-            # 因此前端看到的 data_kind=kline_minute_raw 等，需要使用 {date_column}::date = cal_date，
-            # 否则严格相等比较会导致始终匹配不到任何行，从而错误地认为所有交易日都缺失。
-            sql = f"""
-                SELECT cal_date AS d
-                  FROM market.trading_calendar
-                 WHERE is_trading = TRUE
-                   AND cal_date >= %s AND cal_date <= %s
-                   AND EXISTS (
-                       SELECT 1 FROM {table_name}
-                        WHERE {date_column}::date = cal_date
-                   )
-                 ORDER BY cal_date
-            """
-            cur.execute(sql, (start, end))
+            sql, params = _data_gap_presence_query(data_kind, table_name, date_column, start, end)
+            cur.execute(sql, params)
             data_rows = [dict(zip([c[0] for c in cur.description], r)) for r in cur.fetchall()]
     
     data_days = {r["d"] for r in data_rows}
@@ -2823,7 +2915,20 @@ def get_ingestion_auto_range(
     table_name = str(cfg.get("table_name") or "").strip()
     date_column = str(cfg.get("date_column") or "trade_date").strip()
     extra_info = cfg.get("extra_info")
+    if data_kind in {'index_global', 'us_tradecal', 'vix_index'}:
+        from backend.services.tushare_us_market_inputs import default_end, incremental_start
+        latest = default_end(data_kind)
+        with get_conn() as conn:
+            start, range_metadata = incremental_start(conn, DATASET_REGISTRY[data_kind], latest)
+        return {'data_kind': data_kind, 'table_name': table_name, 'start_date': str(start),
+                'latest_date': str(latest), 'latest_trading_date': str(latest),
+                'latest_date_kind': 'us_calendar' if data_kind == 'us_tradecal' else 'us_session',
+                'up_to_date': False, 'recheck_recent_publication': True,
+                'has_cursor': not range_metadata.get('bootstrap', False),
+                'cursor_source': 'us_bounded_physical_tail', 'session_date_timezone': 'America/New_York'}
     use_calendar_dates = _uses_calendar_date_sequence(extra_info)
+    if data_kind == "vix_index":
+        use_calendar_dates = True
     use_refresh_audit_cursor = _uses_refresh_audit_cursor(extra_info)
 
     table_max_date: Optional[dt.date] = None
@@ -2881,7 +2986,10 @@ def get_ingestion_auto_range(
 
     current_max_date = audit_max_date or (None if audit_required else table_max_date)
 
-    if use_calendar_dates:
+    if data_kind == "vix_index":
+        from backend.services.tushare_supplemental_inputs import latest_vix_query_date
+        latest_date = latest_vix_query_date()
+    elif use_calendar_dates:
         latest_date: Optional[dt.date] = dt.date.today()
     else:
         try:
@@ -2981,6 +3089,9 @@ def trigger_go_incremental(payload: GoIncrementalRequest) -> Dict[str, Any]:
         latest_trading_date = latest
     
     workers = payload.workers if payload.workers and payload.workers > 0 else 1
+    codes = scheduler._go_provider_codes(start_date, latest_trading_date)
+    if not codes:
+        raise HTTPException(status_code=400, detail="no non-B-share TDX provider codes requested")
     
     summary: Dict[str, Any] = {
         "data_kind": data_kind,
@@ -3000,7 +3111,7 @@ def trigger_go_incremental(payload: GoIncrementalRequest) -> Dict[str, Any]:
         start_dt = dt.datetime.combine(start_date, dt.time.min).replace(tzinfo=tz)
         go_payload: Dict[str, Any] = {
             "job_id": str(job_id),
-            "codes": [],
+            "codes": codes,
             "start_time": start_dt.isoformat(),
             "workers": workers,
             "options": {
@@ -3014,7 +3125,7 @@ def trigger_go_incremental(payload: GoIncrementalRequest) -> Dict[str, Any]:
         start_dt = dt.datetime.combine(start_date, dt.time.min).replace(tzinfo=tz)
         go_payload = {
             "job_id": str(job_id),
-            "codes": [],
+            "codes": codes,
             "start_time": start_dt.isoformat(),
             "workers": workers,
             "options": {

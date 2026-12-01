@@ -54,6 +54,7 @@ class CombinePreviewRequest(BaseModel):
     weighting_scheme: str = "equal"
     normalize_method: str = "zscore"
     walk_forward: dict[str, Any] | None = None
+    frozen_weights: dict[str, Any] = Field(default_factory=dict)
     head: int = Field(default=20, ge=0, le=1000)
 
 
@@ -66,6 +67,7 @@ class CombineBacktestRunRequest(BaseModel):
     normalize_method: str = "zscore"
     walk_forward: dict[str, Any] = Field(default_factory=lambda: {"enabled": True, "window": 60, "min_periods": 2})
     rank_fusion: dict[str, Any] = Field(default_factory=dict)
+    frozen_weights: dict[str, Any] = Field(default_factory=dict)
     backtest_config: dict[str, Any] = Field(default_factory=dict)
     prediction_task_selection: dict[str, StrictBool] | None = None
     baseline_leg_id: str | None = None
@@ -304,6 +306,7 @@ def preview_multi_alpha_combination(request: CombinePreviewRequest) -> dict:
             weighting_scheme=request.weighting_scheme,
             normalize_method=request.normalize_method,
             walk_forward=request.walk_forward,
+            frozen_weights=request.frozen_weights,
         ).to_payload(head=request.head)
     except MultiAlphaCombinerError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -964,10 +967,22 @@ def list_multi_alpha_combine_ui_tasks(
     return {"status": "success", "data": data}
 
 
-@router.get("/combine/tasks/{task_key}", summary="Get one combine-backtest UI task with loops")
-def get_multi_alpha_combine_ui_task(task_key: str, scheme: str | None = None) -> dict:
+@router.get("/combine/tasks/status", summary="Read observed multi-alpha status without loading historical results")
+def get_multi_alpha_observed_status(run_ids: list[str] = Query(..., max_length=200)) -> dict:
     try:
-        data = MultiAlphaCombineUIAdapter().get_task(task_key, scheme=scheme)
+        data = MultiAlphaCombineUIAdapter().get_observed_status(list(dict.fromkeys(run_ids)))
+    except CombineUIAdapterError as exc:
+        raise HTTPException(status_code=400, detail=combine_ui_error_payload(exc)) from exc
+    return {"status": "success", "data": data}
+
+
+@router.get("/combine/tasks/{task_key}", summary="Get one combine-backtest UI task with loops")
+def get_multi_alpha_combine_ui_task(
+    task_key: str, scheme: str | None = None, run_ids: list[str] | None = Query(None),
+) -> dict:
+    try:
+        options = {"run_ids": run_ids} if isinstance(run_ids, list) else {}
+        data = MultiAlphaCombineUIAdapter().get_task(task_key, scheme=scheme, **options)
     except CombineUIAdapterError as exc:
         status_code = 404 if exc.reason_code == "combine_ui_task_not_found" else 400
         raise HTTPException(status_code=status_code, detail=combine_ui_error_payload(exc)) from exc
