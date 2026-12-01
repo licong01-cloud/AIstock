@@ -14,7 +14,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-1862",
-  "closed_at": null,
+  "closed_at": "2026-12-01T08:22:45.877611Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -193,8 +193,8 @@
   },
   "first_seen_at": "2026-10-13T03:20:20.892925Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "9e9e0842c62e7c860f2ad30674761f52f26e326e",
+  "fixed_at": "2026-10-13T10:00:10Z",
   "github_issue_number": 5948,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/5948",
   "last_seen_at": "2026-10-13T03:20:20.892925Z",
@@ -202,6 +202,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/6018",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -211,11 +212,11 @@
       "as_of_trade_date": "2026-10-12",
       "database_write": false,
       "effective_trade_date": "2026-10-13",
+      "first_conflicting_fact": "801012.SI/2023-01-30/sw2_pct_change",
       "fit": 0,
       "history_start": "2023-01-26",
       "model_sha256": "7223c32648792443020cbc02e9ded3102e81d30330640e623d4c2ef0ddf8f665",
       "reason_code": "hmm_database_daily_input_unavailable",
-      "first_conflicting_fact": "801012.SI/2023-01-30/sw2_pct_change",
       "result": "BLOCKED",
       "snapshot_id": "ecee7c40-6764-49ad-bc0f-1c6c6b390504"
     },
@@ -261,7 +262,7 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/hmm-training/snapshots/ecee7c40-6764-49ad-bc0f-1c6c6b390504/daily-coefficients/jobs",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/hmm-training/snapshots/ecee7c40-6764-49ad-bc0f-1c6c6b390504/daily-coefficients/jobs?job_id=9c97a277-9ab3-4373-9b9d-ff4b034dcf01&config_id=fc0683a9-6ca0-4d55-b053-17c2360c3c40&signal_preset=preset_A&as_of_trade_date=2026-10-14&effective_trade_date=2026-10-15&daily_key=76f8741b4e613607d0b2b495a5500b34f20b5f33c349d8edcb4bc769adc549fa&model_sha256=7223c32648792443020cbc02e9ded3102e81d30330640e623d4c2ef0ddf8f665&input_sha256=26d75df000d49f6ebf559c31ad0be238dd64e0da7a68e76c2ce39545b4e48b49&artifact_sha256=66602de8dc6c9aa0db6d9522df0da67db4b7e027e292c9c965c7ce2a957f6b06",
     "fresh_process_evidence": [
       "PYTHONPATH=<own worktree> python tmp/handoff/BUG-1862/fresh_import_smoke.py -> PASS; HMM training/risk/health routers imported without process control",
       "PYTHONPATH=<own worktree> Conda AIstock python tmp/handoff/BUG-1862/fresh_import_smoke.py -> PASS; no dependency installation",
@@ -276,9 +277,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_cleanup_receipts/hmm-followup-20261201-160710/1862-readback.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-1862",
+      "business_smoke_semantic": {
+        "contract_id": "hmm_database_daily_coefficient_jobs",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "16f15e5a40313a96f2c885cd90aee81cf1709e699560a1f7b3cd2238b3eade38",
+      "expected_identity": "9e9e0842c62e7c860f2ad30674761f52f26e326e",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-01T08:13:25.454093Z",
+      "mode": "read_only",
+      "observed_identity": "7929640dac0d68f6ac324b6545dd9bd97f1c9045",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "4f70c25e75b4bea5f74e11f84a9ecb33ab1f07fdb0b0dff1b647275376cce2a4",
+      "receipt_sha256": "de63ffbc48b38d7214f6b9cc8f8b955e67e888a91808d814021f18a0d337fead",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "a225a61714b69e727c9ec5c1b2293032027b07bbee136ba2d49c7392071d801a",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -288,7 +312,32 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-1862",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "ad7ff0bc89bb24fd",
+    "recorded_at": "2026-10-13T10:01:00.975848Z",
+    "runtime_contract_digest": "6204481a17347d89a96380cba64e9768bb1278e6eea0e01960667a199df30937",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "2286ce61d86906abb09ccaf008d13739668b906b",
+    "source_merge_commit": "9e9e0842c62e7c860f2ad30674761f52f26e326e",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/6018",
+    "validation_evidence": [
+      "rtk pytest backend/tests/hmm_data_source/test_hmm_database_daily_input.py::test_database_plan_reports_read_prefix_not_physical_maxima backend/tests/hmm_data_source/test_hmm_database_daily_input.py::test_existing_database_asset_anchors_new_plan_to_original_read_identity backend/tests/hmm_data_source/test_hmm_database_daily_input.py::test_database_executor_rejects_concurrent_asset_with_different_read_cutoff backend/tests/hmm_data_source/test_hmm_database_daily_input.py::test_existing_database_asset_rejects_invalid_original_read_boundary -q -p no:cacheprovider -> passed: 8 passed at final HEAD; complete unchanged-source 138 passed/1 skipped matrix recorded at f837634277de4b0039b7a4563b3d829f2027f9b8",
+      "python -m nox -s validation_module_registry_l0 -> passed: 8 passed; 14/14 mapped",
+      "python -m nox -s l0 -> passed: blocking=0",
+      "rtk ruff check changed HMM Python files; rtk ruff format --check changed HMM Python files; python -m py_compile changed HMM Python files; git diff --check origin/main...HEAD -> passed: 7 Python files",
+      "python scripts/aistock_feature_workflow.py validate --design docs/architecture/hmm_daily_coefficient_generation_design_20260428.md --tier F2 -> passed: 6 items/6 rows, warnings=0"
+    ],
+    "validation_evidence_digest": "a1e9493ee44dce98070a8c2ec783f57a0212ca602f0e7122dc10aecc517fd68f"
+  },
+  "status": "verified",
   "suspected_modules": [
     "hmm"
   ],
@@ -297,6 +346,13 @@
     "fingerprint": "575cfe5ce45804b6fc04aad3",
     "source_event_id": "FE-20261013-575cfe5ce458"
   },
+  "validation_evidence": [
+    "rtk pytest backend/tests/hmm_data_source/test_hmm_database_daily_input.py::test_database_plan_reports_read_prefix_not_physical_maxima backend/tests/hmm_data_source/test_hmm_database_daily_input.py::test_existing_database_asset_anchors_new_plan_to_original_read_identity backend/tests/hmm_data_source/test_hmm_database_daily_input.py::test_database_executor_rejects_concurrent_asset_with_different_read_cutoff backend/tests/hmm_data_source/test_hmm_database_daily_input.py::test_existing_database_asset_rejects_invalid_original_read_boundary -q -p no:cacheprovider -> passed: 8 passed at final HEAD; complete unchanged-source 138 passed/1 skipped matrix recorded at f837634277de4b0039b7a4563b3d829f2027f9b8",
+    "python -m nox -s validation_module_registry_l0 -> passed: 8 passed; 14/14 mapped",
+    "python -m nox -s l0 -> passed: blocking=0",
+    "rtk ruff check changed HMM Python files; rtk ruff format --check changed HMM Python files; python -m py_compile changed HMM Python files; git diff --check origin/main...HEAD -> passed: 7 Python files",
+    "python scripts/aistock_feature_workflow.py validate --design docs/architecture/hmm_daily_coefficient_generation_design_20260428.md --tier F2 -> passed: 6 items/6 rows, warnings=0"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
