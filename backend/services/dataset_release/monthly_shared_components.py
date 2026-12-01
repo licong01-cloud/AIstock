@@ -732,8 +732,10 @@ def _append_sector_month_sidecars(
     import pandas as pd
 
     start = cutoff.replace(day=1)
-    if predecessor_cutoff != start - timedelta(days=1):
-        raise MonthlySharedComponentsError("sector predecessor is not the preceding month")
+    previous_month = (start - date.resolution).replace(day=1)
+    previous_trading_day = max((day for day in calendar if day < start), default=None)
+    if not previous_month <= predecessor_cutoff < start or predecessor_cutoff != previous_trading_day:
+        raise MonthlySharedComponentsError("sector predecessor is not the last trading day of the preceding month")
     required = tuple(day for day in calendar if start <= day <= cutoff)
     if not required or tuple(new_market["trade_date"]) != required:
         raise MonthlySharedComponentsError("sector market context differs from month calendar")
@@ -783,14 +785,8 @@ def _read_prefix_sidecar(prefix, key: str) -> bytes:
     return raw
 
 
-def _native_sector_summary(
-    *, prefix, sector_h5: Path, physical_authority: Mapping[str, Any], profile,
-    enricher, code_map, quote, calendar, pit_rows, cutoff: date, checkpoint=lambda: None,
-):
-    """Use the same formal sector validator, restricted to the actual new tail."""
+def _read_sector_prefix_sidecars(prefix, code_map):
     import pandas as pd
-    from .monthly_preparation_shared import summarize_sector_context
-    from .monthly_legacy_prefix import _plain_chain, _signature, resolve_legacy_component_pin
 
     old_code_map = validate_release_sw_l2_code_map(json.loads(_read_prefix_sidecar(prefix, "sector_code_map")))
     if old_code_map.id_to_code != code_map.id_to_code:
@@ -800,6 +796,18 @@ def _native_sector_summary(
     for name in ("start_date", "end_date"):
         old_member[name] = pd.to_datetime(old_member[name], errors="raise").dt.date
     old_market["trade_date"] = pd.to_datetime(old_market["trade_date"], errors="raise").dt.date
+    return old_member, old_market
+
+
+def _native_sector_summary(
+    *, prefix, sector_h5: Path, physical_authority: Mapping[str, Any], profile,
+    enricher, code_map, quote, calendar, pit_rows, cutoff: date, checkpoint=lambda: None,
+):
+    """Use the same formal sector validator, restricted to the actual new tail."""
+    from .monthly_preparation_shared import summarize_sector_context
+    from .monthly_legacy_prefix import _plain_chain, _signature, resolve_legacy_component_pin
+
+    old_member, old_market = _read_sector_prefix_sidecars(prefix, code_map)
     pin = (physical_authority.get("verified_output_files") or {}).get("factor_bundle/sector_data.h5")
     rows = (physical_authority.get("physical_month_ranges") or {}).get("sector_data")
     _plain_chain(sector_h5)

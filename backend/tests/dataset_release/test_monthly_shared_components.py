@@ -530,17 +530,23 @@ def test_sector_month_inherits_prefix_and_keeps_boundary_transition():
     delta = pd.DataFrame({"trade_date": [date(2024, 9, 2), date(2024, 9, 3)], "sw_daily_total_vol": [6.0, 7.0]})
     merged, market = _append_sector_month_sidecars(
         old_membership=old, old_market=prior, new_membership=new, new_market=delta,
-        calendar=tuple(prior.trade_date) + tuple(delta.trade_date), predecessor_cutoff=date(2024, 8, 31),
+        calendar=tuple(prior.trade_date) + tuple(delta.trade_date), predecessor_cutoff=date(2024, 8, 30),
         cutoff=date(2024, 9, 3),
     )
     assert merged[merged.instrument == "000001.SZ"].end_date.tolist() == [date(2024, 9, 3)]
     assert merged[merged.instrument == "000002.SZ"].l2_code_id.tolist() == [0, 1]
     assert market.sw_daily_total_vol.tolist() == [5.0, 6.0, 7.0]
     assert old.end_date.tolist() == [date(2024, 8, 30)] * 2
+    with pytest.raises(MonthlySharedComponentsError, match="last trading day"):
+        _append_sector_month_sidecars(
+            old_membership=old, old_market=prior, new_membership=new, new_market=delta,
+            calendar=tuple(prior.trade_date) + tuple(delta.trade_date), predecessor_cutoff=date(2024, 8, 31),
+            cutoff=date(2024, 9, 3),
+        )
     with pytest.raises(MonthlySharedComponentsError, match="month calendar"):
         _append_sector_month_sidecars(
             old_membership=old, old_market=prior, new_membership=new, new_market=delta.iloc[:1],
-            calendar=tuple(prior.trade_date) + tuple(delta.trade_date), predecessor_cutoff=date(2024, 8, 31),
+            calendar=tuple(prior.trade_date) + tuple(delta.trade_date), predecessor_cutoff=date(2024, 8, 30),
             cutoff=date(2024, 9, 3),
         )
 
@@ -572,7 +578,7 @@ def test_native_sector_summary_uses_pinned_metadata_and_real_month_rows(tmp_path
         path = predecessor / filename
         pins[name] = {"path": filename, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
     pins["sector_data"] = {"row_count": 1}
-    prefix = SimpleNamespace(root=predecessor, manifest={"components": pins}, cutoff=date(2024, 8, 31),
+    prefix = SimpleNamespace(root=predecessor, manifest={"components": pins}, cutoff=calendar[0],
                              manifest_sha256="b" * 64)
     data = tmp_path / "sector.h5"
     index = pd.MultiIndex.from_tuples([(pd.Timestamp(day), "000001.SZ") for day in calendar],
