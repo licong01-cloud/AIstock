@@ -883,6 +883,43 @@ def test_worker_failure_is_persisted_not_reported_as_completed(tmp_path, monkeyp
     assert events == [("job", "file-only reader rejected input", "hmm_coefficient_extension_failed")]
 
 
+@pytest.mark.parametrize("pinned", [False, True])
+def test_extension_readback_scopes_database_query_before_limit(monkeypatch, pinned):
+    from unittest.mock import MagicMock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.routers import hmm_training
+
+    connection = MagicMock()
+    cursor = connection.__enter__.return_value.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value = []
+    monkeypatch.setattr("backend.services.hmm_training_service.get_conn", lambda: connection)
+    monkeypatch.setattr(hmm_training.service, "_get_config", lambda _: {"config_json": {"coefficient_extension": {}}})
+    job_id = str(uuid4())
+    app = FastAPI()
+    app.include_router(hmm_training.router)
+    with TestClient(app) as client:
+        path = "/hmm-training/configs/cfg/coefficient-extension"
+        response = client.get(path, params={"job_id": job_id} if pinned else {})
+        assert response.status_code == 200
+        assert response.json() == {"config_id": "cfg", "policy": {}, "jobs": []}
+        assert client.get(path, params={"job_id": "invalid"}).status_code == 422
+    (sql, params), _ = cursor.execute.call_args
+    predicates = "config_id = %s AND generation_mode = %s"
+    if pinned:
+        predicates += " AND job_id = %s"
+    assert f"WHERE {predicates} ORDER BY requested_at DESC LIMIT %s" in " ".join(sql.split())
+    assert params == (("cfg", ext.EXTENSION_MODE, job_id, 10) if pinned else ("cfg", ext.EXTENSION_MODE, 10))
+    cursor.execute.assert_called_once()
+
+    hmm_training.service.list_daily_coefficient_jobs(snapshot_id="fixed")
+    (sql, params), _ = cursor.execute.call_args
+    assert "WHERE snapshot_id = %s ORDER BY requested_at DESC LIMIT %s" in " ".join(sql.split())
+    assert params == ("fixed", 50)
+
+
 def test_api_enrollment_is_once_per_policy_and_requires_a_boolean(monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

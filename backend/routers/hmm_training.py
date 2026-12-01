@@ -9,6 +9,7 @@ import logging
 import asyncio
 from datetime import date
 from typing import Any, Dict, List, Optional
+from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, StrictBool
@@ -447,9 +448,9 @@ def configure_coefficient_extension(config_id: str, req: CoefficientExtensionReq
 
 
 @router.get("/configs/{config_id}/coefficient-extension")
-def get_coefficient_extension(config_id: str):
+def get_coefficient_extension(config_id: str, job_id: UUID | None = None):
     try:
-        return service.get_coefficient_extension(config_id)
+        return service.get_coefficient_extension(config_id, job_id=str(job_id) if job_id is not None else None)
     except Exception as exc:
         raise _http_error(exc) from exc
 
