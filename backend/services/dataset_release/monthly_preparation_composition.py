@@ -102,6 +102,15 @@ class MonthlyPrivatePreparationExecutor:
         domains = {name: dict(row) for name, row in preparation_eligible_domains(
             profile=self.profile, snapshot=snapshot, audit=audit,
         ).items()}
+        # These sidecars use the sealed SOURCE directly. Finish them before
+        # physical bin construction, which can fail independently.
+        shared = MonthlyPrivateSharedPreparationExecutor(self.profile, self.cas, self.sector_membership_start)
+        for name in SHARED_GATES:
+            checkpoint()
+            if domains[name]["status"] == "ELIGIBLE":
+                record = shared.execute(context=context, snapshot=snapshot, audit=audit, component=name,
+                                        source_snapshot_id=snapshot_id, checkpoint=checkpoint)
+                domains[name] = {"status": "PREPARED_UNPUBLISHED", "record": record}
         selected = tuple(component for name, component in _PHYSICAL.items()
                          if domains[name]["status"] == "ELIGIBLE")
         if selected:
@@ -119,13 +128,6 @@ class MonthlyPrivatePreparationExecutor:
                 if component in selected:
                     domains[name] = {"status": "PREPARED_UNPUBLISHED",
                                      "record": result["prepared_components"][component.value]}
-        shared = MonthlyPrivateSharedPreparationExecutor(self.profile, self.cas, self.sector_membership_start)
-        for name in SHARED_GATES:
-            checkpoint()
-            if domains[name]["status"] == "ELIGIBLE":
-                record = shared.execute(context=context, snapshot=snapshot, audit=audit, component=name,
-                                        source_snapshot_id=snapshot_id, checkpoint=checkpoint)
-                domains[name] = {"status": "PREPARED_UNPUBLISHED", "record": record}
         count = sum(row["status"] == "PREPARED_UNPUBLISHED" for row in domains.values())
         return {
             "status": "COMPONENTS_PREPARED_UNPUBLISHED" if count else "SOURCE_PREPARED_UNPUBLISHED",

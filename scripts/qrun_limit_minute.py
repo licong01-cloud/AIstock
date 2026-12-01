@@ -1642,7 +1642,11 @@ def _is_minute_nested_backtest(config: dict) -> bool:
     executor = port_config.get("executor") or {}
     backtest = port_config.get("backtest") or {}
     exchange_kwargs = backtest.get("exchange_kwargs") or {}
-    return executor.get("class") == "NestedExecutor" and str(exchange_kwargs.get("freq")) == "1min"
+    nested = executor.get("class") == "NestedExecutor" or (
+        executor.get("class") == "BoundedTerminalNestedExecutor"
+        and executor.get("module_path") == "qe_terminal_interval_executor"
+    )
+    return nested and str(exchange_kwargs.get("freq")) == "1min"
 
 
 def _read_instrument_spans(path: Path) -> dict[str, list[tuple[pd.Timestamp, pd.Timestamp]]]:
@@ -2215,6 +2219,8 @@ def main():
                             help="train and generate pred.pkl without portfolio backtest")
     mode_group.add_argument("--pred-backtest", type=str, metavar="PRED_PKL",
                             help="run IC analysis and portfolio backtest from an existing prediction pkl")
+    mode_group.add_argument("--absolute-target-replay", action="store_true",
+                            help="run one hash-pinned absolute-target account without a model or prediction")
     args = parser.parse_args()
 
     start_phase_publisher()
@@ -2233,6 +2239,13 @@ def _run_main(args):
     rendered = render_yaml_template(args.yaml_path)
     yaml = YAML(typ="safe", pure=True)
     config = yaml.load(rendered)
+    absolute_target_mode = bool(getattr(args, "absolute_target_replay", False))
+    if config.get("absolute_target_replay") is not None or absolute_target_mode:
+        if not absolute_target_mode or config.get("absolute_target_replay") is None:
+            raise ValueError("QE_ABSOLUTE_TARGET_EXPLICIT_MODE_REQUIRED")
+    if config.get("qe_frozen_inference") is not None or Path("qe_frozen_inference_manifest.json").exists():
+        from qe_frozen_inference import validate_mode as validate_frozen_mode
+        validate_frozen_mode(config, backtest_only=bool(args.backtest_only))
 
     # BUG-989 zero-DB data plane: rebuild qe_event_risk_policy.json from the
     # frozen qlib bin dataset (pinned by qe_frozen_build_spec.json) before
@@ -2318,6 +2331,17 @@ def _run_main(args):
             _run_seed_portfolio_ensemble(config, experiment_name, seed_ensemble)
         else:
             raise ValueError(f"unsupported seed ensemble level: {seed_ensemble['level']}")
+    elif absolute_target_mode:
+        from qlib.workflow import R
+        from qe_absolute_target_record import run_absolute_account
+
+        runner_mode = "absolute_target_replay"
+        transition_runtime_phase("backtest", metadata={"runner_mode": runner_mode})
+        with R.start(experiment_name=experiment_name):
+            recorder = R.get_recorder()
+            _write_qe_current_recorder(recorder, runner_mode, experiment_name)
+            run_absolute_account(config, recorder)
+            save_minute_trades_from_recorder(recorder, output_dir=os.getcwd())
     elif args.pred_backtest:
         runner_mode = "pred_backtest"
         # Pred-backtest mode: use an externally supplied prediction file.
@@ -2575,6 +2599,46 @@ def _load_backtest_only_model_from_loose_params(mlruns_dir: Path):
     return None, None
 
 
+def _run_frozen_inference(config: dict, experiment_name: str):
+    """Generate once with original fitted processors, then audit before any backtest."""
+    import copy
+    from qlib.utils import init_instance_by_config
+    from qlib.workflow import R
+    from qlib.model.trainer import fill_placeholder
+    from qe_frozen_inference import consume, require
+
+    _validate_backtest_recorder_isolation_manifest()
+    source_dir = Path(os.environ.get(SOURCE_PARAMS_ENV, "source_model"))
+    with R.start(experiment_name=experiment_name):
+        recorder = R.get_recorder()
+        recorder_ref = _write_qe_current_recorder(recorder, "frozen_inference", experiment_name)
+        with consume(config, source_dir) as pipeline:
+            task = fill_placeholder(copy.deepcopy(config["task"]),
+                                    {"<MODEL>": pipeline.model, "<DATASET>": pipeline.dataset})
+            records = task.get("record", [])
+            if isinstance(records, dict):
+                records = [records]
+            require(sum(item.get("class") == "SignalRecord" for item in records) == 1,
+                    "QE_FROZEN_ONE_SIGNAL_RECORD_REQUIRED")
+            require(any("PortAna" in item.get("class", "") for item in records), "QE_FROZEN_PORT_ANALYSIS_REQUIRED")
+            for item in records:
+                is_signal = item.get("class") == "SignalRecord"
+                require(is_signal or pipeline.prediction_checked, "QE_FROZEN_SIGNAL_MUST_PRECEDE_ANALYSIS")
+                record = init_instance_by_config(item, recorder=recorder, default_module="qlib.workflow.record_temp",
+                                                 try_kwargs={"model": pipeline.model, "dataset": pipeline.dataset})
+                record.generate()
+                if is_signal:
+                    pipeline.check_prediction(recorder.load_object("pred.pkl"))
+                    pipeline.result["executable_prediction_panel_sha256"] = _prediction_panel_sha256(recorder.load_object("pred.pkl"))
+            _validate_pred_backtest_has_execution(recorder, config, recorder.load_object("pred.pkl"))
+        # Fit guards are removed before serializing original weights and fitted processors.
+        recorder.save_objects(**{"config": config, "params.pkl": pipeline.model, "dataset": pipeline.dataset,
+                                 "qe_frozen_inference_receipt.pkl": pipeline.result})
+        _persist_sector_risk_overlay(recorder, config)
+        _maybe_upload_prediction_store(recorder, recorder_ref, "frozen_inference", experiment_name, config)
+    print("[INFO] Frozen inference completed: verified zero refit and original prediction overlap")
+
+
 def _run_backtest_only(config: dict, experiment_name: str):
     """从已有 mlruns 加载训练好的模型，只执行信号生成 + 回测。
 
@@ -2585,6 +2649,8 @@ def _run_backtest_only(config: dict, experiment_name: str):
     from qlib.data.dataset import Dataset
     from qlib.model.trainer import fill_placeholder
 
+    if config.get("qe_frozen_inference") is not None:
+        return _run_frozen_inference(config, experiment_name)
     task_config = config.get("task")
     source_params_dir = Path(os.environ.get(SOURCE_PARAMS_ENV, "source_model"))
     model, params_path = _load_backtest_only_model_from_loose_params(source_params_dir)

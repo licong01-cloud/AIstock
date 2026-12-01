@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import socket
 import threading
 import uuid
@@ -19,8 +20,17 @@ from backend.db.pg_pool import get_conn
 from backend.services.qe_archive.models import normalize_json
 
 from .node_execution import MAX_QE_NODE_PARALLELISM
+from .qe_absolute_targets import PARAM as ABSOLUTE_TARGET_PARAM
+from .qe_batch_execution_policy import (
+    CPU_NODE,
+    QE_BACKTEST_LOOP_CAPACITY,
+    QE_CPU_TRAINING_LOOP_CAPACITY,
+    QE_TRAINING_LOOP_CAPACITY,
+    loop_compute_kind,
+)
 from .qe_execution_reservation import (
     ACTIVE_RESERVATION_STATUSES,
+    PREPARED_ABSOLUTE_TARGET_MODE,
     CapacityWaitRecorder,
     QEExecutionCapacityObservation,
     QEExecutionReservationAcquireResult,
@@ -45,13 +55,14 @@ NONCANONICAL_LOCAL_WSL_NODE_ALIASES = frozenset({"wsl", "local"})
 # One local WSL slot is the fail-closed host-responsiveness baseline.  A
 # repository-proven same-task pure-backtest cohort may use the task's explicit
 # node_parallelism across the globally supported range.  Catalog-resolved
-# non-GAT training remains capped separately at two; unresolved, mixed-task,
-# and graph-model workloads retain the single-slot baseline.
+# non-GAT GPU training remains capped at two and proven CPU training may use
+# four. Unresolved, mixed-task, and graph-model workloads retain one slot.
 WSL_HARD_CAPACITY = 1
 WSL_BACKTEST_DEFAULT_CAPACITY = 2
 WSL_BACKTEST_HARD_CAPACITY = MAX_QE_NODE_PARALLELISM
 WSL_PARALLEL_TRAINING_HARD_CAPACITY = 2
 REMOTE_HARD_CAPACITY = 4
+
 # The coordinator starts immediately and performs a safety sweep at most every
 # 60 seconds.  Keeping durable execution leases below that bound guarantees a
 # replacement backend can take over by its first post-start safety sweep while
@@ -64,6 +75,15 @@ _PROCESS_SUBMISSION_OWNER_ID = (
 _QUEUE_ONLY_LOCK = threading.RLock()
 _QUEUE_ONLY_NODE_DIAGNOSTICS: dict[str, tuple[Mapping[str, Any], ...]] = {}
 logger = logging.getLogger("aistock.qe_execution_capacity")
+
+
+def prepared_workspace_mode(config: Mapping[str, Any]) -> str | None:
+    mode = config.get("workload_mode")
+    if config.get(ABSOLUTE_TARGET_PARAM) is not None:
+        if mode not in (None, PREPARED_ABSOLUTE_TARGET_MODE):
+            raise ValueError("QE_PREPARED_WORKSPACE_MODE_MISMATCH")
+        return PREPARED_ABSOLUTE_TARGET_MODE
+    return mode if isinstance(mode, str) else None
 
 
 class QEWorkspaceSubmissionCoordinatorError(RuntimeError):
@@ -112,9 +132,15 @@ class QEWorkspaceSubmissionSource:
     parallel_training_eligible: bool = False
     lease_seconds: int = DEFAULT_RESERVATION_LEASE_SECONDS
     consumer_id: str = QE_RUN_DEFAULT_CONSUMER
+    prepared_batch_sha256: str | None = None
 
     def __post_init__(self) -> None:
         normalize_qe_run_consumer_id(self.consumer_id)
+        if self.prepared_batch_sha256 is not None and (
+            self.source_kind != "qe_experiment"
+            or re.fullmatch(r"[0-9a-f]{64}", self.prepared_batch_sha256) is None
+        ):
+            raise ValueError("QE_PREPARED_WORKSPACE_SOURCE_INVALID")
         lease_seconds = int(self.lease_seconds)
         if not 1 <= lease_seconds <= MAX_RESTART_SAFE_LEASE_SECONDS:
             raise QEWorkspaceSubmissionCoordinatorError(
@@ -219,6 +245,7 @@ class QEActiveExecutionCapacityService:
         *,
         backtest_only: bool = False,
         parallel_training: bool = False,
+        compute_kind: str | None = None,
     ) -> int:
         normalized_node_id = self.canonical_node_id(node_id)
         if backtest_only and parallel_training:
@@ -237,7 +264,8 @@ class QEActiveExecutionCapacityService:
                 self._wsl_backtest_hard_capacity
                 if backtest_only
                 else (
-                    self._wsl_parallel_training_hard_capacity
+                    (QE_CPU_TRAINING_LOOP_CAPACITY if compute_kind == "cpu"
+                     else self._wsl_parallel_training_hard_capacity)
                     if parallel_training
                     else self._wsl_hard_capacity
                 )
@@ -1058,6 +1086,79 @@ class QEWorkspaceSubmissionCoordinator:
         self._repository = reservation_repository or QEExecutionReservationRepository()
         self._capacity_service = capacity_service or QEActiveExecutionCapacityService()
 
+    def prepared_workspace_contract(
+        self,
+        source: QEWorkspaceSubmissionSource,
+        payload: QEWorkspaceSubmissionPayload,
+    ) -> dict[str, Any]:
+        """Resolve capacity from actual workload mode and model policy."""
+        from .config_composer import ConfigComposer
+        from .qe_gpu_training_policy import GPU_TRAINING_POLICY_PARALLEL, resolve_gpu_training_policy
+
+        mode = prepared_workspace_mode(payload.config)
+        train = re.findall(r"(?<![\w-])--train-only\b", payload.wsl_command)
+        replay = re.findall(r"(?<![\w-])--pred-backtest\b", payload.wsl_command)
+        absolute = re.findall(r"(?:^|\s)--absolute-target-replay(?=\s|$)", payload.wsl_command)
+        if source.prepared_batch_sha256 is None or payload.execution_identity_hash != source.submission_intent_hash:
+            raise ValueError("QE_PREPARED_WORKSPACE_IDENTITY_MISMATCH")
+        if absolute and mode != PREPARED_ABSOLUTE_TARGET_MODE:
+            raise ValueError("QE_PREPARED_WORKSPACE_MODE_MISMATCH")
+        if mode == PREPARED_ABSOLUTE_TARGET_MODE:
+            if (not source.backtest_only or len(absolute) != 1 or train or replay
+                    or payload.model_source is not None
+                    or re.search(r"(?<![\w-])--backtest-only\b", payload.wsl_command)):
+                raise ValueError("QE_PREPARED_WORKSPACE_MODE_MISMATCH")
+
+            from .absolute_target_consumer import require_bound_contract
+            from .qe_absolute_targets import MANIFEST_FILE, validate_mode
+
+            # model_params carries the bound dataset and transport metadata. The
+            # original absolute-target config remains model-free.
+            contract = validate_mode({k: v for k, v in payload.config.items() if k != "model_params"})
+            params = payload.config.get("model_params")
+            if not isinstance(params, Mapping):
+                raise ValueError("QE_ABSOLUTE_TARGET_ACTIVE_BINDING_REQUIRED")
+            contract = require_bound_contract(contract, params.get("_qe_active_dataset_summary"))
+            if ABSOLUTE_TARGET_PARAM in params and params[ABSOLUTE_TARGET_PARAM] != contract:
+                raise ValueError("QE_PREPARED_ABSOLUTE_TARGET_CONTRACT_MISMATCH")
+            try:
+                manifest = json.loads(payload.experiment_files.get(MANIFEST_FILE, "null"))
+            except json.JSONDecodeError as exc:
+                raise ValueError("QE_PREPARED_ABSOLUTE_TARGET_MANIFEST_MISMATCH") from exc
+            if manifest != contract:
+                raise ValueError("QE_PREPARED_ABSOLUTE_TARGET_MANIFEST_MISMATCH")
+            kind = "absolute_target_replay"
+            maximum = self._capacity_service.resolve_node_capacity(source.node_id, backtest_only=True)
+        elif mode == "PREDICTION_REPLAY" and source.backtest_only and len(replay) == 1 and not train:
+            kind = "prediction_replay"
+            maximum = QE_BACKTEST_LOOP_CAPACITY
+        elif mode == "TRAIN_ONLY" and not source.backtest_only and len(train) == 1 and not replay:
+            info = ConfigComposer()._get_model_info(payload.config.get("model_id"))
+            kind = loop_compute_kind(payload.config, info)
+            if kind == "gpu":
+                if not self._capacity_service.is_wsl_node(source.node_id):
+                    raise ValueError("QE_PREPARED_GPU_WORKSPACE_NODE_MISMATCH")
+                maximum = (QE_TRAINING_LOOP_CAPACITY
+                           if resolve_gpu_training_policy(info) == GPU_TRAINING_POLICY_PARALLEL else 1)
+            elif kind == "cpu":
+                if self._capacity_service.canonical_node_id(source.node_id) != CPU_NODE:
+                    raise ValueError("QE_PREPARED_CPU_WORKSPACE_NODE_MISMATCH")
+                maximum = QE_CPU_TRAINING_LOOP_CAPACITY
+            else:
+                raise ValueError("QE_PREPARED_TRAINING_COMPUTE_KIND_INVALID")
+        else:
+            raise ValueError("QE_PREPARED_WORKSPACE_MODE_MISMATCH")
+        return {
+            "batch_sha256": source.prepared_batch_sha256,
+            "workload": mode,
+            "compute_kind": kind,
+            "task_id": payload.task_id,
+            "loop_id": payload.loop_id,
+            "intent_sha256": source.submission_intent_hash,
+            "parallel_eligible": maximum > 1,
+            "maximum": maximum,
+        }
+
     def observe_capacity(
         self,
         *,
@@ -1115,6 +1216,8 @@ class QEWorkspaceSubmissionCoordinator:
     ) -> QEWorkspaceSubmissionOutcome:
         self._validate_payload(payload)
         self._repository.preflight_schema(raise_on_error=True)
+        prepared = (self.prepared_workspace_contract(source, payload)
+                    if source.prepared_batch_sha256 is not None else None)
         same_task_backtest_cohort = (
             source.backtest_only
             and source.source_kind == "qe_evolution_loop"
@@ -1131,12 +1234,28 @@ class QEWorkspaceSubmissionCoordinator:
             and source.source_kind == "multi_alpha_durable_attempt"
             and self._capacity_service.is_wsl_node(source.node_id)
         )
+        compute_kind = prepared["compute_kind"] if prepared else None
+        if same_task_parallel_training_cohort and payload.config.get("model_id"):
+            from .config_composer import ConfigComposer
+            # Resolve the real catalog model and device overrides. A caller's
+            # eligibility flag alone must never raise GPU training above two.
+            compute_kind = loop_compute_kind(
+                payload.config, ConfigComposer()._get_model_info(payload.config["model_id"]),
+            )
+        prepared_train = bool(prepared and not source.backtest_only and prepared["parallel_eligible"])
+        prepared_replay = bool(prepared and source.backtest_only)
         physical_capacity = self._capacity_service.resolve_node_capacity(
             source.node_id,
-            source.requested_node_capacity,
-            backtest_only=same_task_backtest_cohort or durable_replay_cohort,
-            parallel_training=same_task_parallel_training_cohort,
+            prepared["maximum"] if prepared else source.requested_node_capacity,
+            backtest_only=same_task_backtest_cohort or durable_replay_cohort or prepared_replay,
+            parallel_training=same_task_parallel_training_cohort or prepared_train,
+            compute_kind=compute_kind,
         )
+        # WSL GPU training keeps its tighter cap, including replay-to-fit retry.
+        # Proven CPU models on either node retain four-Loop capacity.
+        if (source.source_kind == "qe_evolution_loop" and not source.backtest_only
+                and self._capacity_service.is_wsl_node(source.node_id) and compute_kind != "cpu"):
+            physical_capacity = min(physical_capacity, QE_TRAINING_LOOP_CAPACITY)
         capacity = self._effective_consumer_capacity(
             physical_capacity,
             source.consumer_id,
@@ -1189,6 +1308,10 @@ class QEWorkspaceSubmissionCoordinator:
             allow_durable_prediction_replay_parallelism=(
                 durable_replay_cohort and capacity > WSL_HARD_CAPACITY
             ),
+            **({
+                "prepared_workspace_contract": prepared,
+                "isolate_prepared_workspace_cohort": self._capacity_service.is_wsl_node(source.node_id),
+            } if prepared else {}),
             owner_id=source.owner_id,
             lease_seconds=source.lease_seconds,
             claim_source=source.claim_source,
@@ -1383,6 +1506,31 @@ class QEWorkspaceSubmissionCoordinator:
         reservation: Mapping[str, Any],
         token: QEExecutionReservationToken,
     ) -> QEWorkspaceSubmissionOutcome:
+        if self._capacity_service.is_wsl_node(source.node_id):
+            from .qe_wsl_workload_isolation import isolate_payload
+
+            try:
+                compute_kind = None
+                if not source.backtest_only and payload.config.get("model_id"):
+                    from .config_composer import ConfigComposer
+                    from .qe_batch_execution_policy import loop_compute_kind
+
+                    compute_kind = loop_compute_kind(
+                        payload.config, ConfigComposer()._get_model_info(payload.config["model_id"]),
+                    )
+                payload = isolate_payload(payload, source=source, compute_kind=compute_kind)
+            except (ValueError, OSError) as exc:
+                self._repository.transition_execution_reservation(
+                    spec.reservation_id, token=token,
+                    expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
+                    next_status="failed", remote_status="isolation_pretransport_rejected",
+                    release_reason_code="qe_wsl_isolation_payload_invalid",
+                )
+                raise QEWorkspaceSubmissionCoordinatorError(
+                    "WSL runtime isolation could not be prepared; no remote POST was sent",
+                    reason_code="qe_wsl_isolation_payload_invalid",
+                    context={"error": str(exc), "task_id": payload.task_id, "loop_id": payload.loop_id},
+                ) from exc
         try:
             receipt = await client.submit_loop(
                 payload.task_id,
@@ -1931,6 +2079,30 @@ class QEExecutionReservationReconciler:
             )
 
         if inspection.status == "not_reserved":
+            if inspection.pid is not None or inspection.process_identity is not None:
+                raise QEWorkspaceSubmissionCoordinatorError(
+                    "not_reserved receipt must not describe an active process",
+                    reason_code="qe_workspace_submission_receipt_invalid",
+                    context={"reservation_id": reservation.get("reservation_id")},
+                )
+            if str(reservation.get("source_kind") or "") == "qe_evolution_loop":
+                spec = QEExecutionReservationSpec(
+                    node_id=node_id,
+                    source_kind="qe_evolution_loop",
+                    source_execution_id=str(reservation.get("source_execution_id") or ""),
+                    qe_task_id=task_id,
+                    qe_loop_id=loop_id,
+                    submission_intent_hash=str(reservation.get("submission_intent_hash") or ""),
+                )
+                released = self._repository.release_deleted_evolution_reservation(
+                    spec,
+                    expected_row_version=int(reservation.get("row_version") or 0),
+                    expected_fencing_token=int(reservation.get("fencing_token") or 0),
+                    post_grace_seconds=self._post_grace_seconds,
+                )
+                if released is not None:
+                    self._notify_terminal_release(released)
+                    return "terminal_released"
             if (
                 str(reservation.get("status") or "") == "reconciling"
                 and str(reservation.get("remote_status") or "") == "not_reserved"
@@ -2016,23 +2188,23 @@ class QEExecutionReservationReconciler:
             release_reason_code=release_reason_code,
         )
         if next_status in {"released", "failed", "cancelled"}:
-            from .qe_reconciliation_coordinator import (
-                QEReconciliationScope,
-                notify_qe_reconciliation,
-            )
-
-            wake_key = str(reservation.get("reservation_id") or "").strip()
-            notify_qe_reconciliation(
-                QEReconciliationScope.EXPERIMENT,
-                key=wake_key,
-                force=True,
-            )
-            notify_qe_reconciliation(
-                QEReconciliationScope.EVOLUTION,
-                key=wake_key,
-                force=True,
-            )
+            self._notify_terminal_release(reservation)
         return True
+
+    @staticmethod
+    def _notify_terminal_release(reservation: Mapping[str, Any]) -> None:
+        from .qe_reconciliation_coordinator import (
+            QEReconciliationScope,
+            notify_qe_reconciliation,
+        )
+
+        wake_key = str(reservation.get("reservation_id") or "").strip()
+        notify_qe_reconciliation(
+            QEReconciliationScope.EXPERIMENT, key=wake_key, force=True,
+        )
+        notify_qe_reconciliation(
+            QEReconciliationScope.EVOLUTION, key=wake_key, force=True,
+        )
 
     def _post_is_inside_grace_period(self, reservation: Mapping[str, Any]) -> bool:
         if str(reservation.get("remote_status") or "") != "post_pending":
