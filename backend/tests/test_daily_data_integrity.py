@@ -389,6 +389,32 @@ def test_disjoint_counts_and_no_unknown_to_zero():
         ValidationResult(PartitionState.VALID, (), {})
 
 
+@pytest.mark.parametrize("code,day", [
+    ("000787.SZ", date(2008, 9, 25)),
+    ("000805.SZ", date(2009, 12, 31)),
+    ("600680.SH", date(2018, 10, 10)),
+])
+def test_dated_adj_factor_suspension_requires_disclosure_and_yields_to_trades(monkeypatch, code, day):
+    from backend.services.data_integrity import validation
+    from backend.data_service.security_source_identity import load_default_security_source_identity_manifest
+
+    authority = load_default_security_source_identity_manifest()
+    monkeypatch.setattr(validation, "rows", lambda *_: [])
+    evidence = validation.adj_factor_suspension_evidence(object(), day, {code, "000001.SZ"}, authority)
+    assert set(evidence) == {code}
+    assert validation.adj_factor_suspension_evidence(object(), date(2026, 11, 25), {code}, authority) == {}
+    result = validation.adj_factor_result({code, "000001.SZ"}, {"000001.SZ": {"adj_factor": 1}},
+                                         {"status": "PARTIAL", "failed_symbols": [code]},
+                                         suspension_evidence=evidence)
+    assert result.state.value == "VALID" and result.counts[0].legal_na == 1 and result.gaps == ()
+    invalid = validation.adj_factor_result({code}, {code: {"adj_factor": 0}}, suspension_evidence=evidence)
+    assert invalid.state.value == "INCOMPLETE" and invalid.counts[0].invalid == 1
+    alias = authority.resolve(code, day, "market.kline_daily_raw").source_ts_code
+    monkeypatch.setattr(validation, "rows", lambda _conn, query, _params: [{"ts_code": alias}]
+                        if "market.kline_daily_raw" in query else [])
+    assert validation.adj_factor_suspension_evidence(object(), day, {code}, authority) == {}
+
+
 @pytest.mark.parametrize("state,failed,expected", [
     ("COMPLETE", [], PartitionState.VALID),
     ("PARTIAL", ["300506.SZ"], PartitionState.INCOMPLETE),
@@ -1483,3 +1509,28 @@ def test_reference_current_bound_scan_keeps_existing_native_contract(dataset, mo
     monkeypatch.setattr(validation, 'rows', read)
     assert validation.PhysicalValidator().validate(None,
         Obligation(dataset, 'reference', '20:05'), day, 2).state == PartitionState.VALID
+
+
+def test_historical_factor_absence_requires_dated_evidence_and_keeps_real_gaps():
+    from backend.services.data_integrity.validation import adj_factor_result
+
+    listed = {"601268.SH", "000001.SZ", "000002.SZ"}
+    facts = {"000001.SZ": {"adj_factor": 1.2}}
+    uncertain = adj_factor_result(listed, facts, historical_traded=set(), raw_revision=9)
+    assert uncertain.state == "UNVERIFIED"
+    assert uncertain.reason == "adj_factor_history_evidence_pending"
+    assert uncertain.counts[0].missing == 0
+    assert uncertain.counts[0].unverified == 2
+    assert uncertain.checks["adj_factor_raw_revision"] == 9
+
+    mixed = adj_factor_result(listed, facts, historical_traded={"000002.SZ"}, raw_revision=10)
+    assert mixed.state == "INCOMPLETE"
+    assert mixed.counts[0].missing == 1
+    assert mixed.gaps == (
+        {"classification": "MISSING", "symbols": ["000002.SZ"]},
+        {"classification": "UNVERIFIED", "symbols": ["601268.SH"]},
+    )
+    confirmed = adj_factor_result(listed, {**facts, "000002.SZ": {"adj_factor": 1.0}},
+        historical_traded={"000002.SZ"}, suspension_evidence={"601268.SH": "verified full-day suspension"})
+    assert confirmed.state == "VALID"
+    assert confirmed.counts[0].legal_na == 1

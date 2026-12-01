@@ -88,8 +88,23 @@ def test_catalog_delta_uses_same_frozen_pv_for_all_twelve_daily_fields(tmp_path,
     assert result['prev_close']==10 and result['up_limit_price']==11 and result['down_limit_price']==9
 
 
+@pytest.mark.parametrize("official_cutoff", [None, date(2026, 10, 30)])
+def test_construction_rejects_an_unproven_predecessor_cutoff(official_cutoff):
+    from backend.services.dataset_release import monthly_construction_facts as subject
+
+    with pytest.raises(subject.LegacyMonthlyPrefixError, match="official last trading day"):
+        subject.collect_qfq_construction_anchors(
+            SimpleNamespace(cutoff=date(2026, 10, 29)),
+            month_start=date(2026, 11, 1), official_previous_cutoff=official_cutoff, instruments=(),
+        )
+
+
 @pytest.mark.parametrize("cancel_at_tail", [False, True])
-def test_construction_progress_uses_real_durable_source_contract(tmp_path, monkeypatch, cancel_at_tail):
+@pytest.mark.parametrize("previous_cutoff,month_start", [
+    (date(2026, 8, 31), date(2026, 9, 1)),
+    (date(2026, 10, 30), date(2026, 11, 1)),
+])
+def test_construction_progress_uses_real_durable_source_contract(tmp_path, monkeypatch, cancel_at_tail, previous_cutoff, month_start):
     import hashlib
     import json
     import pandas as pd
@@ -100,23 +115,23 @@ def test_construction_progress_uses_real_durable_source_contract(tmp_path, monke
     root = tmp_path / "prefix"
     catalog = root / "day/instruments/all.txt"
     catalog.parent.mkdir(parents=True)
-    catalog.write_text("000001.SZ\t2018-08-01\t2026-08-31\n", encoding="utf-8")
+    catalog.write_text(f"000001.SZ\t2018-08-01\t{previous_cutoff.isoformat()}\n", encoding="utf-8")
     factor_path = root / "factor/daily_pv.h5"
     factor_path.parent.mkdir()
     frame = pd.DataFrame({"close": [1.0]}, index=pd.MultiIndex.from_tuples(
-        [(pd.Timestamp("2026-08-31"), "000001.SZ")], names=["datetime", "instrument"],
+        [(pd.Timestamp(previous_cutoff), "000001.SZ")], names=["datetime", "instrument"],
     ))
     frame.to_hdf(factor_path, key="data", format="table", data_columns=True)
     inventory = root / "inventory.json"
     inventory.write_text(json.dumps({"schema_version": "qe_factor_component_pin_inventory_v1",
                                     "files": [{"path": "factor/daily_pv.h5", "size": factor_path.stat().st_size}]}), encoding="utf-8")
-    prefix = SimpleNamespace(root=root, cutoff=date(2026, 8, 31), manifest={"components": {
+    prefix = SimpleNamespace(root=root, cutoff=previous_cutoff, manifest={"components": {
         "day_meta_export": {"path": "day/meta.json"}, "factor_meta": {"path": "factor/meta.json"},
         "factor_content_manifest": {"path": "inventory.json", "size": inventory.stat().st_size,
                                     "sha256": hashlib.sha256(inventory.read_bytes()).hexdigest()},
     }})
     monkeypatch.setattr(subject, "read_legacy_qfq_anchors", lambda *args, **kwargs: {
-        "000001.SZ": {"trade_date": "2026-08-28"},
+        "000001.SZ": {"trade_date": previous_cutoff.replace(day=28).isoformat()},
     })
     service = _service(tmp_path, Pipeline())
     operation = service.submit(_request())["operation_id"]
@@ -133,12 +148,14 @@ def test_construction_progress_uses_real_durable_source_contract(tmp_path, monke
 
     if cancel_at_tail:
         with pytest.raises(MonthlyReleaseCancelled):
-            subject.collect_qfq_construction_anchors(prefix, month_start=date(2026, 9, 1),
+            subject.collect_qfq_construction_anchors(
+                prefix, month_start=month_start, official_previous_cutoff=previous_cutoff,
                 instruments=("000001.SZ",), checkpoint=checkpoint, progress=progress)
     else:
-        anchors = subject.collect_qfq_construction_anchors(prefix, month_start=date(2026, 9, 1),
+        anchors = subject.collect_qfq_construction_anchors(
+            prefix, month_start=month_start, official_previous_cutoff=previous_cutoff,
             instruments=("000001.SZ",), checkpoint=checkpoint, progress=progress)
-        assert anchors == (("000001.SZ", date(2026, 8, 28)), ("000001.SZ", date(2026, 8, 31)))
+        assert anchors == (("000001.SZ", previous_cutoff.replace(day=28)), ("000001.SZ", previous_cutoff))
     assert {pulse["partition_key"] for pulse in pulses} == {"daily_bin", "minute_bin", "daily_pv"}
     assert all(set(pulse) == {"phase", "query_id", "partition_key"} for pulse in pulses)
     assert all(pulse["query_id"] == "adj_factor_construction" for pulse in pulses)

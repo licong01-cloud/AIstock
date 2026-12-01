@@ -33,7 +33,7 @@ from .factor_materializer import (
 from backend.data_service.security_source_identity import MONEYFLOW_DATASET, SecuritySourceIdentityManifest
 from .monthly_legacy_prefix import (
     LegacyMonthlyPrefix, LegacyMonthlyPrefixError, _plain_chain, _relative, _signature,
-    resolve_legacy_component_pin,
+    require_preceding_month_prefix, resolve_legacy_component_pin,
 )
 from .static_schema import STATIC_COLUMN_DTYPES, STATIC_ORDERED_COLUMNS
 from .streaming_artifacts import iter_parquet_frames
@@ -268,9 +268,7 @@ def append_legacy_factor_aggregate(
     logical_predecessor = ensure_sha256(logical_predecessor_manifest_sha256 or prefix.manifest_sha256,
                                         field="logical monthly predecessor")
     month_start = target_cutoff.replace(day=1)
-    previous_month = month_start - date.resolution
-    if (prefix.cutoff.year, prefix.cutoff.month) != (previous_month.year, previous_month.month):
-        raise LegacyMonthlyPrefixError("legacy factor cutoff is not the preceding month")
+    require_preceding_month_prefix(prefix, month_start=month_start)
     _plain_chain(target_root)
     _plain_chain(source_root)
     output_root = Path(target_root).resolve()
