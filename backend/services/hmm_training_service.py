@@ -1441,6 +1441,8 @@ class HMMTrainingService:
         *,
         snapshot_id: str | None = None,
         config_id: str | None = None,
+        generation_mode: str | None = None,
+        job_id: str | None = None,
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
         if not snapshot_id and not config_id:
@@ -1454,6 +1456,12 @@ class HMMTrainingService:
         if config_id:
             where.append("config_id = %s")
             params.append(config_id)
+        if generation_mode is not None:
+            where.append("generation_mode = %s")
+            params.append(generation_mode)
+        if job_id is not None:
+            where.append("job_id = %s")
+            params.append(job_id)
         params.append(limit)
         sql = f"""
             SELECT job_id, snapshot_id, config_id, signal_preset,
@@ -1634,12 +1642,16 @@ class HMMTrainingService:
                     raise RuntimeError("hmm_coefficient_extension_registration_readback_mismatch")
         return {"config_id": config_id, "policy": policy}
 
-    def get_coefficient_extension(self, config_id: str) -> Dict[str, Any]:
+    def get_coefficient_extension(self, config_id: str, *, job_id: str | None = None) -> Dict[str, Any]:
+        from .hmm_data_source.coefficient_extension import EXTENSION_MODE
+
         config = self._get_config(config_id)
         return {
             "config_id": config_id,
             "policy": config["config_json"].get("coefficient_extension"),
-            "jobs": self.list_daily_coefficient_jobs(config_id=config_id, limit=10),
+            "jobs": self.list_daily_coefficient_jobs(
+                config_id=config_id, generation_mode=EXTENSION_MODE, job_id=job_id, limit=10,
+            ),
         }
 
     def configure_daily_coefficient_subscription(

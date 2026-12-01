@@ -119,6 +119,7 @@
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
+  "repair_progress": "Fixed config readback scope and optional job_id in the existing HMM GET/query. Frozen-mode filtering occurs before LIMIT; preserves unsuccessful jobs, permissions, and the mixed-mode snapshot history. Validation: 77 non-integration coefficient-extension tests passed. Historical replay covered 39 immutable rows, cross-config and daily pins, missing and malformed IDs. Live runtime acceptance pending user restart; original failed job remains immutable.",
   "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
   "reproduce_command": "n/a",
   "required_verification": [
@@ -128,8 +129,14 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/hmm-training/configs/fc0683a9-6ca0-4d55-b053-17c2360c3c40/coefficient-extension?job_id=0b8bb408-298d-4340-8654-96f689ecfb2d",
+    "fresh_process_evidence": [
+      "Fresh AIstock Python loaded backend.routers.hmm_training, backend.routers.health and HMMTrainingService from the task checkout. In-process GET with read-only historical inputs replayed 39 actual rows through the amended SQL using a query-only SQLite SELECT fixture. Frozen registered and original failed rows matched direct historical GETs. The pinned existing formal semantic validator passed for 0b8bb408-298d-4340-8654-96f689ecfb2d and rejected the failed and ambiguous histories. No runtime activation, writes or fitting."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "planned_scope",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
     "provisional": true,
