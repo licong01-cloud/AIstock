@@ -7,7 +7,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-1821",
-  "closed_at": null,
+  "closed_at": "2026-12-01T06:06:24.202239Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -130,10 +130,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
-    "post_restart_receipt_ref": null,
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_cleanup_receipts/hmm-retire-20261201-135541/BUG-1821-fresh-runtime.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-1821",
+      "business_smoke_semantic": {
+        "contract_id": "openapi_document",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "3bd1771dfd27621c8836771a2cfbcd66dff00fa4e1dfffefff11e16650a92cef",
+      "expected_identity": "0c7b12636d07729c87d881965d6c0b59b7097c4f",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-01T06:06:14.384415Z",
+      "mode": "read_only",
+      "observed_identity": "7929640dac0d68f6ac324b6545dd9bd97f1c9045",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "406a9a7a3d9027451078ae5aa830fa9c90d989774288fe371da907e10b407560",
+      "receipt_sha256": "2278790103af954602387dd958dbb5768459d9df1c7661228a18b48da574fba0",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "397f9f9b942f328c0c36db2ef351f452db2e76f593c42fe770dbc5e68470e86a",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -169,7 +191,7 @@
     ],
     "validation_evidence_digest": "dad5084fb5df7ac42363ec20c1b2e96c3745c8a25fe5be9a119da9b66cb44c82"
   },
-  "status": "fixed_source_pending_user_restart",
+  "status": "verified",
   "suspected_modules": [
     "hmm.risk"
   ],
