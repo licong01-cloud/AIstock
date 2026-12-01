@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from math import isfinite
 from typing import Any
 
+from backend.services.selection_center.canonical_pit_runtime import (
+    CANONICAL_PIT_RUNTIME_LEASE_KEY,
+    CANONICAL_PIT_RUNTIME_PROFILE_KEY,
+    CanonicalPitRuntimeError,
+    SelectionPitRuntimeLease,
+)
 from backend.services.selection_center.runtime_profile import normalize_selection_runtime_config
 from backend.services.simulation_data.contracts import MinuteDataSource
 from backend.services.strategy_package.models import StrategyPackageManifest
@@ -13,12 +20,15 @@ from backend.services.trading_core.errors import RuntimeConfigInvalidError
 from backend.services.trading_core.ledger import FeeModel
 
 from .localsim_runtime_profile import LocalSimRuntimeProfileConfigV1
+from .localsim_file_inputs import current_file_dataset, frozen_file_binding
+from .localsim_input_source_plan import current_source_day, current_source_plan, day_route, frozen_source_plan
 from .models import canonical_json_sha256
 from .successor_models import SimulationAccountStatus, SimulationLedgerScopeKind
 
 
 def selection_config_from_localsim_profile(
     config: LocalSimRuntimeProfileConfigV1, *, manifest_sha256: str | None = None,
+    pit_lease: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Project only selection fields from the already frozen profile."""
     daily = config.daily_strategy
@@ -30,21 +40,26 @@ def selection_config_from_localsim_profile(
             auto_compute=False,
             manual_snapshot_required=True,
         )
-    projected = normalize_selection_runtime_config(
-        {
-            "runtime_profile": {
-                "selection": {
-                    "top_k": daily.top_k,
-                    "daily_strategy_id": daily.strategy_id,
-                    "daily_strategy_params": daily.parameters,
-                },
-                "industry_blacklist": list(dict.fromkeys((*daily.industry_filters, *daily.sector_filters))),
-                "hmm": hmm,
-                "risk_policy": config.risk_policy,
+    payload = {
+        "runtime_profile": {
+            "selection": {
+                "top_k": daily.top_k,
+                "daily_strategy_id": daily.strategy_id,
+                "daily_strategy_params": daily.parameters,
             },
-            "selection_artifact_config": {"auto_generate": True, "pit_mode": "PREVIOUS_TRADING_DAY_CLOSE"},
-        }
-    )
+            "industry_blacklist": list(dict.fromkeys((*daily.industry_filters, *daily.sector_filters))),
+            "hmm": hmm,
+            "risk_policy": config.risk_policy,
+        },
+        "selection_artifact_config": {"auto_generate": True, "pit_mode": "PREVIOUS_TRADING_DAY_CLOSE"},
+    }
+    if config.canonical_pit_authority_profile is not None:
+        payload[CANONICAL_PIT_RUNTIME_PROFILE_KEY] = config.canonical_pit_authority_profile
+    if pit_lease is not None:
+        if config.canonical_pit_authority_profile is None:
+            raise CanonicalPitRuntimeError("legacy LocalSIM profile cannot carry a canonical PIT lease")
+        payload[CANONICAL_PIT_RUNTIME_LEASE_KEY] = SelectionPitRuntimeLease.from_mapping(pit_lease).as_dict()
+    projected = normalize_selection_runtime_config(payload)
     if config.runtime_variant_id is not None:
         if not manifest_sha256:
             raise RuntimeConfigInvalidError("frozen LocalSIM variant requires the release manifest identity")
@@ -98,7 +113,19 @@ def frozen_localsim_profile(release: Any) -> LocalSimRuntimeProfileConfigV1 | No
             "LocalSIM daily strategy identity does not match frozen profile",
             context={"reason_code": "LOCALSIM_FROZEN_DAILY_IDENTITY_MISMATCH"},
         )
-    selection = selection_config_from_localsim_profile(config, manifest_sha256=release.manifest_sha256)
+    pit_lease = metadata.get(CANONICAL_PIT_RUNTIME_LEASE_KEY)
+    from .localsim_pit_migration import POLICY_KEY, require_migrated_selection_projection
+
+    if POLICY_KEY in metadata:
+        require_migrated_selection_projection(
+            selection_config_from_localsim_profile(config, manifest_sha256=release.manifest_sha256), metadata,
+        )
+        return config
+    if config.canonical_pit_authority_profile is not None and pit_lease is None:
+        raise CanonicalPitRuntimeError("canonical LocalSIM release is missing its frozen PIT lease")
+    selection = selection_config_from_localsim_profile(
+        config, manifest_sha256=release.manifest_sha256, pit_lease=pit_lease,
+    )
     if metadata.get("selection_runtime_config") != selection:
         raise RuntimeConfigInvalidError(
             "LocalSIM selection projection does not match frozen profile",
@@ -127,7 +154,29 @@ class LocalSimNativeAccountContext:
         return self.initial_capital
 
 
-def load_native_account_context(*, binding: Any, release: Any, repository: Any, manifest_loader: Any) -> LocalSimNativeAccountContext:
+def _native_market_data_source(release: Any, trade_date: date | None) -> MinuteDataSource:
+    saved_plan = frozen_source_plan(release)
+    scoped_plan = current_source_plan()
+    if saved_plan is None and scoped_plan is None:
+        return MinuteDataSource.DATASET_FILES if frozen_file_binding(release) else MinuteDataSource.DB_HISTORICAL
+    if (saved_plan is None or scoped_plan is None or scoped_plan["plan_hash"] != saved_plan["plan_hash"]
+            or trade_date is None or trade_date != current_source_day()):
+        raise RuntimeConfigInvalidError(
+            "LocalSIM execution requires the release's frozen replay day scope",
+            context={"reason_code": "LOCALSIM_EXECUTION_SOURCE_SCOPE_MISMATCH", "trade_date": str(trade_date)},
+        )
+    route = day_route(saved_plan, trade_date)
+    dataset = current_file_dataset()
+    if (dataset.identity if dataset is not None else None) != route["file_binding_hash"]:
+        raise RuntimeConfigInvalidError(
+            "LocalSIM execution dataset differs from its frozen day route",
+            context={"reason_code": "LOCALSIM_EXECUTION_SOURCE_FILE_BINDING_MISMATCH", "trade_date": str(trade_date)},
+        )
+    return MinuteDataSource.DATASET_FILES if route["source"] == "DATASET_FILES" else MinuteDataSource.DB_HISTORICAL
+
+
+def load_native_account_context(*, binding: Any, release: Any, repository: Any, manifest_loader: Any,
+                                trade_date: date | None = None) -> LocalSimNativeAccountContext:
     metadata = binding.binding_config_json.get("metadata") or {}
     account_id = str(metadata.get("localsim_account_id") or "")
     account = repository.get_account(account_id)
@@ -172,6 +221,7 @@ def load_native_account_context(*, binding: Any, release: Any, repository: Any, 
         initial_capital=float(account.initial_capital),
         frozen_manifest=manifest,
         profile=profile,
+        data_source=_native_market_data_source(release, trade_date),
     )
 
 

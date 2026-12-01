@@ -1,0 +1,325 @@
+{
+  "actual": "RotationL1InputBundleError: Qlib stock feature omits active span dates: 601028.SH",
+  "allowed_write_scope": [
+    "backend/services/hmm_risk/rotation_l1_input_bundle.py",
+    "backend/services/hmm_risk/formal_state_input.py",
+    "backend/tests/hmm_risk/test_rotation_l1_input_bundle.py",
+    "backend/tests/hmm_risk/test_formal_state_input.py",
+    "tests/aistock_validation/bugs/20261022_BUG-2068-hmm-qlib-reader-rejects-authority-backed-suspended-dates-outside-physica.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2068",
+  "closed_at": "2026-12-01T06:09:29.672639Z",
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-10-22T18:26:30.982894Z",
+  "description": "HMM conflated selection PIT eligibility with physical quote coverage before applying verified full-day suspension authority. 601028.SH remains PIT-eligible through 2025-04-25, its quote Bin ends 2025-03-26, and all later active sessions are formally suspended. The fix preserves exact date/symbol rows as quote NA only with the validated sidecar; unknown gaps, missing files, misaligned fields and partially non-finite quotes still fail closed. No dataset/model/feature/window/seed/threshold changes.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261022-d77fc27b581e",
+      "timestamp": "2026-10-22T18:26:30.982877Z"
+    }
+  ],
+  "evidence_uris": [
+    "active manifest 522e8e35896e85fc9289ca2ceca1cd6127f4c7978a72766887c0429dc9b7f410; 601028.SH provider quote end 2025-03-26; PIT end 2025-04-25; exact full-day suspend_d facts for every missing active edge date"
+  ],
+  "expected": "Full-day suspension with validated release authority is typed NA, not a fatal physical Bin range omission; unknown/unproven boundary gaps remain fatal and all real quote bytes remain unchanged.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/hmm_risk/formal_state_input.py",
+      "backend/services/hmm_risk/rotation_l1_input_bundle.py",
+      "backend/tests/hmm_risk/test_formal_state_input.py",
+      "backend/tests/hmm_risk/test_rotation_l1_input_bundle.py",
+      "tests/aistock_validation/bugs/20261022_BUG-2068-hmm-qlib-reader-rejects-authority-backed-suspended-dates-outside-physica.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/services/hmm_risk/formal_state_input.py",
+      "backend/services/hmm_risk/rotation_l1_input_bundle.py",
+      "backend/tests/hmm_risk/test_formal_state_input.py",
+      "backend/tests/hmm_risk/test_rotation_l1_input_bundle.py",
+      "tests/aistock_validation/bugs/20261022_BUG-2068-hmm-qlib-reader-rejects-authority-backed-suspended-dates-outside-physica.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/hmm_risk/rotation_l1_input_bundle.py",
+        "backend/services/hmm_risk/formal_state_input.py",
+        "backend/tests/hmm_risk/test_rotation_l1_input_bundle.py",
+        "backend/tests/hmm_risk/test_formal_state_input.py"
+      ],
+      "impacted_modules": [
+        "hmm.risk"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/hmm_risk/rotation_l1_input_bundle.py",
+          "impact_modules": [],
+          "primary_module": "hmm.risk",
+          "risk_level": "high",
+          "rule_id": "hmm_risk_services"
+        },
+        {
+          "file": "backend/services/hmm_risk/formal_state_input.py",
+          "impact_modules": [],
+          "primary_module": "hmm.risk",
+          "risk_level": "high",
+          "rule_id": "hmm_risk_services"
+        },
+        {
+          "file": "backend/tests/hmm_risk/test_rotation_l1_input_bundle.py",
+          "impact_modules": [],
+          "primary_module": "hmm.risk",
+          "risk_level": "high",
+          "rule_id": "hmm_risk_services"
+        },
+        {
+          "file": "backend/tests/hmm_risk/test_formal_state_input.py",
+          "impact_modules": [],
+          "primary_module": "hmm.risk",
+          "risk_level": "high",
+          "rule_id": "hmm_risk_services"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/hmm_risk/rotation_l1_input_bundle.py",
+        "backend/services/hmm_risk/formal_state_input.py",
+        "backend/tests/hmm_risk/test_rotation_l1_input_bundle.py",
+        "backend/tests/hmm_risk/test_formal_state_input.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/hmm_risk/rotation_l1_input_bundle.py",
+      "backend/services/hmm_risk/formal_state_input.py",
+      "backend/tests/hmm_risk/test_rotation_l1_input_bundle.py",
+      "backend/tests/hmm_risk/test_formal_state_input.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/hmm_risk/rotation_l1_input_bundle.py",
+      "backend/services/hmm_risk/formal_state_input.py",
+      "backend/tests/hmm_risk/test_rotation_l1_input_bundle.py",
+      "backend/tests/hmm_risk/test_formal_state_input.py"
+    ]
+  },
+  "first_seen_at": "2026-10-22T18:26:30.982894Z",
+  "fix_branch": null,
+  "fix_commit": "a5db36604401c172e46d467294e8d1c6c7a35787",
+  "fixed_at": "2026-10-23T03:14:13Z",
+  "github_issue_number": 6607,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/6607",
+  "last_seen_at": "2026-10-22T18:26:30.982894Z",
+  "module": "hmm.risk",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/6608",
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "Fresh-process risk_l2_date_inference.prepare for decision_date=2026-03-31 using current active monthly release and original frozen 20D L2 risk model",
+  "required_verification": [
+    "l0",
+    "hmm_risk_pr_slice"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/hmm-risk/risk-l2/overview?run_id=88341607f8772bcb97d1832cd1941f92971f35d62c1f0c8ed90261a8c8df7d26",
+    "fresh_process_evidence": [
+      "Windows Conda base python -I - imported backend.routers.hmm_risk, backend.routers.health, rotation_l1_input_bundle, formal_state_input and risk_l2_date_inference exclusively from BUG-2068 worktree; socket poison attempts=0; no service control or database access.",
+      "Windows/WSL isolated Python real-release reader regressions PASS: 601028.SH retains 29 PIT sessions, 24 full-day suspension quote-NA rows; removing one required edge suspension key fails closed; quote file stamps unchanged. WSL source-boundary census: 5343 stocks, 199 authority-backed edge NA across 10 stocks, unproven edge gaps=0. Fits=0; no tail outcome, dataset/profile writes or database access."
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_cleanup_receipts/hmm-retire-20261201-135541/BUG-2068-fresh-runtime.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2068",
+      "business_smoke_semantic": {
+        "contract_id": "hmm_risk_l2_overview",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "51084985982911a4051d381c15be5c641b53541271f1dad703657717eb0d4ba2",
+      "expected_identity": "a5db36604401c172e46d467294e8d1c6c7a35787",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-01T06:09:21.549459Z",
+      "mode": "read_only",
+      "observed_identity": "7929640dac0d68f6ac324b6545dd9bd97f1c9045",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "2d69e43c9f642255656d818068e687490c6668609a93d0e64cb8719b6b7701da",
+      "receipt_sha256": "8a560936bb50f92ebdf6505ae0b82602966ccfcaf24eff2a53d19abc65e477de",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "16a0390a44c792781ac2b7497035ae32261d92081363f16804fa0b09ae504581",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
+    "provisional": false,
+    "runtime_identity_match": true,
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2068",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "5efa7c81f0a61468",
+    "recorded_at": "2026-10-23T03:14:52.401861Z",
+    "runtime_contract_digest": "51084985982911a4051d381c15be5c641b53541271f1dad703657717eb0d4ba2",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "fbb68729ef3789026320c234aad0fdd559030e61",
+    "source_merge_commit": "a5db36604401c172e46d467294e8d1c6c7a35787",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/6608",
+    "validation_evidence": [
+      "rtk pytest backend/tests/hmm_risk/test_rotation_l1_input_bundle.py backend/tests/hmm_risk/test_formal_state_input.py -q --no-cov -k 'authority_backed_edge_suspension or quote_edge_gap_without or bounded_l2_constructor_passes_verified_suspension or qlib_stock_reader or prior_quote_context or qlib_row_accepts or suspend_sidecar' -> 18 passed on final HEAD fbb68729ef3789026320c234aad0fdd559030e61",
+      "python -m nox -s l0 -> passed; blocking=0"
+    ],
+    "validation_evidence_digest": "a5c3d1f541140479b52a11ec759c198b5e928358befa0d9292ecee2183b84ee8"
+  },
+  "status": "verified",
+  "suspected_modules": [
+    "hmm.risk"
+  ],
+  "title": "HMM Qlib reader rejects authority-backed suspended dates outside physical quote span",
+  "trigger_condition": {
+    "fingerprint": "d77fc27b581ecb5cc4d86b6c",
+    "source_event_id": "FE-20261022-d77fc27b581e"
+  },
+  "validation_evidence": [
+    "rtk pytest backend/tests/hmm_risk/test_rotation_l1_input_bundle.py backend/tests/hmm_risk/test_formal_state_input.py -q --no-cov -k 'authority_backed_edge_suspension or quote_edge_gap_without or bounded_l2_constructor_passes_verified_suspension or qlib_stock_reader or prior_quote_context or qlib_row_accepts or suspend_sidecar' -> 18 passed on final HEAD fbb68729ef3789026320c234aad0fdd559030e61",
+    "python -m nox -s l0 -> passed; blocking=0"
+  ],
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "hmm.risk",
+        "hmm_risk_pr_slice"
+      ],
+      "plans": [
+        "hmm_risk_pr_slice"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "hmm.risk",
+          "hmm_risk_pr_slice"
+        ],
+        "plans": [
+          "hmm_risk_pr_slice"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

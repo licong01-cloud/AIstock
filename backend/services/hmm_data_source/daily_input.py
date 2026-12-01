@@ -6,7 +6,6 @@ validate the full, causal input prefix before enabling inference.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from datetime import date
 from datetime import timedelta
 import json
@@ -14,7 +13,6 @@ import math
 import re
 from typing import Any
 
-from backend.services.data_refresh_audit import DataRefreshAuditRepository
 
 
 REQUIRED_DAILY_DATASETS = ("sector_data", "sw_daily", "index_daily")
@@ -178,8 +176,10 @@ def prepare_database_daily_inputs(
     effective: date,
     calendar: list[date],
     shared_code_to_id: dict[str, int],
+    classification_rows: list[dict[str, Any]],
     membership_rows: list[dict[str, Any]],
     sector_rows: list[dict[str, Any]],
+    official_quote_rows: list[dict[str, Any]],
     index_rows: list[tuple[date, Any]],
     volume_rows: list[tuple[date, Any]],
 ) -> dict[str, Any]:
@@ -190,6 +190,7 @@ def prepare_database_daily_inputs(
         validate_release_sw_l2_code_map,
     )
     from backend.services.dataset_release.sw_l2_quote_policy import (
+        SWL2QuotePolicyError,
         build_quote_availability_payload,
         quote_publication_policy_identity,
     )
@@ -242,7 +243,51 @@ def prepare_database_daily_inputs(
         authority_sha256=authority_sha,
     )
     code_map = validate_release_sw_l2_code_map(payload)
-    quote_payload = build_quote_availability_payload(code_map=code_map, required_start=history_start, cutoff=effective)
+    # A frozen-release coefficient scope is not a prohibition on authentic
+    # historical DB facts. Verify them against the official series in this
+    # same read snapshot; never turn excluded context into coefficient eligibility.
+    official_quotes = {}
+    canonical_quotes = []
+    for raw in official_quote_rows:
+        if not isinstance(raw, dict) or not {"sector_code", "trade_date", *QUOTE_COLUMNS}.issubset(raw):
+            _fail("incomplete official quote record")
+        code, day = raw["sector_code"], raw["trade_date"]
+        if code not in catalog or day not in calendar:
+            _fail(f"official quote outside canonical prefix/taxonomy {code}/{day}")
+        key = code, day
+        if key in official_quotes:
+            _fail(f"duplicate official quote {code}/{day}")
+        values = tuple(
+            _number(raw[field], key=f"official/{code}/{day}/{field}", optional=True) for field in QUOTE_COLUMNS
+        )
+        if any(v is not None for v in values) and any(v is None for v in values):
+            _fail(f"incomplete official quote {code}/{day}")
+        if any(v is not None and v < 0 for v in values[1:]):
+            _fail(f"negative official quote quantity {code}/{day}")
+        official_quotes[key] = values
+        canonical_quotes.append(
+            {"sector_code": code, "trade_date": day.isoformat(), **dict(zip(QUOTE_COLUMNS, values))}
+        )
+    canonical_quotes.sort(key=lambda r: (r["sector_code"], r["trade_date"]))
+    # The shared authority consumes the publication catalog and positive dated
+    # evidence. Never infer an unpublished industry's next-day eligibility from
+    # yesterday's authentic quote, or use membership as publication evidence.
+    if not isinstance(classification_rows, list) or any(not isinstance(r, dict) for r in classification_rows):
+        _fail("invalid publication catalog records")
+    publication_evidence: dict[str, Any] = {}
+    try:
+        quote_payload = build_quote_availability_payload(
+            code_map=code_map,
+            required_start=history_start,
+            cutoff=effective,
+            classification_rows=classification_rows,
+            quote_observations=[
+                {"l2_code_id": code_map.code_to_id[r["sector_code"]], **r} for r in canonical_quotes
+            ],
+            evidence=publication_evidence,
+        )
+    except SWL2QuotePolicyError as exc:
+        _fail(f"publication authority invalid: {exc}")
     availability = {
         row["canonical_l2_code"]: tuple(
             (date.fromisoformat(s["start_date"]), date.fromisoformat(s["end_date"])) for s in row["availability_spans"]
@@ -256,6 +301,7 @@ def prepare_database_daily_inputs(
         _fail("no quote-available output industries")
     sectors: dict[str, dict[date, dict[str, Any]]] = {}
     canonical_sectors = []
+    excluded_context_cells = 0
     for raw in sector_rows:
         code, day = raw["sector_code"], raw["trade_date"]
         if code not in catalog or day not in calendar or day > as_of:
@@ -266,11 +312,17 @@ def prepare_database_daily_inputs(
         record: dict[str, Any] = {"trade_date": day}
         for field in (*QUOTE_COLUMNS, *MONEYFLOW_COLUMNS):
             value = _number(raw[field], key=f"{code}/{day}/{field}", optional=not available)
-            if not available and field in QUOTE_COLUMNS and value is not None:
-                _fail(f"quote value outside publication authority {code}/{day}/{field}")
             if field in {"sw2_vol", "sw2_amount"} and value is not None and value < 0:
                 _fail(f"negative quote quantity {code}/{day}/{field}")
             record[field] = value
+        values = tuple(record[field] for field in QUOTE_COLUMNS)
+        official = official_quotes.get((code, day))
+        if official is None and any(v is not None for v in values):
+            _fail(f"quote value outside official source authority {code}/{day}")
+        if official is not None and values != official:
+            _fail(f"official quote mismatch {code}/{day}")
+        if not available and any(v is not None for v in values):
+            excluded_context_cells += 1
         sectors[code][day] = record
         canonical_sectors.append({"sector_code": code, **record, "trade_date": day.isoformat()})
     for code in quoted:
@@ -307,6 +359,8 @@ def prepare_database_daily_inputs(
             "market_volume": [[d.isoformat(), volumes[d]] for d in calendar],
             "mapping_sha256": authority_sha,
             "quote_availability": quote_payload,
+            "publication_catalog_sha256": publication_evidence["classification_catalog_digest"],
+            "official_sw_daily": canonical_quotes,
         }
     )
     identity = {
@@ -321,6 +375,10 @@ def prepare_database_daily_inputs(
         "completion_statuses": completion["completion_statuses"],
         "mapping_authority": dict(code_map.mapping_authority),
         "quote_policy_sha256": quote_publication_policy_identity(),
+        "publication_catalog_sha256": publication_evidence["classification_catalog_digest"],
+        "official_quote_authority": "market.sw_daily",
+        "official_quote_sha256": fingerprint(canonical_quotes),
+        "excluded_coefficient_quote_context_cells": excluded_context_cells,
         "knowledge_mode": "forward_current_read_snapshot",
         "historical_as_known_verified": False,
         "market_volume_definition": "sum_market_sw_daily_vol_all_rows_v1",
@@ -381,6 +439,11 @@ def read_database_daily_inputs(
         )
         calendar = [row[0] for row in cur.fetchall()]
         cur.execute(
+            "SELECT index_code,src,level,is_pub FROM market.sw_index_classify "
+            "WHERE src='SW2021' AND level='L2' ORDER BY index_code"
+        )
+        classification_rows = [dict(zip(("index_code", "src", "level", "is_pub"), row)) for row in cur.fetchall()]
+        cur.execute(
             "SELECT ts_code,l2_code,in_date,out_date FROM market.sw_index_member WHERE in_date<=%s AND (out_date IS NULL OR out_date>=%s) ORDER BY ts_code,in_date,l2_code",
             (effective, start),
         )
@@ -395,6 +458,12 @@ def read_database_daily_inputs(
             (start, as_of),
         )
         volume_rows = cur.fetchall()
+        cur.execute(
+            "SELECT ts_code,trade_date,pct_change,vol,amount FROM market.sw_daily "
+            "WHERE ts_code=ANY(%s) AND trade_date BETWEEN %s AND %s ORDER BY ts_code,trade_date",
+            (sorted({row["l2_code"] for row in members}), start, as_of),
+        )
+        official_quote_rows = [dict(zip(("sector_code", "trade_date", *QUOTE_COLUMNS), row)) for row in cur.fetchall()]
         columns = (*QUOTE_COLUMNS, *MONEYFLOW_COLUMNS)
         projections = ",".join(f"MIN(sd.{c}),MAX(sd.{c}),COUNT(sd.{c})" for c in columns)
         cur.execute(
@@ -443,8 +512,10 @@ def read_database_daily_inputs(
         effective=effective,
         calendar=calendar,
         shared_code_to_id=load_sw_l2_code_map(connection),
+        classification_rows=classification_rows,
         membership_rows=members,
         sector_rows=rows,
+        official_quote_rows=official_quote_rows,
         index_rows=index_rows,
         volume_rows=volume_rows,
     )
@@ -457,11 +528,10 @@ def read_database_daily_completion(
     requested_as_of: date | None,
     cutoff: date,
 ) -> tuple[date, dict[str, Any]]:
-    """Use the existing refresh authority, never MAX(market.trade_date).
+    """Bind the source date in one snapshot; acceptance belongs to ingestion.
 
-    The caller supplies one read-only, repeatable-read transaction.  Re-reading
-    the most recent attempt through the public repository also rejects a newer
-    failure which would otherwise be hidden by a previous success row.
+    Actual required fields are read by the existing input reader. A missing
+    historical completion receipt is not evidence that those facts are absent.
     """
     with connection.cursor() as cursor:
         cursor.execute(
@@ -472,45 +542,21 @@ def read_database_daily_completion(
             raise RuntimeError("hmm_database_daily_input_unavailable: read-only repeatable-read transaction required")
         if requested_as_of is not None and requested_as_of > cutoff:
             raise RuntimeError("hmm_database_daily_input_unavailable: future as_of date")
-        cursor.execute(
-            "SELECT dataset, MAX(trade_date) FROM market.dataset_date_refresh_audit "
-            "WHERE dataset=ANY(%s) AND status='success' AND row_count>0 "
-            "AND trade_date<=%s AND refreshed_at<=%s GROUP BY dataset",
-            (list(REQUIRED_DAILY_DATASETS), cutoff, read_cutoff_at),
-        )
-        completed = dict(cursor.fetchall())
-        if set(completed) != set(REQUIRED_DAILY_DATASETS):
-            raise RuntimeError("hmm_database_daily_input_unavailable: required completion audit missing")
-        candidate = requested_as_of or min(completed.values())
-        cursor.execute(
-            "SELECT is_trading FROM market.trading_calendar WHERE cal_date=%s",
-            (candidate,),
-        )
-        rows = cursor.fetchall()
-        if len(rows) != 1 or rows[0][0] is not True:
-            raise RuntimeError("hmm_database_daily_input_unavailable: canonical trading date missing")
-
-    repository = DataRefreshAuditRepository(conn_factory=lambda: nullcontext(connection))
-    statuses: dict[str, Any] = {}
-    for dataset in REQUIRED_DAILY_DATASETS:
-        try:
-            status = repository.require_success(dataset=dataset, trade_date=candidate)
-        except RuntimeError as exc:
-            raise DailyInputError(
-                "hmm_database_daily_input_unavailable", f"required completion not valid: {dataset}; {exc}"
-            ) from exc
-        if status.row_count <= 0 or status.refreshed_at > read_cutoff_at:
-            raise RuntimeError("hmm_database_daily_input_unavailable: invalid completion audit")
-        statuses[dataset] = {
-            "dataset": status.dataset,
-            "trade_date": status.trade_date.isoformat(),
-            "data_source": status.data_source,
-            "status": status.status,
-            "quality_status": status.quality_status,
-            "row_count": status.row_count,
-            "refreshed_at": status.refreshed_at.isoformat(),
-            "job_id": status.job_id,
-        }
+        candidate = requested_as_of
+        if candidate is None:
+            # Automatic date selection binds the existing producer publication
+            # watermark once. It does not recertify any partition or inspect
+            # the canonical verdict; explicit historical dates need no receipt.
+            cursor.execute(
+                "SELECT dataset, MAX(trade_date) FROM market.dataset_date_refresh_audit "
+                "WHERE dataset=ANY(%s) AND status='success' AND row_count>0 "
+                "AND trade_date<=%s AND refreshed_at<=%s GROUP BY dataset",
+                (list(REQUIRED_DAILY_DATASETS), cutoff, read_cutoff_at))
+            completed = dict(cursor.fetchall())
+            if set(completed) != set(REQUIRED_DAILY_DATASETS):
+                raise DailyInputError("hmm_database_daily_input_unavailable",
+                                      "automatic source date is unresolved; explicit as_of is required")
+            candidate = min(completed.values())
     diagnostic_queries = {
         "sector_data": "SELECT MAX(trade_date) FROM market.sector_data WHERE trade_date<=%s",
         "sw_daily": "SELECT MAX(trade_date) FROM market.sw_daily WHERE trade_date<=%s",
@@ -518,16 +564,21 @@ def read_database_daily_completion(
             "SELECT MAX(trade_date) FROM market.index_daily WHERE ts_code='000300.SH' AND trade_date<=%s"
         ),
     }
-    max_dates: dict[str, str | None] = {}
+    maxima = {}
     with connection.cursor() as cursor:
         for key, query in diagnostic_queries.items():
             cursor.execute(query, (cutoff,))
             maximum = cursor.fetchone()[0]
-            max_dates[key] = maximum.isoformat() if maximum else None
+            maxima[key] = maximum
+        cursor.execute("SELECT is_trading FROM market.trading_calendar WHERE cal_date=%s", (candidate,))
+        rows = cursor.fetchall()
+        if len(rows) != 1 or rows[0][0] is not True:
+            raise RuntimeError("hmm_database_daily_input_unavailable: canonical trading date missing")
     return candidate, {
         "read_cutoff_at": read_cutoff_at.isoformat(),
-        "completion_authority": "market.dataset_date_refresh_audit",
-        "completion_statuses": statuses,
-        "max_dates": max_dates,
+        "completion_authority": "database_fact_snapshot",
+        "completion_statuses": {},
+        "source_acceptance_required": False,
+        "max_dates": {key: day.isoformat() if day else None for key,day in maxima.items()},
         "max_dates_diagnostic_only": True,
     }
