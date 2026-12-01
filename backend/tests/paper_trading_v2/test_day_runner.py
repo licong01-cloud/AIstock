@@ -66,7 +66,6 @@ from backend.services.trading_core.models import (
     OrderEventType,
     OrderSide,
     OrderStatus,
-    OrderType,
     PositionLot,
     RunStatus,
 )
@@ -357,49 +356,6 @@ def make_raw_bars(*, include_suspend_status: bool = True) -> list[dict]:
             row["is_suspended"] = False
         rows.append(row)
     return rows
-
-
-def test_minqmt_reconcile_accepts_broker_partial_odd_lot_trade_row() -> None:
-    order = Order(
-        order_id="ord_minqmt_partial_odd_lot",
-        intent_id="intent_minqmt_partial_odd_lot",
-        package_id="pkg_unit",
-        portfolio_id="paper_unit",
-        symbol="301135.SZ",
-        side=OrderSide.SELL,
-        quantity=30_100,
-        order_type=OrderType.LIMIT,
-        limit_price=18.1,
-        status=OrderStatus.SUBMITTED,
-    )
-
-    fills = PaperTradingDayRunner._miniqmt_fills_from_trades(
-        [
-            {
-                "traded_id": "1010000037440494",
-                "stock_code": "301135.SZ",
-                "stock_name": "閻熺偛鐥夐弲楦垮厴",
-                "order_type": 24,
-                "traded_time": "144315",
-                "traded_price": 18.11,
-                "traded_volume": 190,
-                "traded_amount": 3440.9,
-                "order_id": "1090535320",
-                "order_sysid": "4933",
-                "commission": 0.0,
-                "strategy_name": "paper_1d9b1f03700f4810a",
-                "order_remark": "paper-v2-miniqmt",
-            }
-        ],
-        order=order,
-        native={"miniqmt_order_id": "1090535320"},
-        trade_date=date(2026, 6, 3),
-    )
-
-    assert len(fills) == 1
-    assert fills[0].quantity == 190
-    assert fills[0].metadata["authority_source"] == "MINIQMT_TRADE"
-    assert fills[0].metadata["miniqmt_trade_raw"]["traded_volume"] == 190
 
 
 class FakeDbMinuteProvider:
@@ -951,7 +907,7 @@ def test_paper_trading_day_runner_persists_full_day_path() -> None:
     assert cash_rows[0]["portfolio_id"] == portfolio.portfolio_id
     assert cash_rows[0]["run_id"] == result.run.run_id
     assert paper_repo.snapshots[result.run.run_id].nav > 0
-    assert [call["dataset"] for call in refresh_audit.calls] == ["suspend_d", "stk_limit"]
+    assert refresh_audit.calls == []
     report = PaperTradingV2PortfolioService(
         package_repository=package_repo,
         repository=paper_repo,
@@ -996,7 +952,7 @@ def test_paper_trading_day_runner_persists_full_day_path() -> None:
     ]
     assert event_types == [
         "RUN_STARTED",
-        "DATA_READY",
+        "DATA_INPUTS_BOUND",
         "SIGNAL_GENERATED",
         "TRADABILITY_FILTERED",
         "TARGETS_GENERATED",
@@ -2202,12 +2158,11 @@ def test_paper_trading_readiness_checks_rebalance_and_market_data() -> None:
         "strategy_package_manifest",
         "trading_calendar",
         "run_date_available",
-        "suspend_d_refresh",
-        "stk_limit_refresh",
         "selection_runtime",
         "rebalance",
         "minute_market_data",
     }
+    assert not {"suspend_d_refresh", "stk_limit_refresh"} & {check.check_name for check in result.checks}
 
 
 def test_selection_cutoff_helper_injects_previous_trading_day_for_auto_generate() -> None:

@@ -2737,6 +2737,12 @@ class SimulationRuntimeRepository:
         run = self._daily_run_with_binding_slots(run, binding)
         with self._conn_factory() as conn:
             with conn.cursor() as cur:
+                if run.broker_backend is SimulationBrokerBackend.LOCAL_SIM:
+                    # Share the native economic lock with no-run replay recovery.
+                    cur.execute("SELECT pg_try_advisory_xact_lock(2403, hashtext(%s))", (run.run_id,))
+                    if not cur.fetchone()[0]:
+                        raise InvalidStateTransitionError("LocalSIM daily run writer is active",
+                            context={"reason_code": "LOCALSIM_REPLAY_RECOVERY_ECONOMIC_LOCK_BUSY"})
                 try:
                     cur.execute(
                         """
@@ -2805,6 +2811,43 @@ class SimulationRuntimeRepository:
             """,
             (strategy_id, binding_id, trade_date),
         )
+        return self._daily_run_from_row(rows[0]) if rows else None
+
+    def require_localsim_side_effect_free_rebuild(self, run: SimulationDailyRun) -> None:
+        from .localsim_replay_recovery import economic_fact_counts, recovery_rebuild_receipt, require_no_economic_effects
+
+        with self._conn_factory() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT * FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE", (run.run_id,))
+                row = cur.fetchone()
+                if row is None:
+                    raise DataUnavailableError("LocalSIM recovery daily run disappeared", context={"run_id": run.run_id})
+                current = self._daily_run_from_row(dict(row))
+                cur.execute("SELECT pg_try_advisory_xact_lock(2403, hashtext(%s)) AS locked", (run.run_id,))
+                if not cur.fetchone()["locked"]:
+                    raise InvalidStateTransitionError(
+                        "LocalSIM economic writer is active before plan rebuild",
+                        context={"reason_code": "LOCALSIM_REPLAY_RECOVERY_ECONOMIC_LOCK_BUSY"},
+                    )
+                expected = recovery_rebuild_receipt(run)
+                if (recovery_rebuild_receipt(current) != expected or expected is None
+                        or current.status != SimulationDailyRunStatus.FAILED_RETRYABLE):
+                    raise InvalidStateTransitionError(
+                        "LocalSIM recovery daily inputs changed before rebuilding",
+                        context={"reason_code": "LOCALSIM_REPLAY_RECOVERY_LINEAGE_CONFLICT"},
+                    )
+                require_no_economic_effects(current.run_payload_json, economic_fact_counts(cur, run.run_id),
+                                            now=datetime.now(UTC), check_retry_claims=False)
+
+    def get_latest_local_sim_economic_run(self, *, strategy_id, portfolio_id, before_or_on):
+        rows = self._fetch_rows(
+            """SELECT d.* FROM paper_v2.simulation_daily_run d
+            JOIN paper_v2.run r USING (run_id)
+            WHERE d.strategy_id = %s AND r.portfolio_id = %s
+              AND d.broker_backend = 'local_sim' AND d.trade_date <= %s
+              AND d.run_payload_json ? 'local_sim_projection_outbox_v1'
+            ORDER BY d.trade_date DESC, d.updated_at DESC, d.created_at DESC, d.run_id DESC
+            LIMIT 1""", (strategy_id, portfolio_id, before_or_on))
         return self._daily_run_from_row(rows[0]) if rows else None
 
     def list_simulation_daily_runs(
@@ -4102,6 +4145,13 @@ class InMemorySimulationRuntimeRepository:
     ) -> SimulationDailyRun | None:
         run_id = self.daily_run_key_index.get((strategy_id, binding_id, trade_date))
         return self.daily_runs[run_id] if run_id else None
+
+    def get_latest_local_sim_economic_run(self, *, strategy_id, portfolio_id, before_or_on):
+        rows = [r for r in self.daily_runs.values()
+                if r.strategy_id == strategy_id and r.broker_backend == SimulationBrokerBackend.LOCAL_SIM
+                and r.trade_date <= before_or_on and "local_sim_projection_outbox_v1" in r.run_payload_json
+                and (r.run_payload_json["local_sim_projection_outbox_v1"].get("projection_payload") or {}).get("portfolio_id") == portfolio_id]
+        return max(rows, key=lambda r: (r.trade_date, r.updated_at, r.created_at, r.run_id), default=None)
 
     def list_simulation_daily_runs(
         self,
