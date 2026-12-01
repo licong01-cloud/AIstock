@@ -11,7 +11,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-1083",
-  "closed_at": "2026-12-01T17:25:01.747032Z",
+  "closed_at": "2026-12-01T17:27:14.051947Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
