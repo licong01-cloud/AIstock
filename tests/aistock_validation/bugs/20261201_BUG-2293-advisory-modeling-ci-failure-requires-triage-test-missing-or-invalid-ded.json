@@ -7,7 +7,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2293",
-  "closed_at": null,
+  "closed_at": "2026-12-01T05:34:55Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -81,9 +81,9 @@
   },
   "first_seen_at": "2026-12-01T05:15:28.302735Z",
   "fix_branch": null,
-  "fix_commit": null,
+  "fix_commit": "5532a585b1b8d557566785295dd377e8348413ae",
   "fix_description": "Clear both dedicated webhook and application detail configuration in the existing monkeypatch fixture; production notification code and credentials are unchanged.",
-  "fixed_at": null,
+  "fixed_at": "2026-12-01T05:34:55Z",
   "github_issue_number": 7363,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7363",
   "last_seen_at": "2026-12-01T05:15:28.302735Z",
@@ -91,6 +91,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7497",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -109,6 +110,7 @@
     "persistence_basis": "not_required",
     "planned_target_ids": [],
     "post_restart_effective_gate": "not_required",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "not_required",
     "runtime_impact": "none",
@@ -118,7 +120,28 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2293",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "161387569811580c",
+    "recorded_at": "2026-12-01T05:37:17.379831Z",
+    "runtime_contract_digest": "4df999da60cd8921d14e1dad10cfc9aae6898b731f8600555a45daa0bae4c538",
+    "runtime_identity_match": "not_required",
+    "runtime_verification": "not_required",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "d5c46c6ae9f8c1ff4595aaa203eaab0ae9cf75a2",
+    "source_merge_commit": "5532a585b1b8d557566785295dd377e8348413ae",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7497",
+    "validation_evidence": [
+      "PR #7497 CI 46583419220 verdict SUCCESS; exact failure reproduced before fix; 67 targeted tests and changed-file L0 passed; production code unchanged"
+    ],
+    "validation_evidence_digest": "6c9a31c8c6d7a82fd7a3c69295d84e9ee93f67992f159b2ef13f6a29c656872e"
+  },
+  "status": "fixed",
   "suspected_modules": [
     "advisory.modeling"
   ],
@@ -127,6 +150,9 @@
     "fingerprint": "788510eca0a589097c5a224f",
     "source_event_id": "FE-20261201-788510eca0a5"
   },
+  "validation_evidence": [
+    "PR #7497 CI 46583419220 verdict SUCCESS; exact failure reproduced before fix; 67 targeted tests and changed-file L0 passed; production code unchanged"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
