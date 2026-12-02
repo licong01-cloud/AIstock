@@ -34,13 +34,20 @@
   "evidence_uris": [],
   "expected": "Registration and backend share the unchanged policy; the frontend consumes observation_window and reports UNKNOWN when scope is unavailable.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "frontend/src/components/advisory/workbench/ModelObservation.tsx",
+      "frontend/src/lib/api/advisoryWorkbench.ts",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+      "tests/aistock_validation/bugs/20261202_BUG-2303-advisory-observation-ui-hardcodes-dates-instead-of-displaying-the-server.json"
+    ],
     "added_files": [],
     "changed_files": [
       "frontend/src/components/advisory/workbench/ModelObservation.tsx",
+      "frontend/src/lib/api/advisoryWorkbench.ts",
       "frontend/tests/paper-v2/advisory-workbench.spec.ts",
-      "frontend/src/lib/api/advisoryWorkbench.ts"
+      "tests/aistock_validation/bugs/20261202_BUG-2303-advisory-observation-ui-hardcodes-dates-instead-of-displaying-the-server.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "frontend/src/components/advisory/workbench/ModelObservation.tsx",
@@ -97,9 +104,16 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pre_execution_review": {
+    "preserve_semantics": "keep the registered 150-cohort confirmation window and pilot exclusion; move window authority to the server",
+    "runtime": "frontend only; no process control or production writes",
+    "source_dependency": "BUG-2301 provides observation_window; missing scope remains explicitly unavailable",
+    "status": "reviewed"
+  },
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
+  "related_source_dependency": "BUG-2301 provides observation_window from the registered confirmation protocol.",
   "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
   "reproduce_command": "n/a",
   "required_verification": [
@@ -114,10 +128,12 @@
   "runtime_contract": {
     "backend_restart_owner": "user",
     "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "inference_basis": "actual_changed_files",
     "persistence_basis": "not_required",
+    "planned_target_ids": [],
     "post_restart_effective_gate": "not_required",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "not_required",
     "runtime_impact": "frontend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": null,
@@ -125,6 +141,14 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P2",
+  "source_review": {
+    "completeness": "passed",
+    "correctness": "passed",
+    "partial_or_placeholder_delivery": "none",
+    "silent_error_or_fake_success": "none; missing server scope is explicitly UNKNOWN",
+    "unapproved_gates_or_manual_controls": "none",
+    "unapproved_semantic_changes": "none; original pilot exclusion preserved; backend shared policy RULE hash unchanged"
+  },
   "status": "open",
   "suspected_modules": [
     "advisory.ui"
@@ -173,6 +197,19 @@
     ],
     "visual_acceptance_required": true
   },
+  "validation": [
+    {
+      "kind": "targeted_UI",
+      "receipt": "X:\\AIstock_temp\\advisory-global-follow-ui-20261202\\advisory-mocked-SKUl8a\\results.json",
+      "result": "passed",
+      "tests": 2
+    },
+    {
+      "kind": "targeted_typecheck",
+      "receipt": "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2303-tsconfig.json",
+      "result": "passed"
+    }
+  ],
   "verification_budget": {
     "budget": "light_ui",
     "ci_premerge_plans": [],
@@ -295,33 +332,5 @@
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-40%"
     }
-  },
-  "pre_execution_review": {
-    "status": "reviewed",
-    "preserve_semantics": "keep the registered 150-cohort confirmation window and pilot exclusion; move window authority to the server",
-    "source_dependency": "BUG-2301 provides observation_window; missing scope remains explicitly unavailable",
-    "runtime": "frontend only; no process control or production writes"
-  },
-  "source_review": {
-    "correctness": "passed",
-    "completeness": "passed",
-    "partial_or_placeholder_delivery": "none",
-    "silent_error_or_fake_success": "none; missing server scope is explicitly UNKNOWN",
-    "unapproved_semantic_changes": "none; original pilot exclusion preserved; backend shared policy RULE hash unchanged",
-    "unapproved_gates_or_manual_controls": "none"
-  },
-  "validation": [
-    {
-      "kind": "targeted_UI",
-      "result": "passed",
-      "tests": 2,
-      "receipt": "X:\\AIstock_temp\\advisory-global-follow-ui-20261202\\advisory-mocked-SKUl8a\\results.json"
-    },
-    {
-      "kind": "targeted_typecheck",
-      "result": "passed",
-      "receipt": "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2303-tsconfig.json"
-    }
-  ],
-  "related_source_dependency": "BUG-2301 provides observation_window from the registered confirmation protocol."
+  }
 }
