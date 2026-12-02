@@ -453,6 +453,7 @@ class AdvisoryModelShadowService:
             "candidates": scored,
             "baselines": bundle["baselines"] if is_meta_label else bundle.baselines,
             "hmm_unavailable": list(realtime.hmm_unavailable),
+            "source_dataset": dict(realtime.source_dataset),
             "outcome": outcome,
             "price_range": price_range,
             "reason_code": None,

@@ -36,11 +36,15 @@ def original_daily_keys_v1(candidates):
 class EconomicSectorClassificationSourceV1:
     """Consume the existing resolver, never current membership or release cutoff."""
 
-    def __init__(self, *, resolver=None):
+    def __init__(self, *, resolver=None, active_dataset=None, index_to_industry=None):
         self._resolver = resolver
+        self._active = active_dataset
+        self._index_to_industry = dict(index_to_industry or {})
 
     def load_day(self, *, candidates):
         keys = original_daily_keys_v1(candidates)
+        if self._active is not None:
+            return self._load_published(keys)
         resolver = self._resolver
         authority = resolver.receipt if resolver is not None else None
         if authority is not None and (authority.authority_type is not AuthorityType.CLASSIFICATION
@@ -79,3 +83,22 @@ class EconomicSectorClassificationSourceV1:
             unknown=unknown, population_policy='PRESERVE_ORIGINAL_FROZEN_KEYS',
             database_written=False, outcomes_read=False, native_capture=False)
         return frame, receipt
+
+    def _load_published(self, keys):
+        output, unknown = [], []
+        for decision, target, symbol in keys.itertuples(index=False, name=None):
+            index_code, known, reason = self._active.classification(symbol, decision.date())
+            category = self._index_to_industry.get(index_code) if index_code is not None else None
+            if index_code is not None and category is None:
+                reason = "classification_authority_unavailable"
+                known = None
+            output.append(dict(zip(CLASS_FIELDS, (decision, target, symbol, category, known))))
+            if reason:
+                unknown.append(dict(instrument=symbol, reason_code=reason))
+        frame = pd.DataFrame(output, columns=CLASS_FIELDS)
+        self._active.verify_unchanged()
+        return frame, dict(schema_version="economic_sector_classification_source_v1",
+            candidate_keys_sha256=sha(_records(keys)), classification_sha256=sha(_records(frame)),
+            authority_receipt_hash=self._active.identity, source_dataset=dict(self._active.receipt),
+            unknown=unknown, population_policy="PRESERVE_ORIGINAL_FROZEN_KEYS",
+            database_written=False, outcomes_read=False, native_capture=False)

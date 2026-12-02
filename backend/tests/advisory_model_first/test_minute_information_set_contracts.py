@@ -96,6 +96,31 @@ def _request() -> FrozenMinuteInformationSetRequestV1:
     )
 
 
+def test_global_minute_binding_is_in_identity_and_legacy_identity_stays_exact():
+    original = _request()
+    legacy = original.model_dump(mode="json", exclude={"global_dataset_binding"})
+    restored = FrozenMinuteInformationSetRequestV1.model_validate(legacy)
+    assert restored.request_sha256 == original.request_sha256
+    assert "global_dataset_binding" not in restored.functional_payload()
+    values = original.model_dump(mode="python", exclude={"request_id", "request_sha256"})
+    values.update(minute_provider_uri="/published/release/components/minute_bin_candidate",
+        minute_snapshot_id="published-release", global_dataset_binding=dict(
+            schema_version="advisory_active_dataset_inputs_v1", release_id="published-release",
+            minute_provider_uri="/published/release/components/minute_bin_candidate",
+            profile_sha256="a" * 64, minute_pins={"meta_export_sha256": "b" * 64}))
+    current = build_minute_information_set_request(**values)
+    assert current.request_sha256 != original.request_sha256
+    assert FrozenMinuteInformationSetRequestV1.model_validate_json(current.model_dump_json()) == current
+
+
+def test_global_minute_binding_cannot_hide_a_different_provider_or_snapshot():
+    original = _request()
+    body = original.model_dump(mode="json")
+    body["minute_provider_uri"] = "/private/old/provider"
+    with pytest.raises(ValidationError, match="frozen provider"):
+        FrozenMinuteInformationSetRequestV1.model_validate(body)
+
+
 def test_default_trial_roster_and_feature_schema_are_exact() -> None:
     trials = build_default_minute_model_trials()
     assert len(trials) == 2

@@ -22,17 +22,15 @@ import pandas as pd  # noqa: E402
 from scripts import advisory_lstm_rank_value_review as files  # noqa: E402
 from backend.services.advisory_model_first import lstm_spo_shadow_v1 as shadow  # noqa: E402
 from backend.services.advisory_model_first.economic_entry_pipeline import publish_stage, read_stage  # noqa: E402
+from backend.services.advisory_model_first.lstm_observation_policy_v1 import RULE  # noqa: E402
 
 SCHEMA = "advisory_lstm_prospective_confirmation_v1"
 LIVE = files.MODELS
 REPORT = files.ARCHIVE / "recovery-v2/study/evaluated/report.json"
 OUTPUT = Path("X:/AIstock_temp/ADVISORY/lstm-confirmation-20261101")
 RELEASE_SHA = "877bfb0f0826487504ffbd5fcc92947497b226e864e10297ed1718392eb0b74e"
-RULE = dict(first_d="2026-11-02", cohorts=150, last_d="2027-07-31", grace_sessions=5,
-            absolute_close="2027-08-31T15:00:00+08:00", alpha=.05, power=.8, null_bps=0.,
-            hac_lag=10, sensitivity_lags=[4, 20], max_new_fits=0,
-            primary="SPECIALIST_MINUS_NATIVE_TOP10_FIXED5_NET_BPS", complete_population_required=True)
 SOURCE_FILES = (*files.SOURCE_FILES, "scripts/advisory_lstm_prospective_confirmation.py",
+                "backend/services/advisory_model_first/lstm_observation_policy_v1.py",
                 "backend/services/advisory_model_first/lstm_spo_shadow_source_v1.py",
                 "backend/services/advisory_model_first/entry_price_daily_service.py")
 
