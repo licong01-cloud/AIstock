@@ -24,6 +24,7 @@ from backend.services.selection_center.runtime_profile import normalize_selectio
 from backend.services.strategy_package.backtest_contract import build_backtest_runtime_contract
 from backend.services.strategy_package.manifest import freeze_manifest
 from backend.services.strategy_package.models import AlphaMode, StrategyPackageManifest
+from backend.services.strategy_package.r2719_policy import R2719_COMBINATION
 from backend.services.strategy_package.runtime_variant import StrategyPackageRuntimeVariant
 from backend.services.strategy_package.selection_artifact import (
     SELECTION_SCORE_ARTIFACT_CONTRACT_V2,
@@ -170,6 +171,11 @@ class StrategyPackageRuntime:
             raise PackageAssetInvalidError(
                 "strategy package manifest must be frozen before runtime",
                 context={"package_id": manifest.package_id},
+            )
+        if manifest.alpha_combination_policy.method == R2719_COMBINATION:
+            raise UnsupportedFeatureError(
+                "R2719 selection requires a native account decision context",
+                context={"reason_code": "R2719_NATIVE_ACCOUNT_CONTEXT_REQUIRED", "package_id": manifest.package_id},
             )
         config = normalize_selection_runtime_config(runtime_config or {})
         if prohibit_no_candidate_declaration and any(
@@ -512,6 +518,11 @@ class TargetPositionEngine:
         current_prices: dict[str, float] | None = None,
         default_target_weight: float | None = None,
     ) -> list[TargetPosition]:
+        if manifest is not None and manifest.alpha_combination_policy.method == R2719_COMBINATION:
+            raise UnsupportedFeatureError(
+                "R2719 order sizing requires its original native decision context",
+                context={"reason_code": "R2719_NATIVE_ACCOUNT_CONTEXT_REQUIRED", "package_id": manifest.package_id},
+            )
         if snapshot.valid_no_candidate:
             raise DataUnavailableError(
                 "valid_no_candidate snapshots cannot produce target positions",
