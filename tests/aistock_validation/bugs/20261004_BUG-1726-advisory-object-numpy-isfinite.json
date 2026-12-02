@@ -11,7 +11,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-1726",
-  "closed_at": null,
+  "closed_at": "2026-12-02T02:55:29.597618Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -97,8 +97,8 @@
   },
   "first_seen_at": "2026-10-04T17:27:39.740201Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "7f6371cba7a64b652ba745e477fb33d8bebf5134",
+  "fixed_at": "2026-10-06T13:19:26Z",
   "github_issue_number": 5446,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/5446",
   "last_seen_at": "2026-10-04T17:27:39.740201Z",
@@ -106,6 +106,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/5594",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -130,9 +131,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "X:\\AIstock_temp\\ADVISORY\\advisory-M1-postrestart-20261202T0252Z\\post-restart-verify-retry.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-1726",
+      "business_smoke_semantic": {
+        "contract_id": "advisory_sector_entry_original_list",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "cc997ac56dd9de075e5a7a38fa5110fac23f8642f1aab6d99ddbfe3e0e80768c",
+      "expected_identity": "7f6371cba7a64b652ba745e477fb33d8bebf5134",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-02T02:53:39.368573Z",
+      "mode": "read_only",
+      "observed_identity": "1ea7fff428ea937bdd6bc0dd87e13f2b49e015fb",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "68700ff5cb6f534891483eb35fcd3f041529fcc0319df7552073792dbc934ad4",
+      "receipt_sha256": "84b5b1d5cbc4e8cd57014314235c6455759dc990e712d487ffcb29bf64860f03",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "b99f4917b93c4474ac522e37910068c062fd708ff8ef88e062f2613081bb67ce",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -153,7 +177,7 @@
     "reason": "实际冻结M1空名单链在修复数值dtype后，又暴露板块层空日期键merge失败和family空键dtype误判；同一正常空名单合同，非数据或模型缺口。"
   },
   "severity": "P1",
-  "status": "open",
+  "status": "verified",
   "suspected_modules": [
     "advisory.model_first"
   ],
@@ -162,6 +186,9 @@
     "fingerprint": "42014df42cd02aec55c4f8c2",
     "source_event_id": "FE-20261004-42014df42cd0"
   },
+  "validation_evidence": [
+    "Live backend 1ea7fff428ea937bdd6bc0dd87e13f2b49e015fb contains source fix; canonical post-restart-verify passed with the original program/date/list binding. Live configuration, bundle, model and policy hashes match approved preflight; COMPUTED 20 candidates, fit_count=0, database_written=false, outcomes_read=false. Source PR #5594 commit-bound 71-test and L0 receipts retained; NAVIGATION_ONLY and formal recommendation ranking unchanged."
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
