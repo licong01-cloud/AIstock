@@ -20,7 +20,8 @@
     "backend/tests/advisory_model_first/test_minute_information_set_pipeline.py",
     "backend/services/advisory_model_first/lstm_observation_policy_v1.py",
     "backend/services/advisory_model_first/lstm_spo_shadow_v1.py",
-    "scripts/advisory_lstm_prospective_confirmation.py"
+    "scripts/advisory_lstm_prospective_confirmation.py",
+    "backend/tests/advisory_model_first/test_meta_label_runtime_inference.py"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2301",
@@ -38,6 +39,12 @@
       "actor": "issue_flow",
       "note": "Promoted from IC-20261202-9d500c042ace",
       "timestamp": "2026-12-02T07:10:53.103776Z"
+    },
+    {
+      "action": "scope_expansion",
+      "actor": "codex",
+      "timestamp": "2026-12-02T08:28:56.113077+00:00",
+      "note": "CI run 46837545651 exposed the existing MetaLabel feature-source test double missing the new source_dataset contract; add the affected test file to update its fixture and verify source receipt propagation. No product scope expansion."
     }
   ],
   "evidence_uris": [],

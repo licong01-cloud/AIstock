@@ -113,6 +113,7 @@ class _FeatureSource:
             suspend_rows=None,
             hmm_states=None,
             hmm_unavailable=(),
+            source_dataset={"release_id": "test_global_release"},
         )
 
 
@@ -211,6 +212,7 @@ def test_meta_label_runtime_reorders_top20_entry_only_without_legacy_fallback(mo
     )
 
     assert result["status"] == "EXPERIMENTAL_SHADOW"
+    assert result["source_dataset"] == {"release_id": "test_global_release"}
     assert result["model_role"] == META_LABEL_MODEL_ROLE
     assert result["shadow_policy_sha256"] == SHADOW_POLICY_SHA256
     assert result["cost_policy_sha256"] == COST_POLICY_SHA256
