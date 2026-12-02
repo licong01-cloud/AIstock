@@ -37,7 +37,11 @@ export default function ModelObservation({ programId, target, refresh }: { progr
   const review = data?.selected?.business_review, summary = data?.business_summary;
   const replay = data?.replay_context;
   const historical = !!replay;
-  const missed = data?.missed?.filter(row => row.publication.decision_date >= "2026-11-02" && row.publication.decision_date <= "2027-07-31") ?? [];
+  const window = data?.observation_window;
+  const scopeKnown = !!window && /^\d{4}-\d{2}-\d{2}$/.test(window.first_decision_date)
+    && /^\d{4}-\d{2}-\d{2}$/.test(window.last_decision_date) && window.first_decision_date <= window.last_decision_date;
+  const missed = scopeKnown ? data?.missed?.filter(row => row.publication.decision_date >= window.first_decision_date
+    && row.publication.decision_date <= window.last_decision_date) ?? [] : [];
   const rows = (review?.rows ?? data?.selected?.predictions ?? []).filter(row => view === "all" || (view === "model" ? row.advisory_rank : row.selection_effective_rank)! <= 10)
     .slice().sort((a, b) => Number(view === "model" ? a.advisory_rank : a.selection_effective_rank) - Number(view === "model" ? b.advisory_rank : b.selection_effective_rank));
   if (replay && (replay.schema !== "advisory_lstm_historical_engineering_replay_v1" || replay.clock_is_simulated !== true
@@ -52,6 +56,7 @@ export default function ModelObservation({ programId, target, refresh }: { progr
     {loading && !data && <Empty>正在读取持久化观察结果…</Empty>}
     {data && <>
       <ResearchAssessment data={data} />
+      {!scopeKnown && !!data.missed?.length && <div className={styles.notice} data-testid="reranking-capture-scope-unknown">观察窗口尚未取得，漏采范围待核验。</div>}
       {!!missed.length && <div className={styles.notice} data-testid="reranking-capture-gaps">已发现确认候选窗口内的影子漏捕获：{missed.map(row => row.publication.decision_date).join("、")}。无法补作开盘前预测，可能影响正式研究可评价性，请核对固定研究日期；原生推荐继续运行。</div>}
       {summary ? <div data-testid="reranking-business-summary"><div className={styles.metrics}><Metric label="已成熟 / 已捕获交易日" value={`${number(data.complete_days)} / ${number(data.captured_days)}`} /><Metric label="原生Top10批次均值" value={bps(summary.native_mean_net_bps)} /><Metric label="辅助Top10批次均值" value={bps(summary.specialist_mean_net_bps)} /><Metric label="配对平均差值" value={bps(summary.mean_delta_bps)} note="不等于独立经济确认" /></div><p className={styles.explanation}>仅同一组完整配对批次 {number(summary.complete_pairs)} / 捕获 {number(summary.captured_days)}；未知评价批次 {number(summary.unknown_days)}，未评价批次 {number(summary.unevaluated_days)}。{targetText(summary.target_status)}；缺失批次保留，不用于正式确认。</p></div>
         : data.status === "SHADOW_ONLY" && <><div className={styles.metrics}><Metric label="已捕获交易日" value={number(data.captured_days)} /><Metric label="已成熟评价日" value={number(data.complete_days)} /><Metric label="配对平均差值" value={bps(data.mean_delta_bps)} note="不等于独立经济确认" /></div><div className={styles.notice}>业务收益视图尚未加载，保留原观察结果。</div></>}

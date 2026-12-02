@@ -1,0 +1,336 @@
+{
+  "actual": "The frontend independently duplicates the preregistered observation window instead of consuming authoritative server scope; it can diverge when the registered policy changes.",
+  "allowed_write_scope": [
+    "frontend/src/components/advisory/workbench/ModelObservation.tsx",
+    "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+    "frontend/src/app/paper-v2/advisory/page.tsx",
+    "frontend/src/lib/api/advisory.ts",
+    "frontend/tests/paper-v2/paper-v2-advisory-ui.spec.ts",
+    "backend/routers/advisory.py",
+    "backend/services/advisory_program.py",
+    "backend/tests/watchlist/test_advisory_api.py",
+    "backend/tests/watchlist/test_advisory_program.py",
+    "tests/aistock_validation/bugs/20261202_BUG-2303-advisory-observation-ui-hardcodes-dates-instead-of-displaying-the-server.json",
+    "frontend/src/lib/api/advisoryWorkbench.ts"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2303",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-02T07:25:43.529696Z",
+  "description": "The frontend duplicates the registered confirmation window. Consume the backend observation_window derived from the same immutable RULE used by protocol registration, preserving pilot exclusion and the original research boundaries.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261202-918752f23567",
+      "timestamp": "2026-12-02T07:25:43.529679Z"
+    }
+  ],
+  "evidence_uris": [],
+  "expected": "Registration and backend share the unchanged policy; the frontend consumes observation_window and reports UNKNOWN when scope is unavailable.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "frontend/src/components/advisory/workbench/ModelObservation.tsx",
+      "frontend/src/lib/api/advisoryWorkbench.ts",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+      "tests/aistock_validation/bugs/20261202_BUG-2303-advisory-observation-ui-hardcodes-dates-instead-of-displaying-the-server.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "frontend/src/components/advisory/workbench/ModelObservation.tsx",
+      "frontend/src/lib/api/advisoryWorkbench.ts",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+      "tests/aistock_validation/bugs/20261202_BUG-2303-advisory-observation-ui-hardcodes-dates-instead-of-displaying-the-server.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "frontend/src/components/advisory/workbench/ModelObservation.tsx",
+        "frontend/tests/paper-v2/advisory-workbench.spec.ts"
+      ],
+      "impacted_modules": [
+        "advisory.ui"
+      ],
+      "matched_rules": [
+        {
+          "file": "frontend/src/components/advisory/workbench/ModelObservation.tsx",
+          "impact_modules": [],
+          "primary_module": "advisory.ui",
+          "risk_level": "medium",
+          "rule_id": "advisory_mocked_ui"
+        },
+        {
+          "file": "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+          "impact_modules": [],
+          "primary_module": "advisory.ui",
+          "risk_level": "medium",
+          "rule_id": "advisory_mocked_ui"
+        }
+      ],
+      "risk_levels": [
+        "medium"
+      ],
+      "suggested_scope": [
+        "frontend/src/components/advisory/workbench/ModelObservation.tsx",
+        "frontend/tests/paper-v2/advisory-workbench.spec.ts"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "frontend/src/components/advisory/workbench/ModelObservation.tsx",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+      "frontend/src/lib/api/advisoryWorkbench.ts"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "frontend/src/components/advisory/workbench/ModelObservation.tsx",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+      "frontend/src/lib/api/advisoryWorkbench.ts"
+    ]
+  },
+  "first_seen_at": "2026-12-02T07:25:43.529696Z",
+  "fix_branch": null,
+  "fix_commit": null,
+  "fixed_at": null,
+  "github_issue_number": 7525,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7525",
+  "last_seen_at": "2026-12-02T07:25:43.529696Z",
+  "module": "advisory.ui",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pre_execution_review": {
+    "preserve_semantics": "keep the registered 150-cohort confirmation window and pilot exclusion; move window authority to the server",
+    "runtime": "frontend only; no process control or production writes",
+    "source_dependency": "BUG-2301 provides observation_window; missing scope remains explicitly unavailable",
+    "status": "reviewed"
+  },
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "related_source_dependency": "BUG-2301 provides observation_window from the registered confirmation protocol.",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "advisory_mocked_ui",
+    "advisory_workbench_ui",
+    "advisory_historical_range_ui",
+    "frontend_type_lint",
+    "watchlist_backend",
+    "l0"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "fresh_process_evidence": [],
+    "inference_basis": "actual_changed_files",
+    "persistence_basis": "not_required",
+    "planned_target_ids": [],
+    "post_restart_effective_gate": "not_required",
+    "provisional": false,
+    "runtime_identity_match": "not_required",
+    "runtime_impact": "frontend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": null,
+    "target_ids": []
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P2",
+  "source_review": {
+    "completeness": "passed",
+    "correctness": "passed",
+    "partial_or_placeholder_delivery": "none",
+    "silent_error_or_fake_success": "none; missing server scope is explicitly UNKNOWN",
+    "unapproved_gates_or_manual_controls": "none",
+    "unapproved_semantic_changes": "none; original pilot exclusion preserved; backend shared policy RULE hash unchanged"
+  },
+  "status": "open",
+  "suspected_modules": [
+    "advisory.ui"
+  ],
+  "title": "Advisory observation UI hardcodes dates instead of displaying the server observation scope",
+  "trigger_condition": {
+    "fingerprint": "918752f23567ee1d73f04750",
+    "source_event_id": "FE-20261202-918752f23567"
+  },
+  "ui_intake_hints": {
+    "labels": [
+      "bug",
+      "ui",
+      "module:advisory.ui",
+      "type:bug"
+    ],
+    "recommended_verification": [
+      "frontend_type_lint",
+      "watchlist_backend",
+      "l0"
+    ],
+    "reproduce_required": true,
+    "reproduce_template": [
+      "Open the affected AIstock page/route.",
+      "Perform the visible user action that currently fails or looks wrong.",
+      "Verify the expected visible state, table, dialog, or form behavior."
+    ],
+    "schema_version": "aistock_ui_issue_intake_hints_v1",
+    "scope_source": "inferred_from_module_route_and_changed_files",
+    "ui_component_scope": [
+      "frontend/src/app/paper-v2/advisory/page.tsx",
+      "frontend/src/lib/api/advisory.ts",
+      "frontend/tests/paper-v2/paper-v2-advisory-ui.spec.ts",
+      "backend/routers/advisory.py",
+      "backend/services/advisory_program.py",
+      "backend/tests/watchlist/test_advisory_api.py",
+      "backend/tests/watchlist/test_advisory_program.py",
+      "frontend/src/components/advisory/workbench/ModelObservation.tsx",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts"
+    ],
+    "ui_issue": true,
+    "ui_route": "/src/components/advisory/workbench/ModelObservation.tsx",
+    "ui_routes": [
+      "/src/components/advisory/workbench/ModelObservation.tsx",
+      "/paper-v2/advisory"
+    ],
+    "visual_acceptance_required": true
+  },
+  "validation": [
+    {
+      "kind": "targeted_UI",
+      "receipt": "X:\\AIstock_temp\\advisory-global-follow-ui-20261202\\advisory-mocked-SKUl8a\\results.json",
+      "result": "passed",
+      "tests": 2
+    },
+    {
+      "kind": "targeted_typecheck",
+      "receipt": "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2303-tsconfig.json",
+      "result": "passed"
+    }
+  ],
+  "verification_budget": {
+    "budget": "light_ui",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "advisory.ui",
+        "advisory_mocked",
+        "advisory_workbench",
+        "advisory_historical_range",
+        "watchlist"
+      ],
+      "plans": [
+        "advisory_mocked_ui",
+        "advisory_workbench_ui",
+        "advisory_historical_range_ui",
+        "watchlist_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "frontend_type_lint",
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-40%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Use inferred UI route/scope to avoid broad repo scans; validate with frontend tsc and focused E2E when available.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "light_ui",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "advisory.ui",
+          "advisory_mocked",
+          "advisory_workbench",
+          "advisory_historical_range",
+          "watchlist"
+        ],
+        "plans": [
+          "advisory_mocked_ui",
+          "advisory_workbench_ui",
+          "advisory_historical_range_ui",
+          "watchlist_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "frontend_type_lint",
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-40%"
+    }
+  }
+}
