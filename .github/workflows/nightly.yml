@@ -1256,7 +1256,7 @@ jobs:
           CODE_INTELLIGENCE_RESULT: ${{ needs.code-intelligence-weekly.outputs.background_admitted == 'false' && 'deferred' || needs.code-intelligence-weekly.result }}
           RUN_DR_INPUT: ${{ github.event_name != 'workflow_dispatch' || inputs.run_dr }}
           RUN_L3_INPUT: ${{ github.event_name != 'workflow_dispatch' || inputs.run_nightly_l3 }}
-          RUN_CODE_INTELLIGENCE_INPUT: ${{ github.event_name != 'workflow_dispatch' || inputs.run_code_intelligence }}
+          RUN_CODE_INTELLIGENCE_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.run_code_intelligence }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -1290,12 +1290,18 @@ jobs:
           if [ -f "${LLM_VALUE_MD}" ]; then
             cat "${LLM_VALUE_MD}" >> "${SUMMARY_DIR}/nightly_${RUN_ID}.md"
           else
+            GRAPH_GATE=warning
+            GRAPH_REASON="code intelligence artifact not downloaded"
+            if [ "${RUN_CODE_INTELLIGENCE_INPUT}" = "false" ]; then
+              GRAPH_GATE=not_requested
+              GRAPH_REASON="same-run refresh was not requested; scheduled refreshes use code-intelligence-refresh.yml"
+            fi
             cat <<EOF >> "${SUMMARY_DIR}/nightly_${RUN_ID}.md"
 
           ## LLM + Code Intelligence Value
 
-          - workflow_gate: \`warning\`
-          - reason: \`code intelligence artifact not downloaded\`
+          - workflow_gate: \`${GRAPH_GATE}\`
+          - reason: \`${GRAPH_REASON}\`
 
           EOF
           fi
@@ -1305,7 +1311,13 @@ jobs:
           fi
           ACTIVE_DISCOVERY_MANIFEST="tmp/validation/nightly_l3/discovery/candidate.json"
           DISCOVERY_PLAN_MANIFEST="tmp/validation/nightly_l3/discovery/discovery.json"
-          python scripts/nightly_active_discovery_summary.py --candidate-manifest "${ACTIVE_DISCOVERY_MANIFEST}" --discovery-manifest "${DISCOVERY_PLAN_MANIFEST}" --provenance tmp/validation/nightly_l3/discovery/provenance.json --expected-run-id "${RUN_ID}" --expected-head "${GITHUB_SHA}" >> "${SUMMARY_DIR}/nightly_${RUN_ID}.md"
+          python scripts/nightly_active_discovery_summary.py \
+            --candidate-manifest "${ACTIVE_DISCOVERY_MANIFEST}" \
+            --discovery-manifest "${DISCOVERY_PLAN_MANIFEST}" \
+            --provenance tmp/validation/nightly_l3/discovery/provenance.json \
+            --execution-plan tmp/validation/nightly_l3/execution-plan.json \
+            --l3-result "${L3_RESULT}" \
+            --expected-run-id "${RUN_ID}" --expected-head "${GITHUB_SHA}" >> "${SUMMARY_DIR}/nightly_${RUN_ID}.md"
           cat "${SUMMARY_DIR}/nightly_${RUN_ID}.md"
 
       - name: Build Nightly failure issue context
