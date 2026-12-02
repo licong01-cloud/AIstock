@@ -41,6 +41,7 @@ function businessShadow(mode: NonNullable<State["business"]>, missed = false) {
   const evaluation = { status: complete ? "COMPLETE" : unknown ? "UNKNOWN" : "IMMATURE_OR_PENDING", native_net_bps: complete || unknown ? 200 : null, specialist_net_bps: complete ? 400 : null, delta_bps: complete ? 200 : null, native_unknown_slots: unknown ? 0 : complete ? 0 : null, specialist_unknown_slots: unknown ? 1 : complete ? 0 : null, native_cash_slots: complete ? 0 : null, specialist_cash_slots: complete ? 0 : null };
   const rows = Array.from({ length: 50 }, (_, i) => ({ instrument: `600${String(i + 1).padStart(3, "0")}.SH`, selection_effective_rank: i + 1, advisory_rank: i === 0 ? 11 : i === 10 ? 1 : i + 1, change: i === 0 ? "EXITED" : i === 10 ? "ENTERED" : i < 10 ? "RETAINED" : "OUTSIDE", net_bps: complete ? i === 0 ? 2000 : i === 10 ? 4000 : 0 : null, delta_contribution_bps: complete ? i === 0 ? -200 : i === 10 ? 400 : 0 : null }));
   return { ok: true, program_id: "lstm", status: "SHADOW_ONLY", captured_days: 1, complete_days: complete ? 1 : 0, mean_delta_bps: evaluation.delta_bps,
+    observation_window: { first_decision_date: "2026-11-02", last_decision_date: "2027-07-31" },
     missed: missed ? [{ publication: { decision_date: "2026-10-27", target_date: "2026-10-28" } }, { publication: { decision_date: "2026-11-02", target_date: "2026-11-03" } }] : [],
     business_contract: { role: "TOP10_AUXILIARY_OBSERVATION", target_increment_bps: 100 },
     business_summary: { native_mean_net_bps: complete ? 200 : null, specialist_mean_net_bps: complete ? 400 : null, mean_delta_bps: evaluation.delta_bps, captured_days: 1, complete_pairs: complete ? 1 : 0, unknown_days: unknown ? 1 : 0, unevaluated_days: !complete && !unknown ? 1 : 0, target_status: complete ? "POINT_ESTIMATE_AT_OR_ABOVE_TARGET" : "NOT_EVALUATED" },
@@ -652,6 +653,22 @@ test("LSTM capture gap is visible early and excludes pre-confirmation pilot miss
   await expect(page.getByTestId("reranking-capture-gaps")).toContainText("2026-11-02");
   await expect(page.getByTestId("reranking-capture-gaps")).not.toContainText("2026-10-27");
   await expect(page.getByTestId("reranking-capture-gaps")).toContainText("原生推荐继续运行");
+  expect(state.seen.every(request => request.startsWith("GET "))).toBe(true);
+});
+
+test("LSTM capture gaps follow the server scope and expose unavailable scope", async ({ page }) => {
+  const state: State = { seen: [], business: "immature", businessMissed: true }; await setup(page, state);
+  const payload = businessShadow("immature", true);
+  payload.observation_window = { first_decision_date: "2026-10-27", last_decision_date: "2027-08-31" };
+  await page.route("**/reranking-shadow?**", route => json(route, payload));
+  await page.goto("/paper-v2/advisory?program_id=lstm");
+  await main(page).getByRole("button", { name: "模型观察", exact: true }).click();
+  await expect(page.getByTestId("reranking-capture-gaps")).toContainText("2026-10-27");
+  const missingScope = { ...payload, observation_window: undefined };
+  await page.route("**/reranking-shadow?**", route => json(route, missingScope));
+  await page.reload();
+  await main(page).getByRole("button", { name: "模型观察", exact: true }).click();
+  await expect(page.getByTestId("reranking-capture-scope-unknown")).toBeVisible();
   expect(state.seen.every(request => request.startsWith("GET "))).toBe(true);
 });
 

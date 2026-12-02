@@ -1,5 +1,5 @@
 {
-  "actual": "Eligible server rows outside the hardcoded UI date range are hidden.",
+  "actual": "The frontend independently duplicates the preregistered observation window instead of consuming authoritative server scope; it can diverge when the registered policy changes.",
   "allowed_write_scope": [
     "frontend/src/components/advisory/workbench/ModelObservation.tsx",
     "frontend/tests/paper-v2/advisory-workbench.spec.ts",
@@ -10,7 +10,8 @@
     "backend/services/advisory_program.py",
     "backend/tests/watchlist/test_advisory_api.py",
     "backend/tests/watchlist/test_advisory_program.py",
-    "tests/aistock_validation/bugs/20261202_BUG-2303-advisory-observation-ui-hardcodes-dates-instead-of-displaying-the-server.json"
+    "tests/aistock_validation/bugs/20261202_BUG-2303-advisory-observation-ui-hardcodes-dates-instead-of-displaying-the-server.json",
+    "frontend/src/lib/api/advisoryWorkbench.ts"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2303",
@@ -21,7 +22,7 @@
     "Keep BUG JSON and GitHub Issue synchronized."
   ],
   "created_at": "2026-12-02T07:25:43.529696Z",
-  "description": "Eligible server rows outside the hardcoded UI date range are hidden.",
+  "description": "The frontend duplicates the registered confirmation window. Consume the backend observation_window derived from the same immutable RULE used by protocol registration, preserving pilot exclusion and the original research boundaries.",
   "events": [
     {
       "action": "promote_candidate_to_bug",
@@ -31,12 +32,13 @@
     }
   ],
   "evidence_uris": [],
-  "expected": "The observation UI shows eligible missed rows returned by the backend without a separate hardcoded calendar cutoff.",
+  "expected": "Registration and backend share the unchanged policy; the frontend consumes observation_window and reports UNKNOWN when scope is unavailable.",
   "file_scope_contract": {
     "added_files": [],
     "changed_files": [
       "frontend/src/components/advisory/workbench/ModelObservation.tsx",
-      "frontend/tests/paper-v2/advisory-workbench.spec.ts"
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+      "frontend/src/lib/api/advisoryWorkbench.ts"
     ],
     "changed_files_source": "planned_intake",
     "ownership": {
@@ -74,12 +76,14 @@
     },
     "planned_files": [
       "frontend/src/components/advisory/workbench/ModelObservation.tsx",
-      "frontend/tests/paper-v2/advisory-workbench.spec.ts"
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+      "frontend/src/lib/api/advisoryWorkbench.ts"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
       "frontend/src/components/advisory/workbench/ModelObservation.tsx",
-      "frontend/tests/paper-v2/advisory-workbench.spec.ts"
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+      "frontend/src/lib/api/advisoryWorkbench.ts"
     ]
   },
   "first_seen_at": "2026-12-02T07:25:43.529696Z",
@@ -291,5 +295,33 @@
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-40%"
     }
-  }
+  },
+  "pre_execution_review": {
+    "status": "reviewed",
+    "preserve_semantics": "keep the registered 150-cohort confirmation window and pilot exclusion; move window authority to the server",
+    "source_dependency": "BUG-2301 provides observation_window; missing scope remains explicitly unavailable",
+    "runtime": "frontend only; no process control or production writes"
+  },
+  "source_review": {
+    "correctness": "passed",
+    "completeness": "passed",
+    "partial_or_placeholder_delivery": "none",
+    "silent_error_or_fake_success": "none; missing server scope is explicitly UNKNOWN",
+    "unapproved_semantic_changes": "none; original pilot exclusion preserved; backend shared policy RULE hash unchanged",
+    "unapproved_gates_or_manual_controls": "none"
+  },
+  "validation": [
+    {
+      "kind": "targeted_UI",
+      "result": "passed",
+      "tests": 2,
+      "receipt": "X:\\AIstock_temp\\advisory-global-follow-ui-20261202\\advisory-mocked-SKUl8a\\results.json"
+    },
+    {
+      "kind": "targeted_typecheck",
+      "result": "passed",
+      "receipt": "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2303-tsconfig.json"
+    }
+  ],
+  "related_source_dependency": "BUG-2301 provides observation_window from the registered confirmation protocol."
 }
