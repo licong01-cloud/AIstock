@@ -26,12 +26,18 @@
   "evidence_uris": [],
   "expected": "New outcome refresh commands automatically resolve the active global release and shared component pins; stored operation retries retain their original immutable binding.",
   "file_scope_contract": {
-    "added_files": [],
-    "changed_files": [
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261202_BUG-2302-advisory-historical-outcomes-reject-the-active-global-dataset-profile-v4.json",
       "backend/services/advisory_historical_range/outcome_file_source.py",
       "backend/tests/advisory_historical_range/test_outcome_file_batch.py"
     ],
-    "changed_files_source": "planned_intake",
+    "added_files": [],
+    "changed_files": [
+      "tests/aistock_validation/bugs/20261202_BUG-2302-advisory-historical-outcomes-reject-the-active-global-dataset-profile-v4.json",
+      "backend/services/advisory_historical_range/outcome_file_source.py",
+      "backend/tests/advisory_historical_range/test_outcome_file_batch.py"
+    ],
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/advisory_historical_range/outcome_file_source.py",
@@ -84,6 +90,12 @@
   "fix_branch": null,
   "fix_commit": null,
   "fixed_at": null,
+  "fresh_process_readback": {
+    "new_command_follows_changed_global_pointer": true,
+    "old_binding_exact_retry_preserved": true,
+    "v3_read_passed": true,
+    "v4_producer_pin_read_passed": true
+  },
   "github_issue_number": 7524,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7524",
   "last_seen_at": "2026-12-02T07:12:24.993354Z",
@@ -103,11 +115,19 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
+    "fresh_process_evidence": [
+      "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2302-fresh-process-v1.json",
+      "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2302-fresh-process-v1.json: isolated real-file v3/v4 contract fixtures, automatic global switch and saved-binding exact retry passed; zero DB connections or replay starts"
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -117,6 +137,15 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
+  "source_review": {
+    "completeness": "passed",
+    "correctness": "passed",
+    "partial_or_placeholder_delivery": "none",
+    "runtime_activation": "pending user-owned restart; no production writes or task starts",
+    "silent_error_or_fake_success": "none",
+    "unapproved_gates_or_manual_controls": "none; global source binding is the explicitly requested invariant",
+    "unapproved_semantic_changes": "none; registered observation RULE hash unchanged; UNKNOWN preserved"
+  },
   "status": "open",
   "suspected_modules": [
     "advisory.historical_range"
@@ -126,6 +155,14 @@
     "fingerprint": "c56b5fd7b94f28753782c589",
     "source_event_id": "FE-20261202-c56b5fd7b94f"
   },
+  "validation": [
+    {
+      "evidence": "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2302-tests.xml",
+      "kind": "direct_regression",
+      "result": "passed",
+      "tests": 17
+    }
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
