@@ -137,7 +137,8 @@ def test_M1_legacy_data_paths_are_unused_and_unchanged_config_follows_publicatio
     from backend.services.advisory_model_first.economic_sector_configuration_cache_v1 import SectorConfigurationCache
     first, second = publication(tmp_path / "first"), publication(tmp_path / "second")
     active.write_bytes(first.read_bytes())
-    assets = tmp_path / "model"; assets.mkdir()
+    assets = tmp_path / "model"
+    assets.mkdir()
 
     def reference(path, role):
         return dict(artifact_uri=str(path), role=role, sha256=hashlib.sha256(path.read_bytes()).hexdigest(), size_bytes=path.stat().st_size)
@@ -157,7 +158,8 @@ def test_M1_legacy_data_paths_are_unused_and_unchanged_config_follows_publicatio
     monkeypatch.setattr(daily, "load_sector_research_bundle_v1", lambda **_: bundle)
     config = dict.fromkeys(daily.CONFIG_KEYS, "/private/MUST_NOT_BE_READ")
     config.update(schema_version="economic_sector_daily_config_v1", model_family=daily.FAMILY)
-    config_path = assets / "model-config.json"; config_path.write_text(json.dumps(config))
+    config_path = assets / "model-config.json"
+    config_path.write_text(json.dumps(config))
     original_bytes = config_path.read_bytes()
     cache = SectorConfigurationCache(loader=daily.load_sector_daily_configuration_v1)
     original = cache(config_path)
