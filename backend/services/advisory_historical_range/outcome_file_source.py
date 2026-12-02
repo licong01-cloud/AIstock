@@ -19,7 +19,9 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from backend.data_service.frozen_dataset import FrozenDatasetError, raw_price_li, read_h5_window
+from backend.data_service.frozen_dataset import (
+    FrozenDatasetError, frozen_component_pins, raw_price_li, read_h5_window,
+)
 
 from backend.services.advisory_historical_range.canonical import canonical_json_sha256
 from backend.services.advisory_historical_range.outcome_source import (
@@ -107,8 +109,10 @@ def freeze_outcome_file_binding(
         if not configured:
             raise _error("active dataset profile path is not configured")
         profile_path = Path(configured)
-    profile = json.loads(profile_path.read_text(encoding="utf-8-sig"))
-    if profile.get("schema_version") != "aistock_active_dataset_profile_v3":
+    profile_bytes = profile_path.read_bytes()
+    profile = json.loads(profile_bytes.decode("utf-8-sig"))
+    monthly = profile.get("schema_version") == "aistock_active_dataset_profile_v4"
+    if profile.get("schema_version") not in {"aistock_active_dataset_profile_v3", "aistock_active_dataset_profile_v4"}:
         raise _error("unsupported active dataset profile schema")
     root = Path(profile["controller_paths"]["candidate_root"]).resolve()
     manifest_path = root / "qe_dataset_manifest.json"
@@ -118,15 +122,33 @@ def freeze_outcome_file_binding(
     manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     if manifest.get("release_id") != profile["release_id"]:
         raise _error("dataset manifest release differs from profile")
-    pins = {key: dict(manifest["components"][key]) for key in _REQUIRED}
+    try:
+        declarations = frozen_component_pins(profile, manifest)
+        pins = {key: dict(declarations[key]) for key in _REQUIRED}
+    except (FrozenDatasetError, KeyError, TypeError, ValueError) as exc:
+        raise _error("published outcome component identity is incomplete or inconsistent") from exc
     # This file is part of the existing factor component, not a new export.
     relative = str(Path(pins["factor_meta"]["path"]).parent / "daily_pv.h5").replace("\\", "/")
-    pins["daily_pv"] = {
-        "path": relative, "sha256": digest(_inside(root, relative)),
-        "pin_authority": "CONSUMER_OBSERVED_CONTENT",
-    }
-    if "index_daily" in manifest["components"]:
+    actual_daily = digest(_inside(root, relative))
+    if monthly:
+        declared_daily = declarations["daily_pv"]
+        if declared_daily["path"] != relative or declared_daily["sha256"] != actual_daily:
+            raise _error("daily prices differ from the published producer pin")
+        pins["daily_pv"] = dict(declared_daily, pin_authority="PRODUCER_DECLARED_CONTENT")
+    else:
+        pins["daily_pv"] = {"path": relative, "sha256": actual_daily,
+                            "pin_authority": "CONSUMER_OBSERVED_CONTENT"}
+    if monthly:
+        index_path = "components/index_context/index_daily.h5"
+        matches = [item for item in manifest["components"].values()
+                   if isinstance(item, dict) and item.get("path") == index_path]
+        if len(matches) != 1 or matches[0]["sha256"] != profile["components"].get("index_pins", {}).get("sha256"):
+            raise _error("published outcome benchmark identity is missing or inconsistent")
+        pins["index_daily"] = dict(matches[0])
+    elif "index_daily" in manifest["components"]:
         pins["index_daily"] = dict(manifest["components"]["index_daily"])
+    if profile_path.read_bytes() != profile_bytes:
+        raise _error("active dataset publication changed during outcome registration")
     body = {"schema_version": FILE_SOURCE_VERSION, "profile": profile, "files": pins}
     return {**body, "binding_hash": canonical_json_sha256(body)}
 

@@ -69,6 +69,94 @@ def _path(provider, *, end=date(2026, 1, 21)):
     return provider.load_symbol_path(HistoricalRangeSymbolPathRequestV1(symbol="000001.SZ", start_trade_date=date(2026, 1, 19), end_trade_date=end, label_as_of_trade_date=observed.date(), source_available_at=observed, price_source=bundle.price_source, adjustment_source=bundle.adjustment_source, tradability_source=bundle.tradability_source, expected_source_revision_set_hash=bundle.source_revision_set.source_revision_set_hash))
 
 
+def _monthly_profile(root):
+    from backend.tests.data_service.test_frozen_dataset import make_monthly_dataset
+    profile_path = make_monthly_dataset(root)
+    profile = json.loads(profile_path.read_bytes())
+    manifest_path = root / "qe_dataset_manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    index = root / "components/index_context/index_daily.h5"
+    index.parent.mkdir()
+    pd.DataFrame({"close": [1.]}, index=pd.MultiIndex.from_tuples(
+        [(pd.Timestamp("2026-01-19"), "000300.SH")], names=["datetime", "instrument"])
+    ).to_hdf(index, key="data", format="table", data_columns=True)
+    pin = {"path": index.relative_to(root).as_posix(),
+           "sha256": hashlib.sha256(index.read_bytes()).hexdigest(), "size": index.stat().st_size}
+    manifest["components"]["monthly_index"] = pin
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    profile["components"]["dataset_manifest_file_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    profile["components"]["index_pins"] = {"sha256": pin["sha256"]}
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    return profile_path
+
+
+def test_monthly_outcomes_use_shared_formal_roles_and_producer_price_pins(tmp_path):
+    profile = _monthly_profile(tmp_path)
+    binding = freeze_outcome_file_binding(profile)
+    assert binding["profile"]["schema_version"] == "aistock_active_dataset_profile_v4"
+    assert binding["files"]["daily_pv"]["pin_authority"] == "PRODUCER_DECLARED_CONTENT"
+    assert binding["files"]["day_selection_universe"]["path"].startswith("components/daily_bin_candidate/")
+    assert binding["files"]["index_daily"]["path"] == "components/index_context/index_daily.h5"
+
+
+def test_new_outcomes_follow_global_publication_while_saved_binding_stays_frozen(tmp_path, monkeypatch):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    first_profile, second_profile = _monthly_profile(first), _monthly_profile(second)
+    pointer = tmp_path / "active.json"
+    pointer.write_bytes(first_profile.read_bytes())
+    monkeypatch.setenv("AISTOCK_ACTIVE_DATASET_PROFILE_PATH", str(pointer))
+    original = freeze_outcome_file_binding()
+    original_bytes = json.dumps(original, sort_keys=True)
+    pointer.write_bytes(second_profile.read_bytes())
+    successor = freeze_outcome_file_binding()
+    assert original["binding_hash"] != successor["binding_hash"]
+    assert successor["profile"]["controller_paths"]["candidate_root"] == str(second)
+    provider = FileHistoricalRangeOutcomeSourceProvider(binding=original,
+        start_trade_date=date(2026, 1, 19), label_as_of_trade_date=date(2026, 1, 21), context_only=True)
+    assert provider._root == first
+    assert json.dumps(original, sort_keys=True) == original_bytes
+
+
+def test_monthly_outcomes_reject_revised_prices_without_a_new_publication(tmp_path):
+    profile = _monthly_profile(tmp_path)
+    prices = tmp_path / "components/factor_h5_static_candidate_v2/daily_pv.h5"
+    prices.write_bytes(prices.read_bytes() + b"revision")
+    with pytest.raises(HistoricalRangeOutcomeSourceError, match="producer pin"):
+        freeze_outcome_file_binding(profile)
+
+
+def test_monthly_benchmark_cannot_be_overridden_by_a_legacy_alias(tmp_path):
+    profile_path = _monthly_profile(tmp_path)
+    manifest_path = tmp_path / "qe_dataset_manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["components"]["index_daily"] = {"path": "private-old-index.h5", "sha256": "f" * 64}
+    manifest_path.write_text(json.dumps(manifest))
+    profile = json.loads(profile_path.read_bytes())
+    profile["components"]["dataset_manifest_file_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    profile_path.write_text(json.dumps(profile))
+    assert freeze_outcome_file_binding(profile_path)["files"]["index_daily"]["path"] == "components/index_context/index_daily.h5"
+
+
+def test_global_publication_drift_during_outcome_registration_is_rejected(tmp_path, monkeypatch):
+    from backend.services.advisory_historical_range import outcome_file_source as source
+    profile = _monthly_profile(tmp_path)
+    digest = source._sha256
+    changed = False
+
+    def switch(path):
+        nonlocal changed
+        value = digest(path)
+        if not changed:
+            changed = True
+            profile.write_bytes(profile.read_bytes() + b" ")
+        return value
+    monkeypatch.setattr(source, "_sha256", switch)
+    with pytest.raises(HistoricalRangeOutcomeSourceError, match="publication changed"):
+        freeze_outcome_file_binding(profile)
+
+
 def test_file_batch_reuses_window_and_preserves_raw_prices_and_suspension(tmp_path, monkeypatch):
     import psycopg2
     monkeypatch.setattr(psycopg2, "connect", lambda **_: pytest.fail("file computation opened DB"))
