@@ -63,6 +63,8 @@ def active(monkeypatch, tmp_path):
             generation=raw["generation"], release_id=raw["release_id"], cutoff=date.fromisoformat(raw["cutoff"]),
             controller_candidate_root=Path(raw["controller_paths"]["candidate_root"]))
     monkeypatch.setattr(m, "load_active_qe_profile", shared_loader)
+    from backend.services.quantevolver import qe_active_dataset_profile as shared
+    monkeypatch.setattr(shared, "load_active_qe_profile", shared_loader)
     return pointer
 
 
@@ -116,6 +118,17 @@ def test_minute_registration_uses_published_node_root_and_follows_next_release(a
     assert original["provider_uri"] == "/published/first/components/minute_bin_candidate"
     assert successor["provider_uri"] == "/published/second/components/minute_bin_candidate"
     assert original["dataset_binding"] != successor["dataset_binding"]
+
+
+def test_minute_provider_layout_is_owned_by_the_shared_node_resolver(active, tmp_path, monkeypatch):
+    active.write_bytes(publication(tmp_path / "release").read_bytes())
+    released = m.load_active_dataset_inputs_v1()
+    monkeypatch.setattr(m, "resolve_active_dataset_node_binding", lambda **_: dict(
+        profile_sha256=released.profile.profile_sha256, release_id=released.profile.release_id,
+        qlib_minute_path="/published/new-layout/minute"))
+    source = m.freeze_global_minute_source_v1()
+    assert source["provider_uri"] == "/published/new-layout/minute"
+    assert source["dataset_binding"]["minute_provider_uri"] == source["provider_uri"]
 
 
 def test_published_classification_preserves_original_roster_and_unknown(active, tmp_path):

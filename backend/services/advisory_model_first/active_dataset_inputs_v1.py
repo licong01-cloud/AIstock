@@ -13,7 +13,9 @@ from backend.data_service.frozen_dataset import inside
 from backend.services.dataset_release.shared_sector_context import (
     validate_membership_frame, validate_release_sw_l2_code_map,
 )
-from backend.services.quantevolver.qe_active_dataset_profile import load_active_qe_profile
+from backend.services.quantevolver.qe_active_dataset_profile import (
+    load_active_qe_profile, resolve_active_dataset_node_binding,
+)
 from backend.services.strategy_package.runtime_variant import canonical_json_sha256 as sha
 from .errors import AdvisoryModelFirstError
 
@@ -168,10 +170,12 @@ def load_active_dataset_inputs_v1():
 def freeze_global_minute_source_v1(*, node_id="wsl2-5080"):
     """New minute research requests use a published node binding, never a local default."""
     inputs = load_active_dataset_inputs_v1()
-    node = inputs.profile.raw["node_bindings"].get(node_id)
-    if not isinstance(node, dict) or not node.get("candidate_root"):
-        _invalid("the global dataset has no requested minute compute-node binding")
+    node = resolve_active_dataset_node_binding(node_id=node_id)
+    if (node is None or node.get("profile_sha256") != inputs.profile.profile_sha256
+            or node.get("release_id") != inputs.profile.release_id or not node.get("qlib_minute_path")):
+        _invalid("global minute node resolution changed publication or omitted the provider")
     inputs.verify_unchanged()
-    return dict(provider_uri=node["candidate_root"].rstrip("/") + "/components/minute_bin_candidate",
+    return dict(provider_uri=node["qlib_minute_path"],
                 snapshot_id=inputs.profile.release_id,
-                dataset_binding=dict(inputs.receipt, minute_pins=dict(inputs.profile.raw["components"]["minute_pins"])))
+                dataset_binding=dict(inputs.receipt, minute_provider_uri=node["qlib_minute_path"], node_id=node_id,
+                                     minute_pins=dict(inputs.profile.raw["components"]["minute_pins"])))

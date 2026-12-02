@@ -284,9 +284,7 @@
     "backend_restart_owner": "user",
     "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/programs/advp_3126dd77f9774d94850f37ad012f640f/sector-entry-price?target_trade_date=2026-10-09&list_version_id=advlv_3008bb61441ba279cf48133c38a23232",
     "fresh_process_evidence": [
-      "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2301-fresh-process-v1.json",
-      "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2301-fresh-process-v1.json: isolated Python loaded real qe_hmm_full_v2_20261130 and M1 assets; obsolete data references unread; model config unchanged; zero DB connections and zero fits",
-      "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2301-fresh-process-v1.json: isolated real global publication and unchanged M1 model configuration loaded; zero DB connections or fits"
+      "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2301-fresh-process-v2.json"
     ],
     "health_ref": "http://127.0.0.1:8001/api/v1/health",
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
@@ -312,7 +310,8 @@
     "runtime_activation": "pending user-owned restart; no production writes or task starts",
     "silent_error_or_fake_success": "none",
     "unapproved_gates_or_manual_controls": "none; global source binding is the explicitly requested invariant",
-    "unapproved_semantic_changes": "none; registered observation RULE hash unchanged; UNKNOWN preserved"
+    "unapproved_semantic_changes": "none; registered observation RULE hash unchanged; UNKNOWN preserved",
+    "final_followup": "Minute provider URI now comes from the shared node resolver; the module neither appends a provider directory nor imposes a private layout suffix. Published provider URI is part of the immutable request identity."
   },
   "status": "open",
   "suspected_modules": [
@@ -329,6 +328,12 @@
       "kind": "direct_regression",
       "result": "passed",
       "tests": 107
+    },
+    {
+      "kind": "final_affected_regression",
+      "tests": 23,
+      "result": "passed",
+      "evidence": "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2301-node-resolver-tests.xml"
     }
   ],
   "verification_budget": {

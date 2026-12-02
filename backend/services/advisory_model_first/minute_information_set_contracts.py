@@ -238,7 +238,8 @@ class FrozenMinuteInformationSetRequestV1(BaseModel):
             binding = self.global_dataset_binding
             if (binding.get("schema_version") != "advisory_active_dataset_inputs_v1"
                     or binding.get("release_id") != self.minute_snapshot_id
-                    or not self.minute_provider_uri.endswith("/components/minute_bin_candidate")
+                    or not self.minute_provider_uri.strip()
+                    or binding.get("minute_provider_uri") != self.minute_provider_uri
                     or not re.fullmatch(SHA256_PATTERN, str(binding.get("profile_sha256", "")))
                     or not re.fullmatch(SHA256_PATTERN, str(binding.get("minute_pins", {}).get("meta_export_sha256", "")))):
                 raise ValueError("minute request does not carry a published global source binding")

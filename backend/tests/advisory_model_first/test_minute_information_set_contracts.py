@@ -106,6 +106,7 @@ def test_global_minute_binding_is_in_identity_and_legacy_identity_stays_exact():
     values.update(minute_provider_uri="/published/release/components/minute_bin_candidate",
         minute_snapshot_id="published-release", global_dataset_binding=dict(
             schema_version="advisory_active_dataset_inputs_v1", release_id="published-release",
+            minute_provider_uri="/published/release/components/minute_bin_candidate",
             profile_sha256="a" * 64, minute_pins={"meta_export_sha256": "b" * 64}))
     current = build_minute_information_set_request(**values)
     assert current.request_sha256 != original.request_sha256
