@@ -15,7 +15,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2303",
-  "closed_at": null,
+  "closed_at": "2026-12-02T08:58:37Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -95,8 +95,8 @@
   },
   "first_seen_at": "2026-12-02T07:25:43.529696Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "4fa5894b8a5eb6cf7723133d0f1129ddaeb5c846",
+  "fixed_at": "2026-12-02T08:58:37Z",
   "github_issue_number": 7525,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7525",
   "last_seen_at": "2026-12-02T07:25:43.529696Z",
@@ -104,6 +104,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7528",
   "pre_execution_review": {
     "preserve_semantics": "keep the registered 150-cohort confirmation window and pilot exclusion; move window authority to the server",
     "runtime": "frontend only; no process control or production writes",
@@ -132,6 +133,7 @@
     "persistence_basis": "not_required",
     "planned_target_ids": [],
     "post_restart_effective_gate": "not_required",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "not_required",
     "runtime_impact": "frontend",
@@ -141,6 +143,27 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P2",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2303",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "9a2a827f788a0f0a",
+    "recorded_at": "2026-12-02T08:59:20.216431Z",
+    "runtime_contract_digest": "d51ba2fa10c2b5f10e3eb2b0d26499735cf84f953e80ec8afe900a899b096ccb",
+    "runtime_identity_match": "not_required",
+    "runtime_verification": "not_required",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "5bc5a4aa562498666b1c58e3469182ef6c366387",
+    "source_merge_commit": "4fa5894b8a5eb6cf7723133d0f1129ddaeb5c846",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7528",
+    "validation_evidence": [
+      "validation-receipt: id=eb26ca5fe78136c2 commit=5bc5a4aa562498666b1c58e3469182ef6c366387 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`"
+    ],
+    "validation_evidence_digest": "5f39f06f9437375696f318752561495b2c75bfa25371022f062a8ba8affa20e5"
+  },
   "source_review": {
     "completeness": "passed",
     "correctness": "passed",
@@ -149,7 +172,7 @@
     "unapproved_gates_or_manual_controls": "none",
     "unapproved_semantic_changes": "none; original pilot exclusion preserved; backend shared policy RULE hash unchanged"
   },
-  "status": "open",
+  "status": "fixed",
   "suspected_modules": [
     "advisory.ui"
   ],
@@ -209,6 +232,9 @@
       "receipt": "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2303-tsconfig.json",
       "result": "passed"
     }
+  ],
+  "validation_evidence": [
+    "validation-receipt: id=eb26ca5fe78136c2 commit=5bc5a4aa562498666b1c58e3469182ef6c366387 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`"
   ],
   "verification_budget": {
     "budget": "light_ui",
