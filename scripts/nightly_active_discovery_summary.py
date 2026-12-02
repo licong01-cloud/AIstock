@@ -39,7 +39,8 @@ def _first_int(*sources: dict[str, Any], key: str) -> int:
 
 def build_summary(candidate_manifest: Path | None, discovery_manifest: Path | None, *,
                   provenance: Path | None = None, expected_run_id: str | None = None,
-                  expected_head: str | None = None) -> dict[str, Any]:
+                  expected_head: str | None = None, execution_plan: Path | None = None,
+                  l3_result: str | None = None) -> dict[str, Any]:
     candidate = read_json(candidate_manifest)
     discovery = read_json(discovery_manifest)
     identity = read_json(provenance)
@@ -48,7 +49,8 @@ def build_summary(candidate_manifest: Path | None, discovery_manifest: Path | No
         or str(identity.get("run_id")) != expected_run_id
         or identity.get("head_commit") != expected_head
     )
-    if invalid_identity:
+    l3_did_not_run = l3_result in {"skipped", "deferred"}
+    if invalid_identity or l3_did_not_run:
         candidate, discovery = {}, {}
     summary = _mapping(candidate.get("summary"))
     effectiveness = _mapping(candidate.get("discovery_effectiveness"))
@@ -89,10 +91,21 @@ def build_summary(candidate_manifest: Path | None, discovery_manifest: Path | No
             result[key] = None
     if not discovery:
         result.update(executed_plans=None, anomalies=None)
-    if invalid_identity:
+    if l3_did_not_run:
+        result.update(workflow_gate="not_run", no_candidate_reason=f"nightly_l3_{l3_result}",
+                      source_run_id=None, source_head=None)
+    elif invalid_identity:
         result["no_candidate_reason"] = "missing_or_mismatched_run_head_provenance"
     elif not candidate and not discovery:
         result["no_candidate_reason"] = "discovery_artifacts_unavailable"
+        plan = read_json(execution_plan)
+        selected = plan.get("selected_plan_keys")
+        if (expected_run_id and expected_head and plan.get("head_commit") == expected_head
+                and plan.get("schema_version") == "aistock_nightly_execution_plan_v1"
+                and plan.get("workflow_gate") == "passed" and isinstance(selected, list)
+                and all(isinstance(key, str) and key for key in selected)
+                and "nightly_bug_candidate_queue" not in selected):
+            result.update(workflow_gate="not_selected", no_candidate_reason="discovery_queue_not_selected")
     return result
 
 
@@ -126,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--candidate-manifest")
     parser.add_argument("--discovery-manifest")
     parser.add_argument("--provenance")
+    parser.add_argument("--execution-plan", type=Path)
+    parser.add_argument("--l3-result")
     parser.add_argument("--expected-run-id")
     parser.add_argument("--expected-head")
     args = parser.parse_args(argv)
@@ -133,7 +148,8 @@ def main(argv: list[str] | None = None) -> int:
     discovery = Path(args.discovery_manifest) if args.discovery_manifest else None
     payload = build_summary(candidate, discovery,
         provenance=Path(args.provenance) if args.provenance else None,
-        expected_run_id=args.expected_run_id, expected_head=args.expected_head)
+        expected_run_id=args.expected_run_id, expected_head=args.expected_head,
+        execution_plan=args.execution_plan, l3_result=args.l3_result)
     print(render_markdown(payload), end="")
     return 0
 
