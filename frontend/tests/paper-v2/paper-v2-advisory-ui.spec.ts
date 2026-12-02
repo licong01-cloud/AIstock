@@ -1,17 +1,53 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
-import type { AdvisoryEntryPrice } from "../../src/lib/api/advisory";
+import { advisoryApi, type AdvisoryEntryPrice } from "../../src/lib/api/advisory";
+
+test("M1 snapshot client coalesces same identity and one cancelled reader cannot abort another", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  let release!: () => void;
+  let sharedSignal: AbortSignal | undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  globalThis.fetch = async (_input, init) => {
+    calls += 1;
+    sharedSignal = init?.signal as AbortSignal;
+    await gate;
+    return new Response(JSON.stringify({ status: "NOT_CAPTURED" }));
+  };
+  try {
+    const first = new AbortController();
+    const second = new AbortController();
+    const a = advisoryApi.sectorEntryPrice("unit-coalesce", "2026-08-28", "list", first.signal);
+    const b = advisoryApi.sectorEntryPrice("unit-coalesce", "2026-08-28", "list", second.signal);
+    expect(calls).toBe(1);
+    first.abort();
+    await Promise.resolve();
+    expect(sharedSignal?.aborted).toBe(false);
+    release();
+    const values = await Promise.all([a, b]);
+    expect(values.every((value) => value.status === "NOT_CAPTURED")).toBe(true);
+    await advisoryApi.sectorEntryPrice("unit-coalesce", "2026-08-28", "list");
+    expect(calls).toBe(2); // A later refresh performs a fresh DB GET.
+  } finally { release(); globalThis.fetch = original; }
+});
 
 for (const [state, text] of [
   ["ACCEPTABLE_PRICE_SET", "9.95～9.96 CNY"],
   ["NO_ACCEPTABLE_PRICE", "未知节点不能判为不适合"],
   ["UNKNOWN_INPUT_OR_SUPPORT", "不能判为不推荐"],
   ["NOT_CONFIGURED", "不代表没有可盈利股票"],
+  ["NOT_CAPTURED", "尚无已保存的价格区间"],
+  ["GENERATING", "后台正在计算并保存价格区间"],
+  ["FAILED", "后台将按调度重试"],
+  ["MODEL_INPUT_INCOMPATIBLE", "不在此 M1 模型的适用范围"],
   ["IDENTITY_CONFLICT", "M1原名单、价格字段或角色不一致"],
 ] as const) {
   test(`M1 sector entry original-list presentation distinguishes ${state}`, async ({ page }) => {
     await mockShellApis(page);
     const accepted = state === "ACCEPTABLE_PRICE_SET";
-    const sector: JsonObject = state === "NOT_CONFIGURED" ? {} : {
+    const unfinished = ["NOT_CAPTURED", "GENERATING", "FAILED", "MODEL_INPUT_INCOMPATIBLE"].includes(state);
+    const sector: JsonObject = state === "NOT_CONFIGURED" ? {} : unfinished ? {
+      status: state, candidates: [], unmodeled_items: [],
+    } : {
       status: "COMPUTED", decision_date: "2026-06-04", target_date: "2026-06-05", model_sha256: "a".repeat(64),
       bundle_sha256: "b".repeat(64), config_sha256: "c".repeat(64), projection_sha256: "d".repeat(64),
       source_review_policy_sha256: "e".repeat(64), model_parent_policy_identity: "f".repeat(64), model_value_policy_identity: "a".repeat(64),
@@ -77,10 +113,8 @@ test("M1 sector entry original-list presentation discards late previous-list res
     await page.getByTestId(`advisory-view-list-version-${nextList.list_version_id}`).click();
     const card = page.getByTestId("advisory-sector-entry-price");
     await expect(card).toContainText("NO_CANDIDATES");
-    const lateResponse = page.waitForResponse((response) => response.url().includes("/sector-entry-price")
-      && new URL(response.url()).searchParams.get("list_version_id") === oldList.list_version_id);
     releaseOld();
-    await lateResponse;
+    // The old fetch is now aborted; there need not be an HTTP response event.
     await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     await expect(card).toContainText("NO_CANDIDATES");
     await expect(card).not.toContainText("NOT_CONFIGURED");

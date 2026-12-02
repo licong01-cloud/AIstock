@@ -1,5 +1,9 @@
 import { apiFetch, type JsonObject } from "./selectionCenter";
 
+// Only coalesce in-flight M1 reads; a later refresh still reads PostgreSQL again.
+type SectorRead = { promise: Promise<AdvisorySectorEntryDaily>; controller: AbortController; readers: number };
+const sectorReads = new Map<string, SectorRead>();
+
 export type AdvisoryPackageMode =
   | "single_package"
   | "fusion_pool"
@@ -572,7 +576,7 @@ export type AdvisorySectorEntryDaily = {
   program_id: string;
   requested_target_date: string | null;
   requested_list_version_id: string | null;
-  status: "NOT_CONFIGURED" | "COMPUTED" | "NO_CANDIDATES";
+  status: "NOT_CONFIGURED" | "COMPUTED" | "NO_CANDIDATES" | "NOT_CAPTURED" | "GENERATING" | "FAILED" | "INPUT_UNAVAILABLE" | "MODEL_INPUT_INCOMPATIBLE";
   decision_use: "NAVIGATION_ONLY";
   deployable: false;
   economic_effectiveness: "NOT_CONFIRMED";
@@ -586,6 +590,13 @@ export type AdvisorySectorEntryDaily = {
   bundle_sha256?: string;
   config_sha256?: string;
   projection_sha256?: string;
+  snapshot?: {
+    storage: "POSTGRES"; snapshot_id: string; status: "READY" | "GENERATING" | "FAILED";
+    config_identity: string; source_revision_sha256: string;
+    captured_at: string | null; completed_at: string | null;
+    source_evidence: "RECONSTRUCTED_DAILY_INPUTS_NOT_NATIVE_CAPTURE";
+  };
+  error?: { reason_code: string; error_type: string } | null;
   source_review_policy_sha256?: string | null;
   model_parent_policy_identity?: string;
   model_value_policy_identity?: string;
@@ -1425,11 +1436,40 @@ export const advisoryApi = {
   async economicEntryStatus(programId: string, targetTradeDate?: string): Promise<AdvisoryEconomicEntryStatus> {
     return apiFetch<AdvisoryEconomicEntryStatus>(`/advisory/programs/${encodeURIComponent(programId)}/entry-value/status${targetTradeDate ? `?target_trade_date=${encodeURIComponent(targetTradeDate)}` : ""}`);
   },
-  async sectorEntryPrice(programId: string, targetTradeDate?: string, listVersionId?: string): Promise<AdvisorySectorEntryDaily> {
+  async sectorEntryPrice(programId: string, targetTradeDate?: string, listVersionId?: string, signal?: AbortSignal): Promise<AdvisorySectorEntryDaily> {
     const query = new URLSearchParams();
     if (targetTradeDate) query.set("target_trade_date", targetTradeDate);
     if (listVersionId) query.set("list_version_id", listVersionId);
-    return apiFetch<AdvisorySectorEntryDaily>(`/advisory/programs/${encodeURIComponent(programId)}/sector-entry-price${query.size ? `?${query}` : ""}`);
+    const path = `/advisory/programs/${encodeURIComponent(programId)}/sector-entry-price${query.size ? `?${query}` : ""}`;
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    let read = sectorReads.get(path);
+    if (!read) {
+      const controller = new AbortController();
+      const entry: SectorRead = { controller, readers: 0,
+        promise: apiFetch<AdvisorySectorEntryDaily>(path, { signal: controller.signal }).finally(() => {
+          if (sectorReads.get(path) === entry) sectorReads.delete(path);
+        }) };
+      read = entry;
+      sectorReads.set(path, entry);
+    }
+    const active = read;
+    active.readers += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      active.readers -= 1;
+      // React strict effects may immediately subscribe again to the same identity.
+      queueMicrotask(() => {
+        if (active.readers === 0 && sectorReads.get(path) === active) {
+          sectorReads.delete(path);
+          active.controller.abort();
+        }
+      });
+    };
+    signal?.addEventListener("abort", release, { once: true });
+    try { return await active.promise; }
+    finally { signal?.removeEventListener("abort", release); release(); }
   },
   async economicEntryResearch(programId: string, bundleId: string, targetTradeDate: string): Promise<AdvisoryEconomicEntryResearch> {
     return apiFetch<AdvisoryEconomicEntryResearch>(`/advisory/programs/${encodeURIComponent(programId)}/entry-value/research?bundle_id=${encodeURIComponent(bundleId)}&target_trade_date=${encodeURIComponent(targetTradeDate)}`);
