@@ -14,7 +14,9 @@
 backend/services/advisory_model_first/economic_sector_{daily_service_v1,configuration_cache_v1,snapshot_repository_v1,snapshot_service_v1}.py；
 backend/services/advisory_forward/service.py；backend/routers/advisory.py；
 frontend/src/lib/api/advisory.ts；frontend/src/components/advisory/SectorEntryPriceCard.tsx；
-backend/tests/advisory_model_first/test_sector_snapshot*.py；
+backend/tests/advisory_model_first/test_economic_sector_configuration_cache_v1.py；
+backend/tests/advisory_model_first/test_economic_sector_snapshot_repository_v1.py；
+backend/tests/advisory_model_first/test_economic_sector_snapshot_service_v1.py；
 backend/tests/advisory_model_first/test_economic_sector_daily_routes_v1.py；
 frontend/tests/paper-v2/paper-v2-advisory-ui.spec.ts。
 归属登记只在既有 advisory_model_first_training 规则追加本迁移和本设计的精确路径，允许修改
@@ -73,12 +75,12 @@ UI：现有 Playwright M1 场景加快照状态/过期请求/多段区间覆盖�
 
 | design_item | implementation_refs | test_or_evidence | status | gap_or_exception |
 |---|---|---|---|---|
-| F-001 | economic_sector_snapshot_service_v1.py/read_day; advisory.py/get_advisory_sector_daily_service | backend/tests/advisory_model_first/test_sector_snapshot_service.py | passed | 无 |
-| F-002 | economic_sector_snapshot_repository_v1.py/complete; add_advisory_sector_price_snapshot_20261202.sql | backend/tests/advisory_model_first/test_sector_snapshot_dev_db.py | passed | 无 |
-| F-003 | economic_sector_snapshot_repository_v1.py/claim/complete/fail | backend/tests/advisory_model_first/test_sector_snapshot_dev_db.py | passed | 无 |
-| F-004 | advisory_forward/service.py/_sector_price_after_baseline; snapshot repository/lists/scanned | backend/tests/advisory_model_first/test_sector_snapshot_service.py; backend/tests/advisory_model_first/test_sector_snapshot_dev_db.py | passed | 无 |
-| F-005 | economic_sector_configuration_cache_v1.py; daily service/authority_pins | backend/tests/advisory_model_first/test_sector_snapshot_cache.py; artifact: X:/AIstock_temp/ADVISORY/m1-snapshot-delivery-20261202/cache-performance.json | passed | 无 |
-| F-006 | snapshot service/run_once; repository/sources/read | backend/tests/advisory_model_first/test_sector_snapshot_dev_db.py; backend/tests/advisory_model_first/test_sector_snapshot_service.py | passed | 无 |
+| F-001 | economic_sector_snapshot_service_v1.py/read_day; advisory.py/get_advisory_sector_daily_service | backend/tests/advisory_model_first/test_economic_sector_snapshot_service_v1.py | passed | 无 |
+| F-002 | economic_sector_snapshot_repository_v1.py/complete; add_advisory_sector_price_snapshot_20261202.sql | backend/tests/advisory_model_first/test_economic_sector_snapshot_repository_v1.py | passed | 无 |
+| F-003 | economic_sector_snapshot_repository_v1.py/claim/complete/fail | backend/tests/advisory_model_first/test_economic_sector_snapshot_repository_v1.py | passed | 无 |
+| F-004 | advisory_forward/service.py/_sector_price_after_baseline; snapshot repository/lists/scanned | backend/tests/advisory_model_first/test_economic_sector_snapshot_service_v1.py; backend/tests/advisory_model_first/test_economic_sector_snapshot_repository_v1.py | passed | 无 |
+| F-005 | economic_sector_configuration_cache_v1.py; daily service/authority_pins | backend/tests/advisory_model_first/test_economic_sector_configuration_cache_v1.py; artifact: X:/AIstock_temp/ADVISORY/m1-snapshot-delivery-20261202/cache-performance.json | passed | 无 |
+| F-006 | snapshot service/run_once; repository/sources/read | backend/tests/advisory_model_first/test_economic_sector_snapshot_repository_v1.py; backend/tests/advisory_model_first/test_economic_sector_snapshot_service_v1.py | passed | 无 |
 | F-007 | SectorEntryPriceCard.tsx; advisory.ts/sectorEntryPrice | frontend/tests/paper-v2/paper-v2-advisory-ui.spec.ts | passed | 无 |
 | F-008 | snapshot migration; repository; source/UI contracts | artifact: X:/AIstock_temp/ADVISORY/m1-snapshot-delivery-20261202/backend-affected-tests.xml; frontend/tests/paper-v2/paper-v2-advisory-ui.spec.ts | passed | 无 |
 
@@ -91,6 +93,7 @@ UI：现有 Playwright M1 场景加快照状态/过期请求/多段区间覆盖�
 RTK 一次 stdout flush 故障后使用同一 Python 直跑并保存 XML，不把包装器故障记为测试通过。
 首轮 PR CI 的 L0 将随机测试 ID 变量名识别为可能的凭证；改为 case_id，未放宽规则。
 补跑原生 nox L0 全部通过（4 条 MEDIUM：原有高级详情/序列化及测试数据，0 阻断），改名后的 9 项 DEV 再次通过。
+新增测试文件按现有 same-stem 约定命名，保留所有用例，避免不必要的旧模块全量回归；不改变 CI 选择规则。
 独立前端 3317 使用既有依赖，未安装依赖或启停用户服务；Next 产生的 tsconfig 类型路径已恢复。
 
 性能仅为受控测量：DEV 20 次已有连接的服务快照读取 P95 约 0.003s，不含 HTTP/网络/浏览器；

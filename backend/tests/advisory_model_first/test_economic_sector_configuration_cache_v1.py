@@ -1,3 +1,4 @@
+"""Content-verified configuration cache contracts (native same-stem discovery)."""
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 

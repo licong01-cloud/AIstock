@@ -14,7 +14,7 @@ import pytest
 from backend.services.advisory_model_first.economic_sector_snapshot_repository_v1 import SectorSnapshotRepository
 from backend.services.advisory_model_first.economic_sector_snapshot_service_v1 import AdvisorySectorSnapshotService
 from backend.services.strategy_package.runtime_variant import canonical_json_sha256 as sha
-from backend.tests.advisory_model_first.test_sector_snapshot_service import payload
+from backend.tests.advisory_model_first.test_economic_sector_snapshot_service_v1 import payload
 from backend.tests.paper_trading_v2.fixtures_dev_db import _dev_dsn
 
 pytestmark = pytest.mark.skipif(os.getenv("AISTOCK_DEV_DB_E2E") != "1", reason="existing DEV DB only")

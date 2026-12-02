@@ -1,3 +1,4 @@
+"""Database-only reader and isolated scheduled producer contracts."""
 from datetime import date, datetime, timezone
 from types import SimpleNamespace as NS
 
