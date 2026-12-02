@@ -43,28 +43,29 @@
     {
       "action": "scope_expansion",
       "actor": "codex",
-      "timestamp": "2026-12-02T08:28:56.113077+00:00",
-      "note": "CI run 46837545651 exposed the existing MetaLabel feature-source test double missing the new source_dataset contract; add the affected test file to update its fixture and verify source receipt propagation. No product scope expansion."
+      "note": "CI run 46837545651 exposed the existing MetaLabel feature-source test double missing the new source_dataset contract; add the affected test file to update its fixture and verify source receipt propagation. No product scope expansion.",
+      "timestamp": "2026-12-02T08:28:56.113077+00:00"
     }
   ],
   "evidence_uris": [],
   "expected": "New operations resolve the globally published dataset once and preserve its immutable identity through capture; subsequent operations automatically follow publication changes.",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261202_BUG-2301-advisory-m1-and-realtime-features-bypass-the-active-global-dataset-relea.json",
+      "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
       "backend/services/advisory_model_first/economic_sector_classification_source_v1.py",
       "backend/services/advisory_model_first/economic_sector_daily_service_v1.py",
+      "backend/services/advisory_model_first/lstm_observation_policy_v1.py",
       "backend/services/advisory_model_first/lstm_spo_shadow_v1.py",
       "backend/services/advisory_model_first/minute_information_set_contracts.py",
       "backend/services/advisory_model_first/minute_information_set_pipeline.py",
       "backend/services/advisory_model_first/model_inference.py",
       "backend/services/advisory_model_first/realtime_feature_source.py",
+      "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py",
+      "backend/tests/advisory_model_first/test_meta_label_runtime_inference.py",
       "backend/tests/advisory_model_first/test_minute_information_set_contracts.py",
       "backend/tests/advisory_model_first/test_minute_information_set_pipeline.py",
       "scripts/advisory_lstm_prospective_confirmation.py",
-      "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
-      "backend/services/advisory_model_first/lstm_observation_policy_v1.py",
-      "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py"
+      "tests/aistock_validation/bugs/20261202_BUG-2301-advisory-m1-and-realtime-features-bypass-the-active-global-dataset-relea.json"
     ],
     "added_files": [
       "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
@@ -72,20 +73,21 @@
       "backend/services/advisory_model_first/lstm_observation_policy_v1.py"
     ],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261202_BUG-2301-advisory-m1-and-realtime-features-bypass-the-active-global-dataset-relea.json",
+      "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
       "backend/services/advisory_model_first/economic_sector_classification_source_v1.py",
       "backend/services/advisory_model_first/economic_sector_daily_service_v1.py",
+      "backend/services/advisory_model_first/lstm_observation_policy_v1.py",
       "backend/services/advisory_model_first/lstm_spo_shadow_v1.py",
       "backend/services/advisory_model_first/minute_information_set_contracts.py",
       "backend/services/advisory_model_first/minute_information_set_pipeline.py",
       "backend/services/advisory_model_first/model_inference.py",
       "backend/services/advisory_model_first/realtime_feature_source.py",
+      "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py",
+      "backend/tests/advisory_model_first/test_meta_label_runtime_inference.py",
       "backend/tests/advisory_model_first/test_minute_information_set_contracts.py",
       "backend/tests/advisory_model_first/test_minute_information_set_pipeline.py",
       "scripts/advisory_lstm_prospective_confirmation.py",
-      "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
-      "backend/services/advisory_model_first/lstm_observation_policy_v1.py",
-      "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py"
+      "tests/aistock_validation/bugs/20261202_BUG-2301-advisory-m1-and-realtime-features-bypass-the-active-global-dataset-relea.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -230,8 +232,8 @@
   },
   "first_seen_at": "2026-12-02T07:10:53.103791Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "4f69638944d6c492e6c179019e47b5295b97a080",
+  "fixed_at": "2026-12-02T08:57:20Z",
   "fresh_process_readback": {
     "database_connections": 0,
     "ignored_legacy_data_references_not_read": true,
@@ -260,6 +262,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7526",
   "pre_execution_review": {
     "code_context": "scoped graph is stale and omits current symbols; use exact symbol references and direct tests",
     "correctness": [
@@ -299,6 +302,7 @@
     "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -310,17 +314,39 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2301",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "40df6de3371b2656",
+    "recorded_at": "2026-12-02T08:57:57.784524Z",
+    "runtime_contract_digest": "68c6a6acab6880e23b3cf1c19314b475b3c445b4ba4e90c84295ba1918548948",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "be08a2927934557d073a3a7f504a2407fb9e812e",
+    "source_merge_commit": "4f69638944d6c492e6c179019e47b5295b97a080",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7526",
+    "validation_evidence": [
+      "validation-receipt: id=92c652f603f1b68c commit=be08a2927934557d073a3a7f504a2407fb9e812e kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`",
+      "validation-receipt: id=8eb1dbdf87310b45 commit=be08a2927934557d073a3a7f504a2407fb9e812e kind=pytest plan=direct status=passed command=`pytest backend/tests/advisory_model_first/test_meta_label_runtime_inference.py backend/tests/advisory_model_first/test_model_inference.py backend/tests/advisory_model_first/test_realtime_feature_source.py backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py backend/tests/advisory_model_first/test_minute_information_set_contracts.py -q -x` result=`59 passed`"
+    ],
+    "validation_evidence_digest": "c745426c0d0f50a543104189bc682e9b3ec67e876bbea1fd2878bad5acd4e934"
+  },
   "source_review": {
     "completeness": "passed",
     "correctness": "passed",
+    "final_followup": "Minute provider URI now comes from the shared node resolver; the module neither appends a provider directory nor imposes a private layout suffix. Published provider URI is part of the immutable request identity.",
     "partial_or_placeholder_delivery": "none",
     "runtime_activation": "pending user-owned restart; no production writes or task starts",
     "silent_error_or_fake_success": "none",
     "unapproved_gates_or_manual_controls": "none; global source binding is the explicitly requested invariant",
-    "unapproved_semantic_changes": "none; registered observation RULE hash unchanged; UNKNOWN preserved",
-    "final_followup": "Minute provider URI now comes from the shared node resolver; the module neither appends a provider directory nor imposes a private layout suffix. Published provider URI is part of the immutable request identity."
+    "unapproved_semantic_changes": "none; registered observation RULE hash unchanged; UNKNOWN preserved"
   },
-  "status": "open",
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "advisory.model_first"
   ],
@@ -337,11 +363,15 @@
       "tests": 107
     },
     {
+      "evidence": "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2301-node-resolver-tests.xml",
       "kind": "final_affected_regression",
-      "tests": 23,
       "result": "passed",
-      "evidence": "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2301-node-resolver-tests.xml"
+      "tests": 23
     }
+  ],
+  "validation_evidence": [
+    "validation-receipt: id=92c652f603f1b68c commit=be08a2927934557d073a3a7f504a2407fb9e812e kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`",
+    "validation-receipt: id=8eb1dbdf87310b45 commit=be08a2927934557d073a3a7f504a2407fb9e812e kind=pytest plan=direct status=passed command=`pytest backend/tests/advisory_model_first/test_meta_label_runtime_inference.py backend/tests/advisory_model_first/test_model_inference.py backend/tests/advisory_model_first/test_realtime_feature_source.py backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py backend/tests/advisory_model_first/test_minute_information_set_contracts.py -q -x` result=`59 passed`"
   ],
   "verification_budget": {
     "budget": "standard",
