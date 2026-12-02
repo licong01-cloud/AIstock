@@ -21,6 +21,19 @@ from backend.services.advisory_model_first.minute_information_set_pipeline impor
 from backend.tests.advisory_model_first._test_support import eight_block_cpcv_paths as _paths
 
 
+def test_new_minute_preparation_refuses_module_source_override_before_reading_research(monkeypatch):
+    from backend.services.advisory_model_first import active_dataset_inputs_v1 as inputs
+    from backend.services.advisory_model_first import minute_information_set_pipeline as pipeline
+    monkeypatch.setattr(pipeline, "_require_formal_environment", lambda: None)
+    monkeypatch.setattr(inputs, "freeze_global_minute_source_v1", lambda: dict(
+        provider_uri="/published/current/components/minute_bin_candidate", snapshot_id="current"))
+    monkeypatch.setattr(pipeline, "_read_leg_bundle", lambda *_: pytest.fail("source override reached research assets"))
+    with pytest.raises(AdvisoryModelFirstError, match="cannot override"):
+        pipeline.prepare_minute_information_set_request(leg_bundle_path="unused", n2a_bundle_path="unused",
+            n1_bundle_path="unused", source_spike_receipt_path="unused", minute_provider_uri="/private/old",
+            repository_root="unused", output_root="unused", output_path="unused")
+
+
 def _request() -> FrozenMinuteInformationSetRequestV1:
     return FrozenMinuteInformationSetRequestV1.model_construct(
         request_id="advn3minreq_" + "1" * 24,

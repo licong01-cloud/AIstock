@@ -267,6 +267,7 @@ class LstmSpoShadowService:
 
     def status(self, *, program_id, target_date=None):
         from .lstm_top10_business_review_v1 import CONTRACT, research_assessment, review_day, summarize
+        from .lstm_observation_policy_v1 import observation_window
         if program_id != PROGRAM:
             return dict(status="NOT_APPLICABLE", program_id=program_id)
         release = self._release()
@@ -301,6 +302,7 @@ class LstmSpoShadowService:
                 last_waiting = None
         return dict(status="SHADOW_ONLY" if enabled() else "PAUSED", program_id=PROGRAM, release=release, days=days, selected=details,
                     business_contract=CONTRACT, business_summary=summarize(days), research_assessment=research_assessment(release),
+                    observation_window=observation_window(),
                     captured_days=len(days), complete_days=len(complete),
                     mean_delta_bps=sum(v["delta_bps"] for v in complete)/len(complete) if complete else None,
                     missed=[read_packet(p) for p in sorted((self.root / "days").glob("*/missed.json"))],
