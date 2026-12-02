@@ -1093,8 +1093,9 @@ def _raise_economic_entry_http(exc):
         "error_type": type(exc).__name__}) from exc
 
 
-def get_advisory_sector_daily_service() -> AdvisorySectorDailyServiceV1:
-    return AdvisorySectorDailyServiceV1()
+def get_advisory_sector_daily_service():
+    from backend.services.advisory_model_first.economic_sector_snapshot_service_v1 import AdvisorySectorSnapshotService
+    return AdvisorySectorSnapshotService()
 
 
 class GenericDailyPriceListQuery(BaseModel):
@@ -1150,7 +1151,7 @@ def sector_entry_price(program_id: str, target_trade_date: date | None = Query(N
         state = {"ADVISORY_SECTOR_FROZEN_LIST_NOT_READY": "FROZEN_LIST_NOT_READY",
                  "ADVISORY_SECTOR_MODEL_INPUT_INCOMPATIBLE": "MODEL_INPUT_INCOMPATIBLE"}.get(reason, "INPUT_UNAVAILABLE")
         import psycopg2
-        unavailable = isinstance(exc, psycopg2.OperationalError) or reason.endswith("QUERY_FAILED")
+        unavailable = isinstance(exc, psycopg2.Error) or reason.endswith("QUERY_FAILED")
         raise HTTPException(status_code=503 if unavailable else 409, detail={"status": state,
             "reason_code": reason, "error_type": type(exc).__name__, "deployable": False}) from exc
 

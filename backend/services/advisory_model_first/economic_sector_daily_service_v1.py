@@ -58,10 +58,16 @@ class SectorDailyConfigurationV1:
     pit_universe_key: str | None
     config_sha256: str
     pins: tuple
+    authority_pins: tuple = ()
+
+    @property
+    def source_identity(self):
+        return sha([(str(path), digest, size) for path, digest, size in (*self.pins, *self.bundle.source_pins, *self.authority_pins)])
 
     def verify_unchanged(self):
-        for path, digest, size in self.pins:
-            body = _read_file(path, 2 * 1024**2)
+        self.bundle.verify_unchanged()
+        for path, digest, size in (*self.pins, *self.authority_pins):
+            body = _read_file(path, max(size, 1))
             if (hashlib.sha256(body).hexdigest(), len(body)) != (digest, size):
                 _invalid("daily configuration or source metadata changed during consumption")
 
@@ -111,6 +117,7 @@ def load_sector_daily_configuration_v1(path):
         if crosswalk[row["industry_code"]] is not None
     }
     resolver = None
+    authority_pins = ()
     authority_root = config["classification_authority_root"]
     if authority_root is not None:
         root = Path(authority_root)
@@ -126,6 +133,8 @@ def load_sector_daily_configuration_v1(path):
             known_taxonomy_versions=((receipt.taxonomy_contract_id, receipt.taxonomy_version),),
         )
         reads.read(root / "candidate_bundle_manifest.json")
+        authority_pins = tuple((root / name, entry["sha256"], entry["size_bytes"])
+                               for name, entry in sorted(published.manifest["files"].items()))
     loaded = SectorDailyConfigurationV1(
         bundle,
         roles,
@@ -137,6 +146,7 @@ def load_sector_daily_configuration_v1(path):
         config["pit_universe_key"],
         sha(config),
         tuple((file, digest, size) for file, (digest, size) in reads.pins.items()),
+        authority_pins,
     )
     loaded.verify_unchanged()
     return loaded
@@ -153,7 +163,10 @@ class AdvisorySectorDailyServiceV1:
         family_factory=None,
     ):
         self._path = config_path or os.getenv("AISTOCK_ADVISORY_SECTOR_PRICE_CONFIG", "").strip() or None
-        self._load = config_loader or load_sector_daily_configuration_v1
+        if config_loader is None:
+            from .economic_sector_configuration_cache_v1 import cached_sector_configuration
+            config_loader = cached_sector_configuration
+        self._load = config_loader
         self._session = session_factory or (lambda: BoundedEntryReadSession(EntryWorkBudget(30.0)))
         self._list_source = list_source_factory or EconomicSectorPublishedListSourceV1
         self._family = family_factory or self._build_family

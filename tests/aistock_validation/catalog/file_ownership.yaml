@@ -178,6 +178,8 @@ rules:
       - backend/services/advisory_forward/notification_transport.py
       - backend/services/advisory_forward/scheduler.py
       - backend/db/migrations/add_advisory_notifications_20261114.sql
+      - backend/db/migrations/add_advisory_sector_price_snapshot_20261202.sql
+      - docs/architecture/advisory_sector_price_snapshot_f1_design_20261202.md
       - docs/architecture/advisory_notifications_f2_design_20261114.md
       - backend/tests/advisory_model_first/**
       - scripts/advisory_forward_recover.py
