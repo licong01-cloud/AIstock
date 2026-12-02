@@ -23,17 +23,17 @@ MIGRATION = Path(__file__).resolve().parents[2] / "db/migrations/add_advisory_se
 
 def seed(conn):
     """Minimum DEV-only parents, not copied production rows or enabled programs."""
-    token = "test_int_m1_" + uuid4().hex
-    program, binding, review, list_id = [token + suffix for suffix in ("_p", "_b", "_r", "_l")]
+    case_id = "test_int_m1_" + uuid4().hex
+    program, binding, review, list_id = [case_id + suffix for suffix in ("_p", "_b", "_r", "_l")]
     with conn.cursor() as cur:
         cur.execute("""INSERT INTO app.advisory_program(program_id,program_name,status,target_count,package_mode,
             package_ids,package_weights,package_set_hash,review_policy,review_policy_sha256,
             entry_price_basis,exit_price_basis,review_schedule,program_payload_json)
             VALUES (%s,%s,'DRAFT',20,'single_package','[]','{}',%s,'{}',%s,
-                'next_open_executable','next_open_executable','{}','{}')""", (program, token, sha(token), sha(token)))
+                'next_open_executable','next_open_executable','{}','{}')""", (program, case_id, sha(case_id), sha(case_id)))
         cur.execute("""INSERT INTO app.advisory_strategy_binding_version(binding_version_id,program_id,program_version,
             package_mode,package_ids,package_weights,package_set_hash,activation_status,binding_payload_json)
-            VALUES (%s,%s,1,'single_package','[]','{}',%s,'DRAFT','{}')""", (binding, program, sha(token)))
+            VALUES (%s,%s,1,'single_package','[]','{}',%s,'DRAFT','{}')""", (binding, program, sha(case_id)))
         cur.execute("""INSERT INTO app.advisory_review_run(review_run_id,program_id,binding_version_id,trade_date,
             run_type,status,data_source,run_payload_json) VALUES (%s,%s,%s,'2026-08-28','RUN','SUCCEEDED','DEV_TEST','{}')""",
             (review, program, binding))
