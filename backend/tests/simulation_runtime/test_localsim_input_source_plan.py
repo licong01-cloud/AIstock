@@ -418,8 +418,8 @@ def test_mixed_catchup_picks_published_generation_for_the_uncommitted_suffix(tmp
     assert child.simulation_account_id == original.simulation_account_id
     assert child.start_trade_date == all_days[2] and child.end_trade_date == all_days[3]
     assert child_plan["first_database_day"] == CALENDAR[3]
-    assert original_plan["qe_native_panels"]["factor_panels"]["1" * 64]["sha256"] == "2" * 64
-    assert child_plan["qe_native_panels"]["factor_panels"]["1" * 64]["sha256"] == "4" * 64
+    assert original_plan["replay_panel_policy"] == child_plan["replay_panel_policy"]
+    assert original_plan["file_source"]["binding"]["binding_hash"] != child_plan["file_source"]["binding"]["binding_hash"]
     assert inputs.frozen_source_plan(repository.get_release(first.release.release_id)) == original_plan
 
 

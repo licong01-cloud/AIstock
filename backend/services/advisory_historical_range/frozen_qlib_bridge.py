@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timezone
 from functools import cached_property
-from hashlib import sha256
 from importlib.metadata import version
 import json
 import os
@@ -25,13 +24,10 @@ from backend.services.strategy_package.runtime_schema import find_alpha158_node,
 
 from . import input_source_plan as sources
 from .frozen_qlib_batch import FrozenQlibBatch, native_workspace_conf
-from .inference_session import generated_factor_sources
+from .inference_session import frozen_code_identity, generated_factor_sources
 
 
 SCHEMA = "frozen_qe_panel_inputs_v1"
-RELEASE_SCHEMA = "frozen_qe_panel_release_v1"
-PUBLISHED_RELEASE_SCHEMA = "frozen_qe_panel_release_v2"
-PUBLISHED_ASSET_ID = "qe-historical-replay-panels"
 MODE = "frozen_qlib_range_v1"
 PANEL_ROLE = "qe_factor_panel"
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -65,95 +61,13 @@ def validate_panel_binding(value: dict, file_source: dict) -> str:
     return digest(value)
 
 
-def configured_panel_binding(file_source, package_identity):
-    """Select the admitted panels for a new task's exact package version."""
-    if file_source is None or package_identity is None:
-        return None
-    try:
-        published = _published_panel_release(file_source)
-        if published is not None:
-            return _package_panel_binding(published, file_source, package_identity)
-        # Pre-registry releases can still use an explicitly admitted legacy manifest.
-        location = os.getenv("AISTOCK_FROZEN_QE_PANEL_MANIFEST")
-        if not location:
-            return None
-        volume = Path("X:/" if os.name == "nt" else "/mnt/x").resolve()
-        path = Path(location).resolve(strict=True)
-        if not any(path.is_relative_to(volume / name) for name in ("AIstock_temp", "AIstock_shared_inputs")):
-            raise ValueError("QE native panel manifest must be in an owned X artifact root")
-        return _package_panel_binding(json.loads(path.read_bytes()), file_source, package_identity)
-    except (KeyError, OSError, TypeError, ValueError) as exc:
-        raise sources.SourcePlanError("SOURCE_QE_PANEL_RELEASE_INVALID", owner="Data", detail=str(exc)) from exc
-
-
-def _published_panel_release(file_source):
-    binding = file_source["binding"]
-    profile = binding["profile"]
-    components = profile.get("components", {})
-    locator = components.get("derived_asset_registry_path")
-    if locator is None and "derived_asset_registry_sha256" not in components:
-        return None
-    root = Path(profile["controller_paths"]["candidate_root"]).resolve(strict=True)
-    registry_path = Path(locator).resolve(strict=True)
-    if not registry_path.is_relative_to(root):
-        raise ValueError("derived asset registry is outside the active dataset release")
-    manifest_sha = components["dataset_manifest_sha256"]
-    registry = _read_release_json(registry_path, components["derived_asset_registry_sha256"])
-    if (registry["schema_version"] != "aistock_dataset_derived_asset_registry_v1"
-            or registry["source_dataset_manifest_sha256"] != manifest_sha
-            or not isinstance(registry["assets"], list)):
-        raise ValueError("derived asset registry differs from the active dataset release")
-    assets = [asset for asset in registry["assets"] if asset["asset_id"] == PUBLISHED_ASSET_ID]
-    if not assets:
-        return None
-    if len(assets) != 1 or assets[0]["schema_version"] != PUBLISHED_RELEASE_SCHEMA:
-        raise ValueError("active dataset has an ambiguous or unsupported QE panel registration")
-    asset = assets[0]
-    value = _read_release_json(inside(registry_path.parent, asset["path"]), asset["sha256"])
-    if (set(value) != {"schema_version", "source_dataset_manifest_sha256", "node_id", "packages", "factor_panels"}
-            or value["schema_version"] != PUBLISHED_RELEASE_SCHEMA
-            or value["source_dataset_manifest_sha256"] != manifest_sha):
-        raise ValueError("QE panel manifest differs from the active dataset release")
-    # The final profile contains the registry hash. Bind to that profile only
-    # after publication to avoid making the manifest depend on its own hash.
-    return {"schema_version": RELEASE_SCHEMA, "packages": value["packages"], "panel_binding": {
-        "schema_version": SCHEMA, "file_binding_hash": binding["binding_hash"],
-        "node_id": value["node_id"], "factor_panels": value["factor_panels"],
-    }}
-
-
-def _read_release_json(path: Path, expected_sha: str) -> dict:
-    payload = path.read_bytes()
-    if sha256(payload).hexdigest() != expected_sha:
-        raise ValueError(f"published artifact digest differs: {path.name}")
-    value = json.loads(payload)
-    if not isinstance(value, dict):
-        raise ValueError(f"published artifact must be a JSON object: {path.name}")
-    return value
-
-
-def _package_panel_binding(value, file_source, package_identity):
-    if (not isinstance(value, dict) or set(value) != {"schema_version", "packages", "panel_binding"}
-            or value["schema_version"] != RELEASE_SCHEMA or not isinstance(value["packages"], dict)):
-        raise ValueError("QE native release manifest requires a package roster")
-    package_id, manifest_sha256 = package_identity
-    if package_id not in value["packages"]:
-        return None
-    record = value["packages"][package_id]
-    if (not isinstance(record, dict) or set(record) != {"manifest_sha256", "factor_keys"}
-            or record["manifest_sha256"] != manifest_sha256 or not _HASH.fullmatch(manifest_sha256)):
-        raise ValueError("QE native release does not admit this package manifest")
-    binding = value["panel_binding"]
-    validate_panel_binding(binding, file_source)
-    keys = record["factor_keys"]
-    if (not isinstance(keys, list) or not keys or any(not isinstance(key, str) for key in keys)
-            or len(keys) != len(set(keys)) or not set(keys).issubset(binding["factor_panels"])):
-        raise ValueError("QE native release has missing or duplicate panels for this package")
-    return {**binding, "factor_panels": {key: binding["factor_panels"][key] for key in keys}}
-
-
 def workspace_factor_key(workspace: Path) -> str:
     """Bind the raw factor panel to the admitted scripts and observation contract."""
+    observation, paths, _ = _workspace_factor_sources(workspace)
+    return digest({"observation": observation, "factors": {k: file_sha256(v) for k, v in paths.items()}})
+
+
+def _workspace_factor_sources(workspace: Path):
     manifest = json.loads((workspace / "manifest.json").read_bytes())
     observation = manifest.get("observation_panel")
     if not isinstance(observation, dict) or observation.get("mode") != "reference_factor_intersection":
@@ -165,12 +79,64 @@ def workspace_factor_key(workspace: Path) -> str:
              else {p.stem: p for p in (workspace / "factors").glob("*.py")})
     if not names or names != paths.keys():
         raise ValueError("Frozen factor scripts differ from their QE panel identity")
-    return digest({"observation": observation, "factors": {k: file_sha256(v) for k, v in paths.items()}})
+    return observation, paths, tuple(order["dynamic_factors"])
 
 
-def registered_provider_root(plan):
+def replay_native_workspaces(workspaces, policy):
+    """Select by the package's actual model/processor pair, including new package IDs."""
+    admitted = set()
+    pairs = {}
+    for workspace in workspaces:
+        manifest = json.loads((workspace / "manifest.json").read_bytes())
+        provenance = manifest.get("diagnostics") or {}
+        if (provenance.get("source_workspace_type") != "strategy_package_asset_store"
+                or provenance.get("package_id") != policy["package_id"]
+                or provenance.get("package_manifest_sha256") != policy["package_manifest_sha256"]):
+            raise ValueError("historical replay requires the formal assets of its admitted package manifest")
+        order = json.loads((workspace / "factor_order.json").read_bytes())
+        observation = manifest.get("observation_panel") or {}
+        primary = manifest["primary_assets"]
+        if (observation.get("mode") != "reference_factor_intersection"
+                or observation.get("schema_version") != ("qe_observation_panel_v2" if order["alpha158_factors"]
+                                                          else "qe_observation_panel_v1")
+                or order["factor_order"] != order["alpha158_factors"] + order["dynamic_factors"]
+                or not order["dynamic_factors"] or not primary.get("dataset_processor_relpath")):
+            continue
+        assets = tuple(workspace / primary[k] for k in ("model_weight_relpath", "dataset_processor_relpath"))
+        key = (tuple(file_sha256(path) for path in assets), frozen_code_identity(workspace))
+        if key not in pairs:
+            pairs[key] = _native_model_pair(workspace, assets)
+        if pairs[key]:
+            admitted.add(workspace)
+    return admitted
+
+
+def _native_model_pair(workspace, assets):
+    from qlib.contrib.model.gbdt import LGBModel
+    from qlib.contrib.model.pytorch_general_nn import GeneralPTNN
+    from qlib.data.dataset import DatasetH, TSDatasetH
+    from qlib.data.dataset.handler import DataHandlerLP
+    from backend.inference_engine import _load_admitted_strategy_package_pickle
+    from .inference_session import frozen_model_code_environment
+
+    with frozen_model_code_environment(workspace):
+        model, processor = map(_load_admitted_strategy_package_pickle, assets)
+        return (type(getattr(processor, "handler", None)) is DataHandlerLP and
+                (isinstance(model, LGBModel) and type(processor) is DatasetH or
+                 isinstance(model, GeneralPTNN) and type(processor) is TSDatasetH))
+
+
+def registered_provider_root(plan, controller_root=None):
     profile = plan["file_source"]["binding"]["profile"]
-    return Path(profile["node_bindings"][plan["qe_native_panels"]["node_id"]]["candidate_root"])
+    if "qe_native_panels" in plan:
+        return Path(profile["node_bindings"][plan["qe_native_panels"]["node_id"]]["candidate_root"])
+    if os.name != "nt":
+        replica = profile.get("node_bindings", {}).get("wsl2-5080", {}).get("candidate_root")
+        if replica:
+            path = Path(replica)
+            if path.is_absolute() and path.is_dir():
+                return path
+    return controller_root
 
 
 def verify_prefetched_panel_generation(plan, dataset):
@@ -190,9 +156,10 @@ def verify_prefetched_panel_generation(plan, dataset):
 class FrozenQlibBridge:
     """Shared score generation controlled by an existing historical worker."""
 
-    def __init__(self, plan, panel_store):
+    def __init__(self, plan, panel_store, replay_panels=None):
         self.plan = plan
-        self.binding = plan["qe_native_panels"]
+        self.binding = plan.get("qe_native_panels")
+        self.replay_panels = replay_panels
         self.panel_store = panel_store
         self.volume = Path("X:/" if os.name == "nt" else "/mnt/x").resolve()
         self.groups = {}
@@ -239,13 +206,18 @@ class FrozenQlibBridge:
             raise ValueError(f"QE source artifact changed after validation {path.name}")
         return saved[1]
 
-    def _workspace(self, workspace):
+    def _workspace(self, workspace, dataset=None):
         if workspace not in self.groups:
             factor_key = workspace_factor_key(workspace)
-            ref = self.binding["factor_panels"].get(factor_key)
-            if ref is None:
-                raise ValueError("Admitted QE factor panel is missing for this package")
-            panel = inside(self.volume, ref["path"])
+            if self.binding is not None:
+                ref = self.binding["factor_panels"].get(factor_key)
+                if ref is None:
+                    raise ValueError("Admitted QE factor panel is missing for this package")
+                panel = inside(self.volume, ref["path"])
+            else:
+                observation, paths, columns = _workspace_factor_sources(workspace)
+                panel, ref = self.replay_panels.open(dataset, factor_sources=paths,
+                                                     observation=observation, columns=columns)
             manifest = json.loads((workspace / "manifest.json").read_bytes())
             order_path = workspace / "factor_order.json"
             order = json.loads(order_path.read_bytes())
@@ -278,13 +250,13 @@ class FrozenQlibBridge:
             self.retry_alpha_dates.update(days)
 
     def verify_retry(self, dataset, workspace, route, saved):
-        _, panel, ref, alpha, _ = self._workspace(workspace)
+        _, panel, ref, alpha, _ = self._workspace(workspace, dataset)
         observed = saved["input_context"]["qe_native_input"]
         first = sources._day(observed["first_sequence_date"])
         end = sources._day(route["data_cutoff"])
         self._verify_files(dataset, panel, ref, alpha, first, end)
         if (observed["panel_sha256"] != ref["sha256"] or observed["producer_sha256"] != ref["producer_sha256"]
-                or observed["binding_hash"] != route["qe_native_panel_binding_hash"]):
+                or observed["binding_hash"] != _panel_route_identity(route)):
             raise ValueError("QE native checkpoint differs from the admitted source generation")
 
     def finish_retry(self, dataset):
@@ -297,7 +269,7 @@ class FrozenQlibBridge:
         """Score each model identity once per cutoff interval, then project its dates."""
         groups = defaultdict(list)
         for ordinal, (clocks, workspace, _, _) in requests.items():
-            groups[self._workspace(workspace)[0]].append(ordinal)
+            groups[self._workspace(workspace, dataset)[0]].append(ordinal)
         start_at = min(request[0].data_cutoff for request in requests.values())
         end_at = max(request[0].data_cutoff for request in requests.values())
         left = dataset._day_positions[start_at]
@@ -358,6 +330,8 @@ class FrozenQlibBridge:
                 )
         dataset.assert_unchanged()
         self.stats = {**batch.cache_stats, "stage_seconds": batch.stage_seconds}
+        if self.replay_panels is not None:
+            self.stats["replay_panel_preparation"] = self.replay_panels.stats
 
     def _sequence_length(self, workspace):
         from backend.inference_engine import _saved_qe_step_len
@@ -399,7 +373,7 @@ class FrozenQlibBridge:
         window = {"window_start_date": str(start), "required_window": required, "window_resolution": "frozen_file_calendar"}
         window_hash = digest({"calendar_identity_hash": calendar_identity, **window})
         universe_hash = digest(members)
-        native = {"binding_hash": route["qe_native_panel_binding_hash"], "panel_sha256": ref["sha256"],
+        native = {"binding_hash": _panel_route_identity(route), "panel_sha256": ref["sha256"],
                   "producer_sha256": ref["producer_sha256"], "first_sequence_date": str(sequence_start),
                   "last_score_date": str(cutoff), "source": MODE}
         context = {
@@ -441,3 +415,7 @@ class FrozenQlibBridge:
                              "effective_trade_date": day, "universe_members": members,
                              "unscored_members": [{"symbol": code, "availability": "UNKNOWN"}
                                                   for code in members if code not in scored]}}
+
+
+def _panel_route_identity(route):
+    return route.get("qe_native_panel_binding_hash") or route["replay_panel_binding_hash"]

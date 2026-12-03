@@ -156,6 +156,7 @@ def _coverage(snapshot: dict, policy: dict) -> dict:
 
 PREDICTION_POLICY = "frozen_prediction_cutoff_v1"
 CONFIGURED_QE_PANELS = object()
+REPLAY_PANEL_POLICY = "owned_frozen_factor_panel_v1"
 
 
 def _prediction_route(row: dict, body: dict, coverage: dict, file_end: str) -> dict:
@@ -267,9 +268,12 @@ def build_source_plan(*, mode: str, consumer_scope: str, run_id: str, days: list
     body["component_coverage"] = _coverage(file, native_policy) if file is not None else {}
     body["routes"] = _routes(body)
     if qe_native_panels is CONFIGURED_QE_PANELS:
-        from .frozen_qlib_bridge import configured_panel_binding
-        qe_native_panels = (configured_panel_binding(file, package_identity)
-                            if has_file_predictions(body) else None)
+        qe_native_panels = None
+        if package_identity is not None and has_file_predictions(body):
+            package_id, manifest_sha256 = package_identity
+            body["replay_panel_policy"] = {"schema_version": REPLAY_PANEL_POLICY, "package_id": package_id,
+                                           "package_manifest_sha256": manifest_sha256}
+            _validate_replay_panel_policy(body)
     if qe_native_panels is not None:
         from .frozen_qlib_bridge import validate_panel_binding
         if file is None:
@@ -291,6 +295,15 @@ def _uses_runtime_pit(body: dict) -> bool:
 
 def has_file_predictions(plan: dict) -> bool:
     return any(row.get("prediction_input", row)["source"] == "DATASET_FILES" for row in plan["routes"])
+
+
+def _validate_replay_panel_policy(body: dict) -> None:
+    policy = body["replay_panel_policy"]
+    if (not isinstance(policy, dict) or set(policy) != {"schema_version", "package_id", "package_manifest_sha256"}
+            or policy["schema_version"] != REPLAY_PANEL_POLICY or not isinstance(policy["package_id"], str)
+            or not policy["package_id"] or not _sha(policy["package_manifest_sha256"])
+            or "qe_native_panels" in body or body["file_source"] is None or not has_file_predictions(body)):
+        raise SourcePlanError("SOURCE_REPLAY_PANEL_POLICY_INVALID")
 
 
 def _validate_runtime_identity(body: dict) -> None:
@@ -319,6 +332,8 @@ def validate_source_plan(plan: dict, *, consumer_scope: str, run_id: str) -> dic
         validate_panel_binding(body["qe_native_panels"], body["file_source"])
     if _routes(body) != body["routes"]:
         raise SourcePlanError("SOURCE_PLAN_ROUTES_MISMATCH")
+    if "replay_panel_policy" in body:
+        _validate_replay_panel_policy(body)
     coverage = _coverage(body["file_source"], body["native_policy"]) if body["file_source"] is not None else {}
     if coverage != body.get("component_coverage"):
         raise SourcePlanError("SOURCE_PLAN_COVERAGE_MISMATCH")
@@ -349,6 +364,8 @@ def resolve_prediction_source(plan: dict, clocks: SelectionSignalDayV1) -> dict:
                                          if route["source"] == "DATABASE" else None)
     if "qe_native_panels" in plan and route["source"] == "DATASET_FILES":
         route["qe_native_panel_binding_hash"] = digest(plan["qe_native_panels"])
+    if "replay_panel_policy" in plan and route["source"] == "DATASET_FILES":
+        route["replay_panel_binding_hash"] = digest([plan["replay_panel_policy"], route["file_binding_hash"]])
     return route
 
 
@@ -457,6 +474,8 @@ def input_receipt(route: dict, payload: dict) -> dict:
     context = payload.get("input_context", {})
     native = context.get("qe_native_input")
     native_hash = route.get("qe_native_panel_binding_hash")
+    if native is not None and native_hash is None:
+        native_hash = route.get("replay_panel_binding_hash")
     if native_hash is not None:
         from .frozen_qlib_bridge import MODE, PANEL_ROLE
         required = {"pit_universe", "trading_calendar", PANEL_ROLE}

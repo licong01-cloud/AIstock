@@ -188,7 +188,7 @@ def frozen_model_code_environment(workspace: Path):
 
 
 @contextmanager
-def inference_output_lease(output: Path):
+def inference_output_lease(output: Path, *, wait: bool = False):
     """One writer per own-run output; OS lock releases on crash, no PID control.
 
     The persistent one-byte lock file is not a success marker. Its path must
@@ -207,10 +207,10 @@ def inference_output_lease(output: Path):
         try:
             if os.name == "nt":
                 import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             raise RuntimeError("this own-run inference output already has a writer") from exc
         try:

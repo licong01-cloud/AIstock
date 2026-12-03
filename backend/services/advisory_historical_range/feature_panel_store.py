@@ -57,6 +57,12 @@ def _checked_panel(path: Path, dtype_by_column: dict[str, str], *, expected_size
     return _panel_from_columns(frame, arrays), digest
 
 
+def published_panel_bytes(root: Path) -> int:
+    frames = sum(path.stat().st_size for path in root.glob("*/*/panel.parquet"))
+    raw_panels = sum(path.stat().st_size for path in root.glob("replay-inputs-v1/*/replay-panel.parquet"))
+    return frames + raw_panels
+
+
 class FeaturePanelStore:
     def __init__(self, *, root: Path, max_bytes: int) -> None:
         self.root = root.resolve()
@@ -112,9 +118,7 @@ class FeaturePanelStore:
             # All writers use this lease. Charge each successful rename against
             # one census so neighboring partitions cannot exceed the budget.
             with inference_output_lease(self.root / "publication"):
-                remaining = self.max_bytes - sum(
-                    path.stat().st_size for path in self.root.glob("*/*/panel.parquet")
-                )
+                remaining = self.max_bytes - published_panel_bytes(self.root)
                 for key, frame, entry in entries:
                     if remaining <= 0:
                         break

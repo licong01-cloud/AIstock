@@ -1259,7 +1259,7 @@ class StrategyPackageSelectionArtifactService:
             None,
         )
         source_loader = getattr(self.runtime_asset_resolver, "load_source_for_strategy_package", None)
-        if historical_read_only:
+        if historical_read_only or callable(frozen_source_loader):
             if not callable(frozen_source_loader):
                 raise PackageAssetInvalidError(
                     "historical range runtime resolver does not expose package-owned asset loading",

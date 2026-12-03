@@ -580,26 +580,15 @@ class LocalSimReplayLifecycleOwner:
             if effective_to is None:
                 metadata.pop(PLAN_KEY, None)
             elif planned_days is not None:
-                from backend.services.advisory_historical_range.input_source_plan import has_file_predictions
-
                 previous = frozen_source_plan(historical_release, job=job)
-                previous_panels = previous.get("qe_native_panels")
-                frozen_inputs = {}
-                if previous["mode"] == "FILE_ONLY" and previous_panels is not None:
-                    frozen_inputs = {"qe_native_panels": previous_panels, "file_source": previous["file_source"]}
-                successor = freeze_replay_plan(mode=previous["mode"],
+                metadata[PLAN_KEY] = freeze_replay_plan(mode=previous["mode"],
                     run_id="lsinput_" + hashlib.sha256(
                         f"{job.replay_job_id}:{effective_from}:{effective_to}".encode()).hexdigest()[:32],
                     manifest=self.product_authority.package_repository.get(account.package_id).current_manifest(),
                     runtime_config=metadata["selection_runtime_config"],
                     calendar=freeze_source_calendar(self.historical_source_authority.calendar, effective_to),
-                    trading_days=planned_days, **frozen_inputs)
-                if previous_panels is not None and has_file_predictions(successor) and "qe_native_panels" not in successor:
-                    raise DataUnavailableError(
-                        "LocalSIM catch-up file predictions require the QE panels of the active dataset",
-                        context={"reason_code": "LOCALSIM_CATCHUP_QE_PANEL_UNAVAILABLE"},
-                    )
-                metadata[PLAN_KEY] = successor
+                    trading_days=planned_days,
+                    file_source=previous["file_source"] if previous["mode"] == "FILE_ONLY" else None)
             return metadata
         if POLICY_KEY in historical_metadata:
             base_binding = self.repository.get_binding(job.binding_id)

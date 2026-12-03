@@ -425,15 +425,22 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
             source_plans.resolve_prediction_source(source_plan, clocks)
         source_revision = source_plan["plan_hash"]
     portable = getattr(args, "portable_workspaces", False)
-    native_qe = bool(source_plan and source_plan.get("qe_native_panels"))
-    if native_qe and args.performance_reference:
+    legacy_native = bool(source_plan and source_plan.get("qe_native_panels"))
+    replay_policy = source_plan.get("replay_panel_policy") if source_plan else None
+    if legacy_native and args.performance_reference:
         raise ValueError("reference inference requires its original source plan")
     if portable and (source_plan is None or args.consumer_scope != "ADVISORY" or args.performance_reference):
         raise ValueError("portable workspaces require an optimized frozen Advisory source plan")
     workspace_identities = _portable_plan_workspaces(parsed) if portable else (None,) * len(parsed)
-    native_days = {clocks for clocks in dict.fromkeys(row[0] for row in parsed)
-                   if native_qe and source_plans.resolve_prediction_source(source_plan, clocks).get("qe_native_panel_binding_hash")}
-    native_workspaces = {workspace for clocks, workspace, _, _ in parsed if clocks in native_days}
+    file_days = ({clocks for clocks in dict.fromkeys(row[0] for row in parsed)
+                  if source_plans.resolve_prediction_source(source_plan, clocks)["source"] == "DATASET_FILES"}
+                 if legacy_native or replay_policy else set())
+    file_workspaces = {workspace for clocks, workspace, _, _ in parsed if clocks in file_days}
+    native_workspaces = file_workspaces if legacy_native else set()
+    if replay_policy and file_workspaces and not args.performance_reference:
+        from backend.services.advisory_historical_range.frozen_qlib_bridge import replay_native_workspaces
+        native_workspaces = replay_native_workspaces(file_workspaces, replay_policy)
+    native_qe = legacy_native or bool(native_workspaces)
 
     def plan_binding(identities=None):
         return _plan_binding(plan, parsed, args.consumer_scope, run_id, source_revision, args.performance_reference,
@@ -494,7 +501,7 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
             stack.callback(inputs.close)
         panel_store = None
         store_mib = getattr(args, "feature_store_mib", 32 * 1024)
-        if not args.performance_reference and store_mib > 0 and (
+        if not args.performance_reference and (store_mib > 0 or native_workspaces) and (
             binding_value is not None or (source_plan is not None and source_plan["file_source"] is not None)
         ):
             x_drive = (Path("X:/") if os.name == "nt" else Path("/mnt/x")).resolve()
@@ -502,13 +509,18 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
                           or x_drive / "AIstock_temp" / "historical_feature_panels_v1").resolve()
             if not store_root.is_relative_to(x_drive) or store_root == x_drive:
                 raise ValueError("shared frozen feature panels must be stored within X")
-            panel_store = FeaturePanelStore(root=store_root, max_bytes=store_mib * 1024**2)
+            if store_mib > 0:
+                panel_store = FeaturePanelStore(root=store_root, max_bytes=store_mib * 1024**2)
         native_bridge = None
         native_inputs = None
         native_requests = {}
         if native_qe:
             from backend.services.advisory_historical_range.frozen_qlib_bridge import FrozenQlibBridge
-            native_bridge = FrozenQlibBridge(source_plan, panel_store)
+            replay_panels = None
+            if replay_policy:
+                from backend.services.advisory_historical_range.replay_factor_panel import ReplayFactorPanels
+                replay_panels = ReplayFactorPanels(root=store_root, scratch=root, max_bytes=store_mib * 1024**2, stack=stack)
+            native_bridge = FrozenQlibBridge(source_plan, panel_store, replay_panels)
         features = InferenceFeatureSession(
             max_bytes=0 if args.performance_reference else args.feature_cache_mib * 1024**2,
             panel_store=panel_store,
@@ -533,7 +545,7 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
             index["execution_mode"] = "historical_feature_then_score"
         primed_file_range = False
         def verify_planned_retry(workspace, clocks, pit_identity, path, route):
-            if route.get("qe_native_panel_binding_hash"):
+            if clocks in file_days and workspace in native_workspaces:
                 _verify_planned_retry(engine, workspace, clocks, pit_identity, path, route, root, output.parent,
                                       native_bridge=native_bridge, native_inputs=native_inputs)
             else:
@@ -551,12 +563,13 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
             if source_plan is not None:
                 stage = "source_plan_session"
                 route = source_plans.resolve_prediction_source(source_plan, clocks)
-                if route.get("qe_native_panel_binding_hash"):
+                if clocks in file_days and workspace in native_workspaces:
                     if native_inputs is None:
                         from backend.services.advisory_historical_range.frozen_qlib_bridge import registered_provider_root
+                        file_root = registered_provider_root(source_plan, getattr(args, "dataset_root", None))
                         native_inputs = source_plans.create_input_session(
                             source_plan, clocks, consumer_scope=args.consumer_scope, run_id=run_id,
-                            max_bytes=0, root_override=registered_provider_root(source_plan),
+                            max_bytes=0, root_override=file_root,
                         )
                         stack.callback(native_inputs.close)
                 else:
@@ -610,7 +623,7 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
                 if marker is None:
                     _atomic_json(commit, {"binding": binding, "clocks": clocks.to_dict(), "sha256": day_hash})
             else:
-                if route is not None and route.get("qe_native_panel_binding_hash"):
+                if clocks in file_days and workspace in native_workspaces:
                     native_requests[ordinal] = (clocks, workspace, pit_identity, route)
                     pending[ordinal] = (clocks, request_id, route, day_output, None)
                     index["execution_mode"] = "historical_frozen_qlib_then_score"
@@ -767,7 +780,7 @@ def _verify_planned_retry(engine, workspace, clocks, pit_identity, day_output, r
     receipt = previous.get("input_context", {}).get("source_plan_receipt")
     if receipt is None or receipt != source_plans.input_receipt(route, previous):
         raise source_plans.SourcePlanError("SOURCE_CHECKPOINT_RECEIPT_MISMATCH")
-    if route.get("qe_native_panel_binding_hash"):
+    if native_bridge is not None:
         native_bridge.verify_retry(native_inputs.file_dataset, workspace, route, previous)
         return
     if route["source"] == "DATASET_FILES":
@@ -829,7 +842,7 @@ def _plan_binding(plan, parsed, consumer_scope, run_id, source_revision, referen
     if native_workspaces:
         from backend.services.advisory_historical_range.frozen_qlib_batch import native_workspace_conf
 
-        files += [leaf / "frozen_qlib_bridge.py", leaf / "frozen_qlib_batch.py",
+        files += [leaf / "frozen_qlib_bridge.py", leaf / "frozen_qlib_batch.py", leaf / "replay_factor_panel.py",
                   REPO_ROOT / "backend/services/quantevolver/qe_custom_loaders.py",
                   REPO_ROOT / "backend/services/strategy_package/runtime_schema.py"]
         native_conf = {}
