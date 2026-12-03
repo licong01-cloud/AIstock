@@ -242,7 +242,7 @@ flowchart TD
 | F-005 | QE 读取共享评分与 LocalSIM 分钟回放 | 继承 QE 原有 20 日同预测回执。最终候选新增 8 个账户日、552 笔成交的逐笔、费用、持仓、现金与净值对照。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/minute-close-verified.json | pass | - |
 | F-006 | 原生回执读回与准确恢复 | 最终候选两包 8 个 LocalSIM 账户日 exact retry 无新增成交、选股读取或经济提交，荐股逐日投影重试一致。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/minute-close-verified.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/r2/prediction-verified.json | pass | - |
 | F-007 | 按阶段对比耗时、查询次数和数据量 | 11 月发布版两包的 21 日同源冷、热预测和 219 日批量预测、原生名单、TWAP 及重试均有实测回执。原数据库短样本的查询次数和返回行数继续引用已归档证据。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-november-20261202/candidate-acceptance.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/r2/prediction-verified.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/minute-close-verified.json | pass | - |
-| F-008 | 共享入口覆盖和上线前身份验收 | 当前候选 194 项回归通过。UPDATED3 两端跨界各完整准备 18 份评分并精确重试。OLD5 同版本面板已按包绑定。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-release-20261203/boundary-v2/cross-consumer-verification.json | pending | 正式 CI、用户切换决定及上线后两端的运行态读回。 |
+| F-008 | 共享入口覆盖和上线前身份验收 | 源码 da37b6d1f。226 项相关回归通过。两端用生产自建的面板通过封存评分对照、数据库边界及精确重试；单 Alpha 通过通用文件回放。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-release-20261203/owned-final-1796280619886/launch-acceptance.json | pending | 现有启用多 Alpha 包 pkg_ma_8ec5e389fa2c5e484a1ac7e9 缺 33+5 个原始种子的正式逐种子资产绑定。补齐并验收该包后完成正式 CI；上线及运行态读回单独推进。 |
 
 设计评审覆盖批量预测、两入口直接复用、QE 能力清单、执行时序、数据身份和恢复。完成态以真实日级结果与回执为准。缺失数据、失败种子及源差异按现有语义返回。业务行为差异应在对应的策略和输入配置中明确声明。生产接入沿用已有控制流程。
 
@@ -442,3 +442,9 @@ artifact:X:/AIstock_temp/LOCALSIM/shared-replay-database-assembly-20261201/candi
 - F-003、F-004。QE 研发成果通过策略包发布流程单向交付所需的模型、已拟合预处理器、因子源码及配置。两边可使用同一基础数据集及可移植的计算代码，各自生成和保管因子值、预测及运行证据。新回放的面板应从回放模块自己的资产目录解析。
 - F-003、F-004、F-008。每个合规包使用与自身冻结模型、特征及预处理合同相符的预测适配器。已有 QE 原生适配器覆盖参考因子观察域下的 LightGBM 和 GeneralPTNN。其他包继续复用可验证等价的历史文件预测适配器。若 HMM、风险输入、旧包的固定生成配置或数据覆盖不足，验收须落到对应的适配或资产修复。文件覆盖期内依据冻结数据集执行。
 - F-006、F-008。隔离两侧运行目录和工件缓存，以各自的运行身份验证读取和写入范围。荐股和模拟盘在 QE 实验目录、节点和因子缓存均不可用时验证面板复用、重建、策略包升级和旧任务 exact retry。QE 在回放缓存不可访问时继续使用自己的研究资产。重建核对覆盖、列及顺序、日与股票行域、缺失、PIT 和同源预测。已提交计划按自己的冻结版本恢复，重建历史工件须验证原内容身份。
+
+### 隔离回放验收记录
+
+- F-001、F-004、F-006。两端使用同一已发布数据集，11 月 30 日预测截止走文件，12 月 1 日预测截止走数据库，实际校对 19,788 条评分。两端精确重试保留原索引。模拟盘以交易日单独决定分钟线来源。artifact:X:/AIstock_temp/LOCALSIM/shared-replay-release-20261203/owned-boundary-1796282191413/verification.json
+- F-002、F-003、F-007。最新版冷跑在已发布 WSL 副本上一次计算两份面板，生成耗时 426.45 秒，模拟盘单日端到端 462.3 秒。两份完整面板各 9,039,447 行，分别 7 和 26 个因子列，与原封存同源参考逐值一致。两个策略包的 16 个种子在两端分别比较 79,136 条评分，均保持相同。热读单日 21.1–30.7 秒含工作进程启动。文件精确重试零模型资源加载和零新增评分提交。artifact:X:/AIstock_temp/LOCALSIM/shared-replay-release-20261203/owned-final-1796280619886/raw-panel-parity.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-release-20261203/owned-final-1796280619886/verification.json
+- F-003、F-004、F-008。启用策略包的正式资产自检 3/4 通过，未通过包的正式资产目录只登记两份代表模型，原有 38 个种子没有逐种子绑定。主线同样在原有检查中拒绝该包，保持缺口语义。通过自检的旧单 Alpha 在两端通用文件路径生成相同的 1,612 条评分。artifact:X:/AIstock_temp/LOCALSIM/shared-replay-release-20261203/owned-prelaunch-1796277994985/formal-package-audit-wsl-same-volume/verification.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-release-20261203/owned-single-alpha-1796280113701/verification.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-release-20261203/owned-single-localsim-1796281871794/verification.json
