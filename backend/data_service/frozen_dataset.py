@@ -548,18 +548,18 @@ class FrozenDataset:
                 if path.is_symlink():
                     path = inside(self.root, relative)
                 before = stamp(path)
-                if path in self._verified and self._verified[path] != before:
-                    raise FrozenDatasetError("daily model file changed after validation", component=relative)
                 window = self._day_model_window
                 cacheable = window is not None and window[0] <= first <= last < window[1]
                 cached = self._day_model_slices.get(path) if cacheable else None
-                if cached is not None:
+                if cached is not None and self._verified.get(path) == before:
                     offset, source = cached
                     self.day_model_cache_hits += 1
                 else:
                     payload = path.read_bytes()
                     if hashlib.sha256(payload).hexdigest() != pin.get("sha256") or before != stamp(path):
                         raise FrozenDatasetError("daily model content hash differs", component=relative)
+                    if path in self._verified and self._verified[path] != before:
+                        raise FrozenDatasetError("daily model file changed after validation", component=relative)
                     if len(payload) < 4 or len(payload) % 4:
                         raise FrozenDatasetError("truncated daily model bin", component=relative)
                     raw = np.frombuffer(payload, dtype="<f4")
