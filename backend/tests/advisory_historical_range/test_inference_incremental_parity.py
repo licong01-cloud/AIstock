@@ -777,6 +777,8 @@ def test_unbound_factor_initialization_or_dependency_is_not_an_eligibility_gate(
                    b'from numpy import random as rng\nx = rng.normal(size=3)',
                    b'import numpy as np\nx = np.load("external.npy")',
                    b'import pandas as pd\nx = pd.HDFStore("external.h5")',
+                   b'import os\nx = os.path.exists("../static_factors.parquet")',
+                   b'import os\nx = os.listdir(".")',
                    b'from pathlib import Path\nx = Path(__file__).parent.name',
                    b'from numpy import *\nx = load("external.npy")'):
         assert not _self_contained_factor(source, inputs)
@@ -812,10 +814,11 @@ def test_generated_factors_share_input_without_opening_hdf(tmp_path, monkeypatch
         encoding="utf-8",
     )
     second.write_text(
-        'import pandas as pd\nfrom pathlib import Path\n'
+        'import os\nimport pandas as pd\nfrom pathlib import Path\n'
         'DATA_DIR = Path(__file__).resolve().parent.parent\n'
         'pv = pd.read_hdf(DATA_DIR / "daily_pv.h5")\n'
         'columns = ["value"]\n'
+        'assert os.path.exists("./static_factors.parquet")\n'
         'basic = pd.read_parquet(DATA_DIR / "static_factors.parquet", columns=columns)\n'
         '(pv["close"] + basic["value"]).to_hdf(Path(__file__).resolve().parent / "result.h5", key="data")\n',
         encoding="utf-8",
@@ -838,6 +841,9 @@ def test_generated_factors_share_input_without_opening_hdf(tmp_path, monkeypatch
     price.to_hdf(tmp_path / "daily_pv.h5", key="data")
     fundamental.to_parquet(tmp_path / "static_factors.parquet")
     native_first, native_second = module.calculate_001_first(), module.calculate_002_second()
+    isolated_cwd = tmp_path / "no_inputs"
+    isolated_cwd.mkdir()
+    monkeypatch.chdir(isolated_cwd)
     shared = SharedFactorFrames(module, price, fundamental)
     monkeypatch.setattr(pd, "read_hdf", lambda *a, **k: pytest.fail("shared factor read an HDF"))
     monkeypatch.setattr(pd, "read_parquet", lambda *a, **k: pytest.fail("shared factor read a Parquet"))

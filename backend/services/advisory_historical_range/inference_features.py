@@ -25,6 +25,16 @@ from .inference_inputs import frame_identity
 
 _WRAPPER_INPUT_ROOT = ast.dump(ast.parse("Path(__file__).resolve().parent.parent", mode="eval").body)
 _WRAPPER_RESULT_FILE = ast.dump(ast.parse("Path(__file__).resolve().parent / 'result.h5'", mode="eval").body)
+_LOCAL_FILE_EXISTS = ast.dump(ast.parse("os.path.exists", mode="eval").body)
+
+
+def _bound_file_exists(node: ast.AST, files: set[str]) -> str | None:
+    if (not isinstance(node, ast.Call) or len(node.args) != 1 or node.keywords
+            or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str)
+            or ast.dump(node.func) != _LOCAL_FILE_EXISTS):
+        return None
+    name = node.args[0].value.removeprefix("./")
+    return name if name in files else None
 
 
 def _bound_wrapper_paths(tree: ast.Module, files: set[str]) -> set[ast.AST]:
@@ -58,25 +68,35 @@ def _self_contained_factor(source: bytes, data_files: Any) -> bool:
     tree = ast.parse(source)
     files = set(data_files) if isinstance(data_files, (tuple, list)) else set()
     approved = _bound_wrapper_paths(tree, files)
+    for node in ast.walk(tree):
+        if _bound_file_exists(node, files) is not None:
+            approved.update(ast.walk(node.func))
     allowed = {"numpy", "pandas", "math", "pathlib", "scipy", "__future__"}
     volatile = {"random", "seed", "RandomState", "default_rng", "rvs", "now", "today", "utcnow",
                 "environ", "getenv", "cwd", "getcwd", "home", "resolve",
                 "load", "loadtxt", "genfromtxt", "fromfile", "HDFStore"}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import) and any(alias.name.split(".")[0] not in allowed
-                                               or any(part in volatile for part in alias.name.split("."))
-                                               for alias in node.names):
+        if isinstance(node, ast.Import) and any(
+                not (alias.name == "os" and alias.asname is None)
+                and (alias.name.split(".")[0] not in allowed or alias.asname == "os"
+                     or any(part in volatile for part in alias.name.split("."))) for alias in node.names):
             return False
         if isinstance(node, ast.ImportFrom) and (node.level or (node.module or "").split(".")[0] not in allowed
                                                 or any(part in volatile for part in (node.module or "").split("."))
-                                                or any(alias.name == "*" or alias.name in volatile for alias in node.names)):
+                                                or any(alias.name in {"*", "os"} or alias.name in volatile
+                                                       or alias.asname == "os" for alias in node.names)):
             return False
         if node in approved:
             continue
         if isinstance(node, ast.Name) and node.id in {"__file__", "__package__", "__path__", "__loader__", "__spec__", "__builtins__",
-                                                        "DATA_DIR"}:
+                                                        "DATA_DIR", "os"}:
             return False
-        if isinstance(node, ast.arg) and node.arg in {"DATA_DIR", "Path"}:
+        if isinstance(node, ast.arg) and node.arg in {"DATA_DIR", "Path", "os"}:
+            return False
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler,
+                             ast.MatchAs, ast.MatchStar)) and node.name == "os":
+            return False
+        if isinstance(node, ast.MatchMapping) and node.rest == "os":
             return False
         if isinstance(node, ast.Attribute) and (node.attr in volatile or node.attr.startswith("__")):
             return False
@@ -170,8 +190,15 @@ class SharedFactorFrames:
         if any(isinstance(node, ast.ImportFrom) and any(alias.name in io_methods for alias in node.names) for node in nodes):
             return None
         outputs = 0
+        available_files = set(available)
         for node in nodes:
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            input_file = _bound_file_exists(node, available_files)
+            if input_file is not None:
+                # The native wrapper links exactly these inputs into the factor directory.
+                node.func = ast.copy_location(ast.Name(id="__shared_factor_input_exists", ctx=ast.Load()), node.func)
+                node.args = [ast.copy_location(ast.Constant(input_file), node.args[0])]
                 continue
             method = node.func.attr
             if not (method.startswith("read_") or method.startswith("to_")):
@@ -259,7 +286,8 @@ class SharedFactorFrames:
                 result = frame.copy(deep=True)
 
             exec(program, {"__name__": "__main__", "__file__": str(source),
-                           "__shared_factor_read": read, "__shared_factor_result": write})
+                           "__shared_factor_read": read, "__shared_factor_result": write,
+                           "__shared_factor_input_exists": frames.__contains__})
             if isinstance(result, pd.Series):
                 result = result.to_frame(name=name)
             if not isinstance(result, pd.DataFrame):
