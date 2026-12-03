@@ -432,11 +432,13 @@ def test_shared_cli_receives_owned_scope_day_and_readonly_boundary(tmp_path, mon
 
 @pytest.mark.parametrize("corruption", [None, "receipt_order", "workspace"])
 def test_historical_seed_batch_uses_one_node_and_requires_ordered_seed_receipts(tmp_path, monkeypatch, corruption):
+    from backend.services.advisory_historical_range import input_source_plan as source_plans
     from backend.services.simulation_runtime import localsim_selection_inference as inference
     from backend.services.simulation_runtime import localsim_input_source_plan
 
     scope, _, provider = _provider(tmp_path, monkeypatch)
     scope.source_plan = {"run_id": "frozen-plan", "plan_hash": "a" * 64}
+    monkeypatch.setattr(source_plans, "resolve_prediction_source", lambda *args: {"source": "DATABASE"})
     seeds = ("seed-1", "seed-2")
     workspaces = {}
     for seed in seeds:
@@ -472,7 +474,7 @@ def test_historical_seed_batch_uses_one_node_and_requires_ordered_seed_receipts(
     monkeypatch.setattr(inference.subprocess, "run", run)
     monkeypatch.setattr(inference, "_require_native_pit_receipt", lambda *_, **__: None)
     monkeypatch.setattr(localsim_input_source_plan, "validate_payload", lambda _plan, _clocks, payload:
-                        {"request_id": payload["metadata"]["request_id"]})
+                        {"request_id": payload["metadata"]["request_id"], "route": {"file_binding_hash": None}})
     token = LOCALSIM_INFERENCE_SCOPE.set(scope)
     try:
         assert provider.can_batch_seeds
@@ -493,7 +495,8 @@ def test_historical_seed_batch_uses_one_node_and_requires_ordered_seed_receipts(
 
 
 @pytest.mark.parametrize("case", ["reuse", "tampered_index", "changed_source", "new_release",
-                                  "failed_following_day", "unavailable_following_input", "database", "explicit_pit"])
+                                  "failed_following_day", "unavailable_following_input", "database", "explicit_pit",
+                                  "database_reuse", "database_revision_change", "execution_cutover"])
 def test_file_replay_prefetch_validates_each_day_and_reuses_its_own_completed_node(tmp_path, monkeypatch, case):
     from backend.services.advisory_historical_range import input_source_plan as source_plans
     from backend.services.selection_center.canonical_pit_runtime import SelectionPitRuntimeLease
@@ -504,7 +507,8 @@ def test_file_replay_prefetch_validates_each_day_and_reuses_its_own_completed_no
     following = DAY + timedelta(days=1)
     clocks = [SelectionSignalDayV1(DAY, DAY-timedelta(days=5), DAY), SelectionSignalDayV1(following, DAY, following)]
     plan = {"run_id": "sealed-plan", "plan_hash": "a" * 64, "days": [c.to_dict() for c in clocks]}
-    pin = "d" * 64
+    database = case in {"database_reuse", "database_revision_change"}
+    pin = None if database else "d" * 64
     checked_components = []
 
     def verify_file(name):
@@ -512,9 +516,17 @@ def test_file_replay_prefetch_validates_each_day_and_reuses_its_own_completed_no
         if case == "changed_source":
             raise ValueError("frozen component changed")
 
-    dataset = SimpleNamespace(identity=pin, root=tmp_path, assert_unchanged=lambda: None,
-                              binding={"files": {"daily_pv": {}}}, file=verify_file)
-    monkeypatch.setattr("backend.services.simulation_runtime.localsim_file_inputs.current_file_dataset", lambda: dataset)
+    dataset = None if database else SimpleNamespace(identity=pin, root=tmp_path, assert_unchanged=lambda: None,
+                              binding={"files": {"daily_pv": {}}}, file=verify_file, close=lambda: None)
+    monkeypatch.setattr("backend.services.simulation_runtime.localsim_file_inputs.current_file_dataset",
+                        lambda: None if case == "execution_cutover" and inference.own_scope().clocks.decision_date == following else dataset)
+    if case == "execution_cutover":
+        from backend.data_service import frozen_dataset
+        plan["file_source"] = {"binding": dataset.binding}
+        monkeypatch.setattr(frozen_dataset, "FrozenDataset", lambda *_args, **_kw: dataset)
+    monkeypatch.setattr(provider, "_database_block_revision", lambda scope:
+                        "new-revision" if case == "database_revision_change" and scope.clocks.decision_date == following
+                        else "original-revision")
     lease = SelectionPitRuntimeLease.from_binding(_canonical_resolver().binding).as_dict()
     lease["coverage_start"] = "2025-01-01"
     lease["coverage_end"] = "2026-10-30"
@@ -524,7 +536,8 @@ def test_file_replay_prefetch_validates_each_day_and_reuses_its_own_completed_no
     def scope_and_workspace(c):
         owner = "replacement-release" if case == "new_release" and c.decision_date == following else "owned-release"
         scope = LocalSimInferenceScope(c.decision_date.isoformat(), tmp_path / str(c.decision_date) / "run", c, {},
-                                       source_plan=plan, file_prefetch_owner=owner)
+                                       source_plan=plan, file_prefetch_owner=owner,
+                                       prediction_block_days=(DAY, following) if database else ())
         path = scope.root / "workspaces" / "native-seed"
         path.mkdir(parents=True)
         workspace = SimpleNamespace(workspace_path=path, manifest_path=path / "manifest.json",
@@ -540,8 +553,11 @@ def test_file_replay_prefetch_validates_each_day_and_reuses_its_own_completed_no
         return scope, workspace
 
     monkeypatch.setattr(source_plans, "resolve_day_source", lambda _plan, c: {
-        "source": "DATABASE" if case == "database" and c.decision_date == following else "DATASET_FILES",
+        "source": "DATABASE" if database or (case in {"database", "execution_cutover"} and c.decision_date == following) else "DATASET_FILES",
         "file_binding_hash": pin, "pit_policy": {"authority": "frozen"},
+        "runtime_pit_identity": {"universe_as_of": str(c.data_cutoff)} if database else None,
+        **({"prediction_input": {"source": "DATASET_FILES", "file_binding_hash": pin}}
+           if case == "execution_cutover" and c.decision_date == following else {}),
     })
     monkeypatch.setattr(source_plans, "create_input_session",
                         lambda _plan, c, **_: SimpleNamespace(clocks=c, close=lambda: None))
@@ -552,7 +568,8 @@ def test_file_replay_prefetch_validates_each_day_and_reuses_its_own_completed_no
 
     monkeypatch.setattr(source_plans, "session_pit_identity", daily_pit)
     monkeypatch.setattr(localsim_input_source_plan, "validate_payload", lambda _plan, c, payload:
-                        {"cutoff": str(c.data_cutoff), "source": payload["input_context"]["frozen_file_binding_hash"]})
+                        {"cutoff": str(c.data_cutoff), "source": payload["input_context"]["frozen_file_binding_hash"],
+                         "route": {"file_binding_hash": payload["input_context"]["frozen_file_binding_hash"]}})
 
     def check_day_pit(payload, _lease, c, *, file_binding_hash, planned_identity):
         assert file_binding_hash == pin
@@ -604,7 +621,7 @@ def test_file_replay_prefetch_validates_each_day_and_reuses_its_own_completed_no
     if case == "unavailable_following_input":
         assert len(calls[0][1]) == 1
         assert result.metadata["prefetch_following_failure"]["reason_code"] == "FUTURE_SOURCE_UNAVAILABLE"
-        assert not provider._prefetched_file_days
+        assert not provider._prefetched_days
         return
     assert len(calls[0][1]) == 2
     assert calls[0][1][1]["pit_identity"] == {"universe_as_of": str(DAY)}
@@ -617,7 +634,11 @@ def test_file_replay_prefetch_validates_each_day_and_reuses_its_own_completed_no
     second, workspace = scopes[1]
     token = LOCALSIM_INFERENCE_SCOPE.set(second)
     try:
-        if case in {"tampered_index", "changed_source"}:
+        if case == "database_revision_change":
+            with pytest.raises(DataUnavailableError, match="revisions changed"):
+                provider.run(workspace=workspace, trade_date=following, cutoff_date=DAY)
+            assert second.source_plan_inputs == [] and len(calls) == 1
+        elif case in {"tampered_index", "changed_source"}:
             expected_error = "index content changed" if case == "tampered_index" else "frozen component changed"
             with pytest.raises(ValueError, match=expected_error):
                 provider.run(workspace=workspace, trade_date=following, cutoff_date=DAY)
@@ -626,9 +647,10 @@ def test_file_replay_prefetch_validates_each_day_and_reuses_its_own_completed_no
             result = provider.run(workspace=workspace, trade_date=following, cutoff_date=DAY)
             assert result.scores[0]["score"] == following.day
             assert len(second.source_plan_inputs) == 1
-            assert (result.metadata.get("inference_file_prefetch_hit") is True) == (case == "reuse")
-            assert len(calls) == (1 if case == "reuse" else 2)
-        assert checked_components == (["daily_pv"] if case in {"reuse", "tampered_index", "changed_source"} else [])
+            assert (result.metadata.get("inference_file_prefetch_hit") is True) == (case in {"reuse", "execution_cutover"})
+            assert (result.metadata.get("inference_database_prefetch_hit") is True) == (case == "database_reuse")
+            assert len(calls) == (1 if case in {"reuse", "database_reuse", "execution_cutover"} else 2)
+        assert checked_components == (["daily_pv"] if case in {"reuse", "tampered_index", "changed_source", "execution_cutover"} else [])
     finally:
         LOCALSIM_INFERENCE_SCOPE.reset(token)
 

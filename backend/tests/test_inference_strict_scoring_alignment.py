@@ -211,3 +211,19 @@ def test_inference_natural_days_rejects_invalid_config(monkeypatch):
 
     with pytest.raises(ValueError, match="invalid inference data-window configuration"):
         inference_engine._inference_natural_days_needed(260)
+
+
+def test_request_filter_receipts_do_not_reuse_previous_diagnostics(monkeypatch):
+    monkeypatch.setenv("AISTOCK_STRICT_INFERENCE", "1")
+    previous = {"input_rows": 4916, "kept_rows": 4916}
+    monkeypatch.setattr(inference_engine, "LAST_STRICT_FEATURE_FILTER", previous)
+
+    first_receipt = {}
+    first = inference_engine._drop_invalid_feature_rows_for_strict(_feature_frame(), receipt=first_receipt)
+    second_receipt = {}
+    second = inference_engine._drop_invalid_feature_rows_for_strict(first, receipt=second_receipt)
+
+    assert first_receipt["dropped_rows"] == 2
+    assert second_receipt["kept_rows"] == len(second) == 1
+    assert second_receipt["dropped_rows"] == 0
+    assert inference_engine.LAST_STRICT_FEATURE_FILTER == previous

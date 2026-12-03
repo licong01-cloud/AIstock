@@ -61,6 +61,27 @@ def _days(date_plan, program):
             for day in date_plan.ordered_trade_dates]
 
 
+def _prediction_calendar(snapshot, requested_dates):
+    cutoff = snapshot["binding"]["profile"]["cutoff"]
+    frozen = [day for day in snapshot["calendar"] if day <= cutoff]
+    if requested_dates[-1] <= cutoff:
+        return frozen
+
+    from backend.db.pg_pool import capture_read_snapshot
+
+    # The public date plan lists output days only. Seal the additional
+    # post-release calendar dates consumed by a short task's native warmup.
+    with capture_read_snapshot() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT cal_date FROM market.trading_calendar "
+                "WHERE is_trading = TRUE AND cal_date > %s AND cal_date <= %s ORDER BY cal_date",
+                (cutoff, requested_dates[-1]),
+            )
+            suffix = [str(row[0]) for row in cur.fetchall()]
+    return frozen + suffix
+
+
 def freeze_program_input_sources(*, request, date_plan, frozen_programs):
     """Freeze once before publishing the planning artifact; no model/price read."""
     mode = request.selection_input_source_mode
@@ -68,14 +89,17 @@ def freeze_program_input_sources(*, request, date_plan, frozen_programs):
         return frozen_programs
     snapshot = (None if mode == "DATABASE_ONLY" else sources.freeze_file_source(
         consumer_scope="ADVISORY", run_id="creation-" + request.user_request_semantic_hash))
+    trading_calendar = [str(day) for day in date_plan.ordered_trade_dates]
+    if mode == "FILE_THEN_DATABASE":
+        trading_calendar = _prediction_calendar(snapshot, trading_calendar)
     programs = []
     runtime_pit_identity = None
     for program in frozen_programs:
         plan = sources.build_source_plan(mode=mode, consumer_scope="ADVISORY",
             run_id=_source_run_id(request, program, date_plan), days=_days(date_plan, program),
-            trading_calendar=[str(day) for day in date_plan.ordered_trade_dates],
+            trading_calendar=trading_calendar,
             native_policy=native_input_policy(program, global_pit=mode == "DATABASE_ONLY"), file_source=snapshot,
-            runtime_pit_identity=runtime_pit_identity)
+            runtime_pit_identity=runtime_pit_identity, package_identity=(program.package_id, program.manifest_sha256))
         if runtime_pit_identity is None:
             runtime_pit_identity = plan.get("runtime_pit_identity")
         payload = program.model_dump(mode="json")
@@ -102,7 +126,7 @@ def validate_program_source_plan(*, program, date_plan=None, request=None):
 
 def validate_task_raw_inputs(*, plan, prepared, decision_trade_date, program, date_plan):
     clocks = SelectionSignalDayV1(decision_trade_date, decision_trade_date, decision_trade_date)
-    route = sources.resolve_day_source(plan, clocks)
+    route = sources.resolve_prediction_source(plan, clocks)
     metadata = prepared.raw.artifact.metadata
     components = program.admitted_package_projection.components
     legs = metadata.get("component_artifacts")
@@ -127,9 +151,19 @@ def validate_task_raw_inputs(*, plan, prepared, decision_trade_date, program, da
     for component in components:
         payload = legs[component.component_id]
         context = payload.get("input_context") or {}
+        seed_inputs = payload.get("seed_input_evidence")
+        if seed_inputs:
+            for seed_input in seed_inputs.values():
+                _verify_capture_archive(seed_input["input_context"], seed_input.get("capture_node_index"))
+        else:
+            node_index = (payload.get("capture_node_index")
+                          or metadata.get("provider_metadata", {}).get("inference_batch_index"))
+            _verify_capture_archive(context, node_index)
         receipt = sources.input_receipt(route, payload)
         resolution = ("frozen_file_calendar" if route["source"] == "DATASET_FILES"
                       and component.window_resolution == "trading_calendar" else component.window_resolution)
+        if route.get("frozen_prefix_cutoff") and resolution == "trading_calendar":
+            resolution = "frozen_prediction_plan_calendar"
         if (context.get("source_plan_receipt") != receipt
                 or context.get("window_start_date") != str(windows[component.component_id])
                 or context.get("required_window") != component.required_window
@@ -138,6 +172,18 @@ def validate_task_raw_inputs(*, plan, prepared, decision_trade_date, program, da
         actual[component.component_id] = receipt
     return {"schema_version": "advisory_task_selection_input_evidence_v1", "plan_hash": plan["plan_hash"],
             "source_run_id": plan["run_id"], "clocks": clocks.to_dict(), "component_receipts": actual}
+
+
+def _verify_capture_archive(input_context, node_index):
+    capture = input_context.get("input_capture") or {}
+    if "partition_refs_artifact" in capture:
+        from pathlib import Path
+
+        from .source_evidence import read_input_capture
+
+        if not node_index:
+            raise sources.SourcePlanError("SOURCE_CAPTURE_REFERENCE_INVALID")
+        read_input_capture(Path(node_index).parent, input_context)
 
 
 @contextmanager

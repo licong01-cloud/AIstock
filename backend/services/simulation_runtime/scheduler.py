@@ -3070,6 +3070,7 @@ class SimulationLifecycleScheduler:
         )
         self._selection_inference_lock = threading.RLock()
         self._selection_inference_inflight: dict[tuple[Any, ...], _SelectionInferenceInFlight] = {}
+        self._historical_prediction_batches: dict[tuple[str, str], tuple[tuple[date, ...], Future]] = {}
         self._selection_inference_shutdown = False
         self._binding_tick_lock = threading.RLock()
         self._binding_tick_inflight: dict[tuple[str, date], _BindingTickInFlight] = {}
@@ -6690,6 +6691,7 @@ class SimulationLifecycleScheduler:
 
     def complete_localsim_replay_close(
         self, *, run_id: str, trade_date: date, strategy_id: str, binding_id: str, release_id: str,
+        require_existing: bool = False,
     ) -> dict[str, Any]:
         """Close only the original historical day; never drive another account or resubmit orders."""
         run = self.repository.get_simulation_daily_run(run_id)
@@ -6723,10 +6725,12 @@ class SimulationLifecycleScheduler:
             except (KeyError, TypeError, ValueError):
                 return False
 
-        if not complete(run):
+        closed = complete(run)
+        if not closed and not require_existing:
             self._refresh_terminal_local_sim_valuation(run=run)
             run = self.repository.get_simulation_daily_run(run_id)
-        if not complete(run):
+            closed = complete(run)
+        if not closed:
             raise DataUnavailableError(
                 "LocalSim replay day has no durable close valuation",
                 context={"reason_code": "LOCALSIM_REPLAY_CLOSE_NOT_COMPLETE", "run_id": run_id,
@@ -12006,6 +12010,8 @@ class SimulationLifecycleScheduler:
         data_source: str,
         runtime_config: dict[str, Any],
         created_by: str,
+        prediction_block_days: tuple[date, ...] = (),
+        prepared_selection_only: bool = False,
     ) -> StrategyPackageSelectionResult:
         service = self.selection_service
         if (
@@ -12029,7 +12035,115 @@ class SimulationLifecycleScheduler:
             runtime_config=runtime_config,
             runtime_release=runtime_release,
             created_by=created_by,
+            **({"prediction_block_days": prediction_block_days}
+               if prediction_block_days and service is self._localsim_selection_service else {}),
+            **({"prepared_selection_only": True} if prepared_selection_only else {}),
         )
+
+    def require_historical_prediction_batch(
+        self,
+        *,
+        binding: SimulationReleaseBinding,
+        runtime_release: StrategyRuntimeRelease,
+        source_plan: dict[str, Any],
+        dates: tuple[date, ...],
+        block_size: int,
+    ) -> None:
+        """Prepare authoritative selection evidence before the historical account consumes it."""
+        config = StrategyPackageSelectionService.release_selection_runtime_config(runtime_release)
+        if (not dates or self._selection_service_injected
+                or not self._selection_artifact_auto_generation_enabled(config)):
+            return
+        key = (binding.binding_id, source_plan["plan_hash"])
+        with self._selection_inference_lock:
+            batch = self._historical_prediction_batches.get(key)
+            if batch is None:
+                if self._selection_inference_shutdown:
+                    raise DataUnavailableError("selection inference has shut down")
+                future = self._selection_inference_executor.submit(
+                    self._prepare_historical_prediction_batch, binding, runtime_release, source_plan, dates, block_size,
+                )
+                batch = self._historical_prediction_batches[key] = (dates, future)
+            planned_dates, future = batch
+        if planned_dates[-len(dates):] != dates:
+            raise ValueError("historical prediction progress differs from the bound replay dates")
+        if not future.done():
+            raise DataUnavailableError("LocalSIM is preparing the requested historical prediction range", context={
+                "reason_code": "LOCALSIM_HISTORICAL_PREDICTION_IN_PROGRESS",
+                "binding_id": binding.binding_id, "start_trade_date": str(planned_dates[0]),
+                "end_trade_date": str(planned_dates[-1]), "date_count": len(planned_dates),
+            })
+        try:
+            future.result()
+        except Exception:
+            with self._selection_inference_lock:
+                if self._historical_prediction_batches.get(key) is batch:
+                    del self._historical_prediction_batches[key]
+            raise
+
+    def _prepare_historical_prediction_batch(
+        self, binding, runtime_release, source_plan, dates, block_size,
+    ) -> None:
+        from backend.services.advisory_historical_range.input_source_plan import (
+            NATIVE_FROZEN_PREDICTION_BLOCK_DAYS, prediction_date_blocks,
+        )
+        from .localsim_input_source_plan import localsim_plan_inputs
+
+        from backend.services.advisory_historical_range.historical_predictions import publish_prediction_range
+
+        config = StrategyPackageSelectionService.release_selection_runtime_config(runtime_release)
+        references = []
+        for block in prediction_date_blocks(dates, block_size=block_size, source_plan=source_plan,
+                                            native_file_block_size=NATIVE_FROZEN_PREDICTION_BLOCK_DAYS):
+            for trade_date in block:
+                existing = self.repository.get_simulation_daily_run_by_key(
+                    strategy_id=binding.strategy_id, binding_id=binding.binding_id, trade_date=trade_date,
+                )
+                # Exact order retries and committed days already carry their own evidence.
+                if (existing is not None and existing.selection_evidence_id
+                        and (existing.execution_plan_id or existing.status is SimulationDailyRunStatus.SUCCEEDED)):
+                    evidence = self.repository.get_daily_selection_evidence(existing.selection_evidence_id)
+                    if evidence is not None:
+                        owner = evidence.evidence_payload_json.get("localsim_signal_run", {})
+                        if "historical_prediction_ref" in owner:
+                            references.append(owner["historical_prediction_ref"])
+                    continue
+                with localsim_plan_inputs(source_plan, trade_date=trade_date) as route:
+                    data_source = "DATASET_FILES" if route["source"] == "DATASET_FILES" else "DB_HISTORICAL"
+                    selected = self._run_selection_sync(
+                        binding=binding, runtime_release=runtime_release, trade_date=trade_date,
+                        data_source=data_source, runtime_config=config, created_by="localsim_replay_lifecycle_owner",
+                        prediction_block_days=block,
+                    )
+                    self._validate_fresh_selection_evidence(
+                        binding=binding, runtime_release=runtime_release, selection=selected, trade_date=trade_date,
+                    )
+                    evidence = selected.evidence_by_package[binding.package_id]
+                    owner = evidence.evidence_payload_json.get("localsim_signal_run", {})
+                    if "historical_prediction_ref" in owner:
+                        references.append(owner["historical_prediction_ref"])
+        if len(references) == len(dates) and self._localsim_selection_service is not None:
+            sealed = publish_prediction_range(
+                root=self._localsim_selection_service.temporary_root, scope="LOCALSIM", run_id=source_plan["run_id"],
+                plan_hash=source_plan["plan_hash"], package_id=binding.package_id,
+                manifest_sha256=runtime_release.manifest_sha256, decision_dates=dates, references=references,
+            )
+            logger.info("Prepared LocalSIM prediction range: %s", sealed)
+
+    def _has_prepared_historical_selection(self, binding: SimulationReleaseBinding, trade_date: date) -> bool:
+        from .localsim_input_source_plan import current_source_plan
+
+        plan = current_source_plan()
+        if plan is None or self._selection_service_injected or binding.broker_backend is not SimulationBrokerBackend.LOCAL_SIM:
+            return False
+        with self._selection_inference_lock:
+            batch = self._historical_prediction_batches.get((binding.binding_id, plan["plan_hash"]))
+            return bool(batch and trade_date in batch[0] and batch[1].done()
+                        and not batch[1].cancelled() and batch[1].exception() is None)
+
+    def finish_historical_prediction_batch(self, *, binding_id: str, plan_hash: str) -> None:
+        with self._selection_inference_lock:
+            self._historical_prediction_batches.pop((binding_id, plan_hash), None)
 
     def _run_auto_generated_selection_nonblocking(
         self,
@@ -12041,6 +12155,12 @@ class SimulationLifecycleScheduler:
         runtime_config: dict[str, Any],
         created_by: str,
     ) -> StrategyPackageSelectionResult:
+        if self._has_prepared_historical_selection(binding, trade_date):
+            return self._run_selection_sync(
+                binding=binding, runtime_release=runtime_release, trade_date=trade_date,
+                data_source=data_source, runtime_config=runtime_config, created_by=created_by,
+                prepared_selection_only=True,
+            )
         if self._authoritative_selection_artifact_exists(
             binding=binding,
             runtime_release=runtime_release,

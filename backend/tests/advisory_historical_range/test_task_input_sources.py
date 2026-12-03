@@ -93,7 +93,24 @@ def test_actual_frozen_program_persists_modes_and_retry_never_resolves_active(
     else:
         snapshot = _snapshot(tmp_path, policy=_canonical_policy())
         monkeypatch.setattr(sources, "freeze_file_source", lambda **_: deepcopy(snapshot))
+    if mode == "FILE_THEN_DATABASE":
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+
+        from backend.db import pg_pool
+
+        cursor = Mock()
+        cursor.fetchall.return_value = [(date(2026, 1, 22),)]
+        conn = Mock()
+        conn.cursor.return_value = nullcontext(cursor)
+        monkeypatch.setattr(pg_pool, "capture_read_snapshot", lambda: nullcontext(conn))
+
     result, = freeze_program_input_sources(request=request, date_plan=dates, frozen_programs=(program,))
+    if mode == "FILE_THEN_DATABASE":
+        assert cursor.execute.call_args.args[1] == ("2026-01-21", "2026-01-22")
+        assert result.selection_input_source_plan["trading_calendar"] == [
+            "2026-01-19", "2026-01-20", "2026-01-21", "2026-01-22",
+        ]
     assert result.frozen_program_hash != program.frozen_program_hash
     plan = result.selection_input_source_plan
     assert [r["source"] for r in plan["routes"]] == sources_expected
@@ -440,6 +457,7 @@ def test_nested_task_scopes_keep_prefetch_and_native_checkpoint_retry_is_not_ove
     import shlex
     from types import SimpleNamespace
     from backend.services.advisory_historical_range.batch_inference_provider import AdvisoryBatchInferenceProvider
+    from backend.services.advisory_historical_range.inference_session import PORTABLE_WORKSPACE_ID
     from backend.services.advisory_historical_range.selection_signal_kernel import SelectionSignalDayV1
     from backend.services.advisory_historical_range.task_input_sources import freeze_program_input_sources
     from backend.tests.advisory_historical_range.test_batch_inference_provider import _fixture
@@ -466,20 +484,24 @@ def test_nested_task_scopes_keep_prefetch_and_native_checkpoint_retry_is_not_ove
             output = args[args.index("--output-path") + 1]
             path = type(tmp_path)("X:/" + output.removeprefix("/mnt/x/"))
             commands.append(args)
-            _atomic_json(path, {"status": "COMPLETE", "ok": True, "results": [{}], "binding": "native-test-binding",
-                "consumer_scope": "ADVISORY", "run_id": plan["run_id"]})
+            results = [{"trade_date": item.decision_date.isoformat(), "request_id": None} for item in clocks]
+            _atomic_json(path, {"status": "COMPLETE", "ok": True, "results": results, "binding": "native-test-binding",
+                "consumer_scope": "ADVISORY", "run_id": plan["run_id"],
+                "workspace_identity_contract": PORTABLE_WORKSPACE_ID})
             return SimpleNamespace(returncode=0)
 
         monkeypatch.setattr(provider, "_build_env_exports", lambda **_: "")
         monkeypatch.setattr("backend.services.advisory_historical_range.batch_inference_provider.subprocess.run", run)
         root, _ = AdvisoryBatchInferenceProvider._execute(provider, workspace.workspace_path, clocks, original)
-        pins = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in ("plan.json", "source-plan.json")}
+        native_plan, = root.glob("plan-*.json")
+        names = (native_plan.name, "source-plan.json")
+        pins = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
         # Crash after an own partial checkpoint, before final index publication.
         (root / "batch.json").unlink()
         (root / "batch_dates").mkdir()
         again, _ = AdvisoryBatchInferenceProvider._execute(provider, workspace.workspace_path, clocks, original)
         assert root == again and "--resume" not in commands[0] and "--resume" in commands[1]
-        assert pins == {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in pins}
+        assert pins == {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
         (root / "source-plan.json").write_text(json.dumps({"tampered": True}), encoding="utf-8")
         with pytest.raises(ValueError, match="not overwritten"):
             AdvisoryBatchInferenceProvider._execute(provider, workspace.workspace_path, clocks, original)
@@ -513,3 +535,35 @@ def test_file_day_uses_native_file_filter_without_hidden_sql_or_fallback(tmp_pat
         # No exception-driven switch to the deliberately unusable DB provider.
         with selection_day_providers(plan=plan, day=DAYS[1], database_providers=None):
             pytest.fail("corrupt file release entered native selection")
+
+def test_two_planned_programs_do_not_collide_at_same_decision_mark(tmp_path, monkeypatch, authority):
+    from backend.services.advisory_historical_range import input_source_plan as sources
+    from backend.services.advisory_historical_range.requirement_planner import HistoricalRangeSourceRequirementPlanner
+    from backend.services.advisory_historical_range.task_input_sources import freeze_program_input_sources
+    from backend.tests.advisory_historical_range.conftest import digest
+    from backend.tests.advisory_historical_range.test_input_source_plan import _canonical_policy, _snapshot
+
+    request, first, dates = _task("FILE_ONLY", dates=("2026-01-20", "2026-01-21"))
+    second_spec = research_spec(package_id="pkg_other")
+    second = frozen_program(second_spec)
+    request = type(request).model_validate({
+        **request.model_dump(), "program_specs": (*request.program_specs, second_spec),
+        "user_request_semantic_hash": None,
+    })
+    payload = dates.model_dump(mode="json")
+    payload["per_program_input_warmup_ranges_hash"] = payload["date_plan_hash"] = None
+    second_warmup = deepcopy(payload["per_program_input_warmup_ranges"][first.research_program_id])
+    second_warmup["research_program_id"] = second.research_program_id
+    payload["per_program_input_warmup_ranges"][second.research_program_id] = second_warmup
+    dates = type(dates).model_validate(payload)
+    snapshot = _snapshot(tmp_path, policy=_canonical_policy())
+    monkeypatch.setattr(sources, "freeze_file_source", lambda **_: deepcopy(snapshot))
+    programs = freeze_program_input_sources(request=request, date_plan=dates, frozen_programs=(first, second))
+    plan = HistoricalRangeSourceRequirementPlanner().build(
+        request=request, date_plan=dates, frozen_programs=programs, calendar_identity_hash=digest("calendar"),
+        code_release_hash=first.code_release_hash,
+    )
+    marks = [r for r in plan.requirements if r.source_role == "decision_mark_market_state"]
+    assert len(marks) == 4
+    assert {r.package_id for r in marks} == {first.package_id, second.package_id}
+    assert len({r.requirement_id for r in marks}) == 4

@@ -61,7 +61,7 @@ def native_policy(runtime_config):
 
 
 def freeze_replay_plan(*, mode, run_id, manifest, runtime_config, calendar, trading_days,
-                       sequence_reader=None, file_source=None):
+                       sequence_reader=None, file_source=None, qe_native_panels=sources.CONFIGURED_QE_PANELS):
     """Only plan bounds; native InferenceEngine still assembles/resolves its inputs."""
     from backend.services.strategy_package.advisory_input_projection import (
         get_strategy_package_inference_required_window, project_historical_range_inputs,
@@ -90,7 +90,8 @@ def freeze_replay_plan(*, mode, run_id, manifest, runtime_config, calendar, trad
                      "data_cutoff": str(dates[index - 1]), "history_start": str(dates[index - window])})
     plan = sources.build_source_plan(mode=mode, consumer_scope="LOCALSIM", run_id=run_id,
         days=rows, trading_calendar=[str(v) for v in dates], native_policy=native_policy(runtime_config),
-        file_source=file_source)
+        file_source=file_source, qe_native_panels=qe_native_panels,
+        package_identity=(manifest.package_id, manifest.manifest_sha256))
     validate_local_clocks(plan)
     return plan
 
@@ -174,7 +175,7 @@ def localsim_plan_inputs(plan, *, trade_date):
 
 
 def validate_payload(plan, clocks, payload):
-    route = sources.resolve_day_source(plan, clocks)
+    route = sources.resolve_prediction_source(plan, clocks)
     receipt = sources.input_receipt(route, payload)
     if payload.get("input_context", {}).get("source_plan_receipt") != receipt:
         raise sources.SourcePlanError("LOCALSIM_SOURCE_ACTUAL_RECEIPT_MISMATCH", owner="LocalSIM")
@@ -186,5 +187,13 @@ def validate_artifact_source(plan, clocks, artifact):
     if (owner.get("source_plan_hash") != plan["plan_hash"] or owner.get("source_run_id") != plan["run_id"]
             or not owner.get("native_inputs")):
         raise sources.SourcePlanError("LOCALSIM_FROZEN_RAW_SOURCE_PLAN_CONFLICT", owner="LocalSIM")
+    from pathlib import Path
+
+    from backend.services.advisory_historical_range.source_evidence import read_input_capture
+
     for item in owner["native_inputs"]:
         validate_payload(plan, clocks, item)
+        capture = item["input_context"].get("input_capture") or {}
+        if "partition_refs_artifact" in capture:
+            index = Path(item["capture_node_index"])
+            read_input_capture(index.parent, item["input_context"])

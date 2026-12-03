@@ -7,6 +7,7 @@ Native package preparation owns those contracts; the node runs the existing CLI.
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date
@@ -17,6 +18,7 @@ from pathlib import Path
 import subprocess
 from threading import Lock
 import time
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -26,6 +28,7 @@ from backend.services.canonical_pit_inference_boundary import (
     InferencePitMode, manifest_inference_pit_identity, resolve_inference_pit_identity,
 )
 from backend.services.advisory_historical_range.selection_signal_kernel import SelectionSignalDayV1
+from backend.services.advisory_historical_range.input_source_plan import NATIVE_FROZEN_PREDICTION_BLOCK_DAYS
 from backend.services.selection_center.canonical_pit_runtime import (
     SelectionPitRuntimeLease, has_canonical_pit_runtime_profile, require_canonical_pit_runtime_binding,
 )
@@ -64,13 +67,18 @@ class LocalSimInferenceScope:
     source_plan: dict | None = None
     source_plan_inputs: list[dict] = field(default_factory=list)
     file_prefetch_owner: str | None = None
+    prediction_block_days: tuple[date, ...] = ()
+    raw_artifact_refs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    plan_pit_by_day: dict[SelectionSignalDayV1, dict] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
-class _PrefetchedFileDay:
+class _PrefetchedDay:
     index_path: Path
     index_sha256: str
     producer_workspaces: dict[str | None, str]
+    database_revision: str | None = None
+    qe_panel_pins: tuple[tuple[Path, tuple[int, int]], ...] = ()
 
 
 LOCALSIM_INFERENCE_SCOPE: ContextVar[LocalSimInferenceScope | None] = ContextVar("localsim_inference_scope", default=None)
@@ -230,17 +238,37 @@ class LocalSimReferencedAssetResolver(QEExperimentRuntimeAssetResolver):
                 pit_identity = {"mode": InferencePitMode.ROLLING_RUNTIME.value, **lease.as_dict()}
         if own_scope().source_plan is not None:
             from backend.services.advisory_historical_range import input_source_plan as source_plans
-            plan = own_scope().source_plan
-            route = source_plans.resolve_day_source(plan, own_scope().clocks)
-            # The public plan owns the physical native envelope. An explicit
-            # per-request declaration is still checked by that same helper.
-            session = source_plans.create_input_session(plan, own_scope().clocks,
-                consumer_scope="LOCALSIM", run_id=plan["run_id"], max_bytes=1024 * 1024)
-            try:
-                pit_identity = source_plans.session_pit_identity(session,
-                    request_identity=artifact_config.get("pit_identity"), manifest_identity=context["pit_identity"])
-            finally:
-                session.close()
+            from .localsim_file_inputs import current_file_dataset
+
+            scope = own_scope()
+            plan = scope.source_plan
+            route = source_plans.resolve_prediction_source(plan, scope.clocks)
+            request_pit = artifact_config.get("pit_identity")
+            manifest_pit = context["pit_identity"]
+            if route.get("pit_policy") is None:
+                source_plans.validate_file_pit_declaration(
+                    route, request_identity=request_pit, manifest_identity=manifest_pit,
+                )
+                pit_identity = request_pit
+            else:
+                if scope.clocks not in scope.plan_pit_by_day:
+                    dataset = current_file_dataset() if route["source"] == "DATASET_FILES" else None
+                    if route["source"] == "DATASET_FILES":
+                        # The execution day may already be in the DB suffix while C is still frozen.
+                        file_root = dataset.root if dataset is not None else None
+                        expected = source_plans.frozen_file_pit_for_day(
+                            plan, scope.clocks, consumer_scope="LOCALSIM",
+                            root_override=file_root, file_dataset=dataset,
+                        )
+                    else:
+                        expected = source_plans.session_pit_identity(
+                            SimpleNamespace(source_plan_route=route), request_identity=None, manifest_identity=None,
+                        )
+                    scope.plan_pit_by_day[scope.clocks] = expected
+                expected = scope.plan_pit_by_day[scope.clocks]
+                supplied = request_pit if request_pit is not None else manifest_pit
+                pit_identity = (expected if supplied is None else
+                                source_plans.require_matching_pit_declaration(expected, supplied))
             if route["source"] == "DATABASE" and SelectionPitRuntimeLease.from_binding(
                     resolve_inference_pit_identity(pit_identity, version_tag="localsim",
                         allow_active_canonical_pointer=False).binding) != lease:
@@ -349,8 +377,8 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
     def __init__(self, *, performance_reference: bool = False, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.performance_reference = performance_reference
-        self._prefetched_file_days: OrderedDict[tuple[str, date], _PrefetchedFileDay] = OrderedDict()
-        self._prefetched_file_days_lock = Lock()
+        self._prefetched_days: OrderedDict[tuple[str, date], _PrefetchedDay] = OrderedDict()
+        self._prefetched_days_lock = Lock()
 
     def require_frozen_file_input_identity(self):
         from .localsim_file_inputs import current_file_dataset
@@ -360,6 +388,10 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
     def can_batch_seeds(self) -> bool:
         scope = LOCALSIM_INFERENCE_SCOPE.get()
         return scope is not None and scope.source_plan is not None and not self.performance_reference
+
+    @property
+    def can_batch_historical_package(self) -> bool:
+        return self.can_batch_seeds
 
     def _build_env_exports(self, *, historical_read_only: bool = False) -> str:
         # The production factory supplies no optional safe_artifact_roots.
@@ -380,8 +412,9 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
             raise ValueError("LocalSIM seed batching requires an owned historical plan and distinct seed IDs")
         return self._run_workspaces(workspaces, trade_date=trade_date, cutoff_date=cutoff_date)
 
-    def _file_prefetch_key(self, scope, dataset, workspaces) -> str | None:
-        if self.performance_reference or scope.file_prefetch_owner is None or dataset is None:
+    def _prefetch_key(self, scope, dataset, workspaces) -> str | None:
+        if (self.performance_reference or scope.file_prefetch_owner is None
+                or (dataset is None and len(scope.prediction_block_days) < 2)):
             return None
         manifests = {seed: json.loads(ws.manifest_path.read_text(encoding="utf-8")) for seed, ws in workspaces.items()}
         if any(manifest.get("prefetch_uses_plan_pit") is not True for manifest in manifests.values()):
@@ -401,49 +434,89 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
             blobs = [p.stat() for p in (ws.model_params_path, ws.dataset_processor_path) if p is not None]
             identities.append([seed, manifest, member_hashes,
                                [[s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns] for s in blobs]])
-        return canonical_json_sha256({"plan": scope.source_plan["plan_hash"], "file": dataset.identity,
+        source = {"file": dataset.identity} if dataset is not None else {
+            "database_days": [str(day) for day in scope.prediction_block_days],
+        }
+        return canonical_json_sha256({"plan": scope.source_plan["plan_hash"], **source,
                                      "owner": scope.file_prefetch_owner, "workspaces": identities})
 
     @staticmethod
-    def _next_file_request(scope, dataset, workspaces):
+    def _following_requests(scope, dataset, workspaces):
+        from backend.data_service.frozen_dataset import FrozenDatasetError
         from backend.services.advisory_historical_range import input_source_plan as source_plans
 
-        days = scope.source_plan["days"]
-        ordinal = next(i for i, row in enumerate(days) if row["decision_date"] == str(scope.clocks.decision_date))
-        if ordinal + 1 == len(days):
-            return None
-        row = days[ordinal + 1]
-        clocks = SelectionSignalDayV1(*(date.fromisoformat(row[k]) for k in ("decision_date", "data_cutoff", "target_trade_date")))
-        route = source_plans.resolve_day_source(scope.source_plan, clocks)
-        if (route["source"] != "DATASET_FILES" or route["file_binding_hash"] != dataset.identity
-                or route.get("pit_policy") is None):
-            return None
-        for ws in workspaces.values():
-            manifest = json.loads(ws.manifest_path.read_text(encoding="utf-8"))
-            lease = SelectionPitRuntimeLease.from_mapping(manifest["canonical_pit_runtime_lease"])
+        plan_days = scope.source_plan["days"]
+        ordinal = next(i for i, row in enumerate(plan_days) if row["decision_date"] == str(scope.clocks.decision_date))
+        if scope.prediction_block_days:
+            remaining = set(scope.prediction_block_days)
+            rows = plan_days[ordinal + 1:]
+        else:
+            remaining = None
+            rows = plan_days[ordinal + 1:ordinal + 2]
+        leases = [
+            SelectionPitRuntimeLease.from_mapping(
+                json.loads(ws.manifest_path.read_bytes())["canonical_pit_runtime_lease"]
+            ) for ws in workspaces.values()
+        ]
+        results = []
+        for row in rows:
+            clocks = SelectionSignalDayV1(*(date.fromisoformat(row[k]) for k in
+                ("decision_date", "data_cutoff", "target_trade_date")))
+            if remaining is not None and clocks.decision_date not in remaining:
+                break
+            route = source_plans.resolve_prediction_source(scope.source_plan, clocks)
+            if route.get("pit_policy") is None:
+                break
+            if dataset is not None:
+                if route["source"] != "DATASET_FILES" or route["file_binding_hash"] != dataset.identity:
+                    break
+            elif route["source"] != "DATABASE" or not route.get("runtime_pit_identity"):
+                break
             if not all(lease.coverage_start <= day <= lease.coverage_end
+                       for lease in leases
                        for day in (clocks.decision_date, clocks.data_cutoff, clocks.target_trade_date)):
-                return None
-        session = source_plans.create_input_session(scope.source_plan, clocks, consumer_scope="LOCALSIM",
-            run_id=scope.source_plan["run_id"], max_bytes=0, root_override=dataset.root)
-        try:
-            pit = source_plans.session_pit_identity(session, request_identity=None, manifest_identity=None)
-        finally:
-            session.close()
-        if pit is None:
-            raise ValueError("LocalSIM file prefetch requires daily frozen PIT membership")
-        return clocks, pit
+                break
+            try:
+                identity = (source_plans.frozen_file_pit_for_day(
+                    scope.source_plan, clocks, consumer_scope="LOCALSIM", root_override=dataset.root,
+                    **({"file_dataset": dataset} if route.get("qe_native_panel_binding_hash") else {}),
+                ) if dataset is not None else route["runtime_pit_identity"])
+            except (FrozenDatasetError, source_plans.SourcePlanError) as exc:
+                return results, {"stage": "prefetch_following_input", "reason_code": exc.reason_code,
+                                 "clocks": clocks.to_dict()}
+            results.append((clocks, identity))
+        return results, None
+
+    @staticmethod
+    def _database_block_revision(scope) -> str | None:
+        from backend.db.pg_pool import capture_read_snapshot
+        from backend.services.data_integrity.inputs import partition_pins
+
+        dates = {str(day) for day in scope.prediction_block_days}
+        routes = [{**row, **row.get("prediction_input", {})} for row in scope.source_plan["routes"]
+                  if row["decision_date"] in dates and row.get("prediction_input", row)["source"] == "DATABASE"]
+        if not routes:
+            return None
+        first = min(max(date.fromisoformat(row["history_start"]),
+                        date.fromisoformat(row.get("database_suffix_start", row["history_start"])))
+                    for row in routes)
+        last = max(date.fromisoformat(row["data_cutoff"]) for row in routes)
+        with capture_read_snapshot() as conn:
+            pins = partition_pins(conn, first, last)
+        if not pins:
+            return None
+        fields = ("dataset", "trade_date", "data_revision", "validated_revision", "validation_status", "validation_id")
+        return canonical_json_sha256([[pin[k] for k in fields] for pin in pins])
 
     def _run_workspaces(self, workspaces, *, trade_date: date, cutoff_date: date | None):
-        from backend.data_service.frozen_dataset import FrozenDatasetError
-        from backend.services.advisory_historical_range.input_source_plan import SourcePlanError
+        from backend.data_service.frozen_dataset import FrozenDataset
+        from backend.services.advisory_historical_range.input_source_plan import resolve_prediction_source
         from .localsim_file_inputs import current_file_dataset
 
         scope = own_scope()
         if any(not Path(workspace.workspace_path).resolve().is_relative_to(scope.root.resolve())
                for workspace in workspaces.values()):
             raise ValueError("LocalSIM workspace must belong to its own run")
-        first = next(iter(workspaces.values()))
         scope.stage = "shared_raw_inference"
         clocks = SelectionSignalDayV1(trade_date, cutoff_date or trade_date, scope.clocks.target_trade_date)
         if clocks.decision_date != scope.clocks.decision_date or (scope.clocks_bound and clocks != scope.clocks):
@@ -452,30 +525,62 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
         # after entering this scope; do not reconstruct that calendar policy.
         scope.clocks, scope.clocks_bound = clocks, True
         dataset = current_file_dataset()
-        prefetch_key = self._file_prefetch_key(scope, dataset, workspaces)
+        with ExitStack() as owned:
+            if scope.source_plan is not None:
+                route = resolve_prediction_source(scope.source_plan, clocks)
+                if route["source"] != "DATASET_FILES":
+                    dataset = None
+                elif dataset is None:
+                    dataset = FrozenDataset(
+                        scope.source_plan["file_source"]["binding"], consumer_scope="LOCALSIM",
+                        run_id=scope.source_plan["run_id"],
+                    )
+                    owned.callback(dataset.close)
+                if dataset is not None and dataset.identity != route["file_binding_hash"]:
+                    raise ValueError("LocalSIM file reader differs from the frozen prediction route")
+            return self._run_prediction_workspaces(scope, clocks, dataset, workspaces)
+
+    def _run_prediction_workspaces(self, scope, clocks, dataset, workspaces):
+        first = next(iter(workspaces.values()))
+        trade_date = clocks.decision_date
+        prefetch_key = self._prefetch_key(scope, dataset, workspaces)
+        database_revision = None
+        prefetch_disabled = None
+        if prefetch_key is not None and dataset is None:
+            database_revision = self._database_block_revision(scope)
+            if database_revision is None:
+                prefetch_disabled = {"stage": "prefetch_database_revision",
+                                     "reason_code": "LOCALSIM_DATABASE_PREFETCH_REVISION_UNAVAILABLE"}
         if prefetch_key is not None:
-            with self._prefetched_file_days_lock:
-                cached = self._prefetched_file_days.get((prefetch_key, trade_date))
+            with self._prefetched_days_lock:
+                cached = self._prefetched_days.get((prefetch_key, trade_date))
             if cached is not None:
                 # Match the shared CLI's frozen checkpoint verification. The
                 # new daily object's pins include files opened by the node on
                 # the prior day but not yet opened in this Windows scope.
-                for component in dataset.binding["files"]:
-                    dataset.file(component)
-                dataset.assert_unchanged()
+                if dataset is not None:
+                    if cached.qe_panel_pins:
+                        from backend.data_service.frozen_dataset import stamp
+                        if any(stamp(path) != expected for path, expected in cached.qe_panel_pins):
+                            raise ValueError("LocalSIM prefetched QE panel generation changed")
+                    else:
+                        for component in dataset.binding["files"]:
+                            dataset.file(component)
+                    dataset.assert_unchanged()
+                elif database_revision is None or cached.database_revision != database_revision:
+                    raise DataUnavailableError("LocalSIM input revisions changed after batch prediction", context={
+                        "reason_code": "LOCALSIM_DATABASE_PREFETCH_SOURCE_CHANGED",
+                        "trade_date": str(trade_date),
+                    })
                 data = cached.index_path.read_bytes()
                 if hashlib.sha256(data).hexdigest() != cached.index_sha256:
                     raise ValueError("LocalSIM prefetched node index content changed")
                 return self._consume_node_day(scope, json.loads(data), cached.index_path, workspaces, dataset,
                                               producer_workspaces=cached.producer_workspaces)
-        following, preflight_error = None, None
-        if prefetch_key is not None:
-            try:
-                following = self._next_file_request(scope, dataset, workspaces)
-            except (FrozenDatasetError, SourcePlanError) as exc:
-                # A future day's missing source must not prevent inference for
-                # the current day. The future day will prepare its own input.
-                preflight_error = {"stage": "prefetch_following_input", "reason_code": exc.reason_code}
+        following, preflight_error = (
+            self._following_requests(scope, dataset, workspaces)
+            if prefetch_key and prefetch_disabled is None else ([], prefetch_disabled)
+        )
         root = scope.root / "node" / uuid4().hex
         root.mkdir(parents=True)
         plan, output = root / "plan.json", root / "batch.json"
@@ -484,8 +589,7 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
                                    if seed is not None else {})}
             for seed, workspace in workspaces.items()
         ]
-        if following is not None:
-            future_clocks, future_pit = following
+        for future_clocks, future_pit in following:
             requests.extend({**future_clocks.to_dict(), "pit_identity": future_pit,
                              "runtime_workspace": win_to_wsl_path(str(workspace.workspace_path)),
                              **({"request_id": seed} if seed is not None else {})}
@@ -506,8 +610,11 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
             _atomic_json(source_path, scope.source_plan)
             arguments.extend(["--source-plan-file", win_to_wsl_path(str(source_path)),
                               "--input-revision", scope.source_plan["plan_hash"]])
-            if dataset is not None:
-                arguments.extend(["--dataset-root", win_to_wsl_path(str(dataset.root))])
+            file_source = scope.source_plan.get("file_source")
+            if dataset is not None or file_source is not None:
+                file_root = (str(dataset.root) if dataset is not None else
+                             file_source["binding"]["profile"]["controller_paths"]["candidate_root"])
+                arguments.extend(["--dataset-root", win_to_wsl_path(file_root)])
         elif dataset is not None:
             binding_path = root / "dataset-binding.json"
             _atomic_json(binding_path, dataset.binding)
@@ -545,35 +652,48 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
         index_bytes = output.read_bytes()
         index = json.loads(index_bytes)
         index_results = index.get("results", [])
-        if following is not None:
+        if following:
             requested = [(request["decision_date"], request.get("request_id")) for request in requests]
             indexed = [(item.get("trade_date"), item.get("request_id")) for item in index_results]
             if indexed != requested[:len(indexed)]:
-                raise ValueError("LocalSIM file batch index is not an ordered prefix of its plan")
+                raise ValueError("LocalSIM batch index is not an ordered prefix of its plan")
         complete = (index.get("status") == "COMPLETE" and index.get("ok") is True
                     and completed.returncode == 0 and len(index_results) == len(requests))
-        complete_prefix = (following is not None and index.get("status") == "FAILED"
-                           and index.get("ok") is False and completed.returncode != 0
-                           and index.get("failed_stage") == "raw_inference"
-                           and index.get("failed_clocks") == following[0].to_dict()
-                           and len(workspaces) <= len(index_results) < len(requests))
+        complete_prefix = (
+            bool(following) and index.get("status") == "FAILED" and index.get("ok") is False
+            and completed.returncode != 0 and index.get("failed_stage") == "raw_inference"
+            and len(workspaces) <= len(index_results) < len(requests)
+            and index.get("failed_clocks") == following[len(index_results) // len(workspaces) - 1][0].to_dict()
+        )
         if (index.get("consumer_scope") != "LOCALSIM" or index.get("run_id") != node_run_id
                 or not (complete or complete_prefix)):
             raise DataUnavailableError("LocalSIM node computation failed", context={
                 "reason_code": index.get("reason_code", "LOCALSIM_NODE_FAILED"), "failed_stage": index.get("failed_stage"),
                 "failed_clocks": index.get("failed_clocks"), "failed_request_id": index.get("failed_request_id"),
                 "completed_prefix": index.get("results", []), "run_id": scope.run_id})
-        if following is not None:
-            dataset.assert_unchanged()
+        if following:
+            if dataset is not None:
+                dataset.assert_unchanged()
+            elif self._database_block_revision(scope) != database_revision:
+                raise DataUnavailableError("LocalSIM input revisions changed during batch prediction", context={
+                    "reason_code": "LOCALSIM_DATABASE_PREFETCH_SOURCE_CHANGED",
+                    "trade_date": str(trade_date),
+                })
         results = self._consume_node_day(scope, index, output, workspaces, dataset,
                                          wall_seconds=time.perf_counter() - started, preflight_error=preflight_error)
-        if following is not None and complete:
+        if following:
+            complete_days = len(index_results) // len(workspaces)
             addresses = {seed: win_to_wsl_path(str(ws.workspace_path)) for seed, ws in workspaces.items()}
-            with self._prefetched_file_days_lock:
-                self._prefetched_file_days[(prefetch_key, following[0].decision_date)] = _PrefetchedFileDay(
-                    output, hashlib.sha256(index_bytes).hexdigest(), addresses)
-                if len(self._prefetched_file_days) > 32:
-                    self._prefetched_file_days.popitem(last=False)
+            panel_pins = ()
+            if dataset is not None and (scope.source_plan or {}).get("qe_native_panels"):
+                from backend.services.advisory_historical_range.frozen_qlib_bridge import verify_prefetched_panel_generation
+                panel_pins = verify_prefetched_panel_generation(scope.source_plan, dataset)
+            receipt = _PrefetchedDay(output, hashlib.sha256(index_bytes).hexdigest(), addresses, database_revision, panel_pins)
+            with self._prefetched_days_lock:
+                for ready_clocks, _ in following[:complete_days - 1]:
+                    self._prefetched_days[(prefetch_key, ready_clocks.decision_date)] = receipt
+                while len(self._prefetched_days) > 8 * NATIVE_FROZEN_PREDICTION_BLOCK_DAYS:
+                    self._prefetched_days.popitem(last=False)
         return results
 
     def _consume_node_day(self, scope, index, output, workspaces, dataset, *, producer_workspaces=None,
@@ -595,47 +715,56 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
 
     def _read_node_result(self, *, scope, index, item, output, node_run_id, seed, workspace, clocks, dataset, wall_seconds,
                           producer_workspace, preflight_error):
-        directory = output.parent / "batch_dates" / clocks.decision_date.isoformat()
-        if seed is not None:
-            directory /= hashlib.sha256(seed.encode("utf-8")).hexdigest()
-        path = directory / "scores.json"
-        if (item.get("request_id") != seed or item.get("output_path") != win_to_wsl_path(str(path))
-                or item.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest()):
-            raise ValueError("LocalSIM node output path/content identity mismatch")
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if dataset is not None and payload.get("input_context", {}).get("frozen_file_binding_hash") != dataset.identity:
+        from backend.services.advisory_historical_range.inference_session import read_historical_node_score
+
+        expected_workspace = producer_workspace
+        if expected_workspace is None and seed is not None:
+            expected_workspace = win_to_wsl_path(str(workspace.workspace_path))
+        payload = read_historical_node_score(
+            root=output.parent, index=index, item=item, consumer_scope="LOCALSIM", run_id=node_run_id,
+            clocks=clocks.to_dict(), seed=seed, expected_workspace=expected_workspace,
+        )
+        if (scope.source_plan is None and dataset is not None
+                and payload["input_context"].get("frozen_file_binding_hash") != dataset.identity):
             raise ValueError("LocalSIM shared node returned a different frozen file input identity")
-        metadata = payload.get("metadata", {})
-        if (payload.get("ok") is not True or metadata.get("consumer_scope") != "LOCALSIM"
-                or metadata.get("run_id") != node_run_id or metadata.get("clocks") != clocks.to_dict()
-                or metadata.get("binding") != index.get("binding") or metadata.get("request_id") != seed):
-            raise ValueError("LocalSIM node consumer/run/clock binding mismatch")
-        if (seed is not None or producer_workspace is not None) and metadata.get("runtime_workspace") != (
-                producer_workspace or win_to_wsl_path(str(workspace.workspace_path))):
-            raise ValueError("LocalSIM node output belongs to a different seed workspace")
+        metadata = payload["metadata"]
         native_manifest = json.loads(workspace.manifest_path.read_text(encoding="utf-8"))
         if scope.source_plan is not None:
             from .localsim_input_source_plan import validate_payload
             receipt = validate_payload(scope.source_plan, clocks, payload)
             _require_native_pit_receipt(payload, native_manifest["canonical_pit_runtime_lease"], clocks,
-                file_binding_hash=dataset.identity if dataset is not None else None,
+                file_binding_hash=receipt["route"]["file_binding_hash"],
                 planned_identity=native_manifest["pit_identity"])
             from backend.services.advisory_historical_range import input_source_plan as source_plans
             leg_key = canonical_json_sha256({"factor_order": workspace.factor_order,
                 "weight": str(workspace.model_params_path), "processor": str(workspace.dataset_processor_path)})
             pending = scope.root.parent / "source-inputs" / (leg_key + ".json")
+            native_retry = None
+            if payload["input_context"].get("qe_native_input"):
+                # Store only the commitment used for exact retry. The original raw
+                # payload stays sealed under its node index and content hash.
+                native_retry = {"schema_version": "historical_retry_inputs_v1",
+                                "sha256": source_plans.digest(source_plans.retry_input_values(payload))}
             if pending.exists():
-                source_plans.verify_retry_inputs(json.loads(pending.read_text(encoding="utf-8")), payload)
+                previous = json.loads(pending.read_bytes())
+                if previous.get("schema_version") == "historical_retry_inputs_v1":
+                    if previous != native_retry:
+                        raise source_plans.SourcePlanError("SOURCE_INPUT_DRIFT", owner="Data")
+                else:
+                    source_plans.verify_retry_inputs(previous, payload)
             else:
-                _atomic_json(pending, payload)
+                _atomic_json(pending, native_retry or payload)
             scope.source_plan_inputs.append({"leg_key": leg_key, "source_plan_receipt": receipt,
-                "input_context": payload["input_context"], "source_read_receipts": payload["source_read_receipts"]})
+                "input_context": payload["input_context"], "source_read_receipts": payload["source_read_receipts"],
+                **({"capture_node_index": str(output)} if payload["input_context"].get("input_capture", {})
+                   and "partition_refs_artifact" in payload["input_context"]["input_capture"] else {})})
             metadata["selection_native_input_context"] = payload["input_context"]
             metadata["localsim_source_plan"] = {"run_id": node_run_id, "plan_hash": scope.source_plan["plan_hash"]}
         elif native_manifest.get("canonical_pit_runtime_lease") is not None:
             _require_native_pit_receipt(payload, native_manifest["canonical_pit_runtime_lease"], clocks,
                                         file_binding_hash=dataset.identity if dataset is not None else None)
-        duration = ({"inference_file_prefetch_hit": True} if producer_workspace is not None
+        prefetch_kind = "file" if dataset is not None else "database"
+        duration = ({f"inference_{prefetch_kind}_prefetch_hit": True} if producer_workspace is not None
                     else {"inference_wall_seconds" if seed is None else "inference_batch_wall_seconds": wall_seconds})
         metadata.update(inference_backend="wsl", **duration,
                         inference_batch_index=str(output), wsl_distro=self.distro, wsl_conda_env=self.conda_env)
@@ -649,7 +778,7 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
                                        "input_hash": payload["input_context"].get("universe_input_hash")})
         scope.completed_prefix.append({"stage": "shared_raw_inference", "clocks": clocks.to_dict(), "output_sha256": item["sha256"],
                                        **({"request_id": seed} if seed is not None else {}),
-                                       **({"file_prefetch_hit": True} if producer_workspace is not None else {}),
+                                       **({f"{prefetch_kind}_prefetch_hit": True} if producer_workspace is not None else {}),
                                        **({"prefetch_following_failure": metadata["prefetch_following_failure"]}
                                           if "prefetch_following_failure" in metadata else {})})
         return LiveInferenceResult(scores=payload["scores"], metadata=metadata, universe_count=payload["universe_count"],

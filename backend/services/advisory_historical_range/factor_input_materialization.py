@@ -120,7 +120,8 @@ class FactorInputSession:
     qfq/precomputed view can never be sliced for an earlier model request.
     """
 
-    def __init__(self, *, root: Path, max_bytes: int = 2 * 1024**3, max_entries: int = 2):
+    def __init__(self, *, root: Path, max_bytes: int = 2 * 1024**3, max_entries: int = 2,
+                 compress_hdf: bool = True):
         root = root.resolve()
         on_x = root.drive.upper() == "X:" if os.name == "nt" else root.is_relative_to(Path("/mnt/x"))
         if not on_x or (os.name != "nt" and not Path("/mnt/x").is_mount()):
@@ -130,6 +131,12 @@ class FactorInputSession:
         root.mkdir(parents=True, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix="input_views_", dir=root))
         self.max_bytes, self.max_entries = max_bytes, max_entries
+        self._hdf_options = {}
+        if compress_hdf:
+            from tables import blosc_compressor_list
+
+            if "lz4" in blosc_compressor_list():
+                self._hdf_options = {"complib": "blosc:lz4", "complevel": 1}
         self.retained_bytes = 0
         self._entries: OrderedDict[tuple, tuple[Path, FactorInputLease, int]] = OrderedDict()
         self._lock = RLock()
@@ -144,8 +151,8 @@ class FactorInputSession:
         root.rmdir()  # Never recursive: an unexpected file is not discarded.
 
     def acquire(self, *, root: Path, price: pd.DataFrame, fundamental: pd.DataFrame,
-                aliases: bool) -> _ViewLease:
-        identity = frame_identity(price) + ":" + frame_identity(fundamental)
+                aliases: bool, input_identity: str | None = None) -> _ViewLease:
+        identity = input_identity or (frame_identity(price) + ":" + frame_identity(fundamental))
         key = (identity, aliases, "factor-input-layout-v1")
         self._lock.acquire()
         if self._active:
@@ -164,15 +171,16 @@ class FactorInputSession:
                 paths: list[Path] = []
                 try:
                     paths.append(directory / "daily_pv.h5")
-                    price.to_hdf(paths[-1], key="data", mode="w")
+                    price.to_hdf(paths[-1], key="data", mode="w", **self._hdf_options)
                     if not fundamental.empty:
                         paths.append(directory / "static_factors.parquet")
                         fundamental.to_parquet(paths[-1])
                         if aliases:
                             paths.append(directory / "static_factors.h5")
-                            fundamental.to_hdf(paths[-1], key="data", mode="w")
+                            fundamental.to_hdf(paths[-1], key="data", mode="w", **self._hdf_options)
                             paths.append(directory / "daily_pv_clean.h5")
-                            price.loc[:, [column for column in price.columns if not str(column).startswith("$")]].to_hdf(paths[-1], key="data", mode="w")
+                            clean_price = price.loc[:, [column for column in price.columns if not str(column).startswith("$")]]
+                            clean_price.to_hdf(paths[-1], key="data", mode="w", **self._hdf_options)
                     lease = FactorInputLease(paths, {})
                     size = sum(path.stat().st_size for path in paths)
                     entry = directory, lease, size

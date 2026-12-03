@@ -145,16 +145,24 @@ def test_live_inference_runs_both_fitted_seeds_not_a_representative_copy():
     assert len({call["cache_namespace"] for call in resolver.prepare_calls}) == 2
 
 
-def _planned_seed_result(damage=None, *, public_artifact=False):
+def _planned_seed_result(damage=None, *, public_artifact=False, package_batch=False, promoted=None):
     from backend.services.advisory_historical_range import input_source_plan as sources
 
-    _, record, second = _promoted()
+    _, record, second = promoted or _promoted()
     manifest = record.current_manifest()
     leg = _parent_leg_runtime_slices(manifest, evidence=_multi_alpha_evidence(manifest),
                                      package_id=record.package_id)[0]
     originals = {}
+    batches = []
 
     class PlannedProvider(FakeProvider):
+        can_batch_historical_package = package_batch
+
+        def run_seed_batch(self, *, workspaces, trade_date, cutoff_date):
+            batches.append(tuple(workspaces))
+            return {seed: self.run(workspace=workspace, trade_date=trade_date, cutoff_date=cutoff_date)
+                    for seed, workspace in workspaces.items()}
+
         def run(self, **kwargs):
             seed = kwargs['workspace'].seed_run_id
             if public_artifact:
@@ -188,6 +196,9 @@ def _planned_seed_result(damage=None, *, public_artifact=False):
         artifact, = live.prepare_artifacts(package_id=record.package_id, trade_dates=[TRADE_DATE],
             data_source='DB_HISTORICAL', runtime_config=_runtime_config(), include_reference_price=False,
             cutoff_date=TRADE_DATE, inference_backend='local', historical_read_only=True)
+        if package_batch:
+            legs = manifest.source_evidence["multi_alpha"]["legs"]
+            assert batches == [tuple(seed for item in legs for seed in item["seed_run_ids"])]
         return artifact, originals
     result = live._run_parent_leg_live_inference(manifest=manifest, leg_slice=leg, trade_date=TRADE_DATE,
         cutoff_date=None, runtime_config={}, inference_backend='local', historical_read_only=True)
@@ -217,6 +228,16 @@ def test_planned_multi_seed_component_keeps_four_roles_and_every_original_seed_p
 def test_planned_multi_seed_component_refuses_incomplete_or_changed_input_proofs(damage):
     with pytest.raises(ValueError, match='SOURCE_TASK_SEED'):
         _planned_seed_result(damage)
+
+
+def test_planned_package_shares_one_worker_without_changing_fusion_or_evidence():
+    promoted = _promoted()
+    grouped, grouped_inputs = _planned_seed_result(public_artifact=True, package_batch=True, promoted=promoted)
+    previous, old_inputs = _planned_seed_result(public_artifact=True, promoted=promoted)
+    assert grouped_inputs == old_inputs
+    assert grouped.scores_json == previous.scores_json
+    assert grouped.metadata["component_artifacts"] == previous.metadata["component_artifacts"]
+    assert grouped.artifact_input_context_hash == previous.artifact_input_context_hash
 
 
 def test_public_parent_artifact_retains_seed_evidence_for_task_validation():

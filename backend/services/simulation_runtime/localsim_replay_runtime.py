@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, date, datetime, time
 import hashlib
 from typing import Any, Callable, Protocol
@@ -12,7 +12,8 @@ from backend.services.trading_core.errors import DataUnavailableError, InvalidSt
 
 from .localsim_control import LocalSimControlPlaneService
 from .localsim_file_inputs import (
-    FILE_BINDING_KEY, FILE_SOURCE_ID, frozen_file_binding, localsim_file_inputs, resolve_replay_source,
+    FILE_BINDING_KEY, FILE_SOURCE_ID, frozen_file_binding, localsim_file_inputs, localsim_frozen_minute_block,
+    resolve_replay_source,
 )
 from .localsim_cutover_readiness import LocalSimCutoverReadiness
 from .localsim_product_authority import LocalSimProductAuthority
@@ -38,6 +39,57 @@ class LocalSimHistoricalReplayDayExecutor:
     def __init__(self, *, lifecycle_scheduler: object) -> None:
         self.lifecycle_scheduler = lifecycle_scheduler
 
+    def prepare_range(self, job: LocalSimReplayJobV1, dates: tuple[date, ...], *, block_size: int) -> None:
+        from .localsim_input_source_plan import SOURCE_PLAN_ID, frozen_source_plan
+        from .localsim_replay_recovery import replay_evidence_resume_receipt
+
+        if job.historical_source_id != SOURCE_PLAN_ID or not dates:
+            return
+        if replay_evidence_resume_receipt(job) is not None:
+            # The failed day's native selection is already sealed. The normal day
+            # runner will commit its archive before placing any simulated orders.
+            dates = tuple(day for day in dates if day != job.next_trade_date)
+            if not dates:
+                return
+        repository = self.lifecycle_scheduler.repository
+        release = repository.get_strategy_runtime_release(job.release_id)
+        binding = repository.get_simulation_release_binding(job.binding_id)
+        source_plan = frozen_source_plan(release, job=job)
+        self.lifecycle_scheduler.require_historical_prediction_batch(
+            binding=binding, runtime_release=release, source_plan=source_plan, dates=dates, block_size=block_size,
+        )
+
+    def finish_range(self, job: LocalSimReplayJobV1) -> None:
+        from .localsim_input_source_plan import SOURCE_PLAN_ID
+
+        if job.historical_source_id == SOURCE_PLAN_ID:
+            self.lifecycle_scheduler.finish_historical_prediction_batch(
+                binding_id=job.binding_id, plan_hash=job.historical_source_sha256,
+            )
+
+    @contextmanager
+    def execution_block(self, job: LocalSimReplayJobV1, dates: tuple[date, ...]):
+        from .localsim_input_source_plan import SOURCE_PLAN_ID, frozen_source_plan
+        from backend.services.simulation_data.historical_minute import database_minute_block
+
+        if job.historical_source_id != SOURCE_PLAN_ID or not dates:
+            yield
+            return
+        release = self.lifecycle_scheduler.repository.get_strategy_runtime_release(job.release_id)
+        plan = frozen_source_plan(release, job=job)
+        file_dates = {date.fromisoformat(route["decision_date"]) for route in plan["routes"]
+                      if route["source"] == "DATASET_FILES"}
+        days = tuple(day for day in dates if day in file_dates)
+        db_days = tuple(day for day in dates if day not in file_dates)
+        with ExitStack() as stack:
+            if days:
+                stack.enter_context(localsim_frozen_minute_block(
+                    binding_hash=plan["file_source"]["binding"]["binding_hash"], run_id=plan["run_id"], days=days,
+                ))
+            if db_days:
+                stack.enter_context(database_minute_block(db_days))
+            yield
+
     def __call__(self, job: LocalSimReplayJobV1, trade_date) -> None:
         from .localsim_input_source_plan import SOURCE_PLAN_ID, frozen_source_plan, localsim_plan_inputs
         if job.historical_source_id == SOURCE_PLAN_ID:
@@ -57,6 +109,13 @@ class LocalSimHistoricalReplayDayExecutor:
             return self._run_day(job, trade_date, source)
 
     def _run_day(self, job, trade_date, source):
+        from backend.services.simulation_data.contracts import MinuteDataSource
+        from backend.services.simulation_data.minute_provider import HistoricalMinuteDay, use_historical_minute_day
+
+        with use_historical_minute_day(HistoricalMinuteDay(trade_date, MinuteDataSource(source))):
+            return self._execute_and_close_day(job, trade_date, source)
+
+    def _execute_and_close_day(self, job, trade_date, source):
         as_of_time = datetime.combine(trade_date, time(15, 30), tzinfo=ZoneInfo("Asia/Shanghai"))
         result = self.lifecycle_scheduler.run_once(
             trade_date=trade_date,
@@ -87,14 +146,20 @@ class LocalSimHistoricalReplayDayExecutor:
         item = matching[0]
         run = item.run
         payload = run.run_payload_json if run is not None else {}
-        residual_completed = (
+        residual_projected = (
             run is not None and run.status is SimulationDailyRunStatus.FAILED_TERMINAL
-            and item.status in {"LOCALSIM_EXECUTION_RESIDUAL_TERMINAL", "LOCALSIM_CAPACITY_RESIDUAL_TERMINAL"}
             and (payload.get("local_sim_persistence") or {}).get("status")
             in {"PERSISTED_WITH_RESIDUAL", "PERSISTED_WITH_CAPACITY_RESIDUAL"}
             and (payload.get("local_sim_projection_outbox_v1") or {}).get("status") == "PROJECTED"
         )
-        if not item.is_success:
+        residual_completed = residual_projected and item.status in {
+            "LOCALSIM_EXECUTION_RESIDUAL_TERMINAL", "LOCALSIM_CAPACITY_RESIDUAL_TERMINAL",
+        }
+        closed_residual_retry = (
+            residual_projected and item.status == SimulationDailyRunStatus.FAILED_TERMINAL.value
+            and bool(payload.get("local_sim_close_valuation_v1"))
+        )
+        if not item.is_success and not closed_residual_retry:
             error = item.error if isinstance(item.error, dict) else {}
             error_context = error.get("context") if isinstance(error.get("context"), dict) else {}
             retry_backoff = (
@@ -137,7 +202,7 @@ class LocalSimHistoricalReplayDayExecutor:
                 or (payload.get("local_sim_projection_outbox_v1") or {}).get("status") == "PROJECTED"
             )
         )
-        if not succeeded_completed and not residual_completed:
+        if not succeeded_completed and not residual_completed and not closed_residual_retry:
             raise DataUnavailableError(
                 "LocalSIM historical day has not completed durable execution",
                 context={
@@ -149,6 +214,7 @@ class LocalSimHistoricalReplayDayExecutor:
         self.lifecycle_scheduler.complete_localsim_replay_close(
             run_id=run.run_id, trade_date=trade_date, strategy_id=job.simulation_account_id,
             binding_id=job.binding_id, release_id=job.release_id,
+            **({"require_existing": True} if closed_residual_retry else {}),
         )
 
 
@@ -361,21 +427,32 @@ class LocalSimReplayLifecycleOwner:
             LocalSimReplayStatus.RUNNING_HISTORICAL,
             LocalSimReplayStatus.FAILED_RETRYABLE,
         }:
+            dates = tuple(day for day in source.trading_days
+                          if current.next_trade_date is not None and current.next_trade_date <= day <= current.end_trade_date)
+            prepare_range = getattr(self.historical_day_executor, "prepare_range", None)
+            if prepare_range is not None and dates:
+                prepare_range(current, dates, block_size=self.max_days_per_job)
+            execution_block = getattr(self.historical_day_executor, "execution_block", None)
             runner = LocalSimHistoricalDayRunner(
                 historical_source_id=source.historical_source_id,
                 historical_source_sha256=source.historical_source_sha256,
                 run_day=self.historical_day_executor,
             )
-            current = LocalSimReplayCoordinator(
-                repository=self.repository,
-                historical_day_runner=runner,
-            ).run_next_batch(
-                replay_job_id=current.replay_job_id,
-                expected_version=current.version,
-                trading_days=source.trading_days,
-                current_trading_date=source.current_trading_date,
-                max_days=self.max_days_per_job,
-            )
+            with execution_block(current, dates[:self.max_days_per_job]) if execution_block else nullcontext():
+                current = LocalSimReplayCoordinator(
+                    repository=self.repository,
+                    historical_day_runner=runner,
+                ).run_next_batch(
+                    replay_job_id=current.replay_job_id,
+                    expected_version=current.version,
+                    trading_days=source.trading_days,
+                    current_trading_date=source.current_trading_date,
+                    max_days=self.max_days_per_job,
+                )
+        if current.status is LocalSimReplayStatus.CAUGHT_UP:
+            finish_range = getattr(self.historical_day_executor, "finish_range", None)
+            if finish_range is not None:
+                finish_range(current)
         if current.status in {LocalSimReplayStatus.CAUGHT_UP, LocalSimReplayStatus.READY_FOR_LIVE}:
             if current.completed_trade_date != current.end_trade_date or current.next_trade_date is not None:
                 raise InvalidStateTransitionError(
@@ -510,7 +587,8 @@ class LocalSimReplayLifecycleOwner:
                     manifest=self.product_authority.package_repository.get(account.package_id).current_manifest(),
                     runtime_config=metadata["selection_runtime_config"],
                     calendar=freeze_source_calendar(self.historical_source_authority.calendar, effective_to),
-                    trading_days=planned_days)
+                    trading_days=planned_days, qe_native_panels=previous.get("qe_native_panels"),
+                    file_source=previous["file_source"] if previous.get("qe_native_panels") else None)
             return metadata
         if POLICY_KEY in historical_metadata:
             base_binding = self.repository.get_binding(job.binding_id)

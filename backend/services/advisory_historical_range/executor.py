@@ -546,6 +546,32 @@ class HistoricalRangeDayExecutor:
         claim: HistoricalRangeClaimedDayV1,
         candidate_prefetch_per_program: int,
     ) -> HistoricalRangeArtifactRefV1:
+        prepare = getattr(self._candidate_producer, "prepare_prediction_range", None)
+        if prepare is not None:
+            remaining = request_payload.resolved_request.date_plan.ordered_trade_dates[claim.ordinal - 1:]
+            with self._prefetch_lock:
+                missing = tuple(day for day in remaining if (claim.range_run_id, day) not in self._prefetched_candidates)
+            predictions = prepare(
+                request_payload=request_payload, research_program_id=claim.research_program_id,
+                missing_dates=missing, block_size=candidate_prefetch_per_program, request_artifact_ref=claim.request_ref,
+            )
+            if predictions is not None:
+                for trade_date, ref in predictions:
+                    self._remember_prefetched_candidate(claim, trade_date, ref)
+                with self._prefetch_lock:
+                    if any((claim.range_run_id, day) not in self._prefetched_candidates for day in remaining):
+                        raise HistoricalRangeContractError(
+                            "ADVISORY_HR_PREDICTION_RANGE_INCOMPLETE",
+                            "planned Program has unpublished prediction dates",
+                            context={"range_run_id": claim.range_run_id, "decision_trade_date": str(claim.decision_trade_date)},
+                        )
+                    candidates = {day: self._prefetched_candidates[(claim.range_run_id, day)] for day in remaining}
+                seal = getattr(self._candidate_producer, "publish_prepared_prediction_range", None)
+                if missing and seal is not None:
+                    seal(request_payload=request_payload, research_program_id=claim.research_program_id,
+                         candidates=candidates)
+                with self._prefetch_lock:
+                    return self._prefetched_candidates.pop((claim.range_run_id, claim.decision_trade_date))
         current_key = (claim.range_run_id, claim.decision_trade_date)
         with self._prefetch_lock:
             current = self._prefetched_candidates.pop(current_key, None)
@@ -588,15 +614,8 @@ class HistoricalRangeDayExecutor:
                                            claim.range_run_id, trade_date, type(exc).__name__)
                             continue
                         produced[trade_date] = result.candidate_artifact_ref
-            with self._prefetch_lock:
-                for trade_date, ref in produced.items():
-                    existing = self._prefetched_candidates.setdefault((claim.range_run_id, trade_date), ref)
-                    if existing != ref:
-                        raise HistoricalRangeContractError(
-                            "ADVISORY_HR_CANDIDATE_PREFETCH_CONFLICT",
-                            "same Program/day prefetch produced different exact candidate refs",
-                            context={"range_run_id": claim.range_run_id, "decision_trade_date": str(trade_date)},
-                        )
+            for trade_date, ref in produced.items():
+                self._remember_prefetched_candidate(claim, trade_date, ref)
         with self._prefetch_lock:
             current = self._prefetched_candidates.pop(current_key, None)
         if current is None:
@@ -606,6 +625,18 @@ class HistoricalRangeDayExecutor:
                 context={"day_run_id": claim.day_run_id},
             )
         return current
+
+    def _remember_prefetched_candidate(
+        self, claim: HistoricalRangeClaimedDayV1, trade_date: date, ref: HistoricalRangeArtifactRefV1,
+    ) -> None:
+        with self._prefetch_lock:
+            previous = self._prefetched_candidates.setdefault((claim.range_run_id, trade_date), ref)
+            if previous != ref:
+                raise HistoricalRangeContractError(
+                    "ADVISORY_HR_CANDIDATE_PREFETCH_CONFLICT",
+                    "same Program/day prefetch produced different exact candidate refs",
+                    context={"range_run_id": claim.range_run_id, "decision_trade_date": str(trade_date)},
+                )
 
     def reconcile_run(self, *, range_run_id: str) -> None:
         facts = self._repository.load_run_finalization_facts(range_run_id=range_run_id)

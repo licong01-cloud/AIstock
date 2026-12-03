@@ -17,6 +17,7 @@ import math
 import os
 from pathlib import Path
 import re
+from threading import RLock
 import zlib
 from typing import Any, Iterable
 
@@ -33,6 +34,81 @@ class FrozenDatasetError(ValueError):
         super().__init__(message)
         self.reason_code = reason_code
         self.context = {"reason_code": reason_code, **context}
+
+
+def _read_bin_range(path: Path, size: int, calendar_length: int, start: int, stop: int) -> tuple[int, bytes]:
+    with path.open("rb") as stream:
+        header = stream.read(4)
+        if len(header) != 4:
+            raise FrozenDatasetError("truncated float32 bin")
+        offset = float(np.frombuffer(header, dtype="<f4")[0])
+        if not math.isfinite(offset) or offset < 0 or offset != int(offset):
+            raise FrozenDatasetError("invalid bin calendar offset")
+        offset, length = int(offset), size // 4 - 1
+        if offset + length > calendar_length:
+            raise FrozenDatasetError("bin exceeds frozen calendar")
+        first, last = max(start, offset), min(stop, offset + length)
+        if first >= last:
+            return first, b""
+        stream.seek(4 * (1 + first - offset))
+        content = stream.read(4 * (last - first))
+        if len(content) != 4 * (last - first):
+            raise FrozenDatasetError("truncated day slice")
+        return first, content
+
+
+class FrozenMinuteBlock:
+    """Lazy, bounded buffer of exact frozen bin bytes for one LocalSIM execution block."""
+
+    def __init__(self, *, binding_hash: str, days: tuple[date, ...], max_bytes: int = 128 * 1024**2) -> None:
+        if not days or tuple(sorted(set(days))) != days or max_bytes < 0:
+            raise ValueError("invalid frozen minute block")
+        self.binding_hash, self.days, self.max_bytes = binding_hash, days, max_bytes
+        self._entries: OrderedDict[Path, tuple[tuple[int, int], int, bytes]] = OrderedDict()
+        self._calendar: tuple[Path, tuple[int, int], pd.DatetimeIndex] | None = None
+        self._lock = RLock()
+        self.retained_bytes = self.physical_reads = self.hits = self.physical_bytes = 0
+
+    def calendar(self, dataset: FrozenDataset) -> pd.DatetimeIndex:
+        with self._lock:
+            if self._calendar is None:
+                path = dataset.file("minute_calendar")
+                before = dataset._verified[path]
+                values = pd.DatetimeIndex(pd.to_datetime(path.read_text(encoding="utf-8-sig").splitlines()))
+                self._calendar = path, before, values
+            path, before, values = self._calendar
+        if stamp(path) != before:
+            raise FrozenDatasetError("frozen minute calendar changed during block")
+        dataset._verified[path] = before
+        return values
+
+    def read(self, path: Path, before: tuple[int, int], calendar: pd.DatetimeIndex,
+             start: int, stop: int) -> tuple[int, bytes, int]:
+        with self._lock:
+            entry = self._entries.get(path)
+            if entry is not None:
+                if entry[0] != before:
+                    raise FrozenDatasetError("minute bin changed during block")
+                self.hits += 1
+                self._entries.move_to_end(path)
+                _, first, content = entry
+                physical_bytes = 0
+            else:
+                first_index = int(calendar.searchsorted(pd.Timestamp(self.days[0])))
+                last_index = int(calendar.searchsorted(pd.Timestamp(self.days[-1]) + pd.Timedelta(days=1)))
+                first, content = _read_bin_range(path, before[0], len(calendar), first_index, last_index)
+                physical_bytes = len(content) + 4
+                self.physical_bytes += physical_bytes
+                self.physical_reads += 1
+                cost = max(64, len(content))
+                if cost <= self.max_bytes:
+                    while self._entries and self.retained_bytes + cost > self.max_bytes:
+                        _, (_, _, old) = self._entries.popitem(last=False)
+                        self.retained_bytes -= max(64, len(old))
+                    self._entries[path] = (before, first, content)
+                    self.retained_bytes += cost
+        left, right = max(start, first), min(stop, first + len(content) // 4)
+        return left, content[4 * (left - first):4 * (right - first)] if left < right else b"", physical_bytes
 
 
 def digest(value: Any) -> str:
@@ -119,10 +195,13 @@ def read_h5_window(path: Path, *, start: date, end: date, columns: list[str],
                 part = part.loc[part.index.get_level_values("instrument").isin(wanted)]
             if not part.empty:
                 frames.append(part)
+        if not frames:
+            # Keep the table's index and dtypes when this partition has no rows.
+            # HDF column declarations can include the persisted index levels.
+            frames.append(store.select("data", start=0, stop=0, columns=columns))
     if before != stamp(path):
         raise FrozenDatasetError("H5 changed during bounded read")
-    frame = pd.concat(frames).sort_index() if frames else pd.DataFrame(
-        columns=columns, index=pd.MultiIndex.from_arrays([pd.DatetimeIndex([]), []], names=["datetime", "instrument"]))
+    frame = pd.concat(frames).sort_index()
     if frame.index.names != ["datetime", "instrument"]:
         frame = frame.reorder_levels(["datetime", "instrument"]).sort_index()
     if frame.index.has_duplicates:
@@ -278,7 +357,7 @@ class FrozenDataset:
     """One consumer/run's file validation and bounded raw-read cache."""
 
     def __init__(self, binding: dict[str, Any], *, consumer_scope: str, run_id: str,
-                 root_override: str | Path | None = None):
+                 root_override: str | Path | None = None, minute_block: FrozenMinuteBlock | None = None):
         if consumer_scope not in {"ADVISORY", "LOCALSIM"} or not run_id:
             raise FrozenDatasetError("explicit consumer/run required")
         self.binding = deepcopy(binding)
@@ -287,6 +366,9 @@ class FrozenDataset:
             raise FrozenDatasetError("frozen file binding digest mismatch")
         self.consumer_scope, self.run_id = consumer_scope, run_id
         self.identity = binding["binding_hash"]
+        if minute_block is not None and (consumer_scope != "LOCALSIM" or minute_block.binding_hash != self.identity):
+            raise FrozenDatasetError("minute block has a different frozen source")
+        self._minute_block = minute_block
         self.root = Path(root_override or body["profile"]["controller_paths"]["candidate_root"]).resolve(strict=True)
         self._verified: dict[Path, tuple[int, int]] = {}
         self._bin_stamps: OrderedDict[Path, tuple[int, int]] = OrderedDict()
@@ -319,6 +401,9 @@ class FrozenDataset:
             raise FrozenDatasetError("unsupported factor file schema")
         self._minute_calendar: pd.DatetimeIndex | None = None
         self._day_model_pins: dict[str, dict] | None = None
+        self._day_model_window: tuple[int, int] | None = None
+        self._day_model_slices: dict[Path, tuple[int, np.ndarray]] = {}
+        self._day_model_budget = self._day_model_bytes = self.day_model_cache_hits = 0
 
     def file(self, key: str) -> Path:
         pin = self.binding["files"].get(key)
@@ -362,7 +447,7 @@ class FrozenDataset:
                  {"file_binding_hash": self.identity}) for s, a, b in self._pool
                 if s.upper() in wanted and a <= day.isoformat() <= b]
 
-    def h5(self, name: str, members: list[str], start: date, end: date, columns: list[str]) -> pd.DataFrame:
+    def h5(self, name: str, members: list[str] | None, start: date, end: date, columns: list[str]) -> pd.DataFrame:
         if start < date.fromisoformat(self.factor_meta["start"]) or end > date.fromisoformat(self.factor_meta["end"]):
             raise FrozenDatasetError("H5 request exceeds frozen factor coverage", start=str(start), end=str(end))
         frame = read_h5_window(self.file(name), start=start, end=end, members=members, columns=columns)
@@ -371,14 +456,15 @@ class FrozenDataset:
                                    "file_sha256": self.binding["files"][name]["sha256"]})
         return frame
 
-    def static_factors(self, members: list[str], start: date, end: date) -> pd.DataFrame:
+    def static_factors(self, members: list[str] | None, start: date, end: date) -> pd.DataFrame:
         """Read the exact frozen projection, including its original NA/schema."""
         if start < date.fromisoformat(self.factor_meta["start"]) or end > date.fromisoformat(self.factor_meta["end"]):
             raise FrozenDatasetError("static projection request exceeds frozen coverage")
         path = self.file("static_factors")
-        frame = pd.read_parquet(path, filters=[("datetime", ">=", pd.Timestamp(start)),
-                                              ("datetime", "<=", pd.Timestamp(end)),
-                                              ("instrument", "in", list(members))])
+        filters = [("datetime", ">=", pd.Timestamp(start)), ("datetime", "<=", pd.Timestamp(end))]
+        if members is not None:
+            filters.append(("instrument", "in", list(members)))
+        frame = pd.read_parquet(path, filters=filters)
         if not isinstance(frame.index, pd.MultiIndex) or set(frame.index.names) != {"datetime", "instrument"}:
             raise FrozenDatasetError("invalid frozen static projection index")
         frame = frame.reorder_levels(["datetime", "instrument"]).sort_index()
@@ -389,13 +475,15 @@ class FrozenDataset:
                                    "row_count": len(frame), "file_sha256": self.binding["files"]["static_factors"]["sha256"]})
         return frame
 
-    def daily_model_history(self, members: list[str], start: date, end: date) -> pd.DataFrame:
-        """Read original Qlib OHLCV bytes, independently of the factor H5 view."""
+    def prepare_daily_model_window(self, start: date, end: date, *, max_bytes: int) -> None:
         self.require_day(start)
         self.require_day(end)
-        if start > end:
-            raise FrozenDatasetError("invalid model price window")
-        fields = ("open", "high", "low", "close", "volume")
+        self._day_model_window = self._day_positions[start], self._day_positions[end] + 1
+        self._day_model_slices.clear()
+        self._day_model_bytes = 0
+        self._day_model_budget = max_bytes
+
+    def _model_bin_pins(self, fields: tuple[str, ...]) -> str:
         prefix = (self.file("day_meta_export").parent.relative_to(self.root) / "features").as_posix() + "/"
         if self._day_model_pins is None:
             manifest = json.loads(self.file("manifest").read_text(encoding="utf-8-sig"))
@@ -411,6 +499,37 @@ class FrozenDataset:
                     raise FrozenDatasetError("conflicting daily model producer pins", component=relative)
                 pins[relative] = entry
             self._day_model_pins = pins
+        return prefix
+
+    def verify_qlib_daily_features(self, members: set[str]) -> None:
+        """Verify Qlib's OHLCV input files before handing the tree to the native provider."""
+        fields = ("open", "high", "low", "close", "volume")
+        prefix = self._model_bin_pins(fields)
+        for symbol in sorted(members):
+            self._symbol(symbol)
+            for field in fields:
+                relative = prefix + symbol.lower() + "/" + field + ".day.bin"
+                pin = self._day_model_pins.get(relative)
+                if pin is None:
+                    raise FrozenDatasetError("daily model producer pin missing", component=relative)
+                path = inside(self.root, relative)
+                before = stamp(path)
+                previous = self._verified.get(path)
+                if previous is None:
+                    if file_sha256(path) != pin.get("sha256") or stamp(path) != before:
+                        raise FrozenDatasetError("daily model content hash differs", component=relative)
+                    self._verified[path] = before
+                elif previous != before:
+                    raise FrozenDatasetError("daily model file changed after validation", component=relative)
+
+    def daily_model_history(self, members: list[str], start: date, end: date) -> pd.DataFrame:
+        """Read original Qlib OHLCV bytes, independently of the factor H5 view."""
+        self.require_day(start)
+        self.require_day(end)
+        if start > end:
+            raise FrozenDatasetError("invalid model price window")
+        fields = ("open", "high", "low", "close", "volume")
+        prefix = self._model_bin_pins(fields)
         first, last = self._day_positions[start], self._day_positions[end]
         dates = pd.DatetimeIndex(self.calendar[first:last + 1])
         frames, observed = [], []
@@ -429,26 +548,40 @@ class FrozenDataset:
                 if path.is_symlink():
                     path = inside(self.root, relative)
                 before = stamp(path)
-                payload = path.read_bytes()
-                if (hashlib.sha256(payload).hexdigest() != pin.get("sha256")
-                        or before != stamp(path)):
-                    raise FrozenDatasetError("daily model content hash differs", component=relative)
                 if path in self._verified and self._verified[path] != before:
                     raise FrozenDatasetError("daily model file changed after validation", component=relative)
-                if len(payload) < 4 or len(payload) % 4:
-                    raise FrozenDatasetError("truncated daily model bin", component=relative)
-                raw = np.frombuffer(payload, dtype="<f4")
-                header = float(raw[0])
-                if not math.isfinite(header) or header < 0 or header != int(header) or int(header) + len(raw) - 1 > len(self.calendar):
-                    raise FrozenDatasetError("invalid daily model calendar offset", component=relative)
-                offset = int(header)
+                window = self._day_model_window
+                cacheable = window is not None and window[0] <= first <= last < window[1]
+                cached = self._day_model_slices.get(path) if cacheable else None
+                if cached is not None:
+                    offset, source = cached
+                    self.day_model_cache_hits += 1
+                else:
+                    payload = path.read_bytes()
+                    if hashlib.sha256(payload).hexdigest() != pin.get("sha256") or before != stamp(path):
+                        raise FrozenDatasetError("daily model content hash differs", component=relative)
+                    if len(payload) < 4 or len(payload) % 4:
+                        raise FrozenDatasetError("truncated daily model bin", component=relative)
+                    raw = np.frombuffer(payload, dtype="<f4")
+                    header = float(raw[0])
+                    if (not math.isfinite(header) or header < 0 or header != int(header)
+                            or int(header) + len(raw) - 1 > len(self.calendar)):
+                        raise FrozenDatasetError("invalid daily model calendar offset", component=relative)
+                    offset, source = int(header), raw[1:]
+                    self._verified[path] = before
+                    self.bytes_read += len(payload)
+                    if cacheable:
+                        left, right = max(offset, window[0]), min(offset + len(source), window[1])
+                        retained = source[left - offset:right - offset] if left < right else source[:0]
+                        cost = retained.nbytes + 256
+                        if self._day_model_bytes + cost <= self._day_model_budget:
+                            self._day_model_slices[path] = left, retained.copy()
+                            self._day_model_bytes += cost
                 values = np.full(len(dates), np.nan, dtype="float32")
-                low, high = max(first, offset), min(last + 1, offset + len(raw) - 1)
+                low, high = max(first, offset), min(last + 1, offset + len(source))
                 if low < high:
-                    values[low - first:high - first] = raw[1 + low - offset:1 + high - offset]
+                    values[low - first:high - first] = source[low - offset:high - offset]
                 columns[field] = values
-                self._verified[path] = before
-                self.bytes_read += len(payload)
                 observed.append((relative, pin["sha256"]))
             index = pd.MultiIndex.from_product([dates, [symbol]], names=["datetime", "instrument"])
             frames.append(pd.DataFrame(columns, index=index))
@@ -501,11 +634,16 @@ class FrozenDataset:
             raise FrozenDatasetError("invalid file field")
         if minute:
             if self._minute_calendar is None:
-                self._minute_calendar = pd.DatetimeIndex(pd.to_datetime(self.file("minute_calendar").read_text(encoding="utf-8-sig").splitlines()))
+                self._minute_calendar = (
+                    self._minute_block.calendar(self) if self._minute_block is not None else
+                    pd.DatetimeIndex(pd.to_datetime(self.file("minute_calendar").read_text(encoding="utf-8-sig").splitlines()))
+                )
                 if self._minute_calendar.has_duplicates or not self._minute_calendar.is_monotonic_increasing:
                     raise FrozenDatasetError("invalid frozen minute calendar")
             calendar = self._minute_calendar
-            indices = np.flatnonzero(calendar.normalize() == pd.Timestamp(day))
+            start = pd.Timestamp(day)
+            first, last = int(calendar.searchsorted(start)), int(calendar.searchsorted(start + pd.Timedelta(days=1)))
+            indices = np.arange(first, last)
             root = self.file("minute_meta_export").parent
             frequency = "1min"
         else:
@@ -529,28 +667,18 @@ class FrozenDataset:
         if before[0] < 4 or before[0] % 4:
             raise FrozenDatasetError("truncated float32 bin")
         result = np.full(len(indices), np.nan)
-        with path.open("rb") as stream:
-            header = float(np.frombuffer(stream.read(4), dtype="<f4")[0])
-            if not math.isfinite(header) or header < 0 or header != int(header):
-                raise FrozenDatasetError("invalid bin calendar offset")
-            start, length = int(header), before[0] // 4 - 1
-            if start + length > len(calendar):
-                raise FrozenDatasetError("bin exceeds frozen calendar")
-            selected = (indices >= start) & (indices < start + length)
-            valid = indices[selected]
-            content = b""
-            if len(valid):
-                if np.any(np.diff(valid) != 1):
-                    raise FrozenDatasetError("noncontiguous day slice")
-                stream.seek(4 * (1 + int(valid[0]) - start))
-                content = stream.read(4 * len(valid))
-                if len(content) != 4 * len(valid):
-                    raise FrozenDatasetError("truncated day slice")
-                result[selected] = np.frombuffer(content, dtype="<f4")
+        start, stop = int(indices[0]), int(indices[-1]) + 1
+        if minute and self._minute_block is not None and day in self._minute_block.days:
+            first, content, read_bytes = self._minute_block.read(path, before, calendar, start, stop)
+        else:
+            first, content = _read_bin_range(path, before[0], len(calendar), start, stop)
+            read_bytes = len(content) + 4
+        if content:
+            result[first - start:first - start + len(content) // 4] = np.frombuffer(content, dtype="<f4")
         if stamp(path) != before:
             raise FrozenDatasetError("bin changed during read")
         self._bin_stamps[path] = before
-        self.bytes_read += len(content) + 4
+        self.bytes_read += read_bytes
         self.read_receipts.append({"component": frequency, "symbol": symbol, "field": field, "trade_date": str(day),
                                    "slice_sha256": hashlib.sha256(content).hexdigest(), "observed_values": int(np.isfinite(result).sum())})
         # Metadata only; do not retain all full bin arrays for a history replay.
@@ -634,6 +762,9 @@ class FrozenDataset:
         return rows
 
     def close(self):
+        self._day_model_slices.clear()
+        self._day_model_window = None
+        self._day_model_bytes = 0
         self._verified.clear()
         self._bin_stamps.clear()
         self.read_receipts.clear()

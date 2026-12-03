@@ -130,6 +130,64 @@ class HistoricalRangeCandidateProducer:
                     logging.getLogger(__name__).warning("candidate batch future day failed; day=%s error_type=%s", day, type(exc).__name__)
         return results
 
+    def prepare_prediction_range(
+        self, *, request_payload, research_program_id: str,
+        missing_dates: tuple[date, ...], block_size: int, request_artifact_ref=None,
+    ):
+        """Prepare candidates while the historical account/list writer stays outside the batch."""
+        plan = self._source_plan(request_payload, research_program_id)
+        if plan is None:
+            return None
+        return self._produce_prediction_blocks(
+            request_payload=request_payload, research_program_id=research_program_id,
+            missing_dates=missing_dates, block_size=block_size,
+            request_artifact_ref=request_artifact_ref, plan=plan,
+        )
+
+    def _produce_prediction_blocks(
+        self, *, request_payload, research_program_id: str, missing_dates: tuple[date, ...],
+        block_size: int, request_artifact_ref, plan,
+    ):
+        from .input_source_plan import NATIVE_FROZEN_PREDICTION_BLOCK_DAYS, prediction_date_blocks
+
+        full_dates = request_payload.resolved_request.date_plan.ordered_trade_dates
+        remaining = set(missing_dates)
+        if not remaining.issubset(full_dates):
+            raise ValueError("missing prediction dates exceed the frozen calendar")
+        for block in prediction_date_blocks(full_dates, block_size=block_size, source_plan=plan,
+                                            native_file_block_size=NATIVE_FROZEN_PREDICTION_BLOCK_DAYS):
+            wanted = [day for day in block if day in remaining]
+            if not wanted:
+                continue
+            with self._batch_inference_provider.batch_dates(
+                trade_dates=block, run_id=plan["run_id"], source_revision=plan["plan_hash"], source_plan=plan,
+            ):
+                for day in wanted:
+                    result = self.produce(
+                        request_payload=request_payload, research_program_id=research_program_id,
+                        decision_trade_date=day, request_artifact_ref=request_artifact_ref,
+                    )
+                    yield day, result.candidate_artifact_ref
+
+    def publish_prepared_prediction_range(self, *, request_payload, research_program_id, candidates):
+        from .historical_predictions import publish_prediction_range
+
+        plan = self._source_plan(request_payload, research_program_id)
+        program = next(p for p in request_payload.resolved_request.frozen_programs
+                       if p.research_program_id == research_program_id)
+        references = [
+            self._artifact_store.load(ref).payload["raw_inference_receipt"].get("historical_prediction_ref")
+            for ref in candidates.values()
+        ]
+        if any(ref is None for ref in references):
+            return  # Existing native evidence remains valid without a full-score export.
+        sealed = publish_prediction_range(
+            root=self._artifact_store.root, scope="ADVISORY", run_id=plan["run_id"], plan_hash=plan["plan_hash"],
+            package_id=program.package_id, manifest_sha256=program.manifest_sha256,
+            decision_dates=tuple(candidates), references=references,
+        )
+        logging.getLogger(__name__).info("Prepared Advisory prediction range: %s", sealed)
+
     def _source_plan(self, request_payload, research_program_id):
         program = next((p for p in getattr(request_payload.resolved_request, "frozen_programs", ())
                         if p.research_program_id == research_program_id), None)
@@ -222,23 +280,28 @@ class HistoricalRangeCandidateProducer:
             source_refs=source_refs,
             artifact_store=self._artifact_store,
         )
-        prepared = self._signal_preparation.prepare_historical(
-            package_id=program.package_id,
-            trade_date=decision_trade_date,
-            runtime_config=runtime_config,
-        )
+        from .historical_predictions import capture_historical_scores, historical_scores, publish_prediction_day
+
+        with capture_historical_scores(enabled=plan is not None):
+            prepared = self._signal_preparation.prepare_historical(
+                package_id=program.package_id,
+                trade_date=decision_trade_date,
+                runtime_config=runtime_config,
+            )
+            full_scores = historical_scores(prepared.raw.artifact)
         profile = parse_selection_runtime_profile_for_computation(runtime_config)
         runtime_profile_hash = selection_runtime_profile_sha256(profile)
         top_k = _resolved_top_k(profile=profile, raw_metadata=prepared.raw.artifact.metadata)
         input_evidence = None
         kernel_result = None
         if plan:
+            clocks = SelectionSignalDayV1(decision_trade_date, decision_trade_date, decision_trade_date)
             input_evidence = validate_task_raw_inputs(plan=plan, prepared=prepared, program=program,
                 date_plan=resolved.date_plan, decision_trade_date=decision_trade_date)
             with selection_day_providers(plan=plan, day=decision_trade_date, database_providers=self._providers) as providers:
                 kernel_result = SelectionSignalKernel(computation=self._computation, providers=providers).run(
                     request=SelectionSignalRequestV1(consumer_scope="ADVISORY", run_id=range_run_id,
-                        date_plan=(SelectionSignalDayV1(decision_trade_date, decision_trade_date, decision_trade_date),),
+                        date_plan=(clocks,),
                         ordered_package_ids=(program.package_id,), manifest_hashes={program.package_id: program.manifest_sha256},
                         runtime_configs={program.package_id: runtime_config}, package_top_k={program.package_id: top_k},
                         source_identity=plan["plan_hash"]),
@@ -301,6 +364,12 @@ class HistoricalRangeCandidateProducer:
                 "shared_kernel_identity": kernel_result.semantic_identity,
                 "provider_clock_evidence": kernel_result.provider_clock_evidence} if plan else {}),
         }
+        prediction_ref = None
+        if plan is not None and full_scores is not None:
+            prediction_ref = publish_prediction_day(
+                root=self._artifact_store.root, scope="ADVISORY", run_id=plan["run_id"],
+                plan_hash=plan["plan_hash"], clocks=clocks, artifact=prepared.raw.artifact, scores=full_scores,
+            )
         raw_signal_identity_hash = canonical_json_sha256(raw_header)
         candidate_input_hash = build_candidate_input_hash(
             range_run_id=range_run_id,
@@ -335,7 +404,8 @@ class HistoricalRangeCandidateProducer:
             raw_signal_identity_hash=raw_signal_identity_hash,
             raw_signal_semantic_header=raw_header,
             raw_inference_receipt={**dict(prepared.raw.raw_inference_receipt),
-                **({"selection_input_evidence": input_evidence} if plan else {})},
+                **({"selection_input_evidence": input_evidence} if plan else {}),
+                **({"historical_prediction_ref": prediction_ref} if prediction_ref else {})},
             source_read_receipt_hashes=receipt_hashes,
             stage_trace=stage_trace,
             candidate_outcome=candidate_outcome,

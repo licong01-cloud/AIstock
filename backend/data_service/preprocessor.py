@@ -84,18 +84,19 @@ def compute_precomputed_factors(
         logger.warning("df_fund_raw 为空，跳过预计算字段计算")
         return df_fund_raw
 
-    df = df_fund_raw.copy()
-
     # 确保索引对齐
-    if not df.index.equals(df_history.index):
+    if not df_fund_raw.index.equals(df_history.index):
         # 取交集
-        common_idx = df.index.intersection(df_history.index)
+        common_idx = df_fund_raw.index.intersection(df_history.index)
         if len(common_idx) == 0:
             logger.error("df_fund_raw 和 df_history 索引无交集")
-            return df
-        df = df.loc[common_idx]
+            return df_fund_raw.copy()
+        # Label selection owns the gathered rows. Copying the entire source
+        # first would also copy rows the model cannot use.
+        df = df_fund_raw.loc[common_idx]
         df_history_aligned = df_history.loc[common_idx]
     else:
+        df = df_fund_raw.copy()
         df_history_aligned = df_history
 
     close = df_history_aligned['close'] if 'close' in df_history_aligned.columns else None

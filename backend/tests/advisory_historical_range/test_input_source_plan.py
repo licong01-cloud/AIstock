@@ -1,3 +1,4 @@
+from contextlib import closing
 from copy import deepcopy
 from datetime import date
 import hashlib
@@ -5,6 +6,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from backend.services.advisory_historical_range import input_source_plan as sources
@@ -14,6 +16,29 @@ from backend.tests.data_service.test_frozen_dataset import make_dataset, make_mo
 CALENDAR = [f"2026-01-{d}" for d in (19, 20, 21, 22)]
 POLICY = {"policy_hash": "a" * 64, "universe_key": "TEST_PIT", "rule_version": "test-v1",
           "reader_contract": sources.READER_CONTRACT}
+
+
+def test_native_prediction_blocks_align_on_cutoff_and_keep_database_bound():
+    calendar = [f"2026-11-{day:02}" for day in range(2, 17)]
+
+    def make_plan(lag):
+        pairs = list(zip(calendar[lag:14], calendar[:14-lag], strict=True))
+        rows = []
+        for decision, cutoff in pairs:
+            source = "DATASET_FILES" if cutoff < calendar[9] else "DATABASE"
+            rows.append({"decision_date": decision, "data_cutoff": cutoff,
+                         "source": source if not lag else "DATABASE",
+                         **({"prediction_input": {"source": source}} if lag else {})})
+        return {"trading_calendar": calendar, "qe_native_panels": {"sealed": True}, "routes": rows}
+
+    for lag in (0, 1):
+        plan = make_plan(lag)
+        dates = tuple(date.fromisoformat(row["decision_date"]) for row in plan["routes"])
+        blocks = list(sources.prediction_date_blocks(
+            dates, block_size=2, source_plan=plan, native_file_block_size=4,
+        ))
+        assert [len(days) for days in blocks] == [4, 4, 1, 2, 2] + ([1] if lag == 0 else [])
+        assert tuple(day for block in blocks for day in block) == dates
 
 
 def _snapshot(tmp_path, *, gap=None, market_start=None, policy=POLICY, monthly_metadata=False, suspension_index=None):
@@ -55,11 +80,17 @@ def _snapshot(tmp_path, *, gap=None, market_start=None, policy=POLICY, monthly_m
     return sources.freeze_file_source(profile_path=profile_path)
 
 
-def _plan(mode="DATABASE_ONLY", snapshot=None, *, days=None, consumer="ADVISORY", run="test-run"):
-    return sources.build_source_plan(mode=mode, consumer_scope=consumer, run_id=run,
+def _plan(mode="DATABASE_ONLY", snapshot=None, *, days=None, consumer="ADVISORY", run="test-run", cutoff_policy=False):
+    plan = sources.build_source_plan(mode=mode, consumer_scope=consumer, run_id=run,
         days=days or [{"decision_date": d, "data_cutoff": CALENDAR[i], "target_trade_date": d,
                       "history_start": CALENDAR[0]} for i, d in enumerate(CALENDAR[1:])],
         native_policy=POLICY, trading_calendar=CALENDAR, file_source=snapshot)
+    if mode == "FILE_THEN_DATABASE" and not cutoff_policy:
+        plan.pop("prediction_policy")
+        plan.pop("plan_hash")
+        plan["routes"] = sources._routes(plan)
+        plan["plan_hash"] = sources.digest(plan)
+    return plan
 
 
 def _clocks(row):
@@ -229,11 +260,37 @@ def test_sessions_reuse_native_builders_full_db_window_and_private_inputs(tmp_pa
 
 
 def _payload(route):
-    return {"ok": True, "scores": [{"symbol": SYMBOL, "score": 1.0}], "universe_count": 2,
+    return {"ok": True, "scores": [{"symbol": SYMBOL, "score": 1.0, "rank": 1}], "universe_count": 2,
             "metadata": {"universe_members": [SYMBOL, "OTHER"], "unscored_members": [{"symbol": "OTHER", "availability": "UNKNOWN"}]},
             "input_context": {"effective_trade_date": route["data_cutoff"], "window_start_date": route["history_start"]},
             "source_read_receipts": [{"source_role": k, "content_hash": "f" * 64, "row_count": 2}
                 for k in ("pit_universe", "market_history", "fundamental_moneyflow", "trading_calendar")]}
+
+
+def _prepared_payload(workspace, cutoff, payload, **kwargs):
+    if not kwargs.get("prepare_model_input"):
+        return payload
+    from backend.inference_engine import PreparedModelInput
+
+    index = pd.MultiIndex.from_tuples([(pd.Timestamp(cutoff), SYMBOL)], names=["datetime", "instrument"])
+    frame = pd.DataFrame({"feature": [1.0]}, index=index)
+    payload["metadata"]["inference_performance"] = None
+    return PreparedModelInput(workspace, workspace / "model.pkl", "fixture", "lgb", frame, None), payload
+
+
+@pytest.fixture
+def staged_predictions(monkeypatch):
+    from scripts import strategy_package_live_inference as runner
+
+    events = []
+
+    def predict(matrix):
+        events.append(("score", len(matrix)))
+        return matrix[:, 0]
+
+    model = SimpleNamespace(predict=predict)
+    monkeypatch.setattr(runner.InferenceResourceSession, "model", lambda *args, **kwargs: (model, "lgb", model, 1))
+    return events
 
 
 def test_input_receipts_keep_actual_content_and_detect_drift_without_changing_results():
@@ -262,6 +319,26 @@ def test_input_receipts_keep_actual_content_and_detect_drift_without_changing_re
     route["data_cutoff"] = "2026-01-20"
     with pytest.raises(sources.SourcePlanError, match="WINDOW_MISMATCH"):
         sources.input_receipt(route, payload)
+
+
+def test_planned_database_retry_can_verify_raw_frames_without_repeating_model(tmp_path, monkeypatch):
+    from scripts import strategy_package_live_inference as runner
+
+    plan = _plan()
+    clocks = _clocks(plan["days"][-1])
+    route = sources.resolve_day_source(plan, clocks)
+    previous = _payload(route)
+    previous["metadata"]["database_source_frames_sha256"] = "a" * 64
+    previous["input_context"]["source_plan_receipt"] = sources.input_receipt(route, previous)
+    path = tmp_path / "scores.json"
+    path.write_text(json.dumps(previous), encoding="utf-8")
+    before = path.read_bytes()
+    observed = []
+    engine = SimpleNamespace(verify_historical_db_frames=lambda **kwargs: observed.append(kwargs))
+    monkeypatch.setattr(runner, "_run_request", lambda *a, **kw: pytest.fail("retry loaded the model"))
+    runner._verify_planned_retry(engine, tmp_path, clocks, None, path, route, tmp_path)
+    assert observed == [{"workspace": tmp_path, "pit_identity": None, "clocks": clocks, "previous": previous}]
+    assert path.read_bytes() == before
 
 
 def test_native_window_guard_does_not_change_C_D_or_shorten_history():
@@ -363,7 +440,7 @@ def test_canonical_database_identity_is_frozen_and_retry_cannot_read_new_pointer
         sources.validate_source_plan(bad, consumer_scope="ADVISORY", run_id="private")
 
 
-def test_shared_cli_switches_whole_days_and_rechecks_database_checkpoint(tmp_path, monkeypatch):
+def test_shared_cli_switches_whole_days_and_rechecks_database_checkpoint(tmp_path, monkeypatch, staged_predictions):
     import sys
     from backend.services.advisory_historical_range.inference_inputs import InferenceInputSession
     from backend.tests.advisory_historical_range.test_strategy_package_live_inference import _batch_args
@@ -397,12 +474,18 @@ def test_shared_cli_switches_whole_days_and_rechecks_database_checkpoint(tmp_pat
         result["metadata"]["effective_trade_date"] = cutoff_date
         if changed:
             result["source_read_receipts"][1]["content_hash"] = "0" * 64
-        return result
+        if kwargs.get("prepare_model_input"):
+            staged_predictions.append(("prepare", trade_date))
+            assert json.loads(output.read_bytes())["results"] == []
+        return _prepared_payload(workspace, cutoff_date, result, **kwargs)
     monkeypatch.setattr(runner, "_run_request", run)
     assert runner.main() == 0
     assert calls == [(r["decision_date"], r["source"]) for r in plan["routes"]]
     assert len(sessions) == 2  # One frozen file cache, then one fresh DB window.
+    assert staged_predictions == [("prepare", r["decision_date"]) for r in plan["routes"]] + [("score", 3)]
     index = json.loads(output.read_bytes())
+    assert index["execution_mode"] == "historical_feature_then_score"
+    assert index["prepared_features"]["requests"] == 3
     originals = {r["output_path"]: Path(r["output_path"]).read_bytes() for r in index["results"]}
     sys.argv.append("--resume")
     assert runner.main() == 0 and len(calls) == 4  # Only DB recomputed; no republish.
@@ -415,8 +498,14 @@ def test_shared_cli_switches_whole_days_and_rechecks_database_checkpoint(tmp_pat
     assert all(Path(p).read_bytes() == data for p, data in originals.items())
 
 
-@pytest.mark.parametrize("mode", ["DATABASE_ONLY", "FILE_THEN_DATABASE"])
-def test_planned_multi_model_reuses_input_session_within_database_day_only(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize(
+    ("mode", "failed_stage"),
+    [("DATABASE_ONLY", None), ("FILE_THEN_DATABASE", None),
+     ("FILE_THEN_DATABASE", "feature_materialization"), ("FILE_THEN_DATABASE", "historical_model_scoring")],
+)
+def test_planned_multi_model_reuses_input_session_within_database_day_only(
+    tmp_path, monkeypatch, mode, failed_stage, staged_predictions,
+):
     import sys
     from backend.services.advisory_historical_range.inference_inputs import InferenceInputSession
     from backend.tests.advisory_historical_range.test_strategy_package_live_inference import _batch_args
@@ -446,20 +535,66 @@ def test_planned_multi_model_reuses_input_session_within_database_day_only(tmp_p
     def run(engine, workspace, trade_date, cutoff_date, readonly, output_path, **kwargs):
         route = engine.input_session.source_plan_route
         observed.append(engine.input_session)
+        if failed_stage == "feature_materialization" and len(observed) == 4:
+            raise ValueError("injected preparation failure")
         result = _payload(route)
         if route["source"] == "DATASET_FILES":
             result["input_context"]["frozen_file_binding_hash"] = route["file_binding_hash"]
         result["metadata"]["effective_trade_date"] = cutoff_date
-        return result
+        return _prepared_payload(workspace, cutoff_date, result, **kwargs)
 
     monkeypatch.setattr(sources, "create_input_session", session)
     monkeypatch.setattr(runner, "_run_request", run)
+    if failed_stage == "historical_model_scoring":
+        def fail_score(self, requests, **kwargs):
+            assert len(requests) == len(observed) == 6
+            ordinal, request = next(iter(requests.items()))
+            frame, _ = self._load(request.features)
+            yield ordinal, frame.rename(columns={"feature": "score"}), 0.0
+            assert json.loads(output.read_bytes())["results"] == []
+            raise ValueError("injected scoring failure")
+
+        monkeypatch.setattr(runner.HistoricalFeatureBatch, "score", fail_score)
+    if failed_stage:
+        with pytest.raises(ValueError, match="injected"):
+            runner.main()
+        index = json.loads(output.read_bytes())
+        assert index["status"] == "FAILED" and index["failed_stage"] == failed_stage
+        assert index["results"] == [] and staged_predictions == []
+        assert not list((output.parent / "batch_dates").rglob("scores.json"))
+        return
     assert runner.main() == 0
     index = json.loads(output.read_bytes())
     assert len(index["results"]) == len(requests) == 6
+    assert index["prepared_features"]["unique_panels"] == 3
     assert len({row["output_path"] for row in index["results"]}) == 6
     for ordinal, route in enumerate(plan["routes"]):
         assert observed[2 * ordinal] is observed[2 * ordinal + 1]
         if ordinal and route["source"] == "DATABASE":
             assert observed[2 * ordinal] is not observed[2 * ordinal - 1]
     assert len(sessions) == (3 if mode == "DATABASE_ONLY" else 2)
+
+
+@pytest.mark.parametrize("consumer", ["ADVISORY", "LOCALSIM"])
+def test_new_prediction_cutoff_uses_qe_before_any_database_fact_reads(tmp_path, consumer):
+    snapshot = _snapshot(tmp_path)
+    days = [{"decision_date": d, "data_cutoff": (prior if consumer == "LOCALSIM" else d),
+             "target_trade_date": d, "history_start": CALENDAR[0]}
+            for prior, d in zip(CALENDAR, CALENDAR[1:])]
+    plan = _plan("FILE_THEN_DATABASE", snapshot, days=days, consumer=consumer, cutoff_policy=True)
+    clocks = _clocks(days[-1])
+    trade = sources.resolve_day_source(plan, clocks)
+    prediction = sources.resolve_prediction_source(plan, clocks)
+    assert trade["source"] == "DATABASE"
+    if consumer == "LOCALSIM":
+        assert prediction["source"] == "DATASET_FILES"
+        with closing(sources.create_input_session(
+            plan, clocks, consumer_scope=consumer, run_id="test-run", max_bytes=0
+        )) as session:
+            assert session.file_dataset.identity == prediction["file_binding_hash"]
+    else:
+        assert prediction["frozen_prefix_cutoff"] == CALENDAR[-2]
+        assert prediction["frozen_prefix_binding_hash"] == snapshot["binding"]["binding_hash"]
+        with pytest.raises(sources.SourcePlanError, match="SOURCE_FROZEN_PRICE_BASIS_UNAVAILABLE"):
+            sources.create_input_session(plan, clocks, consumer_scope=consumer, run_id="test-run", max_bytes=0)
+    assert sources.validate_source_plan(plan, consumer_scope=consumer, run_id="test-run") == plan

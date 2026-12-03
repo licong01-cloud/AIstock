@@ -48,6 +48,55 @@ def test_file_static_builder_is_original_code_with_private_readers(tmp_path):
     session.close()
 
 
+def test_frozen_legacy_static_is_exact_across_mixed_windows_with_an_empty_member_partition(tmp_path):
+    import pandas as pd
+    from backend.tests.data_service.test_frozen_dataset import HALT
+
+    profile = make_dataset(tmp_path)
+    sector_path = tmp_path / "factors/sector_data.h5"
+    sector = pd.read_hdf(sector_path, key="data")
+    sector = sector.loc[sector.index.get_level_values("instrument") == SYMBOL].copy()
+    sector["l2_code_id"] = pd.Series([12, -1, 37], index=sector.index, dtype="int32")
+    sector.to_hdf(sector_path, key="data", mode="w", format="table", data_columns=True)
+    binding = freeze_dataset_binding(profile)
+    cold = file_input_session(consumer_scope="LOCALSIM", run_id="cold", binding=binding, max_bytes=10**7)
+    mixed = file_input_session(consumer_scope="LOCALSIM", run_id="mixed", binding=binding, max_bytes=10**7)
+    try:
+        short = mixed.model_static_builder([SYMBOL], DAYS[1], DAYS[2])
+        cold_long = cold.model_static_builder([SYMBOL, HALT], DAYS[0], DAYS[2])
+        mixed_long = mixed.model_static_builder([SYMBOL, HALT], DAYS[0], DAYS[2])
+        pd.testing.assert_frame_equal(mixed_long, cold_long, check_exact=True)
+        pd.testing.assert_frame_equal(
+            mixed.model_static_builder([SYMBOL], DAYS[1], DAYS[2]), short, check_exact=True
+        )
+        assert mixed.hits > 0
+    finally:
+        mixed.close()
+        cold.close()
+
+
+def test_frozen_model_views_reuse_exact_windows_and_read_only_domain_deltas(tmp_path):
+    from backend.tests.data_service.test_frozen_dataset import HALT
+
+    binding = freeze_dataset_binding(make_dataset(tmp_path))
+    session = file_input_session(consumer_scope="LOCALSIM", run_id="views", binding=binding, max_bytes=10**7)
+    try:
+        first = session.model_view(members=[SYMBOL], start=DAYS[0], end=DAYS[1], observation_domain=True)
+        assert set(first.members) == {SYMBOL, HALT}
+        assert first.history.index.get_level_values("datetime").max().date() == DAYS[1]
+        assert session.model_domain_rows_read == 4
+        assert session.model_view(members=[SYMBOL], start=DAYS[0], end=DAYS[1], observation_domain=True) is first
+
+        short = session.model_view(members=[SYMBOL], start=DAYS[1], end=DAYS[1], observation_domain=True)
+        assert short is not first and session.model_domain_rows_read == 4
+        newer = session.model_view(members=[SYMBOL], start=DAYS[1], end=DAYS[2], observation_domain=True)
+        assert newer.history.index.get_level_values("datetime").max().date() == DAYS[2]
+        assert session.model_domain_rows_read == 6
+        assert session.model_view_hits == 1
+    finally:
+        session.close()
+
+
 def test_frozen_model_static_view_preserves_source_na_before_reference_mask(tmp_path):
     import numpy as np
     import pandas as pd
@@ -66,6 +115,32 @@ def test_frozen_model_static_view_preserves_source_na_before_reference_mask(tmp_
     assert pd.isna(raw["cp_his_high"].iloc[1])
     assert live["cp_his_high"].tolist() == [10., 10.]
     session.close()
+
+
+def test_one_frozen_model_interval_matches_independent_cutoffs(tmp_path):
+    import pandas as pd
+
+    profile = make_dataset(tmp_path)
+    projection = pd.read_hdf(tmp_path / "factors/cyq_perf.h5", key="data").iloc[:, :1]
+    binding = extend_static_projection_binding(freeze_dataset_binding(add_static_projection(tmp_path, projection)))
+    same = {"binding": binding, "max_bytes": 10**7}
+    ref = file_input_session(consumer_scope="LOCALSIM", run_id="separate", **same)
+    batch = file_input_session(consumer_scope="ADVISORY", run_id="combined", **same)
+    try:
+        routes = [{"source": "DATASET_FILES", "file_binding_hash": binding["binding_hash"],
+                   "history_start": str(DAYS[0]), "data_cutoff": str(day)} for day in DAYS[1:]]
+        batch.prime_model_range(routes)
+        for day in DAYS[1:]:
+            args = {"members": [SYMBOL], "start": DAYS[0], "end": day, "observation_domain": True}
+            a, b = ref.model_view(**args), batch.model_view(**args)
+            assert a.members == b.members
+            pd.testing.assert_frame_equal(a.history, b.history, check_exact=True)
+            pd.testing.assert_frame_equal(a.fundamental, b.fundamental, check_exact=True)
+        assert batch.model_interval_hits == 4
+        assert batch.reads == 0 and ref.reads > 0
+    finally:
+        ref.close()
+        batch.close()
 
 
 def test_original_model_computation_domain_does_not_expand_decision_pit_pool(tmp_path):
@@ -179,3 +254,69 @@ def test_cli_failure_receipt_preserves_the_native_file_identity_reason(tmp_path,
     receipt = json.loads(output.read_text(encoding="utf-8"))
     assert receipt["reason_code"] == "FROZEN_DATASET_PIT_IDENTITY_MISMATCH"
     assert receipt["status"] == "FAILED" and receipt["ok"] is False and receipt["results"] == []
+
+
+def test_projected_prefix_publication_is_after_snapshot_and_shared_by_exact_window(tmp_path):
+    from contextlib import contextmanager
+
+    import pandas as pd
+
+    from backend.data_service.frozen_dataset import FrozenDataset, FrozenDatasetError
+    from backend.services.advisory_historical_range.feature_panel_store import FeaturePanelStore
+    from backend.services.advisory_historical_range.inference_inputs import FrozenRangePartitions, InferenceInputSession
+    from backend.tests.data_service.test_frozen_dataset import HALT
+
+    src = tmp_path / "release"
+    src.mkdir()
+    binding = freeze_dataset_binding(make_dataset(src))
+    first, last = DAYS[0], DAYS[-1]
+    routes = [{"history_start": first.isoformat(), "data_cutoff": last.isoformat()}]
+    calls = []
+    active = False
+
+    class Store(FeaturePanelStore):
+        def publish_many(self, rows, **options):
+            assert not active
+            return super().publish_many(rows, **options)
+
+    store = Store(root=tmp_path / "panels", max_bytes=2**20)
+    local_dataset = FrozenDataset(binding, consumer_scope="LOCALSIM", run_id="cold")
+    adv_dataset = FrozenDataset(binding, consumer_scope="ADVISORY", run_id="warm")
+    cold = FrozenRangePartitions(local_dataset, routes, store, publish_misses=False)
+    warm = FrozenRangePartitions(adv_dataset, routes, store, publish_misses=False)
+
+    @contextmanager
+    def capture(*_):
+        nonlocal active
+        active = True
+        try:
+            yield None
+        finally:
+            active = False
+
+    def read(bridge, members):
+        def load(codes, left, right):
+            calls.append(tuple(codes))
+            return bridge.dataset.h5("daily_pv", codes, left, right, ["close"])
+        return bridge.read_prefix_window("daily_pv", ["close"], members, first, last, load,
+                                        cold_load=lambda left, right: load(members, left, right))
+
+    session = InferenceInputSession(consumer_scope="LOCALSIM", run_id="cold", source_identity=binding["binding_hash"])
+    session.frozen_partitions = cold
+    session.capture_factory = capture
+    with session.capture(first, last):
+        initial = read(cold, [SYMBOL])
+        assert cold.prefix_commits == 0
+    assert cold.prefix_commits == 1
+    pd.testing.assert_frame_equal(read(warm, [SYMBOL]), initial, check_exact=True)
+    assert warm.prefix_hits == 1 and calls == [(SYMBOL,)]
+    assert set(read(warm, [HALT]).index.get_level_values("instrument")) == {HALT}
+    assert calls == [(SYMBOL,), (HALT,)]
+    changed = adv_dataset.file("daily_pv")
+    with changed.open("ab") as stream:
+        stream.write(b"changed")
+    with pytest.raises(FrozenDatasetError, match="changed"):
+        read(warm, [SYMBOL])
+    session.close()
+    local_dataset.close()
+    adv_dataset.close()

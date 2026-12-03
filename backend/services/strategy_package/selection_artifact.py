@@ -143,7 +143,7 @@ def _date_text(value: Any, *, field_name: str) -> str:
         ) from exc
 
 
-def _canonical_source_receipts(receipts: Any) -> list[dict[str, Any]]:
+def _canonical_source_receipts(receipts: Any, *, native_qe: bool = False) -> list[dict[str, Any]]:
     if not isinstance(receipts, Sequence) or isinstance(receipts, (str, bytes)):
         raise DataUnavailableError(
             "live inference did not provide source read receipts",
@@ -164,7 +164,8 @@ def _canonical_source_receipts(receipts: Any) -> list[dict[str, Any]]:
             "live inference did not provide source read receipts",
             context={"reason_code": REASON_SOURCE_RECEIPT_INCOMPLETE},
         )
-    required_roles = {"pit_universe", "market_history", "fundamental_moneyflow", "trading_calendar"}
+    required_roles = ({"pit_universe", "qe_factor_panel", "trading_calendar"} if native_qe else
+                      {"pit_universe", "market_history", "fundamental_moneyflow", "trading_calendar"})
     present_roles = {str(item["source_role"]) for item in parsed}
     missing_roles = sorted(required_roles - present_roles)
     if missing_roles:
@@ -245,6 +246,12 @@ def _live_input_context(
     }
     if raw_context.get("input_capture") is not None:
         context["input_capture"] = dict(raw_context["input_capture"])
+    native = raw_context.get("qe_native_input")
+    native_hash = native.get("binding_hash") if native else raw_context.get("qe_native_panel_binding_hash")
+    if native_hash is not None:
+        context["qe_native_panel_binding_hash"] = _required_v2_hash(
+            native_hash, field_name="qe_native_panel_binding_hash",
+        )
     calendar_identity_hash = raw_context.get("calendar_identity_hash")
     if calendar_identity_hash is not None:
         context["calendar_identity_hash"] = _required_v2_hash(
@@ -477,8 +484,10 @@ def build_selection_artifact_v2_provenance(
                 "score_row_count": score_row_count,
             },
         )
+    native_context = getattr(result, "input_context", None) or {}
     receipts = _canonical_source_receipts(
-        [*(getattr(result, "source_read_receipts", None) or []), *(additional_source_receipts or [])]
+        [*(getattr(result, "source_read_receipts", None) or []), *(additional_source_receipts or [])],
+        native_qe=bool(native_context.get("qe_native_input") or native_context.get("qe_native_panel_binding_hash")),
     )
     input_context = _live_input_context(
         result=result,
@@ -1418,6 +1427,12 @@ class StrategyPackageSelectionArtifactService:
                 source_revision_set_hash=provenance.source_revision_set_hash,
                 asset_closure_hash=provenance.asset_closure_hash,
             )
+            from backend.services.advisory_historical_range.historical_predictions import (
+                historical_score_capture_enabled, stage_historical_scores,
+            )
+
+            if historical_score_capture_enabled():
+                stage_historical_scores(artifact, ((row["symbol"], row["score"]) for row in scores))
             artifacts.append(artifact)
         return artifacts
 
