@@ -196,10 +196,9 @@ test("LocalSIM UI uses only the successor control plane and never calls session 
   const replayCreate = requests.find((item) => item.method === "POST" && item.path.endsWith("/localsim/replays"));
   expect(replayCreate?.body).toMatchObject({
     schema_version: "localsim_replay_create_request_v1",
-    historical_source_id: "dataset_files.frozen_market.v1",
     end_trade_date: "2026-08-28",
   });
-  expect(JSON.stringify(replayCreate?.body)).not.toMatch(/source_sha256|calendar_snapshot|day_engine|cursor|safe_boundary/);
+  expect(JSON.stringify(replayCreate?.body)).not.toMatch(/historical_source_id|selection_input_source_mode|source_sha256|calendar_snapshot|day_engine|cursor|safe_boundary/);
 
   const inventory = requests.map((item) => `${item.method} ${item.path}`);
   expect(inventory.join("\n")).not.toMatch(/\/paper-v2\/(portfolios|sessions|replay|auto-run|scheduler)/);

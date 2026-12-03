@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from .models import (
     HistoricalRangeArtifactRefV1,
@@ -50,14 +50,15 @@ class HistoricalRangeCreateRequest(R5StrictModel):
     program_specs: list[HistoricalRangeProgramInput] = Field(min_length=1)
     start_trade_date: date
     end_trade_date: date
-    selection_input_source_mode: Literal["FILE_ONLY", "DATABASE_ONLY", "FILE_THEN_DATABASE"] = "DATABASE_ONLY"
+    selection_input_source_mode: Literal["FILE_ONLY", "DATABASE_ONLY", "FILE_THEN_DATABASE"] = "FILE_THEN_DATABASE"
 
-    @field_validator("selection_input_source_mode", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def _default_global_database_source(cls, value: Any) -> Any:
-        # Only new HTTP requests get this default. Stored request models keep
-        # their original None/legacy identity for exact restore and replay.
-        return "DATABASE_ONLY" if value is None else value
+    def _null_source_uses_default(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "selection_input_source_mode" in value and value["selection_input_source_mode"] is None:
+            value = dict(value)
+            value.pop("selection_input_source_mode")
+        return value
 
     @model_validator(mode="after")
     def validate_dates(self) -> "HistoricalRangeCreateRequest":

@@ -264,17 +264,18 @@ def build_source_plan(*, mode: str, consumer_scope: str, run_id: str, days: list
             "days": deepcopy(days), "file_source": file}
     if mode == "FILE_THEN_DATABASE":
         body["prediction_policy"] = PREDICTION_POLICY
+    body["component_coverage"] = _coverage(file, native_policy) if file is not None else {}
+    body["routes"] = _routes(body)
     if qe_native_panels is CONFIGURED_QE_PANELS:
         from .frozen_qlib_bridge import configured_panel_binding
-        qe_native_panels = configured_panel_binding(file, package_identity)
+        qe_native_panels = (configured_panel_binding(file, package_identity)
+                            if has_file_predictions(body) else None)
     if qe_native_panels is not None:
         from .frozen_qlib_bridge import validate_panel_binding
         if file is None:
             raise SourcePlanError("SOURCE_QE_NATIVE_FILES_REQUIRED", owner="Data")
         validate_panel_binding(qe_native_panels, file)
         body["qe_native_panels"] = deepcopy(qe_native_panels)
-    body["component_coverage"] = _coverage(file, native_policy) if file is not None else {}
-    body["routes"] = _routes(body)
     body["first_database_day"] = next((v["decision_date"] for v in body["routes"] if v["source"] == "DATABASE"), None)
     if _policy_fields(native_policy) is not None and _uses_runtime_pit(body):
         body["runtime_pit_identity"] = (freeze_runtime_pit_identity() if runtime_pit_identity is None
@@ -286,6 +287,10 @@ def build_source_plan(*, mode: str, consumer_scope: str, run_id: str, days: list
 def _uses_runtime_pit(body: dict) -> bool:
     return any(row["source"] == "DATABASE" or row.get("prediction_input", {}).get("source") == "DATABASE"
                for row in body["routes"])
+
+
+def has_file_predictions(plan: dict) -> bool:
+    return any(row.get("prediction_input", row)["source"] == "DATASET_FILES" for row in plan["routes"])
 
 
 def _validate_runtime_identity(body: dict) -> None:

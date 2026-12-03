@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timezone
 from functools import cached_property
+from hashlib import sha256
 from importlib.metadata import version
 import json
 import os
@@ -29,6 +30,8 @@ from .inference_session import generated_factor_sources
 
 SCHEMA = "frozen_qe_panel_inputs_v1"
 RELEASE_SCHEMA = "frozen_qe_panel_release_v1"
+PUBLISHED_RELEASE_SCHEMA = "frozen_qe_panel_release_v2"
+PUBLISHED_ASSET_ID = "qe-historical-replay-panels"
 MODE = "frozen_qlib_range_v1"
 PANEL_ROLE = "qe_factor_panel"
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -64,14 +67,69 @@ def validate_panel_binding(value: dict, file_source: dict) -> str:
 
 def configured_panel_binding(file_source, package_identity):
     """Select the admitted panels for a new task's exact package version."""
-    location = os.getenv("AISTOCK_FROZEN_QE_PANEL_MANIFEST")
-    if not location or file_source is None or package_identity is None:
+    if file_source is None or package_identity is None:
         return None
-    volume = Path("X:/" if os.name == "nt" else "/mnt/x").resolve()
-    path = Path(location).resolve(strict=True)
-    if not any(path.is_relative_to(volume / name) for name in ("AIstock_temp", "AIstock_shared_inputs")):
-        raise ValueError("QE native panel manifest must be in an owned X artifact root")
-    return _package_panel_binding(json.loads(path.read_bytes()), file_source, package_identity)
+    try:
+        published = _published_panel_release(file_source)
+        if published is not None:
+            return _package_panel_binding(published, file_source, package_identity)
+        # Pre-registry releases can still use an explicitly admitted legacy manifest.
+        location = os.getenv("AISTOCK_FROZEN_QE_PANEL_MANIFEST")
+        if not location:
+            return None
+        volume = Path("X:/" if os.name == "nt" else "/mnt/x").resolve()
+        path = Path(location).resolve(strict=True)
+        if not any(path.is_relative_to(volume / name) for name in ("AIstock_temp", "AIstock_shared_inputs")):
+            raise ValueError("QE native panel manifest must be in an owned X artifact root")
+        return _package_panel_binding(json.loads(path.read_bytes()), file_source, package_identity)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise sources.SourcePlanError("SOURCE_QE_PANEL_RELEASE_INVALID", owner="Data", detail=str(exc)) from exc
+
+
+def _published_panel_release(file_source):
+    binding = file_source["binding"]
+    profile = binding["profile"]
+    components = profile.get("components", {})
+    locator = components.get("derived_asset_registry_path")
+    if locator is None and "derived_asset_registry_sha256" not in components:
+        return None
+    root = Path(profile["controller_paths"]["candidate_root"]).resolve(strict=True)
+    registry_path = Path(locator).resolve(strict=True)
+    if not registry_path.is_relative_to(root):
+        raise ValueError("derived asset registry is outside the active dataset release")
+    manifest_sha = components["dataset_manifest_sha256"]
+    registry = _read_release_json(registry_path, components["derived_asset_registry_sha256"])
+    if (registry["schema_version"] != "aistock_dataset_derived_asset_registry_v1"
+            or registry["source_dataset_manifest_sha256"] != manifest_sha
+            or not isinstance(registry["assets"], list)):
+        raise ValueError("derived asset registry differs from the active dataset release")
+    assets = [asset for asset in registry["assets"] if asset["asset_id"] == PUBLISHED_ASSET_ID]
+    if not assets:
+        return None
+    if len(assets) != 1 or assets[0]["schema_version"] != PUBLISHED_RELEASE_SCHEMA:
+        raise ValueError("active dataset has an ambiguous or unsupported QE panel registration")
+    asset = assets[0]
+    value = _read_release_json(inside(registry_path.parent, asset["path"]), asset["sha256"])
+    if (set(value) != {"schema_version", "source_dataset_manifest_sha256", "node_id", "packages", "factor_panels"}
+            or value["schema_version"] != PUBLISHED_RELEASE_SCHEMA
+            or value["source_dataset_manifest_sha256"] != manifest_sha):
+        raise ValueError("QE panel manifest differs from the active dataset release")
+    # The final profile contains the registry hash. Bind to that profile only
+    # after publication to avoid making the manifest depend on its own hash.
+    return {"schema_version": RELEASE_SCHEMA, "packages": value["packages"], "panel_binding": {
+        "schema_version": SCHEMA, "file_binding_hash": binding["binding_hash"],
+        "node_id": value["node_id"], "factor_panels": value["factor_panels"],
+    }}
+
+
+def _read_release_json(path: Path, expected_sha: str) -> dict:
+    payload = path.read_bytes()
+    if sha256(payload).hexdigest() != expected_sha:
+        raise ValueError(f"published artifact digest differs: {path.name}")
+    value = json.loads(payload)
+    if not isinstance(value, dict):
+        raise ValueError(f"published artifact must be a JSON object: {path.name}")
+    return value
 
 
 def _package_panel_binding(value, file_source, package_identity):

@@ -12,11 +12,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serial
 
 from backend.services.simulation_data.trading_calendar import TradeCalendarProvider
 from backend.services.trading_core.errors import DataUnavailableError, InvalidStateTransitionError, RuntimeConfigInvalidError
-from backend.data_service.frozen_dataset import FrozenDataset, freeze_dataset_binding
+from backend.data_service.frozen_dataset import FrozenDataset, FrozenDatasetError, freeze_dataset_binding
+from backend.services.advisory_historical_range.input_source_plan import SourcePlanError
 from backend.services.simulation_data.frozen_file_adapters import FileTradingCalendar
 
 from .localsim_control import LocalSimControlPlaneService
 from .localsim_file_inputs import FILE_BINDING_KEY, FILE_SOURCE_ID
+from .localsim_input_source_plan import SOURCE_PLAN_ID
 from .localsim_product_authority import LocalSimProductAuthority
 from .localsim_replay import LocalSimHistoricalDayRunner, LocalSimReplayCoordinator
 from .localsim_runtime_profile import (
@@ -108,7 +110,7 @@ class LocalSimReplayCreateRequestV1(_LocalSimAccountInputsV1):
     schema_version: Literal["localsim_replay_create_request_v1"] = "localsim_replay_create_request_v1"
     start_trade_date: date
     end_trade_date: date
-    historical_source_id: str
+    historical_source_id: str = SOURCE_PLAN_ID
     selection_input_source_mode: Literal["FILE_ONLY", "DATABASE_ONLY", "FILE_THEN_DATABASE"] | None = None
 
     @model_serializer(mode="wrap")
@@ -124,6 +126,8 @@ class LocalSimReplayCreateRequestV1(_LocalSimAccountInputsV1):
             raise ValueError("start_trade_date must not follow end_trade_date")
         if self.effective_to is not None and self.effective_to != self.end_trade_date:
             raise ValueError("replay effective_to must equal end_trade_date")
+        if self.historical_source_id == SOURCE_PLAN_ID and self.selection_input_source_mode is None:
+            self.selection_input_source_mode = "FILE_THEN_DATABASE"
         return self
 
 
@@ -468,8 +472,14 @@ class LocalSimProductControlPlaneService:
         self.readiness.require_ready()
         if request.selection_input_source_mode is not None:
             from .localsim_input_source_plan import request_identity
-            with self.repository.source_plan_creation(request_identity(request)):
-                return self._create_planned_replay(request, created_by=created_by)
+            try:
+                with self.repository.source_plan_creation(request_identity(request)):
+                    return self._create_planned_replay(request, created_by=created_by)
+            except (SourcePlanError, FrozenDatasetError) as exc:
+                context = exc.receipt if isinstance(exc, SourcePlanError) else {
+                    **exc.context, "reason_code": exc.reason_code,
+                }
+                raise DataUnavailableError(str(exc), context=context) from exc
         return self._create_replay(request, created_by=created_by)
 
     def _create_planned_replay(self, request, *, created_by):
@@ -485,7 +495,7 @@ class LocalSimProductControlPlaneService:
 
     def _create_replay(self, request, *, created_by):
         from .localsim_input_source_plan import (
-            PLAN_KEY, REQUEST_KEY, SOURCE_PLAN_ID, freeze_replay_plan, freeze_source_calendar, request_identity,
+            PLAN_KEY, REQUEST_KEY, freeze_replay_plan, freeze_source_calendar, request_identity,
         )
         planned = request.selection_input_source_mode is not None
         if planned and request.historical_source_id != SOURCE_PLAN_ID:

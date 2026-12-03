@@ -98,7 +98,7 @@ def freeze_program_input_sources(*, request, date_plan, frozen_programs):
         plan = sources.build_source_plan(mode=mode, consumer_scope="ADVISORY",
             run_id=_source_run_id(request, program, date_plan), days=_days(date_plan, program),
             trading_calendar=trading_calendar,
-            native_policy=native_input_policy(program, global_pit=mode == "DATABASE_ONLY"), file_source=snapshot,
+            native_policy=native_input_policy(program, global_pit=mode != "FILE_ONLY"), file_source=snapshot,
             runtime_pit_identity=runtime_pit_identity, package_identity=(program.package_id, program.manifest_sha256))
         if runtime_pit_identity is None:
             runtime_pit_identity = plan.get("runtime_pit_identity")

@@ -41,7 +41,8 @@ def test_native_prediction_blocks_align_on_cutoff_and_keep_database_bound():
         assert tuple(day for block in blocks for day in block) == dates
 
 
-def _snapshot(tmp_path, *, gap=None, market_start=None, policy=POLICY, monthly_metadata=False, suspension_index=None):
+def _snapshot(tmp_path, *, gap=None, market_start=None, policy=POLICY, monthly_metadata=False,
+              suspension_index=None, cutoff=CALENDAR[2]):
     profile_path = make_dataset(tmp_path)
     profile = json.loads(profile_path.read_bytes())
     path = tmp_path / "qe_dataset_manifest.json"
@@ -52,7 +53,7 @@ def _snapshot(tmp_path, *, gap=None, market_start=None, policy=POLICY, monthly_m
         calendar_path.write_text("\n".join(line for line in calendar_path.read_text().splitlines()
                                          if not line.startswith(CALENDAR[1])) + "\n", encoding="utf-8")
         component["sha256"] = hashlib.sha256(calendar_path.read_bytes()).hexdigest()
-    dates = {"start": CALENDAR[0], "end": CALENDAR[2]}
+    dates = {"start": CALENDAR[0], "end": cutoff}
     for key in ("day_meta_export", "minute_meta_export", "factor_meta"):
         file = tmp_path / manifest["components"][key]["path"]
         meta = json.loads(file.read_bytes())
@@ -72,10 +73,12 @@ def _snapshot(tmp_path, *, gap=None, market_start=None, policy=POLICY, monthly_m
     suspend.write_text(json.dumps(suspension_meta), encoding="utf-8")
     manifest["components"]["suspend_meta"] = {"path": suspend.name, "sha256": hashlib.sha256(suspend.read_bytes()).hexdigest()}
     manifest["components"]["sector_membership_spans"].update(dates)
-    manifest["st_pit_manifest"] = {"universe_key": policy["universe_key"], "rule_version": policy["rule_version"], "cutoff_trade_date": CALENDAR[2]}
+    manifest["st_pit_manifest"] = {
+        "universe_key": policy["universe_key"], "rule_version": policy["rule_version"], "cutoff_trade_date": cutoff,
+    }
     path.write_text(json.dumps(manifest), encoding="utf-8")
     profile["components"]["dataset_manifest_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-    profile["cutoff"] = CALENDAR[2]
+    profile["cutoff"] = cutoff
     profile_path.write_text(json.dumps(profile), encoding="utf-8")
     return sources.freeze_file_source(profile_path=profile_path)
 

@@ -1,9 +1,11 @@
 from copy import deepcopy
+from hashlib import sha256
 import json
 
 import pytest
 
 from backend.services.advisory_historical_range import input_source_plan as sources
+from backend.services.advisory_historical_range import frozen_qlib_bridge as bridge
 from backend.services.advisory_historical_range.frozen_qlib_bridge import (
     SCHEMA, validate_panel_binding, workspace_factor_key,
 )
@@ -89,8 +91,6 @@ def test_native_factor_key_uses_the_normal_generated_entry(tmp_path):
     assert workspace_factor_key(workspace) != before
 
 def test_release_binds_only_the_configured_package(snapshot, monkeypatch):
-    from backend.services.advisory_historical_range import frozen_qlib_bridge as bridge
-
     binding = _binding(snapshot)
     unselected_key = "7" * 64
     binding["factor_panels"][unselected_key] = deepcopy(binding["factor_panels"]["1" * 64])
@@ -120,3 +120,84 @@ def test_release_binds_only_the_configured_package(snapshot, monkeypatch):
     value["packages"]["configured"]["factor_keys"].append("4" * 64)
     with pytest.raises(ValueError, match="missing or duplicate"):
         bridge._package_panel_binding(value, snapshot, ("configured", package_sha))
+
+
+def _monthly_profile(root, *, cutoff, panel_sha, policy=POLICY):
+    _snapshot(root, cutoff=cutoff, policy=policy)
+    profile_path = root / "active.json"
+    profile = json.loads(profile_path.read_bytes())
+    profile["node_bindings"] = {"test-node": {"candidate_root": str(root)}}
+    manifest_sha = profile["components"]["dataset_manifest_file_sha256"]
+    derived = root / "derived"
+    derived.mkdir()
+    asset_path = derived / "qe-replay-panels.json"
+    asset = {
+        "schema_version": bridge.PUBLISHED_RELEASE_SCHEMA,
+        "source_dataset_manifest_sha256": manifest_sha,
+        "node_id": "test-node",
+        "packages": {"configured": {"manifest_sha256": "8" * 64, "factor_keys": ["1" * 64]}},
+        "factor_panels": {"1" * 64: {
+            "path": f"AIstock_shared_inputs/{root.name}/combined_factors_df.parquet",
+            "producer_sha256": "3" * 64, "sha256": panel_sha, "start": CALENDAR[0], "end": cutoff,
+        }},
+    }
+    asset_path.write_text(json.dumps(asset), encoding="utf-8")
+    registry_path = derived / "derived_asset_registry.json"
+    registry_path.write_text(json.dumps({
+        "schema_version": "aistock_dataset_derived_asset_registry_v1",
+        "source_dataset_manifest_sha256": manifest_sha,
+        "assets": [{"asset_id": bridge.PUBLISHED_ASSET_ID, "path": asset_path.name,
+                    "schema_version": asset["schema_version"], "sha256": sha256(asset_path.read_bytes()).hexdigest(),
+                    "size": asset_path.stat().st_size}],
+    }), encoding="utf-8")
+    profile["components"].update(
+        dataset_manifest_sha256=manifest_sha, derived_asset_registry_path=str(registry_path),
+        derived_asset_registry_sha256=sha256(registry_path.read_bytes()).hexdigest(),
+    )
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    return profile_path, asset_path
+
+
+@pytest.mark.parametrize("owner", ["ADVISORY", "LOCALSIM"])
+def test_new_tasks_follow_the_published_dataset_and_exact_retry_keeps_previous_plan(tmp_path, monkeypatch, owner):
+    previous, previous_asset = _monthly_profile(tmp_path / "previous", cutoff=CALENDAR[1], panel_sha="2" * 64)
+    successor, _ = _monthly_profile(tmp_path / "successor", cutoff=CALENDAR[2], panel_sha="4" * 64)
+    active = tmp_path / "active.json"
+    monkeypatch.setenv("AISTOCK_ACTIVE_DATASET_PROFILE_PATH", str(active))
+    monkeypatch.setenv("AISTOCK_FROZEN_QE_PANEL_MANIFEST", str(tmp_path / "stale-override.json"))
+    days = [{"decision_date": day, "data_cutoff": CALENDAR[index] if owner == "LOCALSIM" else day,
+             "target_trade_date": day, "history_start": CALENDAR[0]} for index, day in enumerate(CALENDAR[1:])]
+    common = dict(mode="FILE_THEN_DATABASE", consumer_scope=owner, days=days, trading_calendar=CALENDAR,
+                  native_policy=POLICY, package_identity=("configured", "8" * 64))
+    active.write_bytes(previous.read_bytes())
+    first = sources.build_source_plan(**common, run_id="first")
+    active.write_bytes(successor.read_bytes())
+    second = sources.build_source_plan(**common, run_id="second")
+
+    assert first["first_database_day"] == CALENDAR[2]
+    assert second["first_database_day"] == CALENDAR[3]
+    assert first["qe_native_panels"]["factor_panels"]["1" * 64]["sha256"] == "2" * 64
+    assert second["qe_native_panels"]["factor_panels"]["1" * 64]["sha256"] == "4" * 64
+    if owner == "LOCALSIM":
+        assert sources.resolve_prediction_source(first, _clocks(days[1]))["source"] == "DATASET_FILES"
+    else:
+        assert sources.resolve_prediction_source(first, _clocks(days[1]))["source"] == "DATABASE"
+    # Retry uses the published reference frozen in the old plan and no longer
+    # needs the registration artifact to be resolved from the active pointer.
+    previous_asset.write_text("corrupt registration", encoding="utf-8")
+    assert sources.validate_source_plan(first, consumer_scope=owner, run_id="first") == first
+    active.write_bytes(previous.read_bytes())
+    with pytest.raises(sources.SourcePlanError, match="SOURCE_QE_PANEL_RELEASE_INVALID"):
+        sources.build_source_plan(**common, run_id="broken")
+    active.write_bytes(successor.read_bytes())
+    assert sources.build_source_plan(**common, run_id="second") == second
+
+
+def test_mixed_database_suffix_does_not_resolve_an_old_panel_manifest(snapshot, monkeypatch):
+    monkeypatch.setattr(bridge, "configured_panel_binding", lambda *_: pytest.fail("file panel is unused"))
+    assert "qe_native_panels" not in sources.build_source_plan(
+        mode="FILE_THEN_DATABASE", consumer_scope="ADVISORY", run_id="db-suffix", file_source=snapshot,
+        days=[{"decision_date": CALENDAR[-1], "data_cutoff": CALENDAR[-1],
+               "target_trade_date": CALENDAR[-1], "history_start": CALENDAR[0]}],
+        trading_calendar=CALENDAR, native_policy=POLICY, package_identity=("configured", "8" * 64),
+    )

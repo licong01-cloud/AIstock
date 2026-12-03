@@ -1232,12 +1232,18 @@ class HistoricalRangeApplicationService:
             end_trade_date=request.end_trade_date,
             selection_input_source_mode=request.selection_input_source_mode,
         )
+        from backend.data_service.frozen_dataset import FrozenDatasetError
         from .input_source_plan import SourcePlanError
 
         try:
-            created = runtime.planning.create(domain_request)
+            created = runtime.planning.create(
+                domain_request,
+                accept_previous_database_default="selection_input_source_mode" not in request.model_fields_set,
+            )
         except SourcePlanError as exc:
             raise HistoricalRangeServiceError(exc.reason_code, str(exc), context=exc.receipt) from exc
+        except FrozenDatasetError as exc:
+            raise HistoricalRangeServiceError(exc.reason_code, str(exc), context={"owner": "Data", **exc.context}) from exc
         batch = runtime.query.get_batch(created.batch_id)
         operation = runtime.query.get_operation(created.catalog_operation_id)
         scheduled = _operation_dispatchable(operation)
@@ -1248,7 +1254,7 @@ class HistoricalRangeApplicationService:
                 payload={
                     "batch_id": created.batch_id,
                     "operation_id": created.catalog_operation_id,
-                    "request_hash": domain_request.user_request_semantic_hash,
+                    "request_hash": batch["user_request_semantic_hash"],
                 },
             )
         return _mutation_response(

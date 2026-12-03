@@ -191,10 +191,10 @@ export const localSimApi = {
     start_trade_date: string;
     end_trade_date: string;
     historical_source_id?: string;
+    selection_input_source_mode?: "FILE_ONLY" | "DATABASE_ONLY" | "FILE_THEN_DATABASE";
   }): Promise<LocalSimControlResponse> {
     return request("/simulation-runtime/localsim/replays", post({
       schema_version: "localsim_replay_create_request_v1",
-      historical_source_id: "dataset_files.frozen_market.v1",
       ...payload,
     }));
   },

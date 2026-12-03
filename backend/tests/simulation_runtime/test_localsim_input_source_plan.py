@@ -308,14 +308,18 @@ def test_planned_source_never_discards_explicit_manifest_inference_identity(tmp_
     day = date(2026, 1, 5)
     scope = LocalSimInferenceScope("own-source", tmp_path / "run", SelectionSignalDayV1(day, day, day), {},
                                    source_plan={"run_id": "own-plan"})
-    closed = []
-    monkeypatch.setattr(sources, "resolve_day_source", lambda *_: {"source": "DATABASE"})
-    monkeypatch.setattr(sources, "create_input_session", lambda *_, **__: SimpleNamespace(close=lambda: closed.append(True)))
-    def reject(_session, *, request_identity, manifest_identity):
-        assert manifest_identity == declared
-        assert request_identity is None
+    expected = {"mode": "canonical_v2_rolling_runtime", **config["canonical_pit_authority"]}
+    monkeypatch.setattr(sources, "resolve_prediction_source", lambda *_: {
+        "source": "DATABASE", "pit_policy": {}, "runtime_pit_identity": expected,
+    })
+    with pytest.raises(sources.SourcePlanError, match="SOURCE_DECLARED_PIT_IDENTITY_MISMATCH"):
+        sources.require_matching_pit_declaration(expected, {**expected, "activation_generation": 999})
+    def reject(expected_identity, supplied):
+        assert expected_identity == expected and supplied == declared
         raise sources.SourcePlanError("SOURCE_DECLARED_PIT_IDENTITY_MISMATCH")
-    monkeypatch.setattr(sources, "session_pit_identity", reject)
+    monkeypatch.setattr(sources, "require_matching_pit_declaration", lambda required, supplied: (
+        required if supplied is None else reject(required, supplied)
+    ))
     resolver = LocalSimReferencedAssetResolver(asset_store=store, cache_root=tmp_path / "cache")
     token = LOCALSIM_INFERENCE_SCOPE.set(scope)
     try:
@@ -325,7 +329,6 @@ def test_planned_source_never_discards_explicit_manifest_inference_identity(tmp_
                 source=source, path_converter=win_to_wsl_path, runtime_config=config)
     finally:
         LOCALSIM_INFERENCE_SCOPE.reset(token)
-    assert closed == [True]
 
 
 def test_catchup_freezes_a_new_segment_and_live_drops_historical_plan(monkeypatch):
@@ -359,6 +362,65 @@ def test_catchup_freezes_a_new_segment_and_live_drops_historical_plan(monkeypatc
     _, _, live, _ = owner._build_successor_bundle(job=child, effective_from=date(2026, 9, 2))
     assert inputs.PLAN_KEY not in live.release_config_json["metadata"]
     assert inputs.REQUEST_KEY not in live.release_config_json["metadata"]
+
+
+def test_mixed_catchup_picks_published_generation_for_the_uncommitted_suffix(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from backend.services.canonical_equity_pit import CANONICAL_PIT_RULE_VERSION, CANONICAL_PIT_UNIVERSE_KEY
+    from backend.services.simulation_runtime.localsim_replay_runtime import LocalSimReplayLifecycleOwner
+    from backend.services.simulation_runtime.successor_models import LocalSimReplayStatus
+    from backend.tests.advisory_historical_range.test_frozen_qlib_bridge import _monthly_profile
+
+    service, repository, request = _planned_service(monkeypatch)
+    policy = {**POLICY, "universe_key": CANONICAL_PIT_UNIVERSE_KEY, "rule_version": CANONICAL_PIT_RULE_VERSION}
+    previous_profile, _ = _monthly_profile(tmp_path / "previous", cutoff=CALENDAR[1], panel_sha="2" * 64, policy=policy)
+    new_profile, _ = _monthly_profile(tmp_path / "new", cutoff=CALENDAR[2], panel_sha="4" * 64, policy=policy)
+    all_days = tuple(date.fromisoformat(day) for day in CALENDAR)
+    last_original_day = all_days[1]
+    calendar = service.historical_source_authority.calendar
+    calendar.calendar_service.status = lambda **_: {"cache": {"coverage_start": CALENDAR[0]}}
+    calendar.list_trading_days = lambda start, end: [day for day in all_days if start <= day <= end]
+    resolve = service.historical_source_authority.resolve
+    service.historical_source_authority.resolve = lambda **kwargs: replace(
+        resolve(**kwargs), trading_days=(last_original_day,),
+    )
+    request = LocalSimReplayCreateRequestV1.model_validate({
+        **request.model_dump(mode="json", exclude={"historical_source_id", "selection_input_source_mode"}),
+        **{key: last_original_day for key in ("effective_from", "effective_to", "start_trade_date", "end_trade_date")},
+    })
+    assert request.selection_input_source_mode == "FILE_THEN_DATABASE"
+
+    def freeze(**kwargs):
+        config = kwargs["runtime_config"]
+        days = [{"decision_date": str(day), "data_cutoff": str(all_days[all_days.index(day) - 1]),
+                 "target_trade_date": str(day), "history_start": CALENDAR[0]} for day in kwargs["trading_days"]]
+        return sources.build_source_plan(mode=kwargs["mode"], consumer_scope="LOCALSIM", run_id=kwargs["run_id"],
+            days=days, trading_calendar=[str(day) for day in kwargs["calendar"]], native_policy=inputs.native_policy(config),
+            runtime_pit_identity={"mode": "canonical_v2_rolling_runtime", **config["canonical_pit_authority"]},
+            package_identity=("configured", "8" * 64), file_source=kwargs.get("file_source"),
+            qe_native_panels=kwargs.get("qe_native_panels", sources.CONFIGURED_QE_PANELS))
+
+    monkeypatch.setattr(inputs, "freeze_replay_plan", freeze)
+    monkeypatch.setenv("AISTOCK_ACTIVE_DATASET_PROFILE_PATH", str(previous_profile))
+    first = service.create_replay(request, created_by="source-contract")
+    original_plan = inputs.frozen_source_plan(first.release, job=first.replay)
+    original = repository.transition_replay_job(replay_job_id=first.replay.replay_job_id,
+        expected_version=first.replay.version, update={"status": LocalSimReplayStatus.CAUGHT_UP,
+            "completed_trade_date": last_original_day, "next_trade_date": None},
+        updated_at=datetime(2026, 1, 23, tzinfo=UTC))
+    owner = LocalSimReplayLifecycleOwner(repository=repository, control=service.control, product_authority=service.authority,
+        historical_source_authority=service.historical_source_authority, historical_day_executor=lambda *_: None,
+        safe_boundary_authority=SimpleNamespace())
+    monkeypatch.setenv("AISTOCK_ACTIVE_DATASET_PROFILE_PATH", str(new_profile))
+    child = owner._create_catchup_successor(job=original, latest_completed_trade_date=all_days[-1],
+        as_of_time=datetime(2026, 1, 23, tzinfo=UTC))
+    child_plan = inputs.frozen_source_plan(repository.get_release(child.release_id), job=child)
+    assert child.simulation_account_id == original.simulation_account_id
+    assert child.start_trade_date == all_days[2] and child.end_trade_date == all_days[3]
+    assert child_plan["first_database_day"] == CALENDAR[3]
+    assert original_plan["qe_native_panels"]["factor_panels"]["1" * 64]["sha256"] == "2" * 64
+    assert child_plan["qe_native_panels"]["factor_panels"]["1" * 64]["sha256"] == "4" * 64
+    assert inputs.frozen_source_plan(repository.get_release(first.release.release_id)) == original_plan
 
 
 def test_committed_recovery_refuses_scores_from_a_different_source_plan(tmp_path):

@@ -395,7 +395,8 @@ def test_create_application_passes_mode_and_reports_source_owner_without_dispatc
 
     seen = []
 
-    def create(request):
+    def create(request, *, accept_previous_database_default):
+        assert accept_previous_database_default is False
         seen.append(request)
         raise SourcePlanError("SOURCE_FILE_COVERAGE_EXHAUSTED", owner="Data")
 
@@ -442,6 +443,15 @@ def test_durable_creation_retry_reads_saved_plan_and_operations_without_sql_writ
     assert repository.find_existing_source_planning_batch(request=request).catalog_operation_id == first.catalog_operation_id
     assert calls[0]["readonly"] is True and calls[-1] == "rollback"
     assert authority == [1]  # Retry did not resolve the now-changeable authority.
+    new_default = type(request).model_validate({**request.model_dump(mode="json"),
+        "selection_input_source_mode": "FILE_THEN_DATABASE", "user_request_semantic_hash": None})
+    restored = repository.find_existing_source_planning_batch(
+        request=new_default, accept_previous_database_default=True,
+    )
+    assert restored == repository.find_existing_source_planning_batch(request=request)
+    with pytest.raises(HistoricalRangeContractError, match="different source-mode"):
+        repository.find_existing_source_planning_batch(request=new_default)
+    assert authority == [1]
     different = type(request).model_validate({**request.model_dump(mode="json"),
         "selection_input_source_mode": "FILE_ONLY", "user_request_semantic_hash": None})
     with pytest.raises(HistoricalRangeContractError, match="different source-mode"):
