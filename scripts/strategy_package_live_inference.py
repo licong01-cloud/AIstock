@@ -466,6 +466,8 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
         previous_results = previous.get("results")
         if not isinstance(previous_results, list) or len(previous_results) > len(parsed):
             raise ValueError("own-run checkpoint is not the requested date prefix")
+        completed_retry = (source_plan is not None and previous.get("ok") is True
+                           and previous.get("status") == "COMPLETE" and len(previous_results) == len(parsed))
         for ordinal, item in enumerate(previous_results):
             clocks = parsed[ordinal][0]
             request_id = parsed[ordinal][3]
@@ -475,7 +477,7 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
                     or item.get("request_id") != request_id or not day_path.is_relative_to(results_root)
                     or hashlib.sha256(day_path.read_bytes()).hexdigest() != item["sha256"]):
                 raise ValueError("own-run checkpoint path/content identity mismatch")
-            if portable:
+            if portable or completed_retry:
                 marker = json.loads(day_path.with_name("commit.json").read_bytes())
                 expected_marker = {"binding": binding, "clocks": clocks.to_dict(), "sha256": item["sha256"]}
                 if marker != expected_marker:
@@ -483,8 +485,6 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
             _verify_owned_day(day_path, clocks=clocks, binding=binding, consumer_scope=args.consumer_scope,
                               run_id=run_id, request_id=request_id, workspace_identity=workspace_identities[ordinal])
         index["results"] = previous_results
-        completed_retry = ((portable or native_qe) and previous.get("ok") is True and previous.get("status") == "COMPLETE"
-                           and len(previous_results) == len(parsed))
     if len(index["results"]) > len(parsed):
         raise ValueError("own-run checkpoint exceeds the complete requested date plan")
     stack = ExitStack()
@@ -749,7 +749,7 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
             index["source_gap_receipt"] = source_plans.gap_receipt(
                 exc, stage=stage, clocks=clocks, plan_hash=source_plan["plan_hash"])
         try:
-            if not completed_retry:
+            if not completed_retry or not (portable or native_qe):
                 _atomic_json(output, index)
         except OSError:
             pass  # Preserve the original failure; never report a success.
