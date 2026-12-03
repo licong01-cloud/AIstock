@@ -508,7 +508,7 @@ class InferenceFeatureSession:
                 self.rolling_bytes += size
             return result
 
-    def evaluate_alpha158_rows(self, evaluator, dates, columns, *, fallback_identity, project_population=False):
+    def evaluate_alpha158_rows(self, evaluator, dates, columns, *, history_identity_for, project_population=False):
         members = evaluator.sparse_members() if project_population and self._rolling_budget else None
         with self._lock:
             previous = self._alpha_projection if members is not None else None
@@ -516,7 +516,10 @@ class InferenceFeatureSession:
             identities = {}
             parts = []
             for day in dates:
-                identity = evaluator.daily_identity(day, columns) or fallback_identity(day)
+                identity = evaluator.daily_identity(day, columns)
+                if identity is None:
+                    # Sparse windows use the content hash of the verified price history.
+                    identity = history_identity_for(day)
                 identities[day] = identity
 
                 def projection():

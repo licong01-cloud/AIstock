@@ -242,7 +242,7 @@ flowchart TD
 | F-005 | QE 读取共享评分与 LocalSIM 分钟回放 | 继承 QE 原有 20 日同预测回执。最终候选新增 8 个账户日、552 笔成交的逐笔、费用、持仓、现金与净值对照。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/minute-close-verified.json | pass | - |
 | F-006 | 原生回执读回与准确恢复 | 最终候选两包 8 个 LocalSIM 账户日 exact retry 无新增成交、选股读取或经济提交，荐股逐日投影重试一致。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/minute-close-verified.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/r2/prediction-verified.json | pass | - |
 | F-007 | 按阶段对比耗时、查询次数和数据量 | 11 月发布版两包的 21 日同源冷、热预测和 219 日批量预测、原生名单、TWAP 及重试均有实测回执。原数据库短样本的查询次数和返回行数继续引用已归档证据。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-november-20261202/candidate-acceptance.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/r2/prediction-verified.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/minute-close-verified.json | pass | - |
-| F-008 | 共享入口覆盖和上线前身份验收 | 源码 da37b6d1f。226 项相关回归通过。两端用生产自建的面板通过封存评分对照、数据库边界及精确重试；单 Alpha 通过通用文件回放。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-release-20261203/owned-final-1796280619886/launch-acceptance.json | pending | 现有启用多 Alpha 包 pkg_ma_8ec5e389fa2c5e484a1ac7e9 缺 33+5 个原始种子的正式逐种子资产绑定。补齐并验收该包后完成正式 CI；上线及运行态读回单独推进。 |
+| F-008 | 共享入口覆盖和上线前身份验收 | 源码 da37b6d1f。226 项相关回归通过。双端自有面板、数据库边界、exact retry 及单 Alpha 通用文件路径已有实测。旧多 Alpha 包已按用户授权退役，现网启用的三版 Manifest 与已验收的三个包逐一一致。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-release-20261203/owned-final-1796280619886/retirement-readback-1796284373506.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-release-20261203/owned-final-1796280619886/launch-acceptance.json | pass | - |
 
 设计评审覆盖批量预测、两入口直接复用、QE 能力清单、执行时序、数据身份和恢复。完成态以真实日级结果与回执为准。缺失数据、失败种子及源差异按现有语义返回。业务行为差异应在对应的策略和输入配置中明确声明。生产接入沿用已有控制流程。
 
@@ -433,7 +433,7 @@ artifact:X:/AIstock_temp/LOCALSIM/shared-replay-database-assembly-20261201/candi
 - F-002、F-003。以现有生效 profile、统一发布的数据集和 PIT 为共同上游。因子面板由荐股与模拟盘的共享回放模块生成和登记，生命周期独立于月度发布。新建及追赶任务从生效 profile 固定其文件覆盖与版本，在回放缓存中选择对应面板。
 - F-006。原任务和 exact retry 继续读取已经冻结的计划。荐股旧默认纯数据库请求以原请求身份重试。模拟盘新建的混合追赶后缀可读取新的已生效版本，账本前缀保持原来源。需要进入文件原生预测时，缺失的面板由共享回放模块基于该任务固定的源版本准备。
 - F-008。共享消费者使用相邻两代已发布的数据集验证自动接续、显式模式兼容、旧任务重试、混合后缀和盘中入口身份。正式运行态沿用既有上线授权。
-- 旧候选本地通过 165 项回归，覆盖月度边界推进、HTTP 默认模式、追赶后缀换版及旧计划重试。F-008 尚待回放模块独立生成面板、双端隔离验证、正式 CI 与运行态读回。
+- 旧候选本地通过 165 项回归，覆盖月度边界推进、HTTP 默认模式、追赶后缀换版及旧计划重试。现候选的独立面板与双端验收记录见下节；正式 CI 及上线后的运行态读回按既有交付流程分别记录。
 
 ### 策略包覆盖与面板重建
 

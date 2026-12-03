@@ -120,7 +120,7 @@ def test_frozen_model_static_view_preserves_source_na_before_reference_mask(tmp_
 def test_one_frozen_model_interval_matches_independent_cutoffs(tmp_path):
     import pandas as pd
 
-    profile = make_dataset(tmp_path)
+    make_dataset(tmp_path)
     projection = pd.read_hdf(tmp_path / "factors/cyq_perf.h5", key="data").iloc[:, :1]
     binding = extend_static_projection_binding(freeze_dataset_binding(add_static_projection(tmp_path, projection)))
     same = {"binding": binding, "max_bytes": 10**7}

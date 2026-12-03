@@ -69,7 +69,9 @@ def test_database_minute_block_reuses_tracked_rows_and_refreshes_a_corrected_day
 
     monkeypatch.setattr(minute, "_select_minute_rows", select)
     with minute.database_minute_block(days) as block:
-        read = lambda day: minute.read_database_minute_rows(minute.get_conn, "000001.SZ", day)
+        def read(day):
+            return minute.read_database_minute_rows(minute.get_conn, "000001.SZ", day)
+
         assert read(days[0])[0][1] == 10
         assert read(days[1])[0][1] == 11
         assert block.hits == 1 and rows == [(days[0], days[1])]

@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from threading import RLock
 from contextlib import nullcontext
-from copy import deepcopy
 
 import numpy as np
 import pandas as pd
@@ -1642,7 +1641,7 @@ class InferenceEngine:
                 project_population = getattr(getattr(self, "input_session", None), "frozen_prediction_prefix", None) is not None
                 return cache.evaluate_alpha158_rows(
                     evaluator, sequence_dates, col_list,
-                    fallback_identity=lambda day: cache.alpha_identity(df_history, day, col_list),
+                    history_identity_for=lambda day: cache.alpha_identity(df_history, day, col_list),
                     project_population=project_population,
                 )
 

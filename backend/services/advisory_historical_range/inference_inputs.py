@@ -757,8 +757,12 @@ def database_input_session(*, consumer_scope: str, run_id: str, source_identity:
         partitions = session.frozen_partitions
         if partitions is None:
             return reader(codes, start, end)
-        load = lambda first, last: reader(None, first, last)
-        cold_load = lambda first, last: reader(codes, first, last)
+        def load(first, last):
+            return reader(None, first, last)
+
+        def cold_load(first, last):
+            return reader(codes, first, last)
+
         if session.max_bytes:
             return partitions.read_prefix_window(component, columns, codes, start, end, load, cold_load=cold_load)
         frame = partitions.read(component, columns, start, end, load, cold_load=cold_load)
