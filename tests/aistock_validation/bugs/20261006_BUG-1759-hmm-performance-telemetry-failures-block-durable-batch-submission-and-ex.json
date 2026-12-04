@@ -7,7 +7,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-1759",
-  "closed_at": null,
+  "closed_at": "2026-12-04T19:07:38.240849Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -158,10 +158,32 @@
       "backend-main",
       "worker-scheduler"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
-    "post_restart_receipt_ref": null,
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_cleanup_receipts/hmm-remaining-20261205-185701/BUG-1759-verified.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-1759",
+      "business_smoke_semantic": {
+        "contract_id": "hmm_worker_liveness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "f029f59a342dfae8401e477aff44dabe589156c6460a4731d60c894929dab4a5",
+      "expected_identity": "3b3c21e3aba86f6fc4e9eb8d46720ecc57b46889",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-04T19:05:57.834240Z",
+      "mode": "read_only",
+      "observed_identity": "697b473bd16e35f22884231975a5d6c4b67cc04d",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "693f4e51062c1f154a574a81d9138ab246e620fcbfc69a23612ab0ebc3029997",
+      "receipt_sha256": "aaec5cd34f830efa55e4f56cf08038e65686779c60ddef0589eb605865736727",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "84039aac3fe7b380f667b6e12e70ee9a3e56836b1dc6401b3e985e0b1c25764f",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -197,7 +219,7 @@
     ],
     "validation_evidence_digest": "264fc2d8d95d1eb716c8b679a5a7c7cbf5710e3cc2ccae758ac9280d8aae2533"
   },
-  "status": "fixed_source_pending_user_restart",
+  "status": "verified",
   "suspected_modules": [
     "hmm.evolution"
   ],
@@ -212,7 +234,8 @@
     "python -m py_compile backend/routers/hmm_evolution.py -> passed",
     "python -m nox -s l0 --no-install -db none -> passed",
     "python -m nox -s validation_module_registry_l0 --no-install -db none -> passed",
-    "git diff --check origin/main...HEAD -> passed"
+    "git diff --check origin/main...HEAD -> passed",
+    "Registered production HMM worker service-aistock-hmm-v3-20260722, PID 89636, api_worker mode from 697b473bd16e35f22884231975a5d6c4b67cc04d. Loaded CLI/worker/service/repository Git blobs verified, healthy poll 2026-12-05T03:05:55.981877+08:00, ordinary shutdown exit 0, batch IDs/statuses unchanged. Worker source receipt SHA256 5e743b17a6d2d615e45af77826672cdd5e5bc4cdcb0892d5cc5b7e58a324ca70, lifecycle receipt SHA256 38506d82cdbc78f50283011d87d16ccc3439ca1e6de576c09e26044c98641011."
   ],
   "verification_budget": {
     "budget": "standard",
