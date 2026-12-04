@@ -9,7 +9,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-1761",
-  "closed_at": null,
+  "closed_at": "2026-12-04T19:08:25.836573Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -109,8 +109,8 @@
   },
   "first_seen_at": "2026-10-06T12:33:54.676716Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "90ce76c0dd53609f561aaf80a3e8316113bb87df",
+  "fixed_at": "2026-10-06T15:35:18Z",
   "github_issue_number": 5581,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/5581",
   "last_seen_at": "2026-10-06T12:33:54.676716Z",
@@ -118,6 +118,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/5614",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -143,9 +144,32 @@
     "planned_target_ids": [
       "worker-scheduler"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_cleanup_receipts/hmm-remaining-20261205-185701/BUG-1761-verified.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-1761",
+      "business_smoke_semantic": {
+        "contract_id": "hmm_worker_liveness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "a1d1195093506adc6454ebf91824df4de36eafac950473ce7a8e6b4c549b3689",
+      "expected_identity": "90ce76c0dd53609f561aaf80a3e8316113bb87df",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-04T19:05:56.349401Z",
+      "mode": "read_only",
+      "observed_identity": "697b473bd16e35f22884231975a5d6c4b67cc04d",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "4839a2782e1ec993b60bca6bbe883050c3e6ac7131b144580b872544964751a2",
+      "receipt_sha256": "ccbddb1025e63f2f489fc0a82ab53d38e52e4f1cd736ed96ec9785485fe45449",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "380b746c4451fccf6add451e0a1c882ad133be897d8112faf26c60ae9b8a263c",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "worker-scheduler"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "worker-scheduler",
@@ -155,7 +179,33 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-1761",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "5e2708282affea28",
+    "recorded_at": "2026-10-06T15:36:10.427518Z",
+    "runtime_contract_digest": "a1d1195093506adc6454ebf91824df4de36eafac950473ce7a8e6b4c549b3689",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "df481af744eda9207818babb5da61e52c57c831c",
+    "source_merge_commit": "90ce76c0dd53609f561aaf80a3e8316113bb87df",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/5614",
+    "validation_evidence": [
+      "rtk pytest backend/tests/hmm_evolution/test_repository_integration.py backend/tests/hmm_evolution/test_worker.py -q -p no:cacheprovider -> passed",
+      "rtk ruff check backend/services/hmm_evolution/worker.py backend/tests/hmm_evolution/test_repository_integration.py -> passed",
+      "python -m py_compile backend/services/hmm_evolution/worker.py -> passed",
+      "python -m nox -s l0 --no-install -db none -> passed",
+      "python -m nox -s validation_module_registry_l0 --no-install -db none -> passed",
+      "git diff --check origin/main...HEAD -> passed"
+    ],
+    "validation_evidence_digest": "bed71d836b9756f1681973c799d756a082a4b5fc8e4cf5397e75028f9ba44931"
+  },
+  "status": "verified",
   "suspected_modules": [
     "hmm.evolution"
   ],
@@ -164,6 +214,15 @@
     "fingerprint": "74915827a330fd630eb92b44",
     "source_event_id": "FE-20261006-74915827a330"
   },
+  "validation_evidence": [
+    "rtk pytest backend/tests/hmm_evolution/test_repository_integration.py backend/tests/hmm_evolution/test_worker.py -q -p no:cacheprovider -> passed",
+    "rtk ruff check backend/services/hmm_evolution/worker.py backend/tests/hmm_evolution/test_repository_integration.py -> passed",
+    "python -m py_compile backend/services/hmm_evolution/worker.py -> passed",
+    "python -m nox -s l0 --no-install -db none -> passed",
+    "python -m nox -s validation_module_registry_l0 --no-install -db none -> passed",
+    "git diff --check origin/main...HEAD -> passed",
+    "Registered production HMM worker service-aistock-hmm-v3-20260722, PID 89636, api_worker mode from 697b473bd16e35f22884231975a5d6c4b67cc04d. Loaded CLI/worker/service/repository Git blobs verified, healthy poll 2026-12-05T03:05:55.981877+08:00, ordinary shutdown exit 0, batch IDs/statuses unchanged. Worker source receipt SHA256 5e743b17a6d2d615e45af77826672cdd5e5bc4cdcb0892d5cc5b7e58a324ca70, lifecycle receipt SHA256 38506d82cdbc78f50283011d87d16ccc3439ca1e6de576c09e26044c98641011."
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
