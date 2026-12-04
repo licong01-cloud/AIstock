@@ -47,6 +47,25 @@ def test_sequence_future_poison_cannot_change_earlier_day(tmp_path, monkeypatch)
     pd.testing.assert_frame_equal(changed.loc[dates[-3]], original.loc[dates[-3]], check_exact=True)
 
 
+def test_dense_daily_identity_reuses_the_exact_tail_across_cutoffs():
+    dates = pd.bdate_range("2025-09-01", periods=85)
+    index = pd.MultiIndex.from_product([dates, ["A", "B"]], names=["datetime", "instrument"])
+    history = pd.DataFrame(np.random.default_rng(11).uniform(1, 30, (len(index), 5)), index=index,
+                           columns=["open", "high", "low", "close", "volume"])
+    columns = list(FEATURE_ORDER)
+    target = dates[-3]
+    earlier = Alpha158BatchEvaluator(history.loc[:target], calendar=dates)
+    history.loc[(dates[-1], "A"), "close"] *= 200
+    # The warm-up start moves and the first-observed member order reverses.
+    later = Alpha158BatchEvaluator(history.loc[dates[1]:].drop((dates[1], "A")), calendar=dates)
+    assert earlier.daily_identity(target, columns) == later.daily_identity(target, columns)
+    pd.testing.assert_frame_equal(earlier.for_dates([target], columns), later.for_dates([target], columns), check_exact=True)
+
+    history.loc[(target, "B"), "close"] = np.nan
+    corrected = Alpha158BatchEvaluator(history, calendar=dates)
+    assert corrected.daily_identity(target, columns) != earlier.daily_identity(target, columns)
+
+
 def test_unknown_or_unordered_features_use_existing_explicit_day_views():
     dates = pd.to_datetime(["2025-09-03", "2025-09-01"])
     index = pd.MultiIndex.from_product([dates, ["SH600001"]], names=["datetime", "instrument"])

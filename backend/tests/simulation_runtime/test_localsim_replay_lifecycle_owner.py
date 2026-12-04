@@ -428,6 +428,32 @@ def test_historical_executor_requires_completed_durable_day(status, projected, e
         assert not closes
 
 
+@pytest.mark.parametrize("closed", [True, False])
+def test_historical_terminal_residual_retry_requires_existing_close(closed):
+    repo = InMemoryLocalSimSuccessorRepository()
+    _, _, job = _replay(repo)
+    payload = {"local_sim_persistence": {"status": "PERSISTED_WITH_RESIDUAL"},
+               "local_sim_projection_outbox_v1": {"status": "PROJECTED"}}
+    if closed:
+        payload["local_sim_close_valuation_v1"] = {"schema_version": "local_sim_close_valuation_v1"}
+    run = SimpleNamespace(run_id="original-day", status=SimulationDailyRunStatus.FAILED_TERMINAL,
+                          run_payload_json=payload)
+    item = SimpleNamespace(strategy_id=job.simulation_account_id, binding_id=job.binding_id,
+                           run=run, status=run.status.value, error=None, is_success=False)
+    closes = []
+    executor = LocalSimHistoricalReplayDayExecutor(lifecycle_scheduler=SimpleNamespace(
+        run_once=lambda **_: SimpleNamespace(results=[item]),
+        complete_localsim_replay_close=lambda **kw: closes.append(kw),
+    ))
+    if closed:
+        executor(job, DAYS[0])
+        assert len(closes) == 1 and closes[0]["require_existing"] is True
+    else:
+        with pytest.raises(InvalidStateTransitionError, match="daily engine failed"):
+            executor(job, DAYS[0])
+        assert not closes
+
+
 def test_historical_submit_window_failure_recovers_original_cursor():
     repo = InMemoryLocalSimSuccessorRepository()
     policy, control, job = _replay(repo)
@@ -474,7 +500,7 @@ def test_paused_replay_waits_without_mutating_cursor_or_recovering_failure():
     assert executed == []
     assert repo.get_replay_job(job.replay_job_id) == job
 
-def test_archived_selection_receipt_survives_retry_and_is_scoped_to_failed_day():
+def test_archived_selection_receipt_survives_retry_and_is_scoped_to_failed_day(monkeypatch):
     from backend.services.simulation_runtime.localsim_replay_recovery import (
         JSONB_EVIDENCE_RECOVERY_REASON, PRESELECTION_RECOVERY_KEY, current_localsim_evidence_resume,
     )
@@ -491,6 +517,28 @@ def test_archived_selection_receipt_survives_retry_and_is_scoped_to_failed_day()
         update={"status": LocalSimReplayStatus.FAILED_RETRYABLE, "completed_trade_date": DAYS[0],
                 "next_trade_date": resume_day, "failure_code": "ProgramLimitExceeded",
                 "failure_context": {PRESELECTION_RECOVERY_KEY: receipt}}, updated_at=NOW)
+    from types import SimpleNamespace
+    from backend.services.simulation_runtime import localsim_input_source_plan as source_plans
+    from backend.services.simulation_runtime.localsim_replay_runtime import LocalSimHistoricalReplayDayExecutor
+
+    prepared = []
+    release, binding, source = object(), object(), {"plan_hash": job.historical_source_sha256}
+    monkeypatch.setattr(source_plans, "frozen_source_plan", lambda release, *, job: source)
+    scheduler = SimpleNamespace(
+        repository=SimpleNamespace(
+            get_strategy_runtime_release=lambda _: release,
+            get_simulation_release_binding=lambda _: binding,
+        ),
+        require_historical_prediction_batch=lambda **request: prepared.append(request),
+    )
+    executor = LocalSimHistoricalReplayDayExecutor(lifecycle_scheduler=scheduler)
+    planned_job = job.model_copy(update={"historical_source_id": source_plans.SOURCE_PLAN_ID})
+    executor.prepare_range(planned_job, (resume_day,), block_size=2)
+    assert prepared == []
+    executor.prepare_range(planned_job, DAYS[1:], block_size=2)
+    assert prepared == [{"binding": binding, "runtime_release": release, "source_plan": source,
+                         "dates": DAYS[2:], "block_size": 2}]
+
     calls = []
 
     def execute(current, day):
@@ -515,3 +563,26 @@ def test_archived_selection_receipt_survives_retry_and_is_scoped_to_failed_day()
     assert calls == [(resume_day, receipt), (resume_day, receipt), (DAYS[2], None)]
     assert job.completed_trade_date == DAYS[2] and job.failure_context is None
     assert current_localsim_evidence_resume() is None
+
+
+def test_planned_prediction_range_must_complete_before_the_account_cursor_advances() -> None:
+    repository = InMemoryLocalSimSuccessorRepository()
+    policy, control, job = _replay(repository)
+    executed: list[date] = []
+    owner = _owner(repository, control, policy, eligible=False, executed=executed)
+    calls = []
+
+    def prepare_range(current, dates, *, block_size):
+        calls.append((current.replay_job_id, dates, block_size))
+        if len(calls) == 1:
+            raise DataUnavailableError("predicting", context={"reason_code": "PREDICTIONS_IN_PROGRESS"})
+
+    owner.historical_day_executor.prepare_range = prepare_range
+    failing = owner.tick(as_of_time=NOW)["outcomes"][0]
+    assert failing["error"]["context"]["reason_code"] == "PREDICTIONS_IN_PROGRESS"
+    assert not executed
+    assert repository.get_replay_job(job.replay_job_id).next_trade_date == DAYS[0]
+    owner.tick(as_of_time=NOW)
+    owner.tick(as_of_time=NOW)
+    assert executed == list(DAYS)
+    assert calls == [(job.replay_job_id, DAYS, 2), (job.replay_job_id, DAYS, 2), (job.replay_job_id, DAYS[2:], 2)]

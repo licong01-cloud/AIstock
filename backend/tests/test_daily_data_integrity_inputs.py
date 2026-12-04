@@ -382,7 +382,7 @@ def test_newly_tracked_old_partition_cannot_reuse_untracked_cached_values():
     day = date(2026, 9, 1)
     session.read(dataset="market.kline_daily_raw", members=["000001.SZ"], start=day, end=day, loader=lambda *_: frame([day]))
     assert session.retained_bytes
-    session._reconcile_revisions([pin(str(day))])
+    session._reconcile_revisions([pin(str(day))], day, day)
     assert not session.retained_bytes
 
 

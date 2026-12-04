@@ -449,15 +449,26 @@ class ReferencePanelAlpha158Loader(DynamicFactorsOnlyLoader):
                 or sum(frame.columns.get_level_values(0) == 'label') != 1
             ):
                 raise ValueError('qe_reference_alpha158_frame_invalid')
-        if len(reference.index.difference(alpha.index)):
-            raise ValueError('qe_reference_alpha158_missing_reference_rows')
-        aligned = alpha.reindex(reference.index)
+        aligned = self._align_alpha(reference, alpha)
         if not aligned[('label', 'LABEL0')].equals(reference[('label', 'LABEL0')]):
             raise ValueError('qe_reference_alpha158_label_mismatch')
+        return self._join_alpha_features(reference, aligned)
+
+    @staticmethod
+    def _align_alpha(reference: pd.DataFrame, alpha: pd.DataFrame) -> pd.DataFrame:
+        if len(reference.index.difference(alpha.index)):
+            raise ValueError('qe_reference_alpha158_missing_reference_rows')
+        return alpha.reindex(reference.index)
+
+    @staticmethod
+    def _join_alpha_features(reference: pd.DataFrame, aligned: pd.DataFrame) -> pd.DataFrame:
         features = aligned.loc[:, aligned.columns.get_level_values(0) == 'feature']
         if features.shape[1] != 20 or len(features.columns.intersection(reference.columns)):
             raise ValueError('qe_reference_alpha158_feature_schema_invalid')
-        # Preserve Alpha158 first, then original custom order, then label. No fill.
-        result = pd.concat([features, reference], axis=1)
-        assert result.index.equals(reference.index)
-        return result
+        # Preserve Alpha158 first, then original custom order, then label if present. No fill.
+        return pd.concat([features, reference], axis=1)
+
+    @classmethod
+    def join_inference_features(cls, reference: pd.DataFrame, alpha: pd.DataFrame) -> pd.DataFrame:
+        """Use the QE observation panel and feature order for forward-only prediction."""
+        return cls._join_alpha_features(reference, cls._align_alpha(reference, alpha))

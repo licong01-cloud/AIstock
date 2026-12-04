@@ -6,13 +6,29 @@ from contextvars import ContextVar
 from copy import deepcopy
 from datetime import date, timedelta
 from functools import wraps
+import logging
 
-from backend.data_service.frozen_dataset import FrozenDataset, FrozenDatasetError, digest
+from backend.data_service.frozen_dataset import FrozenDataset, FrozenDatasetError, FrozenMinuteBlock, digest
 
 
 FILE_SOURCE_ID = "dataset_files.frozen_market.v1"
 FILE_BINDING_KEY = "localsim_historical_file_binding_v1"
 _DATASET: ContextVar[FrozenDataset | None] = ContextVar("localsim_frozen_file_inputs", default=None)
+_MINUTE_BLOCK: ContextVar[tuple[str, FrozenMinuteBlock] | None] = ContextVar("localsim_frozen_minute_block", default=None)
+
+
+@contextmanager
+def localsim_frozen_minute_block(*, binding_hash, run_id, days):
+    block = FrozenMinuteBlock(binding_hash=binding_hash, days=days)
+    token = _MINUTE_BLOCK.set((run_id, block))
+    try:
+        yield block
+    finally:
+        _MINUTE_BLOCK.reset(token)
+        logging.getLogger(__name__).info(
+            "LocalSIM frozen minute block run=%s dates=%s..%s physical_reads=%s cache_hits=%s physical_bytes=%s",
+            run_id, days[0], days[-1], block.physical_reads, block.hits, block.physical_bytes,
+        )
 
 
 def frozen_file_binding(release):
@@ -38,7 +54,11 @@ def current_file_dataset(*, required=False):
 def localsim_file_inputs(binding, *, run_id):
     if _DATASET.get() is not None:
         raise FrozenDatasetError("cannot replace a live LocalSIM frozen input scope")
-    dataset = FrozenDataset(binding, consumer_scope="LOCALSIM", run_id=run_id)
+    owned = _MINUTE_BLOCK.get()
+    if owned is not None and owned[0] == run_id:
+        dataset = FrozenDataset(binding, consumer_scope="LOCALSIM", run_id=run_id, minute_block=owned[1])
+    else:
+        dataset = FrozenDataset(binding, consumer_scope="LOCALSIM", run_id=run_id)
     token = _DATASET.set(dataset)
     try:
         yield dataset
@@ -51,17 +71,31 @@ def localsim_file_inputs(binding, *, run_id):
 def capture_file_input_worker(function, *, worker_id):
     """Carry immutable identity, not a caller-owned reader, across thread exits."""
     from .localsim_input_source_plan import current_source_day, current_source_plan, localsim_plan_inputs
+    from backend.services.simulation_data.minute_provider import (
+        current_historical_minute_day, use_historical_minute_day,
+    )
+
+    minute_day = current_historical_minute_day()
     plan = current_source_plan()
     if plan is not None:
+        from backend.services.simulation_data.historical_minute import current_database_minute_block, use_database_minute_block
+
         from .localsim_replay_recovery import current_localsim_evidence_resume, localsim_evidence_resume_scope
 
         plan, trade_date = deepcopy(plan), current_source_day()
         recovery = deepcopy(current_localsim_evidence_resume())
+        block = _MINUTE_BLOCK.get()
+        db_block = current_database_minute_block()
 
         @wraps(function)
         def planned_worker(*args, **kwargs):
-            with localsim_plan_inputs(plan, trade_date=trade_date), localsim_evidence_resume_scope(recovery):
-                return function(*args, **kwargs)
+            token = _MINUTE_BLOCK.set(block)
+            try:
+                with (use_database_minute_block(db_block), localsim_plan_inputs(plan, trade_date=trade_date),
+                      localsim_evidence_resume_scope(recovery), use_historical_minute_day(minute_day)):
+                    return function(*args, **kwargs)
+            finally:
+                _MINUTE_BLOCK.reset(token)
         return planned_worker
     dataset = current_file_dataset()
     if dataset is None:
@@ -71,7 +105,7 @@ def capture_file_input_worker(function, *, worker_id):
 
     @wraps(function)
     def worker(*args, **kwargs):
-        with localsim_file_inputs(binding, run_id=run_id):
+        with localsim_file_inputs(binding, run_id=run_id), use_historical_minute_day(minute_day):
             return function(*args, **kwargs)
 
     return worker

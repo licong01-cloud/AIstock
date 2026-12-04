@@ -8,8 +8,10 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import date
 import hashlib
+from itertools import groupby
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from .selection_signal_kernel import SelectionSignalDayV1
@@ -152,6 +154,35 @@ def _coverage(snapshot: dict, policy: dict) -> dict:
     return {key: result[key] for key in required}
 
 
+PREDICTION_POLICY = "frozen_prediction_cutoff_v1"
+CONFIGURED_QE_PANELS = object()
+REPLAY_PANEL_POLICY = "owned_frozen_factor_panel_v1"
+
+
+def _prediction_route(row: dict, body: dict, coverage: dict, file_end: str) -> dict:
+    """Score from C; the execution route continues to be driven by T."""
+    if body.get("prediction_policy") != PREDICTION_POLICY:
+        raise SourcePlanError("SOURCE_PREDICTION_POLICY_INVALID")
+    file = body["file_source"]
+    cutoff = row["data_cutoff"]
+    expected = (v for v in body["trading_calendar"] if row["history_start"] <= v <= min(cutoff, file_end))
+    if row["history_start"] <= file_end:
+        if any(row["history_start"] < coverage[name][0] for name in ("daily", "factor")):
+            raise SourcePlanError("SOURCE_FILE_HISTORY_UNCOVERED", owner="Data", clocks=row)
+        if not set(expected).issubset(file["calendar"]):
+            raise SourcePlanError("SOURCE_FILE_CALENDAR_GAP", owner="Data", clocks=row)
+    if cutoff <= file_end:
+        if cutoff < coverage["pit"][0]:
+            raise SourcePlanError("SOURCE_FILE_HISTORY_UNCOVERED", owner="Data", clocks=row)
+        return {"source": "DATASET_FILES", "file_binding_hash": file["binding"]["binding_hash"]}
+    patch = {"source": "DATABASE", "file_binding_hash": None}
+    if row["history_start"] <= file_end:
+        suffix_start = next(day for day in body["trading_calendar"] if file_end < day <= cutoff)
+        patch.update(frozen_prefix_cutoff=file_end, frozen_prefix_binding_hash=file["binding"]["binding_hash"],
+                     database_suffix_start=suffix_start)
+    return patch
+
+
 def _routes(body: dict) -> list[dict]:
     policy = body["native_policy"]
     if (not _sha(policy.get("policy_hash")) or not policy.get("rule_version") or not policy.get("universe_key")
@@ -170,6 +201,9 @@ def _routes(body: dict) -> list[dict]:
     if (file is None) != (body["mode"] == "DATABASE_ONLY"):
         raise SourcePlanError("SOURCE_MODE_BINDING_MISMATCH")
     file_end = min(end for _, end in coverage.values()) if coverage else None
+    prediction_end = min(coverage[key][1] for key in coverage if key not in {"minute", "suspend"}) if coverage else None
+    if "prediction_policy" in body and (body["mode"] != "FILE_THEN_DATABASE" or not prediction_end):
+        raise SourcePlanError("SOURCE_PREDICTION_POLICY_INVALID")
     result = []
     for row in days:
         clocks = SelectionSignalDayV1(*(_day(row[k]) for k in ("decision_date", "data_cutoff", "target_trade_date")))
@@ -193,8 +227,11 @@ def _routes(body: dict) -> list[dict]:
                 raise SourcePlanError("SOURCE_FILE_CALENDAR_GAP", owner="Data", clocks=clocks.to_dict())
             if row["target_trade_date"] not in file["minute_days"]:
                 raise SourcePlanError("SOURCE_FILE_MINUTE_DAY_GAP", owner="Data", clocks=clocks.to_dict())
-        result.append({**row, "source": "DATASET_FILES" if use_file else "DATABASE",
-                       "file_binding_hash": file["binding"]["binding_hash"] if use_file else None})
+        route = {**row, "source": "DATASET_FILES" if use_file else "DATABASE",
+                 "file_binding_hash": file["binding"]["binding_hash"] if use_file else None}
+        if "prediction_policy" in body:
+            route["prediction_input"] = _prediction_route(row, body, coverage, prediction_end)
+        result.append(route)
     if any(a["source"] == "DATABASE" and b["source"] == "DATASET_FILES" for a, b in zip(result, result[1:])):
         raise SourcePlanError("SOURCE_PLAN_NOT_SINGLE_SWITCH")
     return result
@@ -202,7 +239,8 @@ def _routes(body: dict) -> list[dict]:
 
 def build_source_plan(*, mode: str, consumer_scope: str, run_id: str, days: list[dict],
                       trading_calendar: list[str], native_policy: dict,
-                      profile_path=None, file_source=None, runtime_pit_identity=None) -> dict:
+                      profile_path=None, file_source=None, runtime_pit_identity=None,
+                      qe_native_panels=CONFIGURED_QE_PANELS, package_identity: tuple[str, str] | None = None) -> dict:
     """Task-creation API. Supply native history bounds; never infer model types."""
     if mode not in MODES or consumer_scope not in {"ADVISORY", "LOCALSIM"} or not run_id:
         raise SourcePlanError("SOURCE_PLAN_SCOPE_INVALID")
@@ -225,18 +263,51 @@ def build_source_plan(*, mode: str, consumer_scope: str, run_id: str, days: list
     body = {"schema_version": SCHEMA, "mode": mode, "consumer_scope": consumer_scope, "run_id": run_id,
             "native_policy": deepcopy(native_policy), "trading_calendar": list(trading_calendar),
             "days": deepcopy(days), "file_source": file}
+    if mode == "FILE_THEN_DATABASE":
+        body["prediction_policy"] = PREDICTION_POLICY
     body["component_coverage"] = _coverage(file, native_policy) if file is not None else {}
     body["routes"] = _routes(body)
+    if qe_native_panels is CONFIGURED_QE_PANELS:
+        qe_native_panels = None
+        if package_identity is not None and has_file_predictions(body):
+            package_id, manifest_sha256 = package_identity
+            body["replay_panel_policy"] = {"schema_version": REPLAY_PANEL_POLICY, "package_id": package_id,
+                                           "package_manifest_sha256": manifest_sha256}
+            _validate_replay_panel_policy(body)
+    if qe_native_panels is not None:
+        from .frozen_qlib_bridge import validate_panel_binding
+        if file is None:
+            raise SourcePlanError("SOURCE_QE_NATIVE_FILES_REQUIRED", owner="Data")
+        validate_panel_binding(qe_native_panels, file)
+        body["qe_native_panels"] = deepcopy(qe_native_panels)
     body["first_database_day"] = next((v["decision_date"] for v in body["routes"] if v["source"] == "DATABASE"), None)
-    if _policy_fields(native_policy) is not None and body["first_database_day"] is not None:
+    if _policy_fields(native_policy) is not None and _uses_runtime_pit(body):
         body["runtime_pit_identity"] = (freeze_runtime_pit_identity() if runtime_pit_identity is None
                                         else deepcopy(runtime_pit_identity))
         _validate_runtime_identity(body)
     return {**body, "plan_hash": digest(body)}
 
 
+def _uses_runtime_pit(body: dict) -> bool:
+    return any(row["source"] == "DATABASE" or row.get("prediction_input", {}).get("source") == "DATABASE"
+               for row in body["routes"])
+
+
+def has_file_predictions(plan: dict) -> bool:
+    return any(row.get("prediction_input", row)["source"] == "DATASET_FILES" for row in plan["routes"])
+
+
+def _validate_replay_panel_policy(body: dict) -> None:
+    policy = body["replay_panel_policy"]
+    if (not isinstance(policy, dict) or set(policy) != {"schema_version", "package_id", "package_manifest_sha256"}
+            or policy["schema_version"] != REPLAY_PANEL_POLICY or not isinstance(policy["package_id"], str)
+            or not policy["package_id"] or not _sha(policy["package_manifest_sha256"])
+            or "qe_native_panels" in body or body["file_source"] is None or not has_file_predictions(body)):
+        raise SourcePlanError("SOURCE_REPLAY_PANEL_POLICY_INVALID")
+
+
 def _validate_runtime_identity(body: dict) -> None:
-    if _policy_fields(body["native_policy"]) is None or body["first_database_day"] is None:
+    if _policy_fields(body["native_policy"]) is None or not _uses_runtime_pit(body):
         return
     from backend.services.canonical_pit_inference_boundary import resolve_inference_pit_identity, InferencePitMode
     from backend.services.canonical_equity_pit import require_canonical_new_task_binding
@@ -244,7 +315,7 @@ def _validate_runtime_identity(body: dict) -> None:
     if identity.mode is not InferencePitMode.ROLLING_RUNTIME:
         raise SourcePlanError("SOURCE_RUNTIME_PIT_IDENTITY_INVALID", owner="Selection/PIT")
     for row in body["routes"]:
-        if row["source"] == "DATABASE":
+        if row["source"] == "DATABASE" or row.get("prediction_input", {}).get("source") == "DATABASE":
             require_canonical_new_task_binding(identity.binding, consumer="inference", trade_date=_day(row["data_cutoff"]))
 
 
@@ -254,8 +325,15 @@ def validate_source_plan(plan: dict, *, consumer_scope: str, run_id: str) -> dic
             or body.get("consumer_scope") != consumer_scope or body.get("run_id") != run_id
             or body.get("mode") not in MODES):
         raise SourcePlanError("SOURCE_PLAN_IDENTITY_MISMATCH")
+    if "qe_native_panels" in body:
+        from .frozen_qlib_bridge import validate_panel_binding
+        if body["file_source"] is None:
+            raise SourcePlanError("SOURCE_QE_NATIVE_FILES_REQUIRED", owner="Data")
+        validate_panel_binding(body["qe_native_panels"], body["file_source"])
     if _routes(body) != body["routes"]:
         raise SourcePlanError("SOURCE_PLAN_ROUTES_MISMATCH")
+    if "replay_panel_policy" in body:
+        _validate_replay_panel_policy(body)
     coverage = _coverage(body["file_source"], body["native_policy"]) if body["file_source"] is not None else {}
     if coverage != body.get("component_coverage"):
         raise SourcePlanError("SOURCE_PLAN_COVERAGE_MISMATCH")
@@ -277,11 +355,25 @@ def resolve_day_source(plan: dict, clocks: SelectionSignalDayV1) -> dict:
             "runtime_pit_identity": deepcopy(plan.get("runtime_pit_identity")) if rows[0]["source"] == "DATABASE" else None}
 
 
+def resolve_prediction_source(plan: dict, clocks: SelectionSignalDayV1) -> dict:
+    route = resolve_day_source(plan, clocks)
+    prediction = route.pop("prediction_input", None)
+    if prediction is not None:
+        route.update(prediction)
+        route["runtime_pit_identity"] = (deepcopy(plan.get("runtime_pit_identity"))
+                                         if route["source"] == "DATABASE" else None)
+    if "qe_native_panels" in plan and route["source"] == "DATASET_FILES":
+        route["qe_native_panel_binding_hash"] = digest(plan["qe_native_panels"])
+    if "replay_panel_policy" in plan and route["source"] == "DATASET_FILES":
+        route["replay_panel_binding_hash"] = digest([plan["replay_panel_policy"], route["file_binding_hash"]])
+    return route
+
+
 def create_input_session(plan: dict, clocks: SelectionSignalDayV1, *, consumer_scope: str,
                          run_id: str, max_bytes: int, root_override=None):
     from .inference_inputs import database_input_session, file_input_session
     plan = validate_source_plan(plan, consumer_scope=consumer_scope, run_id=run_id)
-    route = resolve_day_source(plan, clocks)
+    route = resolve_prediction_source(plan, clocks)
     if route["source"] == "DATASET_FILES":
         session = file_input_session(consumer_scope=consumer_scope, run_id=run_id,
                                      binding=plan["file_source"]["binding"], max_bytes=max_bytes,
@@ -296,19 +388,111 @@ def create_input_session(plan: dict, clocks: SelectionSignalDayV1, *, consumer_s
             session.close()
             raise
     else:
-        # Fresh DB session per day: no old revision masquerades as current data.
+        prefix = None
+        if route.get("frozen_prefix_cutoff"):
+            from backend.data_service.frozen_dataset import FrozenDataset
+            from .frozen_prediction_prefix import FrozenPredictionPrefix
+
+            dataset = FrozenDataset(plan["file_source"]["binding"], consumer_scope=consumer_scope,
+                                    run_id=run_id, root_override=root_override)
+            try:
+                prefix = FrozenPredictionPrefix(dataset, _day(route["frozen_prefix_cutoff"]),
+                                                _day(route["database_suffix_start"]))
+            except Exception:
+                dataset.close()
+                raise
         session = database_input_session(consumer_scope=consumer_scope, run_id=run_id,
-                                         source_identity=digest(route), max_bytes=max_bytes)
+                                         source_identity=digest(route), max_bytes=max_bytes,
+                                         **({"prefix": prefix} if prefix is not None else {}))
+        session.database_calendar = tuple(_day(day) for day in plan["trading_calendar"])
     session.source_plan_route = route
     session.source_identity = digest(route)
     return session
+
+
+
+NATIVE_FROZEN_PREDICTION_BLOCK_DAYS = 32
+
+
+def prediction_date_blocks(days: tuple[date, ...], *, block_size: int, source_plan: dict | None = None,
+                           native_file_block_size: int | None = None):
+    """Split by prediction source, independently of daily account execution."""
+    if block_size <= 0 or any(left >= right for left, right in zip(days, days[1:])):
+        raise ValueError("prediction blocks require increasing dates and a positive block size")
+    if native_file_block_size is not None and native_file_block_size <= 0:
+        raise ValueError("native file prediction block size must be positive")
+    sources = {} if source_plan is None else {
+        _day(row["decision_date"]): {**row, **row.get("prediction_input", {})} for row in source_plan["routes"]
+    }
+    has_native = bool(source_plan and source_plan.get("qe_native_panels") and native_file_block_size is not None)
+    offsets = {day: offset for offset, day in enumerate(source_plan["trading_calendar"])} if has_native else {}
+
+    def source_key(day):
+        if source_plan is None:
+            return None
+        route = sources[day]
+        identity = route["source"], route.get("file_binding_hash"), route.get("frozen_prefix_cutoff")
+        if has_native and route["source"] == "DATASET_FILES":
+            return (*identity, offsets[route["data_cutoff"]] // native_file_block_size)
+        return identity
+
+    for key, group in groupby(days, key=source_key):
+        consecutive = tuple(group)
+        size = native_file_block_size if has_native and key[0] == "DATASET_FILES" else block_size
+        for offset in range(0, len(consecutive), size):
+            yield consecutive[offset:offset + size]
+
+
+def frozen_file_pit_for_day(
+    plan: dict, clocks: SelectionSignalDayV1, *, consumer_scope: str, root_override, file_dataset=None,
+) -> dict:
+    """Resolve one batch item's PIT from its own calendar cutoff and file binding."""
+    route = resolve_prediction_source(plan, clocks)
+    if route["source"] != "DATASET_FILES" or route.get("pit_policy") is None:
+        raise SourcePlanError("SOURCE_FROZEN_FILE_PIT_REQUIRED", clocks=clocks.to_dict())
+    if file_dataset is not None:
+        file_dataset.assert_unchanged()
+        session = SimpleNamespace(file_dataset=file_dataset, source_plan_route=route)
+        return session_pit_identity(session, request_identity=None, manifest_identity=None)
+    session = create_input_session(
+        plan, clocks, consumer_scope=consumer_scope, run_id=plan["run_id"],
+        max_bytes=0, root_override=root_override,
+    )
+    try:
+        return session_pit_identity(session, request_identity=None, manifest_identity=None)
+    finally:
+        session.close()
 
 
 def input_receipt(route: dict, payload: dict) -> dict:
     """Bind actual input digests; calendar resolution is NOT a table-content pin."""
     reads = payload.get("source_read_receipts", [])
     required = {"pit_universe", "market_history", "fundamental_moneyflow", "trading_calendar"}
-    if len(reads) != len(required) or {r.get("source_role") for r in reads} != required:
+    actual_roles = {r.get("source_role") for r in reads}
+    if route["source"] == "DATASET_FILES" and "alpha158_price_history" in actual_roles:
+        required.add("alpha158_price_history")
+    context = payload.get("input_context", {})
+    native = context.get("qe_native_input")
+    native_hash = route.get("qe_native_panel_binding_hash")
+    if native is not None and native_hash is None:
+        native_hash = route.get("replay_panel_binding_hash")
+    if native_hash is not None:
+        from .frozen_qlib_bridge import MODE, PANEL_ROLE
+        required = {"pit_universe", "trading_calendar", PANEL_ROLE}
+        if "alpha158_price_history" in actual_roles:
+            required.add("alpha158_price_history")
+        fields = {"binding_hash", "panel_sha256", "producer_sha256", "first_sequence_date", "last_score_date", "source"}
+        panel = next((item for item in reads if item.get("source_role") == PANEL_ROLE), {})
+        if (not isinstance(native, dict) or set(native) != fields or native.get("binding_hash") != native_hash
+                or native["source"] != MODE or not _sha(native["panel_sha256"]) or not _sha(native["producer_sha256"])
+                or native["last_score_date"] != route["data_cutoff"]
+                or not route["history_start"] <= str(_day(native["first_sequence_date"])) <= native["last_score_date"]
+                or panel.get("content_hash") != native["panel_sha256"]
+                or panel.get("parameter_hash") != digest(native)):
+            raise SourcePlanError("SOURCE_QE_NATIVE_PANEL_RECEIPT_MISMATCH", owner="Data")
+    elif native is not None:
+        raise SourcePlanError("SOURCE_QE_NATIVE_PANEL_RECEIPT_UNEXPECTED", owner="Data")
+    if len(reads) != len(required) or actual_roles != required:
         raise SourcePlanError("SOURCE_ACTUAL_INPUT_RECEIPT_MISSING")
     inputs = []
     for item in reads:
@@ -316,7 +500,6 @@ def input_receipt(route: dict, payload: dict) -> dict:
             raise SourcePlanError("SOURCE_ACTUAL_INPUT_HASH_MISSING", component=item.get("source_role"))
         inputs.append({k: item.get(k) for k in ("source_role", "dataset_id", "partition_ref", "row_count", "content_hash",
                                                "query_template_id", "query_template_version", "parameter_hash", "admissibility")})
-    context = payload.get("input_context", {})
     start = context.get("window_start_date")
     if (context.get("effective_trade_date") != route["data_cutoff"] or not isinstance(start, str)
             or not route["history_start"] <= start <= route["data_cutoff"]):
@@ -325,6 +508,15 @@ def input_receipt(route: dict, payload: dict) -> dict:
         raise SourcePlanError("SOURCE_FILE_INPUT_IDENTITY_MISMATCH")
     if route["source"] == "DATABASE" and context.get("frozen_file_binding_hash"):
         raise SourcePlanError("SOURCE_DATABASE_INPUT_IDENTITY_MISMATCH")
+    prefix = context.get("frozen_prediction_prefix")
+    if route.get("frozen_prefix_cutoff"):
+        if (not isinstance(prefix, dict) or prefix.get("file_binding_hash") != route["frozen_prefix_binding_hash"]
+                or prefix.get("file_cutoff") != route["frozen_prefix_cutoff"]
+                or prefix.get("database_earliest_date") != route["database_suffix_start"]
+                or not _sha(prefix.get("qfq_basis_sha256"))):
+            raise SourcePlanError("SOURCE_FROZEN_PREDICTION_PREFIX_MISMATCH", owner="Data")
+    elif prefix is not None:
+        raise SourcePlanError("SOURCE_FROZEN_PREDICTION_PREFIX_UNEXPECTED", owner="Data")
     body = {"route": deepcopy(route), "actual_inputs": sorted(inputs, key=lambda r: r["source_role"]),
             "native_input_context_hash": digest({k: v for k, v in context.items() if k != "source_plan_receipt"}),
             "identity_kind": "ACTUAL_CONSUMED_INPUT_DIGESTS", "database_revision": None,
@@ -353,7 +545,7 @@ def validate_native_window(route: dict, *, start: date, cutoff: date, decision: 
         raise SourcePlanError("SOURCE_PIT_POLICY_MISMATCH", owner="Data")
 
 
-def session_pit_identity(session, *, request_identity, manifest_identity):
+def session_pit_identity(session, *, request_identity, manifest_identity, frozen_members=None):
     """Translate producer-owned membership into the EXISTING native envelope.
 
     No activation receipt, stock eligibility rule or live pointer is fabricated.
@@ -364,7 +556,6 @@ def session_pit_identity(session, *, request_identity, manifest_identity):
     if route is None or route.get("pit_policy") is None:
         validate_file_pit_declaration(route, request_identity=request_identity, manifest_identity=manifest_identity)
         return request_identity
-    from backend.services.canonical_pit_inference_boundary import resolve_inference_pit_identity
     if route["source"] == "DATASET_FILES":
         dataset = session.file_dataset
         if dataset is None or dataset.identity != route["file_binding_hash"]:
@@ -376,11 +567,18 @@ def session_pit_identity(session, *, request_identity, manifest_identity):
                     "rule_version": route["rule_version"], "release_id": binding["profile"]["release_id"],
                     "cutoff": binding["profile"]["cutoff"], "universe_as_of": route["data_cutoff"],
                     "snapshot_digest": binding["files"]["day_selection_universe"]["sha256"],
-                    "universe_codes": dataset.members(_day(route["data_cutoff"]), universe_key=dataset.universe_key)}
+                    "universe_codes": (dataset.members(_day(route["data_cutoff"]), universe_key=dataset.universe_key)
+                                       if frozen_members is None else list(frozen_members))}
     else:
         expected = route.get("runtime_pit_identity")
         if expected is None:
             raise SourcePlanError("SOURCE_RUNTIME_PIT_IDENTITY_REQUIRED", owner="Selection/PIT")
+    return require_matching_pit_declaration(expected, supplied)
+
+
+def require_matching_pit_declaration(expected, supplied):
+    from backend.services.canonical_pit_inference_boundary import resolve_inference_pit_identity
+
     parsed = resolve_inference_pit_identity(expected, version_tag="historical")
     if supplied is not None:
         observed = resolve_inference_pit_identity(supplied, version_tag="historical")
@@ -397,12 +595,16 @@ def validate_file_pit_declaration(route: dict | None, *, request_identity, manif
         raise SourcePlanError("SOURCE_FILE_NATIVE_PIT_IDENTITY_REQUIRED", owner="Selection/PIT")
 
 
+def retry_input_values(payload: dict):
+    metadata = payload.get("metadata", {})
+    return (payload.get("input_context", {}).get("source_plan_receipt"),
+            payload.get("scores"), payload.get("universe_count"),
+            metadata.get("universe_members"), metadata.get("unscored_members"))
+
+
 def verify_retry_inputs(previous: dict, current: dict) -> None:
-    if (previous.get("input_context", {}).get("source_plan_receipt") != current.get("input_context", {}).get("source_plan_receipt")
-            or not previous.get("input_context", {}).get("source_plan_receipt")
-            or any(previous.get(k) != current.get(k) for k in ("scores", "universe_count"))
-            or any(previous.get("metadata", {}).get(k) != current.get("metadata", {}).get(k)
-                   for k in ("universe_members", "unscored_members"))):
+    saved = retry_input_values(previous)
+    if not saved[0] or saved != retry_input_values(current):
         raise SourcePlanError("SOURCE_INPUT_DRIFT", owner="Data")
 
 

@@ -168,9 +168,13 @@ class HistoricalRangePlanningService:
         else:
             raise ValueError("list_semantics_version and list_semantics_hash must be supplied together")
 
-    def create(self, request: HistoricalRangeResearchBatchRequestV1) -> CreatedHistoricalRangePlanningBatch:
+    def create(
+        self, request: HistoricalRangeResearchBatchRequestV1, *, accept_previous_database_default: bool = False,
+    ) -> CreatedHistoricalRangePlanningBatch:
         if request.selection_input_source_mode is not None:
-            existing = self._repository.find_existing_source_planning_batch(request=request)
+            existing = self._repository.find_existing_source_planning_batch(
+                request=request, accept_previous_database_default=accept_previous_database_default,
+            )
             if existing is not None:
                 return existing
         release = self._code_release_resolver.resolve()

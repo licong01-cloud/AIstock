@@ -41,23 +41,26 @@ def _batch(*, canonical=False, count=2):
         programs = tuple(_canonical_program(p) for p in programs)
     dates = date_plan(research_program_ids=tuple(p.research_program_id for p in programs))
     api = HistoricalRangeCreateRequest(program_specs=[s.model_dump(mode="json") for s in specs],
-        start_trade_date=dates.start_trade_date, end_trade_date=dates.end_trade_date)
+        start_trade_date=dates.start_trade_date, end_trade_date=dates.end_trade_date,
+        selection_input_source_mode="DATABASE_ONLY")
     request = HistoricalRangeResearchBatchRequestV1(**api.model_dump(mode="json"), client_idempotency_key="global-default")
     return request, programs, dates
 
 
 @pytest.mark.parametrize("selection", [{}, {"selection_input_source_mode": None}])
-def test_public_creation_omitted_and_null_source_both_use_global_database(selection):
+def test_public_creation_omitted_and_null_source_default_to_mixed(selection):
     spec = research_spec()
     request = HistoricalRangeCreateRequest(program_specs=[spec.model_dump(mode="json")],
         start_trade_date="2026-06-01", end_trade_date="2026-06-03", **selection)
-    assert request.selection_input_source_mode == "DATABASE_ONLY"
+    assert request.selection_input_source_mode == "FILE_THEN_DATABASE"
+    assert "selection_input_source_mode" not in request.model_fields_set
     stored = HistoricalRangeResearchBatchRequestV1(**request.model_dump(mode="json"), client_idempotency_key="default")
-    assert stored.selection_input_source_mode == "DATABASE_ONLY"
+    assert stored.selection_input_source_mode == "FILE_THEN_DATABASE"
 
 
 @pytest.mark.parametrize("selection,expected", [
-    ({}, "DATABASE_ONLY"), ({"selection_input_source_mode": None}, "DATABASE_ONLY"),
+    ({}, "FILE_THEN_DATABASE"), ({"selection_input_source_mode": None}, "FILE_THEN_DATABASE"),
+    ({"selection_input_source_mode": "DATABASE_ONLY"}, "DATABASE_ONLY"),
     ({"selection_input_source_mode": "FILE_ONLY"}, "FILE_ONLY"),
 ])
 def test_http_creation_delivers_normalized_mode_to_application_without_starting_work(selection, expected):

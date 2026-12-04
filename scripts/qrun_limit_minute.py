@@ -2219,9 +2219,20 @@ def main():
                             help="train and generate pred.pkl without portfolio backtest")
     mode_group.add_argument("--pred-backtest", type=str, metavar="PRED_PKL",
                             help="run IC analysis and portfolio backtest from an existing prediction pkl")
+    mode_group.add_argument("--historical-prediction-range", type=Path, metavar="RANGE_JSON",
+                            help="run native prediction backtest from an Advisory or LocalSIM forecast range")
+    parser.add_argument("--historical-prediction-root", type=Path,
+                        help="owner root containing the forecast range and its daily artifacts")
+    parser.add_argument("--historical-prediction-sha256", type=str,
+                        help="expected SHA-256 of the forecast range")
     mode_group.add_argument("--absolute-target-replay", action="store_true",
                             help="run one hash-pinned absolute-target account without a model or prediction")
     args = parser.parse_args()
+    if args.historical_prediction_range is not None:
+        if args.historical_prediction_root is None or args.historical_prediction_sha256 is None:
+            parser.error("--historical-prediction-range requires its owner root and expected SHA-256")
+    elif args.historical_prediction_root is not None or args.historical_prediction_sha256 is not None:
+        parser.error("historical prediction root and SHA-256 require --historical-prediction-range")
 
     start_phase_publisher()
     try:
@@ -2318,7 +2329,8 @@ def _run_main(args):
 
     experiment_name = config.get("experiment_name", "workflow")
     seed_ensemble = _get_seed_ensemble_config(config)
-    if seed_ensemble and (args.backtest_only or args.train_only or args.pred_backtest):
+    historical_prediction_range = getattr(args, "historical_prediction_range", None)
+    if seed_ensemble and (args.backtest_only or args.train_only or args.pred_backtest or historical_prediction_range):
         raise RuntimeError("qe_runtime.ensemble is only supported in full submit mode")
 
     runner_mode = "full"
@@ -2342,6 +2354,18 @@ def _run_main(args):
             _write_qe_current_recorder(recorder, runner_mode, experiment_name)
             run_absolute_account(config, recorder)
             save_minute_trades_from_recorder(recorder, output_dir=os.getcwd())
+    elif historical_prediction_range is not None:
+        from backend.services.advisory_historical_range.historical_predictions import load_qe_prediction_range
+
+        runner_mode = "pred_backtest"
+        transition_runtime_phase("backtest", metadata={"runner_mode": runner_mode})
+        source_sha256 = args.historical_prediction_sha256
+        prediction_frame = load_qe_prediction_range(
+            root=args.historical_prediction_root, manifest_path=historical_prediction_range,
+            expected_sha256=source_sha256,
+        )
+        _run_pred_backtest(config, experiment_name, None,
+                           prediction_frame=prediction_frame, historical_source_sha256=source_sha256)
     elif args.pred_backtest:
         runner_mode = "pred_backtest"
         # Pred-backtest mode: use an externally supplied prediction file.
@@ -2370,7 +2394,10 @@ def _run_main(args):
     transition_runtime_phase("finalize", metadata={"runner_mode": runner_mode})
 
 
-def _run_pred_backtest(config: dict, experiment_name: str, pred_path: Path):
+def _run_pred_backtest(
+    config: dict, experiment_name: str, pred_path: Path | None, *,
+    prediction_frame: Any = None, historical_source_sha256: str | None = None,
+):
     """从已有的 prediction pkl 文件直接执行 IC分析 + 选股 + 分钟线回测。
 
     用于多Alpha统一回测：主节点合并各组 pred.pkl 后，用 combined prediction
@@ -2388,17 +2415,19 @@ def _run_pred_backtest(config: dict, experiment_name: str, pred_path: Path):
     from qlib.workflow import R
     from qlib.data.dataset import Dataset
 
-    replay_source_ref = _load_prediction_replay_source_ref(pred_path)
-
-    # 1. 加载 prediction
-    pred_df = _load_pickle_with_size_bound(
-        pred_path,
-        max_bytes=_pickle_max_bytes(
-            PRED_BACKTEST_PICKLE_MAX_BYTES_ENV,
-            DEFAULT_PRED_BACKTEST_PICKLE_MAX_BYTES,
-        ),
-        purpose="pred-backtest prediction pickle",
-    )
+    if pred_path is None:
+        replay_source_ref = {"sha256": historical_source_sha256}
+        pred_df = prediction_frame
+    else:
+        replay_source_ref = _load_prediction_replay_source_ref(pred_path)
+        pred_df = _load_pickle_with_size_bound(
+            pred_path,
+            max_bytes=_pickle_max_bytes(
+                PRED_BACKTEST_PICKLE_MAX_BYTES_ENV,
+                DEFAULT_PRED_BACKTEST_PICKLE_MAX_BYTES,
+            ),
+            purpose="pred-backtest prediction pickle",
+        )
 
     if isinstance(pred_df, pd.Series):
         pred_df = pred_df.to_frame("score")
@@ -2439,6 +2468,10 @@ def _run_pred_backtest(config: dict, experiment_name: str, pred_path: Path):
             "请检查 conf.yaml 的 dataset 配置和数据路径。"
         )
     original_prediction_rows = len(pred_df)
+    if pred_path is None:
+        from backend.services.advisory_historical_range.historical_predictions import align_qe_prediction_instruments
+
+        pred_df = align_qe_prediction_instruments(pred_df, raw_label)
     pred_df = _filter_pred_backtest_to_dataset(pred_df, raw_label)
     if replay_source_ref is not None:
         replay_result = {

@@ -74,7 +74,7 @@ class HistoricalRangeSourceRequirementPlanner:
         code_release_hash: str,
         code_release_manifest: Mapping[str, Any] | None = None,
     ) -> HistoricalRangeSourceRequirementPlanV1:
-        from .task_input_sources import uses_global_pit_source_plan, validate_program_source_plan
+        from .task_input_sources import validate_program_source_plan
 
         planned = request.selection_input_source_mode is not None
         for program in frozen_programs:
@@ -199,8 +199,7 @@ class HistoricalRangeSourceRequirementPlanner:
                     missing_reason_code="ADVISORY_HR_DECISION_MARK_STATE_UNAVAILABLE",
                     package_id=(
                         program.package_id
-                        if (program.admitted_package_projection.canonical_pit_binding is not None
-                            or uses_global_pit_source_plan(program))
+                        if planned or program.admitted_package_projection.canonical_pit_binding is not None
                         else None
                     ),
                     decision_trade_date=trade_date,

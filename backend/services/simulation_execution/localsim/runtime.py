@@ -862,6 +862,13 @@ class LocalSimBackend(BrokerBackend):
                 if isinstance(status, dict):
                     statuses[decision.symbol] = deepcopy(status)
             self._historical_suspension_statuses = statuses
+            if (self._data_source in {MinuteDataSource.DB_HISTORICAL, MinuteDataSource.DATASET_FILES}
+                    and isinstance(self._market_data_provider, SimulationMinuteMarketDataProvider)):
+                symbols = set(self._ledger.positions)
+                symbols.update(intent.symbol for intent in getattr(plan, "intents", ()))
+                self._market_data_provider.prepare_historical_day(
+                    trade_date=plan.target_trade_date, source=self._data_source, symbols=tuple(sorted(symbols)),
+                )
             return
         payload = getattr(plan, "plan_payload_json", {}).get("local_sim_execution_causality")
         if not isinstance(payload, dict) or not payload.get("eligible_bar_after"):
@@ -1574,6 +1581,12 @@ class LocalSimBackend(BrokerBackend):
                 statuses.update(self._historical_suspension_provider.load_statuses(
                     symbols=missing, trade_date=trade_date, valuation_symbols=missing,
                 ))
+        if isinstance(self._market_data_provider, SimulationMinuteMarketDataProvider):
+            self._market_data_provider.prepare_historical_valuation(
+                trade_date=trade_date, source=self._data_source,
+                symbols=tuple(symbol for symbol in normalized_symbols
+                              if not pre_trade_tradability_is_suspended(statuses.get(symbol), symbol=symbol)),
+            )
         for symbol in normalized_symbols:
             tradability = statuses.get(symbol)
             suspended = pre_trade_tradability_is_suspended(

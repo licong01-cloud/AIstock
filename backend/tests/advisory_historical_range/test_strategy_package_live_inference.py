@@ -301,6 +301,104 @@ def test_exact_resume_handles_publish_before_commit_and_rejects_foreign_or_chang
         runner.main()
 
 
+
+
+@pytest.mark.parametrize("owner", ["ADVISORY", "LOCALSIM"])
+def test_planned_batch_recovers_committed_seeds_before_daily_index_update(tmp_path, monkeypatch, capsys, owner):
+    from hashlib import sha256
+    from backend.services.advisory_historical_range.inference_inputs import InferenceInputSession
+
+    dates = ["2026-06-02", "2026-06-02", "2026-06-03"]
+    output = _batch_args(tmp_path, monkeypatch, [
+        {"trade_date": day, "request_id": f"seed-{number}"} for number, day in enumerate(dates)
+    ])
+    monkeypatch.setattr(sys, "argv", sys.argv + ["--source-plan-file", str(tmp_path / "source.json"),
+                                                "--consumer-scope", owner])
+    monkeypatch.setattr(runner.source_plans, "load_source_plan", lambda *a, **k: {
+        "plan_hash": "fixture-immutable-v1", "file_source": None,
+    })
+    monkeypatch.setattr(runner.source_plans, "resolve_prediction_source", lambda *a: {"source": "DATABASE"})
+    monkeypatch.setattr(runner.source_plans, "create_input_session",
+                        lambda *a, **k: InferenceInputSession(consumer_scope=owner, run_id="test-owned-run",
+                                                              source_identity="fixture-immutable-v1"))
+    monkeypatch.setattr(runner, "_bind_source_receipt", lambda *a: None)
+    monkeypatch.setattr(runner, "_verify_planned_retry", lambda *a: None)
+    monkeypatch.setattr(runner, "InferenceEngine", _Engine)
+    prepared = []
+
+    def prepare(engine, workspace, decision, cutoff, *a, **k):
+        prepared.append(decision)
+        return cutoff, {"ok": True, "universe_count": 1, "input_context": {},
+                        "source_read_receipts": [], "metadata": {"inference_performance": None, "effective_trade_date": cutoff}}
+
+    class Batch:
+        views = {}
+        bytes = 0
+
+        def __init__(self, scratch):
+            pass
+
+        def add(self, cutoff):
+            return cutoff
+
+        def score(self, requests, **k):
+            for ordinal, cutoff in requests.items():
+                index = pd.MultiIndex.from_tuples([(pd.Timestamp(cutoff), "000001.SZ")], names=["datetime", "instrument"])
+                yield ordinal, pd.DataFrame({"score": [0.125]}, index=index), 0.
+
+    monkeypatch.setattr(runner, "_run_request", prepare)
+    monkeypatch.setattr(runner, "HistoricalFeatureBatch", Batch)
+    original = runner._atomic_json
+
+    def interrupt(path, payload, **kwargs):
+        if path == output and len(payload["results"]) == 2:
+            raise KeyboardInterrupt
+        return original(path, payload, **kwargs)
+
+    monkeypatch.setattr(runner, "_atomic_json", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        runner.main()
+    assert not json.loads(output.read_bytes())["results"]
+    committed = {p: (sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns)
+                 for p in tmp_path.rglob("commit.json")}
+    assert len(committed) == 2
+    monkeypatch.setattr(runner, "_atomic_json", original)
+    monkeypatch.setattr(sys, "argv", sys.argv + ["--resume"])
+    assert runner.main() == 0
+    done = json.loads(output.read_bytes())
+    assert done["status"] == "COMPLETE"
+    assert [r["trade_date"] for r in done["results"]] == dates
+    assert prepared == [*dates, dates[-1]]
+    assert all((sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns) == stamp for p, stamp in committed.items())
+    sealed = output.read_bytes(), output.stat().st_mtime_ns
+    assert runner.main() == 0
+    assert (output.read_bytes(), output.stat().st_mtime_ns) == sealed
+    assert prepared == [*dates, dates[-1]]
+    result = capsys.readouterr().out.split("AISTOCK_HISTORICAL_EXACT_RETRY=")[-1]
+    retry = json.loads(result)
+    assert retry["verified_scores"] == 3
+    assert retry["resource_loads"] == retry["new_score_commits"] == 0
+
+    marker = next(iter(committed))
+    marker.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="checkpoint commit"):
+        runner.main()
+    assert (output.read_bytes(), output.stat().st_mtime_ns) == sealed
+
+
+def test_score_json_hash_is_of_exact_committed_unicode_bytes(tmp_path):
+    from hashlib import sha256
+
+    payload = {"instrument": "??.SZ", "scores": [0.0, -0.0, 0.123456789]}
+    path = tmp_path / "scores.json"
+    digest = runner._atomic_json(path, payload, hash_bytes=True)
+    assert digest == sha256(path.read_bytes()).hexdigest()
+    assert path.read_bytes() == json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    with pytest.raises(ValueError):
+        runner._atomic_json(path, {"scores": [float("nan")]}, hash_bytes=True)
+    assert digest == sha256(path.read_bytes()).hexdigest()
+
+
 def test_atomic_output_error_does_not_leave_or_accept_temporary_success(tmp_path):
     with pytest.raises(ValueError):
         runner._atomic_json(tmp_path / "output.json", {"score": float("nan")})

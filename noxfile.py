@@ -1273,6 +1273,7 @@ def advisory_historical_range_backend(session: nox.Session) -> None:
         session,
         "backend/tests/advisory_historical_range",
         "backend/tests/test_inference_engine_historical_readonly.py",
+        "backend/tests/test_inference_strict_scoring_alignment.py",
         *temp_args,
         "-q",
         "-p",

@@ -29,6 +29,30 @@ def test_outcome_producer_identity_includes_planner_semantics(tmp_path: Path) ->
     assert after != before
 
 
+def test_candidate_code_release_covers_shared_historical_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.services.advisory_historical_range import composition
+    from backend.services.advisory_historical_range.code_release import HistoricalRangeCodeReleaseResolver
+
+    closure = composition._R5_CODE_RELEASE_CLOSURE  # noqa: SLF001 - producer identity contract
+    for relative_path in closure:
+        source = tmp_path / relative_path
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("frozen source\n", encoding="utf-8")
+    monkeypatch.setattr(HistoricalRangeCodeReleaseResolver, "_git_commit", lambda self: "a" * 40)
+    resolver = HistoricalRangeCodeReleaseResolver(repository_root=tmp_path, closure_paths=closure)
+    for relative_path in (
+        "backend/services/advisory_historical_range/historical_predictions.py",
+        "backend/services/advisory_historical_range/feature_panel_store.py",
+        "backend/data_service/frozen_dataset.py",
+        "backend/services/strategy_package/multi_alpha_live.py",
+        "backend/services/strategy_package/selection_artifact.py",
+    ):
+        previous = resolver.resolve()
+        assert relative_path in dict(previous.file_content_hashes)
+        (tmp_path / relative_path).write_text("changed source\n", encoding="utf-8")
+        assert resolver.resolve().code_release_hash != previous.code_release_hash
+
+
 def test_explicit_db_configuration_has_no_legacy_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in ("TDX_DB_HOST", "TDX_DB_PORT", "TDX_DB_NAME", "TDX_DB_USER", "TDX_DB_PASSWORD"):
         monkeypatch.delenv(key, raising=False)

@@ -64,7 +64,9 @@ def _selection_code_identity():
         Path(__file__).with_name("localsim_input_source_plan.py"), base / "advisory_historical_range/input_source_plan.py",
     )
     paths += tuple(base / "advisory_historical_range" / (name + ".py") for name in (
-        "alpha158_batch", "inference_session", "inference_features", "factor_input_materialization"))
+        "alpha158_batch", "inference_session", "inference_features", "factor_input_materialization", "historical_predictions",
+        "feature_panel_store", "historical_feature_batch", "frozen_prediction_prefix", "source_evidence"))
+    paths += (base.parent / "data_service/qe_data_service.py",)
     paths += tuple(base / "strategy_package" / (name + ".py") for name in (
         "selection_computation", "selection_artifact", "selection_signal_preparation", "live_inference", "runtime",
         "multi_alpha_live", "reference_prices"))
@@ -117,7 +119,11 @@ class LocalSimRawRepository:
         artifact = StrategyPackageSelectionArtifactRepository._with_digest(artifact)
         scope.stage = "native_raw_publication"
         scope.artifacts[artifact.package_id] = artifact
-        _atomic_json(scope.root / "raw" / (hashlib.sha256(artifact.package_id.encode()).hexdigest() + ".json"), artifact.model_dump(mode="json"))
+        if scope.source_plan is None:
+            _atomic_json(scope.root / "raw" / (hashlib.sha256(artifact.package_id.encode()).hexdigest() + ".json"),
+                         artifact.model_dump(mode="json"))
+        else:
+            _owned_raw_reference(scope, artifact)
         scope.source_universes.clear()  # A later package can have its own native population.
         return artifact
 
@@ -282,18 +288,24 @@ def read_localsim_evidence_raw(owner, *, root: Path | None, package_id: str) -> 
     return artifact
 
 
-def _write_owned_raw(scope, owner, artifact):
+def _owned_raw_reference(scope, artifact):
     root = scope.root.parent.parent.resolve()
     path = _owned_evidence_path(root, scope.root.parent.name, scope.run_id, "raw_artifacts", artifact.package_id)
-    if path.exists():
-        raise FileExistsError("LocalSIM raw artifact already exists in this new attempt")
-    _atomic_json(path, artifact.model_dump(mode="json"))
+    previous = scope.raw_artifact_refs.get(artifact.package_id)
+    if previous is None:
+        if path.exists():
+            raise FileExistsError("LocalSIM raw artifact already exists in this new attempt")
+        _atomic_json(path, artifact.model_dump(mode="json"))
     with path.open("rb") as stream:
         sha = hashlib.file_digest(stream, "sha256").hexdigest()
-    owner["raw_artifact_ref"] = {
+    reference = {
         "path": path.relative_to(root).as_posix(), "bytes": path.stat().st_size,
         "sha256": sha, "artifact_payload_sha256": artifact.artifact_payload_sha256,
     }
+    if previous is not None and reference != previous:
+        raise ValueError("LocalSIM staged raw artifact changed before evidence commit")
+    scope.raw_artifact_refs[artifact.package_id] = reference
+    return dict(reference)
 
 
 def read_failed_daily_evidence_archive(root, ref, *, release, trade_date, source_plan, evidence_hash_suffix):
@@ -394,7 +406,21 @@ class LocalSimDailyEvidenceWriter:
         if scope.source_plan is None:
             owner["raw_artifact"] = artifact.model_dump(mode="json")
         else:
-            _write_owned_raw(scope, owner, artifact)
+            owner["raw_artifact_ref"] = _owned_raw_reference(scope, artifact)
+            from backend.services.advisory_historical_range.historical_predictions import (
+                historical_scores, publish_prediction_day,
+            )
+
+            full_scores = historical_scores(artifact)
+            if full_scores is None and scope.prediction_block_days:
+                raise DataUnavailableError("planned LocalSIM prediction did not capture full scores", context={
+                    "reason_code": "LOCALSIM_HISTORICAL_PREDICTION_MISSING", "trade_date": str(scope.clocks.decision_date),
+                })
+            if full_scores is not None:
+                payload["localsim_signal_run"]["historical_prediction_ref"] = publish_prediction_day(
+                    root=scope.root.parent.parent, scope="LOCALSIM", run_id=scope.source_plan["run_id"],
+                    plan_hash=scope.source_plan["plan_hash"], clocks=scope.clocks, artifact=artifact, scores=full_scores,
+                )
         raw_owner = artifact.metadata.get("localsim_signal_run", {})
         if raw_owner.get("run_id") != scope.run_id:
             payload["localsim_signal_run"]["reused_raw_run_id"] = raw_owner.get("run_id")
@@ -480,6 +506,8 @@ class LocalSimSelectionSignalService(StrategyPackageSelectionService):
         archive_resume = current_localsim_evidence_resume()
         if kwargs.get("prospective_context") is not None:
             raise ValueError("LocalSIM consumer uses its own daily evidence, not an Advisory prospective writer")
+        prediction_block_days = kwargs.pop("prediction_block_days", ())
+        prepared_selection_only = kwargs.pop("prepared_selection_only", False)
         trade_date = kwargs["trade_date"]
         from .localsim_input_source_plan import current_source_plan
         source_plan = current_source_plan()
@@ -520,8 +548,12 @@ class LocalSimSelectionSignalService(StrategyPackageSelectionService):
             recovered = self._recover(logical_root, identity, expected_package_ids=kwargs["package_ids"])
             if recovered is not None:
                 return recovered
-            # Ordinary uncommitted DB work is still recomputed. A failed insert
-            # can carry the exact archived result admitted by replay recovery.
+            if prepared_selection_only:
+                raise DataUnavailableError("prepared LocalSIM selection has no committed native evidence", context={
+                    "reason_code": "LOCALSIM_PREPARED_SELECTION_MISSING", "trade_date": str(trade_date),
+                })
+            # Uncommitted DB input has no immutable revision guarantee. A retry
+            # gets its own run and recomputes, retaining the original failure.
             run_id = "lsselection_" + uuid4().hex
             root = logical_root / run_id
             root.mkdir()
@@ -531,7 +563,10 @@ class LocalSimSelectionSignalService(StrategyPackageSelectionService):
             clock_config = self._apply_point_in_time_selection_config(config, trade_date=trade_date) if recovery_evidence is not None else config
             cutoff = self.parse_selection_cutoff_date(self.selection_artifact_config(clock_config), trade_date=trade_date, strict_before=True)
             from backend.services.advisory_historical_range.selection_signal_kernel import SelectionSignalDayV1
-            scope = LocalSimInferenceScope(run_id, root, SelectionSignalDayV1(trade_date, cutoff or trade_date, trade_date), {})
+            scope = LocalSimInferenceScope(
+                run_id, root, SelectionSignalDayV1(trade_date, cutoff or trade_date, trade_date), {},
+                prediction_block_days=prediction_block_days,
+            )
             if source_plan is not None:
                 from .localsim_input_source_plan import day_route
                 route = day_route(source_plan, trade_date)
@@ -540,7 +575,8 @@ class LocalSimSelectionSignalService(StrategyPackageSelectionService):
                 if cutoff is not None and cutoff != planned_clocks.data_cutoff:
                     raise ValueError("LocalSIM native C differs from the frozen source plan")
                 scope.clocks, scope.clocks_bound, scope.source_plan = planned_clocks, True, source_plan
-                if route["source"] == "DATASET_FILES" and release is not None and recovery_evidence is None:
+                if ((route["source"] == "DATASET_FILES" or prediction_block_days)
+                        and release is not None and recovery_evidence is None and archive_resume is None):
                     scope.file_prefetch_owner = canonical_json_sha256({
                         "release_hash": release.release_hash,
                         "producer_code": _selection_code_identity(),
@@ -561,9 +597,12 @@ class LocalSimSelectionSignalService(StrategyPackageSelectionService):
             token = LOCALSIM_INFERENCE_SCOPE.set(scope)
             _atomic_json(logical_root / "attempt.json", {"identity": identity, "consumer_scope": "LOCALSIM", "run_id": run_id,
                                                         "package_ids": kwargs["package_ids"]})
+            from backend.services.advisory_historical_range.historical_predictions import capture_historical_scores
+
             try:
                 if archive_resume is None:
-                    result = super().run_selection(**native_kwargs)
+                    with capture_historical_scores(enabled=source_plan is not None):
+                        result = super().run_selection(**native_kwargs)
                 else:
                     result = self._commit_failed_archive(scope, release=release, recovery=archive_resume)
                 scope.result = result
@@ -604,7 +643,7 @@ class LocalSimSelectionSignalService(StrategyPackageSelectionService):
         result = self._projected_result(projection, {}, {evidence["package_id"]: artifact})
         scope.stage = "native_daily_evidence_transaction"
         _atomic_json(scope.root / "projection.json", projection)
-        _write_owned_raw(scope, owner, artifact)
+        owner["raw_artifact_ref"] = _owned_raw_reference(scope, artifact)
         stored = _persist_owned_evidence(self.native_repository, evidence, payload, scope)
         stored_by_package = {stored.package_id: stored}
         return replace(result, evidence_by_package=stored_by_package, runtime_config=self._attach_evidence_refs(

@@ -35,10 +35,10 @@ def _frozen_calendar_context(binding: str = "a" * 64, *, required_window: int = 
     }
 
 
-def _aggregate_contexts(*contexts: dict) -> dict:
+def _aggregate_contexts(*contexts: dict, reads=None) -> dict:
     return _aggregate_parent_leg_input_context(
         leg_executions={str(i): SimpleNamespace(live_result=SimpleNamespace(
-            input_context=context, universe_count=80, scores=_score_rows()))
+            input_context=context, universe_count=80, scores=_score_rows(), source_read_receipts=reads))
             for i, context in enumerate(contexts)}, requested_trade_date=TRADE_DATE,
     )
 
@@ -99,3 +99,30 @@ def test_database_calendar_receipts_remain_compatible_and_cannot_mix_with_files(
     with pytest.raises(DataUnavailableError) as error:
         _aggregate_contexts(context, _frozen_calendar_context())
     assert error.value.context["reason_code"] == "ADVISORY_PHASE0A2C_LINEAGE_MISMATCH"
+
+def test_mixed_prediction_calendar_uses_verified_bound_transport_and_original_window_hash() -> None:
+    from backend.services.advisory_historical_range.input_source_plan import SourcePlanError, input_receipt
+
+    context = _frozen_calendar_context()
+    context.update(_calendar_context(trade_date=TRADE_DATE, window_start_date="2024-03-01", required_window=61))
+    context.pop("frozen_file_binding_hash")
+    start, end = "2024-03-01", TRADE_DATE.isoformat()
+    prefix = {"file_cutoff": "2024-04-25", "database_earliest_date": "2024-04-26",
+              "file_binding_hash": "b" * 64, "qfq_basis_sha256": "c" * 64}
+    route = {"source": "DATABASE", "data_cutoff": end, "history_start": start,
+             "frozen_prefix_cutoff": prefix["file_cutoff"], "database_suffix_start": prefix["database_earliest_date"],
+             "frozen_prefix_binding_hash": prefix["file_binding_hash"]}
+    context.update(calendar_source="FROZEN_PREDICTION_PLAN", frozen_prediction_prefix=prefix,
+                   window_resolution="frozen_prediction_plan_calendar")
+    masked = {k: context[k] for k in ("calendar_identity_hash", "window_start_date", "required_window", "window_resolution")}
+    context["calendar_hash"] = context["window_lineage_hash"] = _sha256(masked)
+    reads = [{"source_role": role, "dataset_id": "file_then_database." + role, "content_hash": "a" * 64}
+             for role in ("pit_universe", "market_history", "fundamental_moneyflow", "trading_calendar")]
+    context["source_plan_receipt"] = input_receipt(route, {"input_context": context, "source_read_receipts": reads})
+    result = _aggregate_contexts(context, deepcopy(context), reads=reads)
+    assert result["frozen_prediction_prefix"] == prefix
+    assert result["calendar_source"] == "FROZEN_PREDICTION_PLAN"
+    altered = deepcopy(context)
+    altered["frozen_prediction_prefix"]["file_binding_hash"] = "d" * 64
+    with pytest.raises(SourcePlanError, match="SOURCE_FROZEN_PREDICTION_PREFIX_MISMATCH"):
+        _aggregate_contexts(altered, reads=reads)

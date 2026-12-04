@@ -90,7 +90,10 @@ def _baseline_day(root, mode, day):
     from backend.services.simulation_signal.contracts import DailySelectionEvidence, canonical_json_sha256
     DailySelectionEvidence.model_validate(payload["evidence"])
     envelope = payload["evidence"]["evidence_payload_json"]["localsim_signal_run"]
-    if envelope["raw_artifact"] != payload["raw_artifact"]:
+    from backend.services.simulation_runtime.localsim_selection_signal import read_localsim_evidence_raw
+
+    stored_raw = read_localsim_evidence_raw(envelope, root=root / mode, package_id=payload["evidence"]["package_id"])
+    if stored_raw.model_dump(mode="json") != payload["raw_artifact"]:
         raise ValueError("baseline raw scores differ from their own native committed evidence")
     if "projection" not in envelope:
         # Earlier accepted-format probes sealed the full projection hash in

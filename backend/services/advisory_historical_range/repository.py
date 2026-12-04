@@ -284,8 +284,15 @@ class PostgresHistoricalRangeRepository:
         self._validated_upstream_closures: OrderedDict[tuple, tuple] = OrderedDict()
         self._outcome_subject_identities: OrderedDict[tuple[str, str, str], tuple[str, str, str | None]] = OrderedDict()
 
-    def find_existing_source_planning_batch(self, *, request) -> CreatedHistoricalRangePlanningBatch | None:
+    def find_existing_source_planning_batch(
+        self, *, request, accept_previous_database_default: bool = False,
+    ) -> CreatedHistoricalRangePlanningBatch | None:
         """Read an exact new-mode retry before any active-profile resolution."""
+        accepted_hashes = {request.user_request_semantic_hash}
+        if accept_previous_database_default and request.selection_input_source_mode == "FILE_THEN_DATABASE":
+            accepted_hashes.add(canonical_json_sha256(
+                {**request.semantic_payload(), "selection_input_source_mode": "DATABASE_ONLY"},
+            ))
         with self._conn_factory() as conn:
             conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -297,7 +304,7 @@ class PostgresHistoricalRangeRepository:
                 row = cur.fetchone()
                 if row is None:
                     return None
-                if row["user_request_semantic_hash"] != request.user_request_semantic_hash:
+                if row["user_request_semantic_hash"] not in accepted_hashes:
                     raise HistoricalRangeContractError(REASON_IDEMPOTENCY_CONFLICT,
                         "same client key has different source-mode/user semantics")
                 ref = HistoricalRangeArtifactRefV1.model_validate(row["requirement_plan_ref"])
@@ -306,7 +313,7 @@ class PostgresHistoricalRangeRepository:
                 self._assert_planning_batch_matches(existing=dict(row), plan=plan,
                     artifacts=HistoricalRangePlanningArtifactBindingsV1(
                         requirement_plan_ref=ref, artifact_root_identity_hash=self._artifact_store.root_identity_hash))
-                if (plan.request.user_request_semantic_hash != request.user_request_semantic_hash
+                if (plan.request.user_request_semantic_hash != row["user_request_semantic_hash"]
                         or row["artifact_root_identity_hash"] != self._artifact_store.root_identity_hash):
                     raise HistoricalRangeContractError(REASON_IDEMPOTENCY_CONFLICT,
                         "stored source planning request/root differs from this consumer")

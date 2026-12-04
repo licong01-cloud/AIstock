@@ -30,7 +30,7 @@ from backend.tests.advisory_historical_range.test_r2b_candidate_producer import 
 from scripts.strategy_package_live_inference import _atomic_json
 
 
-def _computed(tmp_path, *, run_id="localsim-independent-run", cutoff=None, unscored=False):
+def _computed(tmp_path, *, run_id="localsim-independent-run", cutoff=None, unscored=False, planned=False):
     producer, _, _, program = _fixture(tmp_path / "explicit-reference-fixture")
     prepared = deepcopy(producer._signal_preparation.result)
     artifact = prepared.raw.artifact
@@ -44,6 +44,9 @@ def _computed(tmp_path, *, run_id="localsim-independent-run", cutoff=None, unsco
     artifact = artifact.model_copy(update={"artifact_payload_sha256": None})
     scope = LocalSimInferenceScope(run_id, tmp_path / run_id, SelectionSignalDayV1(TRADE_DATE, cutoff, TRADE_DATE), {})
     scope.root.mkdir(parents=True)
+    if planned:
+        scope.source_plan = {"run_id": "historical-source", "plan_hash": "c" * 64}
+        scope.source_plan_inputs.append({"leg_key": "one-native-seed"})
     token = LOCALSIM_INFERENCE_SCOPE.set(scope)
     try:
         LocalSimRawRepository().save(artifact)
@@ -442,6 +445,63 @@ def test_planned_daily_evidence_uses_owned_compact_raw_with_exact_readback(tmp_p
     with pytest.raises(ValueError, match="committed content reference"):
         service._recover(scope.root.parent, identity)
 
+@pytest.mark.parametrize("tamper_before_commit", [False, True])
+def test_planned_inference_publishes_one_owned_raw_file(tmp_path, tamper_before_commit):
+    scope, computed, program, _ = _computed(
+        tmp_path / ("a" * 64), run_id="lsselection_" + "b" * 32, planned=True,
+    )
+    path = next((scope.root / "raw_artifacts").glob("*.json"))
+    reference = scope.raw_artifact_refs[program.package_id]
+    assert not (scope.root / "raw").exists()
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == reference["sha256"]
+    repository = InMemorySimulationRuntimeRepository()
+    if tamper_before_commit:
+        with path.open("ab") as stream:
+            stream.write(b" ")
+        with pytest.raises(ValueError, match="staged raw artifact changed"):
+            _commit(scope, computed, program, repository)
+        assert not repository.daily_selection_evidences
+    else:
+        mtime = path.stat().st_mtime_ns
+        service, evidence, identity = _commit(scope, computed, program, repository)
+        assert evidence.evidence_payload_json["localsim_signal_run"]["raw_artifact_ref"] == reference
+        assert list((scope.root / "raw_artifacts").glob("*.json")) == [path]
+        assert path.stat().st_mtime_ns == mtime
+        recovered = service._recover(scope.root.parent, identity)
+        assert recovered.score_artifacts_by_package[program.package_id] == scope.artifacts[program.package_id]
+
+
+def test_historical_native_evidence_commits_compact_ref_and_recovers_full_raw(tmp_path):
+    scope, computed, program, _ = _computed(tmp_path / ("d" * 64), run_id="lsselection_" + "e" * 32, unscored=True)
+    scope.source_plan = {"run_id": "historical-source", "plan_hash": "plan"}
+    raw = scope.artifacts[program.package_id]
+    raw.metadata["large_native_diagnostics"] = "x" * (1024 * 1024)
+    repository = InMemorySimulationRuntimeRepository()
+    service, evidence, identity = _commit(scope, computed, program, repository)
+
+    owner = evidence.evidence_payload_json["localsim_signal_run"]
+    assert "raw_artifact" not in owner
+    assert len(evidence.model_dump_json()) < 100_000
+    ref = owner["raw_artifact_ref"]
+    path = tmp_path / ref["path"]
+    assert path.stat().st_size == ref["bytes"] > 1024 * 1024
+    restored = service._recover(scope.root.parent, identity)
+    assert restored.score_artifacts_by_package[program.package_id].model_dump(mode="json") == raw.model_dump(mode="json")
+    assert restored.aggregate_results == list(computed.aggregate_results)
+    service.temporary_root = tmp_path
+    service.package_repository = SimpleNamespace(get=lambda _: SimpleNamespace(manifest_sha256=program.manifest_sha256))
+    replay_raw = service._recovery_raw(evidence, kwargs={
+        "package_ids": [program.package_id], "trade_date": TRADE_DATE, "data_source": "DB_HISTORICAL",
+        "runtime_config": program.runtime_config,
+    }, clocks=scope.clocks)
+    assert replay_raw.artifact_payload_sha256 == raw.artifact_payload_sha256
+    assert len(repository.daily_selection_evidences) == 1
+
+    with path.open("ab") as stream:
+        stream.write(b" ")
+    with pytest.raises(ValueError, match="committed content reference"):
+        service._recover(scope.root.parent, identity)
+
 
 def test_failed_archive_reuses_original_projection_once_without_inference(tmp_path, monkeypatch):
     from backend.services.simulation_runtime import localsim_input_source_plan as plan_api
@@ -491,3 +551,35 @@ def test_failed_archive_reuses_original_projection_once_without_inference(tmp_pa
     assert owner["original_evidence_hash"] == evidence.artifact_hash
     assert owner["reused_raw_run_id"] == original_run
     assert "raw_artifact" not in owner and path.read_bytes() == original
+
+
+def test_batch_daily_evidence_requires_and_binds_full_prediction(tmp_path):
+    from backend.services.advisory_historical_range.historical_predictions import (
+        capture_historical_scores, stage_historical_scores,
+    )
+
+    def case(identity, run_id):
+        scope, computed, program, _ = _computed(tmp_path / (identity * 64), run_id="lsselection_" + run_id * 32)
+        scope.source_plan = {"run_id": "historical-source", "plan_hash": "a" * 64}
+        scope.prediction_block_days = (TRADE_DATE,)
+        return scope, computed, program
+
+    missing, computed, program = case("b", "c")
+    repository = InMemorySimulationRuntimeRepository()
+    with pytest.raises(DataUnavailableError, match="did not capture full scores"):
+        _commit(missing, computed, program, repository)
+    assert not repository.daily_selection_evidences
+
+    scope, computed, program = case("d", "e")
+    artifact = scope.artifacts[program.package_id]
+    scores = [(row["symbol"], row["score"]) for row in artifact.scores_json]
+    scores.append(("000005.SZ", -1.0))
+    with capture_historical_scores(enabled=True):
+        stage_historical_scores(artifact, iter(scores))
+        _, stored, _ = _commit(scope, computed, program, repository)
+    ref = stored.evidence_payload_json["localsim_signal_run"]["historical_prediction_ref"]
+    data = (tmp_path / ref["path"]).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == ref["sha256"]
+    document = json.loads(data)
+    assert document["scores"]["SZ000005"] == -1.0
+    assert document["plan_hash"] == scope.source_plan["plan_hash"]

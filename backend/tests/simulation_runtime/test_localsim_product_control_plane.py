@@ -208,6 +208,32 @@ def _replay_request() -> LocalSimReplayCreateRequestV1:
     )
 
 
+@pytest.mark.parametrize("requested,expected", [
+    ({}, ("localsim.task_input_source_plan.v1", "FILE_THEN_DATABASE")),
+    ({"selection_input_source_mode": "DATABASE_ONLY"}, ("localsim.task_input_source_plan.v1", "DATABASE_ONLY")),
+    ({"historical_source_id": "dataset_files.frozen_market.v1"}, ("dataset_files.frozen_market.v1", None)),
+])
+def test_public_replay_infers_mixed_mode_and_preserves_explicit_sources(requested, expected):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.routers.simulation_runtime import get_localsim_product_service, router
+    from backend.services.simulation_runtime.localsim_product_control import LocalSimControlResponseV1
+
+    class Control:
+        def create_replay(self, request, *, created_by):
+            assert created_by == "aistock_api"
+            assert (request.historical_source_id, request.selection_input_source_mode) == expected
+            return LocalSimControlResponseV1()
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+    app.dependency_overrides[get_localsim_product_service] = Control
+    payload = _replay_request().model_dump(mode="json", exclude={"historical_source_id"})
+    with TestClient(app) as client:
+        response = client.post("/api/v1/simulation-runtime/localsim/replays", json={**payload, **requested})
+    assert response.status_code == 200
+
+
 def test_account_product_resolves_all_authority_and_freezes_evidence() -> None:
     service, repository, readiness = _service()
     result = service.create_account(_account_request(), created_by="test")

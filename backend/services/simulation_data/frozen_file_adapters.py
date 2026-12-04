@@ -186,6 +186,16 @@ class FileMinuteMarketDataProvider(SimulationMinuteMarketDataProvider):
     def get_st_status(self, symbol, trade_date):
         raise FrozenDatasetError("file release has no native ST daily-status component", symbol=symbol, trade_date=str(trade_date))
 
+    def _historical_minute_identity(self, source):
+        return self.dataset.identity
+
+    def _validate_shared_minute_bars(self, symbol, trade_date):
+        # Adopt this adapter's own bin receipts and generation checks without
+        # reconstructing prices, quantities or MinuteBar objects.
+        for name in ("open", "high", "low", "close", "volume", "amount", "factor"):
+            self.dataset.bin_slice(symbol, name, trade_date, minute=True)
+        self.dataset.assert_unchanged()
+
     def _load_raw_bars(self, symbol, trade_date, source):
         if source is not MinuteDataSource.DATASET_FILES:
             raise DataUnavailableError("file minute provider requires DATASET_FILES")

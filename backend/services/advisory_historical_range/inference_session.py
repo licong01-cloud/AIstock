@@ -6,11 +6,13 @@ here.  A session is explicit and may be closed independently of user services.
 
 from __future__ import annotations
 
+import ast
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from itertools import accumulate
 import hashlib
 import json
 import logging
@@ -26,16 +28,134 @@ import tempfile
 
 logger = logging.getLogger(__name__)
 
+PORTABLE_WORKSPACE_ID = "advisory_workspace_content_v1"
 
-def frozen_code_identity(workspace: Path) -> str:
+
+def historical_score_path(root: Path, *, trade_date: str, seed: str | None) -> Path:
+    directory = root.resolve() / trade_date
+    if seed is not None:
+        directory /= hashlib.sha256(seed.encode("utf-8")).hexdigest()
+    path = (directory / "scores.json").resolve()
+    if not path.is_relative_to(root.resolve()):
+        raise ValueError("daily score path escaped its own batch root")
+    return path
+
+
+def read_historical_node_score(
+    *,
+    root: Path,
+    index: dict[str, Any],
+    item: dict[str, Any],
+    consumer_scope: str,
+    run_id: str,
+    clocks: dict[str, str],
+    seed: str | None,
+    expected_workspace: str | None,
+    expected_workspace_identity: str | None = None,
+) -> dict[str, Any]:
+    """Read and verify exactly the score published by the caller's node batch."""
+    from backend.infra.wsl_qlib_runner import win_to_wsl_path
+
+    path = historical_score_path(root / "batch_dates", trade_date=clocks["decision_date"], seed=seed)
+    if item.get("request_id") != seed or item.get("output_path") != win_to_wsl_path(str(path)):
+        raise ValueError("node score path/content identity mismatch")
+    data = path.read_bytes()
+    if item.get("sha256") != hashlib.sha256(data).hexdigest():
+        raise ValueError("node score path/content identity mismatch")
+    payload = json.loads(data)
+    metadata = payload.get("metadata", {})
+    count = payload.get("universe_count")
+    if (payload.get("ok") is not True or not isinstance(payload.get("scores"), list)
+            or not isinstance(payload.get("input_context"), dict)
+            or not isinstance(payload.get("source_read_receipts"), list)
+            or isinstance(count, bool) or not isinstance(count, int) or count <= 0
+            or metadata.get("consumer_scope") != consumer_scope or metadata.get("run_id") != run_id
+            or metadata.get("clocks") != clocks or metadata.get("binding") != index.get("binding")
+            or metadata.get("request_id") != seed):
+        raise ValueError("node score consumer/run/clock/source identity mismatch")
+    if expected_workspace is not None and metadata.get("runtime_workspace") != expected_workspace:
+        raise ValueError("node score belongs to a different seed workspace (identity mismatch)")
+    if (index.get("workspace_identity_contract") == PORTABLE_WORKSPACE_ID
+            and (expected_workspace_identity is None
+                 or metadata.get("workspace_content_identity") != expected_workspace_identity)):
+        raise ValueError("node score belongs to different frozen workspace content")
+    from .source_evidence import read_input_capture
+    read_input_capture(root, payload["input_context"])
+    return payload
+
+def _frozen_code_files(workspace: Path) -> set[Path]:
     roots = [workspace / "model", *(path for path in workspace.iterdir()
                                    if path.is_dir() and (path / "__init__.py").is_file())]
     files = {path for root in roots if root.is_dir() for path in root.rglob("*.py")}
     files.update(workspace.glob("*.py"))
+    return {path for path in files if path.is_file()}
+
+
+def frozen_code_identity(workspace: Path) -> str:
     members = {str(path.relative_to(workspace)): hashlib.sha256(path.read_bytes()).hexdigest()
-               for path in files if path.is_file()}
+               for path in _frozen_code_files(workspace)}
     return hashlib.sha256(json.dumps(members, sort_keys=True).encode()).hexdigest()
 
+
+def _workspace_asset_path(workspace: Path, locator: str) -> Path:
+    # A Windows controller can hash the same admitted artifact as the WSL reader.
+    if os.name == "nt" and locator.startswith("/mnt/") and len(locator) > 7 and locator[6] == "/":
+        return Path(locator[5].upper() + ":/" + locator[7:])
+    return workspace / locator
+
+
+def generated_factor_sources(workspace: Path, entry: Path) -> dict[str, Path]:
+    """Read the frozen factor locator table without executing factor code."""
+    for node in ast.parse(entry.read_bytes()).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "_FACTOR_FILES" for target in node.targets
+        ):
+            return {name: _workspace_asset_path(workspace, path)
+                    for name, path in ast.literal_eval(node.value).items()}
+    return {}
+
+
+def portable_workspace_identity(workspace: Path, *, omit_bound_day_pit: bool = False) -> str:
+    """Bind the exact prepared inference inputs independently of temp paths."""
+    from backend.services.canonical_pit_inference_boundary import manifest_inference_pit_identity
+    from backend.services.strategy_package.package_asset_store import _hash_file
+
+    manifest = json.loads((workspace / "manifest.json").read_text(encoding="utf-8"))
+    primary = manifest["primary_assets"]
+    entry = _workspace_asset_path(workspace, primary["factor_entry_relpath"]) if primary.get("factor_entry_relpath") else None
+    code = {path.relative_to(workspace).as_posix(): _hash_file(path)[0]
+            for path in _frozen_code_files(workspace) if path != entry}
+    if entry is not None:
+        source = entry.read_text(encoding="utf-8").encode("utf-8")
+        offsets = list(accumulate((len(line) for line in source.splitlines(keepends=True)), initial=0))
+        # AST offsets are UTF-8 byte columns. Preserve all wrapper text except
+        # the factor locator literal, whose files are bound by content below.
+        # ast.dump() is not stable across the Windows and WSL Python versions.
+        for node in reversed(ast.parse(source).body):
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "_FACTOR_FILES" for target in node.targets
+            ):
+                value = node.value
+                start = offsets[value.lineno - 1] + value.col_offset
+                end = offsets[value.end_lineno - 1] + value.end_col_offset
+                hashes = {name: _hash_file(_workspace_asset_path(workspace, path))[0]
+                          for name, path in ast.literal_eval(value).items()}
+                source = source[:start] + json.dumps(hashes, ensure_ascii=False).encode("utf-8") + source[end:]
+        code["factor_entry"] = hashlib.sha256(source).hexdigest()
+    code["factor_order"] = hashlib.sha256((workspace / "factor_order.json").read_bytes()).hexdigest()
+    assets = {}
+    for key in ("model_weight_relpath", "dataset_processor_relpath", "dataset_relpath"):
+        if primary.get(key):
+            # The processor is copied to each daily native workspace. Bind
+            # its bytes just as we do factor code, independent of the temp inode.
+            assets[key] = _hash_file(_workspace_asset_path(workspace, primary[key]))
+    # Include declared pool/PIT inputs. Do not deduplicate two different
+    # populations merely because they use the same package or model file.
+    pit = manifest_inference_pit_identity(manifest) if omit_bound_day_pit else None
+    package_hash = manifest.get("diagnostics", {}).get("package_manifest_sha256")
+    manifest = {key: value for key, value in manifest.items() if key != "diagnostics" and (pit is None or value is not pit)}
+    manifest["package_manifest_sha256"] = package_hash
+    return hashlib.sha256(json.dumps([manifest, code, assets], sort_keys=True).encode()).hexdigest()
 
 @contextmanager
 def frozen_model_code_environment(workspace: Path):
@@ -68,7 +188,7 @@ def frozen_model_code_environment(workspace: Path):
 
 
 @contextmanager
-def inference_output_lease(output: Path):
+def inference_output_lease(output: Path, *, wait: bool = False):
     """One writer per own-run output; OS lock releases on crash, no PID control.
 
     The persistent one-byte lock file is not a success marker. Its path must
@@ -87,10 +207,10 @@ def inference_output_lease(output: Path):
         try:
             if os.name == "nt":
                 import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             raise RuntimeError("this own-run inference output already has a writer") from exc
         try:
@@ -336,6 +456,11 @@ class InferenceStageTimings:
         now = time.perf_counter()
         self.stages[name] = self.stages.get(name, 0.0) + now - self._checkpoint
         self._checkpoint = now
+
+    def record_duration(self, name: str, seconds: float) -> None:
+        """Attribute an interval inside the current stage to its own counter."""
+        self.stages[name] = self.stages.get(name, 0.0) + seconds
+        self._checkpoint += seconds
 
     def result(self, **counters: Any) -> dict[str, Any]:
         if sys.platform == "linux":

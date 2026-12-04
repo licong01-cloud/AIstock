@@ -582,3 +582,37 @@ def test_candidate_prefetch_consumes_a_complete_chunk_before_refill(tmp_path) ->
 
     assert sorted(produced) == list(dates)
     assert len(produced) == 16
+
+
+
+def test_frozen_program_prepares_all_candidates_before_first_publication_and_reuses_partial_work(tmp_path):
+    store, batch, run, claim, _, _, candidate_ref, _, _ = _sealed_execution_context(tmp_path)
+    dates = (claim.decision_trade_date, date(2026, 6, 4), date(2026, 6, 5))
+    request = SimpleNamespace(
+        resolved_request=SimpleNamespace(date_plan=SimpleNamespace(ordered_trade_dates=dates)),
+    )
+    calls = []
+
+    def prepare_prediction_range(**kwargs):
+        missing = kwargs["missing_dates"]
+        calls.append(missing)
+        for day in missing:
+            if day == dates[1] and len(calls) == 1:
+                raise RuntimeError("injected batch interruption")
+            yield day, candidate_ref
+
+    executor = HistoricalRangeDayExecutor(
+        repository=_Repository(batch=batch, run=run, claim=claim), artifact_store=store,
+        candidate_producer=SimpleNamespace(prepare_prediction_range=prepare_prediction_range),
+        decision_mark_provider=SimpleNamespace(),
+    )
+    with pytest.raises(RuntimeError, match="injected"):
+        executor._produce_prefetched_candidates(request_payload=request, claim=claim, candidate_prefetch_per_program=2)
+    assert executor._prefetched_candidates == {(claim.range_run_id, dates[0]): candidate_ref}
+    assert executor._produce_prefetched_candidates(request_payload=request, claim=claim, candidate_prefetch_per_program=2) == candidate_ref
+    for ordinal, day in enumerate(dates[1:], 2):
+        next_claim = claim.model_copy(update={"decision_trade_date": day, "ordinal": ordinal})
+        assert executor._produce_prefetched_candidates(
+            request_payload=request, claim=next_claim, candidate_prefetch_per_program=2,
+        ) == candidate_ref
+    assert calls == [dates, dates[1:], (), ()]
