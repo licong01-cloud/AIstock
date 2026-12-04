@@ -9,7 +9,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-836",
-  "closed_at": null,
+  "closed_at": "2026-12-04T19:28:18Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -41,11 +41,25 @@
       "actor": "codex",
       "note": "C-008-B1 completed 496 diagnostic fits with canonical report SHA-256 4728e75e8c059d38688bcd969d19379d71b2ad5e9cd5e07ff69138c184462722. It selected no seed, applied no formal threshold, preserved hard semantic authority, and wrote no model or READY artifact. Evidence does not support B2; B3 remains a recommendation pending user decision.",
       "timestamp": "2026-07-23T07:26:14.1580765Z"
+    },
+    {
+      "action": "closed_as_not_planned",
+      "actor": "merge_aftercare",
+      "timestamp": "2026-12-04T19:28:18Z",
+      "note": "按 HMM 蓝图结束旧 direct-L1 交付跟踪。后续新增板块研究已转向申万 L2，历史 L1 合同和冻结结果保留。冻结 v17 的 autocycle L1 选定 seed 47，31 个行业仅 29 个通过原硬状态语义证据要求。原报错 801110.SI 已通过；801170.SI 转移覆盖不足，801970.SI 稀有状态仅有 1 个样本。 本单按“不再计划”归档。",
+      "evidence_refs": [
+        "https://github.com/licong01-cloud/AIstock/blob/ae953290756834f3e249a90f2670b3e2fd16bc22/docs/architecture/hmm_evolution_and_risk_management_system_design_20260716.md#L1249",
+        "https://github.com/licong01-cloud/AIstock/blob/ae953290756834f3e249a90f2670b3e2fd16bc22/docs/architecture/hmm_formal_state_executor_20260930.md#L176-L181",
+        "https://github.com/licong01-cloud/AIstock/issues/2648#issuecomment-7421924819"
+      ]
     }
   ],
   "evidence_uris": [
     "https://github.com/licong01-cloud/AIstock/issues/2648#issuecomment-5054376238",
-    "https://github.com/licong01-cloud/AIstock/issues/2648#issuecomment-5055624035"
+    "https://github.com/licong01-cloud/AIstock/issues/2648#issuecomment-5055624035",
+    "https://github.com/licong01-cloud/AIstock/blob/ae953290756834f3e249a90f2670b3e2fd16bc22/docs/architecture/hmm_evolution_and_risk_management_system_design_20260716.md#L1249",
+    "https://github.com/licong01-cloud/AIstock/blob/ae953290756834f3e249a90f2670b3e2fd16bc22/docs/architecture/hmm_formal_state_executor_20260930.md#L176-L181",
+    "https://github.com/licong01-cloud/AIstock/issues/2648#issuecomment-7421924819"
   ],
   "expected": "C-008-B1 reuses the immutable C-008-A PIT input, both 31-sector L1 families and seeds 42-49 to record train/validation hard occupancy, filtered-posterior mass/ESS/utility/stability, complete convergence deltas and raw/bounded covariance evidence. It applies no formal acceptance threshold, preserves the approved hard-state semantic authority, performs no seed selection, writes no model or READY artifact, and does not implement B2/B3.",
   "file_scope_contract": {
@@ -122,7 +136,7 @@
   "risk_area": "bug",
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "status": "wontfix",
   "suspected_modules": [
     "hmm.risk"
   ],
