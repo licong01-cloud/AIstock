@@ -14,10 +14,14 @@ any persistent row is changed.
 from __future__ import annotations
 
 import datetime as dt
+from bisect import bisect_left
+from contextlib import contextmanager
 import threading
 import time
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
+from fractions import Fraction
+import math
 from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
 import psycopg2.extras as pgx
@@ -30,6 +34,7 @@ SOURCE_API = "tushare.adj_factor"
 DOWNSTREAM_COMPONENTS = ("daily_bin", "factor_h5_static", "minute_bin")
 _STAGE_TABLE = "aistock_adj_factor_history_stage"
 _EMPTY_PAGE_MAX_ATTEMPTS = 8
+WRITER_LOCK = "aistock.market.adj_factor.writer.v1"
 
 
 class AdjFactorHistoryReconcileError(RuntimeError):
@@ -59,6 +64,7 @@ class AdjFactorSnapshot:
 class SymbolScope:
     symbol: str
     expected_start: dt.date
+    delist_date: dt.date | None = None
 
 
 class AdjFactorHistoryRepository(Protocol):
@@ -69,6 +75,8 @@ class AdjFactorHistoryRepository(Protocol):
     def load_snapshot(self, symbol: str, *, end_date: dt.date) -> AdjFactorSnapshot: ...
 
     def load_price_dates(self, symbol: str, *, end_date: dt.date) -> frozenset[dt.date]: ...
+
+    def load_full_day_suspensions(self, symbol: str, *, dates: Sequence[dt.date]) -> frozenset[dt.date]: ...
 
     def begin_stage(self) -> None: ...
 
@@ -82,6 +90,7 @@ class AdjFactorHistoryRepository(Protocol):
         end_date: dt.date,
         expected_local_sha256: Mapping[str, str],
         expected_row_counts: Mapping[str, int],
+        basis_normalizations: Sequence[dict[str, Any]] = (),
     ) -> int: ...
 
 
@@ -210,6 +219,7 @@ def _fetch_complete_history(
     values: dict[dt.date, AdjFactorRow] = {}
     cursor = end_date
     calls = 0
+    listing_start = None
     for _ in range(max_pages):
         page: tuple[AdjFactorRow, ...] = ()
         for empty_attempt in range(_EMPTY_PAGE_MAX_ATTEMPTS):
@@ -242,18 +252,24 @@ def _fetch_complete_history(
         earliest = min(row.trade_date for row in page)
         if earliest <= expected_start:
             break
+        if listing_start is None and callable(getattr(provider, "stock_basic", None)):
+            listing_start, listing_calls = _fetch_provider_listing_start(provider, symbol=symbol, limiter=limiter)
+            calls += listing_calls
+        if earliest == listing_start:
+            # The official start proves completion. Do not spend eight empty
+            # retries probing before a verified listing boundary, twice per run.
+            break
         next_cursor = earliest - dt.timedelta(days=1)
         if next_cursor >= cursor:
             raise AdjFactorHistoryReconcileError(f"{symbol}: provider pagination did not advance")
         cursor = next_cursor
     snapshot = _snapshot(symbol, values.values(), provider_call_count=calls)
     if snapshot.first_date > expected_start:
-        listing_start, listing_calls = _fetch_provider_listing_start(
-            provider,
-            symbol=symbol,
-            limiter=limiter,
-        )
-        calls += listing_calls
+        if listing_start is None:
+            listing_start, listing_calls = _fetch_provider_listing_start(
+                provider, symbol=symbol, limiter=limiter,
+            )
+            calls += listing_calls
         if listing_start != snapshot.first_date:
             raise AdjFactorHistoryReconcileError(
                 f"{symbol}: provider history begins {snapshot.first_date} after required {expected_start}; "
@@ -326,24 +342,40 @@ def _first_difference(local: AdjFactorSnapshot, provider: AdjFactorSnapshot) -> 
     return changed[0], changed[-1]
 
 
-def _retain_bounded_nontrading_rows(
+def _matches_stored_factor(local_value: Decimal, source_value: Decimal) -> bool:
+    # A legacy value stored at three decimals represents a half-tick interval.
+    # Accept either tie direction and preserve the existing bytes.
+    return local_value == source_value or (
+        1000 % local_value.as_integer_ratio()[1] == 0
+        and abs(local_value - source_value) <= Decimal("0.0005")
+    )
+
+
+def _retain_nontrading_rows(
     local: AdjFactorSnapshot,
     provider: AdjFactorSnapshot,
     *,
     traded_price_dates: frozenset[dt.date],
-) -> tuple[AdjFactorSnapshot, tuple[AdjFactorRow, ...]]:
-    """Retain a source-omitted suspension row only when both neighbours prove it.
+    delist_date: dt.date | None,
+    load_full_day_suspensions: Callable[[Sequence[dt.date]], frozenset[dt.date]],
+) -> tuple[AdjFactorSnapshot, tuple[AdjFactorRow, ...], tuple[AdjFactorRow, ...]]:
+    """Keep existing nontrading facts when their factor is corroborated.
 
-    Tushare occasionally omits an adj-factor row for a suspended open-market
-    date even though an earlier daily pull persisted that row.  Such a row is
-    safe to retain only when it has no traded price and its value is identical
-    to the nearest current-provider values on both sides.  A traded date,
-    unbounded date, or factor transition remains fail-closed.
+    Both source boundaries must be present. A legacy carry is supported when
+    the local pre-gap factor agrees with the carried value and the source at
+    stored precision. If the source changes across the gap, the local post-gap
+    factor must corroborate the new value at stored precision. A recorded full-day
+    suspension also permits an exact match to either source boundary. Positive
+    trade evidence always takes precedence. Post-delisting rows retain their
+    separate lifecycle treatment.
     """
 
     provider_values = {row.trade_date: row.value for row in provider.rows}
     provider_dates = tuple(sorted(provider_values))
+    local_values = {row.trade_date: row.value for row in local.rows}
     retained: list[AdjFactorRow] = []
+    needs_suspension: list[AdjFactorRow] = []
+    post_delist: list[AdjFactorRow] = []
     for row in local.rows:
         if row.trade_date in provider_values:
             continue
@@ -351,28 +383,111 @@ def _retain_bounded_nontrading_rows(
             raise AdjFactorHistoryReconcileError(
                 f"{local.symbol}: provider history omits a traded local date {row.trade_date}"
             )
-        before = next((day for day in reversed(provider_dates) if day < row.trade_date), None)
-        after = next((day for day in provider_dates if day > row.trade_date), None)
-        if (
-            before is None
-            or after is None
-            or provider_values[before] != row.value
-            or provider_values[after] != row.value
-        ):
-            raise AdjFactorHistoryReconcileError(
-                f"{local.symbol}: provider history omits an unbounded or changed nontrading date {row.trade_date}"
-            )
-        retained.append(row)
-    if not retained:
-        return provider, ()
+        if delist_date is not None and row.trade_date > delist_date:
+            post_delist.append(row)
+            continue
+        index = bisect_left(provider_dates, row.trade_date)
+        if 0 < index < len(provider_dates):
+            before, after = provider_dates[index - 1], provider_dates[index]
+            source_before, source_after = provider_values[before], provider_values[after]
+            if source_before == row.value == source_after:
+                retained.append(row)
+                continue
+            local_before, local_after = local_values.get(before), local_values.get(after)
+            if (
+                local_before is not None
+                and _matches_stored_factor(row.value, local_before)
+                and _matches_stored_factor(row.value, source_before)
+                and (source_before == source_after
+                     or (local_after is not None and _matches_stored_factor(local_after, source_after)))
+            ):
+                retained.append(row)
+                continue
+            if row.value in (source_before, source_after):
+                needs_suspension.append(row)
+                continue
+        raise AdjFactorHistoryReconcileError(
+            f"{local.symbol}: provider history omits an unbounded or changed nontrading date {row.trade_date}"
+        )
+    if needs_suspension:
+        suspended = load_full_day_suspensions([row.trade_date for row in needs_suspension])
+        for row in needs_suspension:
+            if row.trade_date not in suspended:
+                raise AdjFactorHistoryReconcileError(
+                    f"{local.symbol}: provider history omits an unbounded or changed nontrading date {row.trade_date}"
+                )
+            retained.append(row)
+    retained.sort(key=lambda row: row.trade_date)
+    if not retained and not post_delist:
+        return provider, (), ()
     return (
         _snapshot(
             local.symbol,
-            (*provider.rows, *retained),
+            (*provider.rows, *retained, *post_delist),
             provider_call_count=provider.provider_call_count,
         ),
         tuple(retained),
+        tuple(post_delist),
     )
+
+
+def _normalize_predecessor_basis(
+    local: AdjFactorSnapshot, provider: AdjFactorSnapshot,
+) -> tuple[AdjFactorSnapshot, AdjFactorSnapshot, dict[str, Any] | None, int]:
+    """Keep legacy history across a provider coverage/basis boundary.
+
+    stock_basic.list_date proves the *current feed* boundary, not the first
+    quotation of a predecessor. Never delete earlier local history. Anchor
+    legacy units at that exact boundary, preserve earlier relative changes,
+    and use stable provider facts throughout its coverage (including genuine
+    non-proportional revisions). Interior/traded omissions remain errors.
+    """
+    prefix = tuple(r for r in local.rows if r.trade_date < provider.first_date)
+    if not prefix or provider.provider_listing_start != provider.first_date:
+        return local, provider, None, 0
+    current = {r.trade_date: r.value for r in provider.rows}
+    overlap = tuple(r for r in local.rows if r.trade_date in current)
+    if len(overlap) < 2:
+        raise AdjFactorHistoryReconcileError(f"{local.symbol}: predecessor basis has insufficient overlap")
+    if overlap[0].trade_date != provider.first_date:
+        raise AdjFactorHistoryReconcileError(f"{local.symbol}: predecessor basis lacks the certified boundary row")
+    scale = Fraction(current[provider.first_date]) / Fraction(overlap[0].value)
+    restated = tuple(r for r in overlap if Fraction(current[r.trade_date]) != Fraction(r.value) * scale)
+
+    def convert(row: AdjFactorRow) -> AdjFactorRow:
+        if scale == 1:
+            return row
+        if not restated and row.trade_date in current:
+            return AdjFactorRow(row.symbol, row.trade_date, current[row.trade_date])
+        # market.adj_factor is binary64. Round *once* to its durable format so
+        # the next day's readback does not rewrite rounded legacy rows again.
+        value = float(Fraction(row.value) * scale)
+        if not math.isfinite(value) or value <= 0:
+            raise AdjFactorHistoryReconcileError(f"{local.symbol}: normalized factor is outside storage range")
+        return AdjFactorRow(row.symbol, row.trade_date, Decimal(str(value)))
+
+    normalized = _snapshot(local.symbol, (convert(r) for r in local.rows)) if scale != 1 else local
+    merged = _snapshot(local.symbol, (*provider.rows, *(convert(r) for r in prefix)),
+                       provider_call_count=provider.provider_call_count)
+    proof = None
+    if scale != 1 or restated:
+        proof = {
+            "schema_version": "adj_factor_basis_normalization_v1", "symbol": local.symbol,
+            "policy": ("certified_boundary_rebase_and_provider_restatement_v1" if restated else
+                       "whole_series_constant_overlap_to_provider_basis_v1"),
+            "boundary_date": provider.first_date.isoformat(),
+            "boundary_local_value": _decimal_text(overlap[0].value),
+            "boundary_provider_value": _decimal_text(current[provider.first_date]),
+            "restated_overlap_row_count": len(restated),
+            "source_api": SOURCE_API, "provider_coverage_start": provider.first_date.isoformat(),
+            "provider_coverage_end": provider.last_date.isoformat(),
+            "provider_sha256": provider.canonical_sha256, "local_sha256": local.canonical_sha256,
+            "scale_numerator": str(scale.numerator), "scale_denominator": str(scale.denominator),
+            "overlap_row_count": len(overlap), "overlap_start": overlap[0].trade_date.isoformat(),
+            "overlap_end": overlap[-1].trade_date.isoformat(), "retained_predecessor_row_count": len(prefix),
+            "numeric_format": "ieee754_binary64_roundtrip", "original_rows": _rows_payload(local.rows),
+        }
+    return normalized, merged, proof, len(prefix)
 
 
 def _strict_append_rows(local: AdjFactorSnapshot, provider: AdjFactorSnapshot) -> tuple[AdjFactorRow, ...] | None:
@@ -390,47 +505,114 @@ def _strict_append_rows(local: AdjFactorSnapshot, provider: AdjFactorSnapshot) -
     return additions
 
 
+def _existing_qfq_changed(local: AdjFactorSnapshot, provider: AdjFactorSnapshot) -> bool:
+    """A longer date domain is not a repricing of the already published dates."""
+    if not local.rows:
+        return False
+    current = {row.trade_date: row.value for row in provider.rows}
+    old_anchor, new_anchor = local.rows[-1].value, provider.rows[-1].value
+    # Compare ratios without rounded Decimal division (uniform rebasing is legal).
+    with localcontext() as context:
+        context.prec = max(28, 2 * max(len(row.value.as_tuple().digits)
+                                     for row in (*local.rows, *provider.rows)) + 2)
+        return any(row.trade_date not in current or
+                   row.value * new_anchor != current[row.trade_date] * old_anchor for row in local.rows)
+
+
+def _failure(symbol: str, exc: Exception) -> dict[str, Any]:
+    transient = (not isinstance(exc, AdjFactorHistoryReconcileError)
+                 or "changed between stability reads" in str(exc)
+                 or "changed while reconciliation" in str(exc)
+                 or "newer than the repair cutoff" in str(exc))
+    return {"symbol": symbol, "error": str(exc), "error_type": type(exc).__name__,
+            "retryable": transient}
+
+
 class PostgresAdjFactorHistoryRepository:
     """Session-scoped staging plus one atomic production-table replacement."""
 
     def __init__(self, conn: Any) -> None:
         self.conn = conn
 
+    @contextmanager
+    def writer_lock(self):
+        """One session owner across dates, init, repair, and scheduler retries."""
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0))", (WRITER_LOCK,))
+            acquired = cur.fetchone()[0]
+        if not acquired:
+            raise AdjFactorHistoryReconcileError("adj_factor writer is already active; no source work started")
+        try:
+            yield
+        finally:
+            with self.conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_unlock(hashtextextended(%s,0))", (WRITER_LOCK,))
+
     def list_symbol_scopes(self, *, end_date: dt.date, symbols: Sequence[str] | None = None) -> Sequence[SymbolScope]:
         requested = tuple(sorted({str(value).strip().upper() for value in symbols or () if value}))
-        params: list[Any] = [end_date, end_date]
+        params: list[Any] = [end_date]
+        source_predicate = ""
+        if requested:
+            source_predicate = "AND ts_code = ANY(%s)"
+            params.append(list(requested))
+        params.append(end_date)
+        if requested:
+            params.append(list(requested))
+        params.append(end_date)
+        params.append(end_date)
+        if requested:
+            params.append(list(requested))
         predicate = ""
         if requested:
-            predicate = "WHERE ts_code = ANY(%s)"
+            predicate = "WHERE scoped.ts_code = ANY(%s)"
             params.append(list(requested))
         with self.conn.cursor() as cur:
             cur.execute(
                 f"""
-                WITH observed AS (
+                WITH quoted AS (
                     SELECT upper(ts_code) AS ts_code, min(trade_date) AS first_date
                     FROM market.adj_factor
                     WHERE trade_date <= %s
+                      {source_predicate}
                     GROUP BY upper(ts_code)
                     UNION ALL
                     SELECT upper(ts_code) AS ts_code, min(trade_date) AS first_date
                     FROM market.kline_daily_raw
                     WHERE trade_date <= %s
+                      {source_predicate}
                       AND (volume_hand > 0 OR amount_li > 0)
                     GROUP BY upper(ts_code)
+                ), observed AS (
+                    SELECT * FROM quoted
+                    UNION ALL
+                    SELECT upper(ts_code) AS ts_code, list_date AS first_date
+                    FROM market.stock_basic
+                    WHERE list_date <= %s AND (delist_date IS NULL OR delist_date > %s)
+                      {source_predicate}
+                      AND NOT EXISTS (SELECT 1 FROM quoted q WHERE q.ts_code=upper(stock_basic.ts_code))
                 ), scoped AS (
                     SELECT ts_code, min(first_date) AS expected_start
                     FROM observed
-                    WHERE ts_code ~ '^[0-9]{{6}}\\.(SZ|SH|BJ)$'
+                    -- Match the A-share provider contract, not PIT buy eligibility.
+                    -- Raw quote catalogs also contain B shares, funds and indices
+                    -- for which Tushare adj_factor does not publish histories.
+                    WHERE (ts_code ~ '^(00|30)[0-9]{{4}}\\.SZ$'
+                        OR ts_code ~ '^6[0-9]{{5}}\\.SH$'
+                        )
                     GROUP BY ts_code
                 )
-                SELECT ts_code, expected_start
+                SELECT scoped.ts_code, scoped.expected_start, stock.delist_date
                 FROM scoped
+                LEFT JOIN market.stock_basic stock
+                    ON stock.ts_code = scoped.ts_code AND stock.list_status = 'D'
+                    AND stock.delist_date >= scoped.expected_start
                 {predicate}
-                ORDER BY ts_code
+                ORDER BY scoped.ts_code
                 """,
                 params,
             )
-            scopes = [SymbolScope(str(code), first_date) for code, first_date in cur.fetchall()]
+            scopes = [SymbolScope(str(code), first_date, delist_date)
+                      for code, first_date, delist_date in cur.fetchall()]
         if requested:
             found = {scope.symbol for scope in scopes}
             missing = sorted(set(requested) - found)
@@ -474,12 +656,23 @@ class PostgresAdjFactorHistoryRepository:
                 SELECT trade_date
                 FROM market.kline_daily_raw
                 WHERE ts_code = %s AND trade_date <= %s
-                  AND (volume_hand > 0 OR amount_li > 0)
+                  AND (volume_hand > 0 OR volume_shares > 0 OR amount_li > 0)
                 ORDER BY trade_date
                 """,
                 (symbol, end_date),
             )
             return frozenset(row[0] for row in cur.fetchall())
+
+    def load_full_day_suspensions(self, symbol: str, *, dates: Sequence[dt.date]) -> frozenset[dt.date]:
+        from backend.data_service.suspension_day_authority import full_day_keys
+
+        with self.conn.cursor(cursor_factory=pgx.RealDictCursor) as cur:
+            cur.execute(
+                """SELECT ts_code, trade_date, suspend_type, suspend_timing
+                   FROM market.suspend_d WHERE ts_code = %s AND trade_date = ANY(%s)""",
+                (symbol, list(dates)),
+            )
+            return frozenset(day for code, day in full_day_keys(cur.fetchall(), required_dates=dates) if code == symbol)
 
     def begin_stage(self) -> None:
         with self.conn.cursor() as cur:
@@ -515,6 +708,7 @@ class PostgresAdjFactorHistoryRepository:
         end_date: dt.date,
         expected_local_sha256: Mapping[str, str],
         expected_row_counts: Mapping[str, int],
+        basis_normalizations: Sequence[dict[str, Any]] = (),
     ) -> int:
         ordered = tuple(sorted(set(symbols)))
         replace = tuple(sorted(set(replace_symbols)))
@@ -536,6 +730,12 @@ class PostgresAdjFactorHistoryRepository:
                 self.conn.autocommit = False
             with self.conn.cursor() as cur:
                 cur.execute("LOCK TABLE market.adj_factor IN SHARE ROW EXCLUSIVE MODE")
+                cur.execute("SELECT EXISTS (SELECT 1 FROM market.adj_factor "
+                            "WHERE ts_code=ANY(%s) AND trade_date>%s)", (list(ordered), end_date))
+                if cur.fetchone()[0]:
+                    raise AdjFactorHistoryReconcileError(
+                        "local factor suffix is newer than the repair cutoff; reconcile through the current suffix"
+                    )
             for symbol in ordered:
                 current = self.load_snapshot(symbol, end_date=end_date)
                 if current.canonical_sha256 != expected_local_sha256[symbol]:
@@ -543,6 +743,22 @@ class PostgresAdjFactorHistoryRepository:
                         f"{symbol}: local history changed while reconciliation was running"
                     )
             with self.conn.cursor() as cur:
+                from .data_integrity.repository import schema_installed
+                changed_dates = []
+                if schema_installed(self.conn):
+                    cur.execute(f"""WITH staged AS (
+                        SELECT ts_code,trade_date,adj_factor FROM {_STAGE_TABLE}
+                        WHERE ts_code=ANY(%s) AND trade_date<=%s)
+                        SELECT DISTINCT day FROM (
+                          SELECT s.trade_date AS day FROM staged s LEFT JOIN market.adj_factor a
+                            USING(ts_code,trade_date)
+                          WHERE a.adj_factor IS DISTINCT FROM s.adj_factor
+                          UNION ALL
+                          SELECT a.trade_date AS day FROM market.adj_factor a LEFT JOIN staged s
+                            USING(ts_code,trade_date)
+                          WHERE a.ts_code=ANY(%s) AND a.trade_date<=%s AND s.trade_date IS NULL
+                        ) changed ORDER BY 1""", (list(ordered), end_date, list(replace), end_date))
+                    changed_dates = [r[0] for r in cur.fetchall()]
                 if replace:
                     cur.execute(
                         "DELETE FROM market.adj_factor WHERE ts_code = ANY(%s) AND trade_date <= %s",
@@ -564,6 +780,26 @@ class PostgresAdjFactorHistoryRepository:
                 raise AdjFactorHistoryReconcileError(
                     f"staged row count mismatch: expected {expected}, inserted {inserted}"
                 )
+            if changed_dates:
+                from .data_integrity.repository import mark_changed
+                mark_changed(self.conn, "adj_factor", changed_dates,
+                             reason="authoritative_history_restatement", source="adj_factor_history_reconciler")
+            if basis_normalizations:
+                # Original values and exact conversion live in the existing
+                # dated audit, in the SAME transaction as factors. No DDL,
+                # sidecar dependency or post-commit provenance-loss window.
+                from .data_integrity.repository import IntegrityRepository
+                IntegrityRepository().ensure_partition(self.conn, "adj_factor", end_date)
+                with self.conn.cursor() as cur:
+                    for proof in basis_normalizations:
+                        identity = sha256_hex(canonical_json_bytes(proof))
+                        cur.execute("""UPDATE market.dataset_date_refresh_audit SET metadata=
+                            COALESCE(metadata,'{}'::jsonb)||jsonb_build_object('adj_factor_basis_normalizations',
+                                COALESCE(metadata->'adj_factor_basis_normalizations','{}'::jsonb)||%s::jsonb)
+                            WHERE dataset='adj_factor' AND trade_date=%s AND data_source='canonical_db'""",
+                            (pgx.Json({identity: proof}), end_date))
+                        if cur.rowcount != 1:
+                            raise AdjFactorHistoryReconcileError("factor basis provenance was not persisted")
             self.conn.commit()
             return inserted
         except Exception:
@@ -624,23 +860,167 @@ class AdjFactorHistoryReconciler:
             }
         )
 
+    def repair_verified_prefix(
+        self, *, symbol: str, dates: Sequence[dt.date], end_date: dt.date, dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Insert only named source rows before an exactly matching local history.
+
+        The caller owns the standard adj-factor writer lock for an apply. The
+        older, unavailable listing prefix is outside this operation's receipt.
+        """
+        requested = tuple(sorted(set(dates)))
+        if not requested or requested[-1] > end_date:
+            raise ValueError("factor prefix repair requires dated keys within the history cutoff")
+        provider = self._stable_provider_snapshot(SymbolScope(symbol, requested[0]), end_date=end_date)
+        local = self.repository.load_snapshot(symbol, end_date=end_date)
+        local_values = {row.trade_date: row.value for row in local.rows}
+        source_rows = {row.trade_date: row for row in provider.rows}
+        if not set(requested) <= source_rows.keys():
+            raise AdjFactorHistoryReconcileError(f"{symbol}: provider lacks a requested prefix repair date")
+        overlap = [row for row in local.rows if row.trade_date >= provider.first_date]
+        if len(overlap) < 2 or any(row != source_rows.get(row.trade_date) for row in overlap):
+            raise AdjFactorHistoryReconcileError(f"{symbol}: prefix repair requires an exact local suffix")
+        additions = tuple(source_rows[day] for day in requested if day not in local_values)
+        if additions and additions[-1].trade_date >= local.first_date:
+            raise AdjFactorHistoryReconcileError(f"{symbol}: prefix repair found an interior or trailing gap")
+        written = 0
+        if additions and not dry_run:
+            self.repository.begin_stage()
+            self.repository.stage_rows(additions)
+            written = self.repository.apply_staged(
+                symbols=(symbol,), replace_symbols=(), end_date=end_date,
+                expected_local_sha256={symbol: local.canonical_sha256},
+                expected_row_counts={symbol: len(additions)},
+            )
+        return {
+            "schema_version": "adj_factor_verified_prefix_repair_v1",
+            "status": "dry_run" if dry_run else "reconciled" if written else "unchanged",
+            "source_api": SOURCE_API, "symbol": symbol, "history_cutoff": end_date.isoformat(),
+            "source_first_date": provider.first_date.isoformat(),
+            "source_sha256": provider.canonical_sha256, "prior_local_sha256": local.canonical_sha256,
+            "matched_local_rows": len(overlap),
+            "requested_dates": [day.isoformat() for day in requested],
+            "addition_dates": [row.trade_date.isoformat() for row in additions],
+            "written_row_count": written,
+        }
+
     def reconcile(
+        self, *, end_date: dt.date, symbols: Sequence[str] | None = None,
+        scope_date: dt.date | None = None,
+        dry_run: bool = False, independent: bool = False,
+        progress: Callable[[dict[str, Any]], None] | None = None,
+        completed: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Keep the atomic API; daily orchestration opts into independent securities."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        if scope_date is not None and (not symbols or scope_date > end_date):
+            raise ValueError("dated adj_factor scope requires explicit symbols and must not exceed the history cutoff")
+        scopes = tuple(self.repository.list_symbol_scopes(end_date=scope_date or end_date, symbols=symbols))
+        if not independent:
+            return self._reconcile_atomic(end_date=end_date, scopes=scopes, dry_run=dry_run)
+        successes: dict[str, str] = {}
+        failures: list[dict[str, Any]] = []
+        receipts: list[dict[str, Any]] = []
+        resumed: list[str] = []
+        remaining: list[SymbolScope] = []
+        for scope in scopes:
+            expected = (completed or {}).get(scope.symbol)
+            if expected and self.repository.load_snapshot(scope.symbol, end_date=end_date).canonical_sha256 == expected:
+                successes[scope.symbol] = expected
+                resumed.append(scope.symbol)
+            else:
+                remaining.append(scope)
+
+        def report():
+            if progress is not None:
+                progress({"end_date": end_date.isoformat(), "total": len(scopes),
+                          "completed": dict(successes), "failures": list(failures),
+                          "written_row_count": sum(r["written_row_count"] for r in receipts)})
+
+        batch_size = max(self.workers * 4, self.workers)
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            for offset in range(0, len(remaining), batch_size):
+                futures = {pool.submit(self._stable_provider_snapshot, scope, end_date=end_date): scope
+                           for scope in remaining[offset:offset+batch_size]}
+                for future in as_completed(futures):
+                    scope = futures[future]
+                    try:
+                        snapshot = future.result()
+                    except Exception as exc:
+                        # Provider libraries also raise their own timeout/rate-limit
+                        # exception types. Never classify those as a successful day.
+                        failures.append(_failure(scope.symbol, exc))
+                        report()
+                        continue
+                    try:
+                        receipt = self._reconcile_atomic(end_date=end_date, scopes=(scope,), dry_run=dry_run,
+                                                         snapshots={scope.symbol: snapshot})
+                    except (AdjFactorHistoryReconcileError, TimeoutError, ConnectionError) as exc:
+                        failures.append(_failure(scope.symbol, exc))
+                    else:
+                        receipts.append(receipt)
+                        if not dry_run:
+                            successes[scope.symbol] = receipt["verified_histories"][scope.symbol]
+                    report()
+        if resumed and not remaining:
+            report()
+        failures.sort(key=lambda item: item["symbol"])
+        changes = sorted((c for r in receipts for c in r["changes"]), key=lambda c: c["symbol"])
+        qfq_symbols = [c["symbol"] for c in changes if c["qfq_changed"] or c["historical_coverage_extended"]]
+        written = sum(r["written_row_count"] for r in receipts)
+        identities = {symbol: value for r in receipts for symbol, value in r["verified_histories"].items()}
+        identities.update({s: successes[s] for s in resumed})
+        return {"schema_version": "adj_factor_per_security_reconciliation_receipt_v1", "source_api": SOURCE_API,
+                "end_date": end_date.isoformat(), "stable_read_count": 2,
+                "status": ("partial" if failures else "dry_run" if dry_run else "reconciled" if written else "unchanged"),
+                "scanned_symbol_count": len(scopes), "completed_symbols": sorted(successes),
+                "completed": successes, "failed_symbols": [f["symbol"] for f in failures],
+                "failures": failures, "resumed_symbols": resumed, "changes": changes,
+                "changed_symbols": [c["symbol"] for c in changes], "changed_symbol_count": len(changes),
+                "append_symbol_count": sum(c["write_mode"] == "append" for c in changes),
+                "full_replace_symbol_count": sum(c["write_mode"] == "full_replace" for c in changes),
+                "provider_call_count": None if failures else sum(r["provider_call_count"] for r in receipts),
+                "provider_call_count_complete": not failures,
+                "verified_histories": identities,
+                "verified_snapshot_sha256": sha256_hex(canonical_json_bytes(identities)),
+                "retained_nontrading_row_count": sum(r["retained_nontrading_row_count"] for r in receipts),
+                "retained_post_delist_row_count": sum(r["retained_post_delist_row_count"] for r in receipts),
+                "retained_post_delist_rows": sorted(
+                    (row for r in receipts for row in r["retained_post_delist_rows"]),
+                    key=lambda row: (row["symbol"], row["trade_date"]),
+                ),
+                "basis_normalization_count": sum(r["basis_normalization_count"] for r in receipts),
+                "basis_normalizations": [p for r in receipts for p in r["basis_normalizations"]],
+                "retained_predecessor_row_count": sum(r["retained_predecessor_row_count"] for r in receipts),
+                "pre_authority_price_exclusion_count": sum(r["pre_authority_price_exclusion_count"] for r in receipts),
+                "written_row_count": written, "database_write_performed": bool(written),
+                "downstream_invalidation": {"required": bool(qfq_symbols),
+                    "components": list(DOWNSTREAM_COMPONENTS) if qfq_symbols else [], "instruments": qfq_symbols},
+                "llm_used": False, "online_search_used": False}
+
+    def _reconcile_atomic(
         self,
         *,
         end_date: dt.date,
-        symbols: Sequence[str] | None = None,
+        scopes: Sequence[SymbolScope],
         dry_run: bool = False,
+        snapshots: Mapping[str, AdjFactorSnapshot] | None = None,
     ) -> dict[str, Any]:
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        scopes = tuple(self.repository.list_symbol_scopes(end_date=end_date, symbols=symbols))
-        self.repository.begin_stage()
+        if not dry_run:
+            self.repository.begin_stage()
         changes: list[dict[str, Any]] = []
         expected_local: dict[str, str] = {}
         expected_rows: dict[str, int] = {}
         provider_identities: list[dict[str, Any]] = []
         pre_authority_price_exclusions: list[dict[str, Any]] = []
         retained_nontrading_rows: list[dict[str, str]] = []
+        retained_post_delist_rows: list[dict[str, str]] = []
+        verified_histories: dict[str, str] = {}
+        basis_normalizations: list[dict[str, Any]] = []
+        retained_predecessor_count = 0
         provider_calls = 0
 
         # Bound outstanding histories so a fast provider cannot retain the full
@@ -649,9 +1029,16 @@ class AdjFactorHistoryReconciler:
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             for offset in range(0, len(scopes), batch_size):
                 batch = scopes[offset : offset + batch_size]
-                futures = {
-                    pool.submit(self._stable_provider_snapshot, scope, end_date=end_date): scope for scope in batch
-                }
+                if snapshots is None:
+                    futures = {pool.submit(self._stable_provider_snapshot, scope, end_date=end_date): scope
+                               for scope in batch}
+                else:
+                    from concurrent.futures import Future
+                    futures = {}
+                    for scope in batch:
+                        done = Future()
+                        done.set_result(snapshots[scope.symbol])
+                        futures[done] = scope
                 for future in as_completed(futures):
                     scope = futures[future]
                     source_provider = future.result()
@@ -676,10 +1063,24 @@ class AdjFactorHistoryReconciler:
                             }
                         )
                     traded_price_dates = frozenset(set(all_traded_price_dates) - set(predecessor_dates))
-                    provider, retained = _retain_bounded_nontrading_rows(
-                        local,
-                        source_provider,
+                    normalized_local, combined, basis_proof, predecessor_count = _normalize_predecessor_basis(
+                        local, source_provider,
+                    )
+                    retained_predecessor_count += predecessor_count
+                    delist_date = scope.delist_date
+                    if delist_date is not None and (
+                        delist_date < source_provider.first_date
+                        or any(day > delist_date for day in all_traded_price_dates)
+                    ):
+                        delist_date = None  # Conflicting trade evidence disables the lifecycle exemption.
+                    provider, retained, post_delist = _retain_nontrading_rows(
+                        normalized_local,
+                        combined,
                         traded_price_dates=traded_price_dates,
+                        delist_date=delist_date,
+                        load_full_day_suspensions=lambda dates: self.repository.load_full_day_suspensions(
+                            scope.symbol, dates=dates,
+                        ),
                     )
                     provider_dates = {row.trade_date for row in provider.rows}
                     missing_prices = sorted(traded_price_dates - provider_dates)
@@ -688,6 +1089,10 @@ class AdjFactorHistoryReconciler:
                             f"{scope.symbol}: provider history omits required traded price dates "
                             f"(price={len(missing_prices)})"
                         )
+                    if basis_proof is not None:
+                        basis_proof["result_sha256"] = provider.canonical_sha256
+                        basis_normalizations.append(basis_proof)
+                    verified_histories[scope.symbol] = provider.canonical_sha256
                     retained_nontrading_rows.extend(
                         {
                             "symbol": row.symbol,
@@ -695,6 +1100,11 @@ class AdjFactorHistoryReconciler:
                             "adj_factor": _decimal_text(row.value),
                         }
                         for row in retained
+                    )
+                    retained_post_delist_rows.extend(
+                        {"symbol": row.symbol, "trade_date": row.trade_date.isoformat(),
+                         "delist_date": delist_date.isoformat()}
+                        for row in post_delist
                     )
                     provider_identities.append(
                         {
@@ -720,8 +1130,12 @@ class AdjFactorHistoryReconciler:
                     append_rows = _strict_append_rows(local, provider)
                     write_mode = "append" if append_rows is not None else "full_replace"
                     staged_rows = append_rows if append_rows is not None else provider.rows
-                    qfq_changed = provider.qfq_sha256 != local.qfq_sha256
-                    self.repository.stage_rows(staged_rows)
+                    qfq_changed = _existing_qfq_changed(normalized_local, provider)
+                    local_dates = {row.trade_date for row in local.rows}
+                    historical_coverage_extended = bool(local.rows) and any(
+                        row.trade_date <= local.last_date and row.trade_date not in local_dates for row in provider.rows)
+                    if not dry_run:
+                        self.repository.stage_rows(staged_rows)
                     expected_local[scope.symbol] = local.canonical_sha256
                     expected_rows[scope.symbol] = len(staged_rows)
                     changes.append(
@@ -736,6 +1150,7 @@ class AdjFactorHistoryReconciler:
                             "local_qfq_sha256": local.qfq_sha256,
                             "provider_qfq_sha256": provider.qfq_sha256,
                             "qfq_changed": qfq_changed,
+                            "historical_coverage_extended": historical_coverage_extended,
                             "difference_start": difference_start.isoformat(),
                             "difference_end": difference_end.isoformat(),
                             "invalidation_start": invalidation_start.isoformat(),
@@ -747,9 +1162,11 @@ class AdjFactorHistoryReconciler:
         provider_identities.sort(key=lambda item: item["symbol"])
         pre_authority_price_exclusions.sort(key=lambda item: item["symbol"])
         retained_nontrading_rows.sort(key=lambda item: (item["symbol"], item["trade_date"]))
+        retained_post_delist_rows.sort(key=lambda item: (item["symbol"], item["trade_date"]))
         changed_symbols = [item["symbol"] for item in changes]
         replaced_symbols = [item["symbol"] for item in changes if item["write_mode"] == "full_replace"]
-        qfq_changed_symbols = [item["symbol"] for item in changes if item["qfq_changed"]]
+        qfq_changed_symbols = [item["symbol"] for item in changes
+                               if item["qfq_changed"] or item["historical_coverage_extended"]]
         written = 0
         if changed_symbols and not dry_run:
             written = self.repository.apply_staged(
@@ -758,6 +1175,7 @@ class AdjFactorHistoryReconciler:
                 end_date=end_date,
                 expected_local_sha256=expected_local,
                 expected_row_counts=expected_rows,
+                basis_normalizations=basis_normalizations,
             )
 
         return {
@@ -773,6 +1191,10 @@ class AdjFactorHistoryReconciler:
             "append_symbol_count": len(changed_symbols) - len(replaced_symbols),
             "full_replace_symbol_count": len(replaced_symbols),
             "changes": changes,
+            "verified_histories": verified_histories,
+            "basis_normalization_count": len(basis_normalizations),
+            "basis_normalizations": basis_normalizations,
+            "retained_predecessor_row_count": retained_predecessor_count,
             "provider_snapshot_sha256": sha256_hex(canonical_json_bytes(provider_identities)),
             "pre_authority_price_exclusion_count": sum(
                 int(item["excluded_date_count"]) for item in pre_authority_price_exclusions
@@ -780,6 +1202,8 @@ class AdjFactorHistoryReconciler:
             "pre_authority_price_exclusions": pre_authority_price_exclusions,
             "retained_nontrading_row_count": len(retained_nontrading_rows),
             "retained_nontrading_rows": retained_nontrading_rows,
+            "retained_post_delist_row_count": len(retained_post_delist_rows),
+            "retained_post_delist_rows": retained_post_delist_rows,
             "database_write_performed": bool(changed_symbols and not dry_run),
             "written_row_count": written,
             "downstream_invalidation": {

@@ -1,0 +1,330 @@
+{
+  "actual": "Snapshot history contains completed and failed frozen jobs. The config route returns ten daily rows even with the registered frozen job ID.",
+  "allowed_write_scope": [
+    "backend/routers/hmm_training.py",
+    "backend/services/hmm_training_service.py",
+    "backend/tests/hmm_data_source/test_coefficient_extension.py",
+    "tests/aistock_validation/bugs/20261201_BUG-2295-hmm-frozen-extension-status-loses-historical-jobs-behind-daily-rows-and.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2295",
+  "closed_at": "2026-12-01T17:21:29.992687Z",
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-01T08:12:11.992634Z",
+  "description": "Snapshot history contains completed and failed frozen jobs. The config route returns ten daily rows even with the registered frozen job ID.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261201-ba262bac4592",
+      "timestamp": "2026-12-01T08:12:11.992617Z"
+    }
+  ],
+  "evidence_uris": [
+    "tests/aistock_validation/bugs/20261020_BUG-2007-hmm-frozen-extension-omits-explicit-legal-qe-portfolio-subwindow-after-m.json"
+  ],
+  "expected": "Scope by config and frozen mode before the history limit. An explicit job ID retrieves exactly its historical frozen job in this config. Preserve failed job history and existing daily/snapshot callers.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/routers/hmm_training.py",
+      "backend/services/hmm_training_service.py",
+      "backend/tests/hmm_data_source/test_coefficient_extension.py",
+      "tests/aistock_validation/bugs/20261201_BUG-2295-hmm-frozen-extension-status-loses-historical-jobs-behind-daily-rows-and.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/routers/hmm_training.py",
+      "backend/services/hmm_training_service.py",
+      "backend/tests/hmm_data_source/test_coefficient_extension.py",
+      "tests/aistock_validation/bugs/20261201_BUG-2295-hmm-frozen-extension-status-loses-historical-jobs-behind-daily-rows-and.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/routers/hmm_training.py",
+        "backend/services/hmm_training_service.py",
+        "backend/tests/hmm_data_source/test_coefficient_extension.py"
+      ],
+      "impacted_modules": [
+        "hmm",
+        "qe.core",
+        "selection_center",
+        "paper_v2"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/routers/hmm_training.py",
+          "impact_modules": [
+            "qe.core",
+            "selection_center",
+            "paper_v2"
+          ],
+          "primary_module": "hmm",
+          "risk_level": "high",
+          "rule_id": "hmm_services"
+        },
+        {
+          "file": "backend/services/hmm_training_service.py",
+          "impact_modules": [
+            "qe.core",
+            "selection_center",
+            "paper_v2"
+          ],
+          "primary_module": "hmm",
+          "risk_level": "high",
+          "rule_id": "hmm_services"
+        },
+        {
+          "file": "backend/tests/hmm_data_source/test_coefficient_extension.py",
+          "impact_modules": [
+            "qe.core",
+            "selection_center",
+            "paper_v2"
+          ],
+          "primary_module": "hmm",
+          "risk_level": "high",
+          "rule_id": "hmm_services"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/routers/hmm_training.py",
+        "backend/services/hmm_training_service.py",
+        "backend/tests/hmm_data_source/test_coefficient_extension.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/routers/hmm_training.py",
+      "backend/services/hmm_training_service.py",
+      "backend/tests/hmm_data_source/test_coefficient_extension.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/routers/hmm_training.py",
+      "backend/services/hmm_training_service.py",
+      "backend/tests/hmm_data_source/test_coefficient_extension.py"
+    ]
+  },
+  "first_seen_at": "2026-12-01T08:12:11.992634Z",
+  "fix_branch": null,
+  "fix_commit": "92b1d110f4f1197c4c0ec7b37bfbcd677852723c",
+  "fixed_at": "2026-12-01T08:34:45Z",
+  "github_issue_number": 7499,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7499",
+  "last_seen_at": "2026-12-01T08:12:11.992634Z",
+  "module": "hmm",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7500",
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repair_progress": "Fixed config readback scope and optional job_id in the existing HMM GET/query. Frozen-mode filtering occurs before LIMIT; preserves unsuccessful jobs, permissions, and the mixed-mode snapshot history. Validation: 77 non-integration coefficient-extension tests passed. Historical replay covered 39 immutable rows, cross-config and daily pins, missing and malformed IDs. Live runtime acceptance pending user restart; original failed job remains immutable.",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "hmm_data_source_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/hmm-training/configs/fc0683a9-6ca0-4d55-b053-17c2360c3c40/coefficient-extension?job_id=0b8bb408-298d-4340-8654-96f689ecfb2d",
+    "fresh_process_evidence": [
+      "Fresh AIstock Python loaded backend.routers.hmm_training, backend.routers.health and HMMTrainingService from the task checkout. In-process GET with read-only historical inputs replayed 39 actual rows through the amended SQL using a query-only SQLite SELECT fixture. Frozen registered and original failed rows matched direct historical GETs. The pinned existing formal semantic validator passed for 0b8bb408-298d-4340-8654-96f689ecfb2d and rejected the failed and ambiguous histories. No runtime activation, writes or fitting."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_cleanup_receipts/hmm-postrestart-20261202-010738/BUG-2295-final-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2295",
+      "business_smoke_semantic": {
+        "contract_id": "hmm_frozen_coefficient_extension",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "51f68baf253110d5a517f2835924549cd9f9e70a2f80336f16205bf2f24d5e3c",
+      "expected_identity": "92b1d110f4f1197c4c0ec7b37bfbcd677852723c",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-01T17:21:23.154579Z",
+      "mode": "read_only",
+      "observed_identity": "0c89a8378b1c8f421e1c917f3ba23cf68beb2510",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "2bda62d1dc5a3e9932c9d9528bac5114f95a11ad2111ee19e4d1729ec323fdf9",
+      "receipt_sha256": "45c0d7f2cffa24851f708976ae6cc3a1b8ee10cc793d3b5aa7d843f27dc960e2",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "b878164d539d245a8cf0eec69b698e5738edacc533700d95fcd734508f640f4c",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
+    "provisional": false,
+    "runtime_identity_match": true,
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P2",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2295",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "4910a1731756f242",
+    "recorded_at": "2026-12-01T08:35:51.045045Z",
+    "runtime_contract_digest": "51f68baf253110d5a517f2835924549cd9f9e70a2f80336f16205bf2f24d5e3c",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "fee9f354bf565e3b547120f5bc405b351d65a449",
+    "source_merge_commit": "92b1d110f4f1197c4c0ec7b37bfbcd677852723c",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7500",
+    "validation_evidence": [
+      "python -m nox -s l0 -> passed",
+      "pytest -q backend/tests/hmm_data_source/test_coefficient_extension.py -m (not integration) -> 77 passed"
+    ],
+    "validation_evidence_digest": "cd6b3a52e64eea8b3397ed6c88f2ac6d61248f2d83e6537b7188fc69c4ce8e21"
+  },
+  "status": "verified",
+  "suspected_modules": [
+    "hmm"
+  ],
+  "title": "HMM frozen extension status loses historical jobs behind daily rows and ignores job_id",
+  "trigger_condition": {
+    "fingerprint": "ba262bac4592cf314f95ee47",
+    "source_event_id": "FE-20261201-ba262bac4592"
+  },
+  "validation_evidence": [
+    "python -m nox -s l0 -> passed",
+    "pytest -q backend/tests/hmm_data_source/test_coefficient_extension.py -m (not integration) -> 77 passed"
+  ],
+  "verification_budget": {
+    "budget": "light",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "hmm",
+        "hmm_data_source"
+      ],
+      "plans": [
+        "hmm_data_source_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "25-35%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "light",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "hmm",
+          "hmm_data_source"
+        ],
+        "plans": [
+          "hmm_data_source_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "25-35%"
+    }
+  }
+}

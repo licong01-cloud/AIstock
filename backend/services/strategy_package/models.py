@@ -22,6 +22,7 @@ class SourceType(str, Enum):
     QE_EVOLUTION_LOOP = "qe_evolution_loop"
     CANDIDATE_STRATEGY_PACKAGE = "candidate_strategy_package"
     MULTI_ALPHA_COMBINE_RUN = "multi_alpha_combine_run"
+    VERIFIED_QE_REPLAY = "verified_qe_replay"
 
 
 class AlphaMode(str, Enum):

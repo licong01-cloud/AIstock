@@ -21,7 +21,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 from threading import Thread
@@ -67,6 +67,16 @@ DIAGNOSTIC_BACKTEST_SOURCE_TYPE = "qe_mlruns_pred_pkl_v1"
 DIAGNOSTIC_BACKTEST_SCOPE = "diagnostic_backtest_only"
 
 
+class _RuntimeCachePath(type(Path())):
+    """An ordinary platform Path retaining its returned node-source lifetime.
+
+    The legacy (path, origin) API stays unchanged: unpacking its pair must not
+    destroy the scratch directory while the returned path is still in use.
+    """
+
+    cache_lifetime: tempfile.TemporaryDirectory
+
+
 @dataclass(frozen=True)
 class QEExperimentRuntimeSource:
     experiment_id: str
@@ -85,6 +95,7 @@ class QEExperimentRuntimeSource:
     source_workspace_type: str = "aistock_node_api_cache"
     package_id: str | None = None
     manifest_sha256: str | None = None
+    cache_lifetime: tempfile.TemporaryDirectory | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -130,6 +141,8 @@ class PreparedInferenceWorkspace:
     # 'package_asset' = package-owned immutable asset blob; 'unavailable' is
     # reserved for failed runs written from upstream error handlers.
     model_params_origin: ModelParamsOrigin = "node"
+    cache_lifetime: tempfile.TemporaryDirectory | None = field(default=None, repr=False, compare=False)
+    source_cache_lifetime: tempfile.TemporaryDirectory | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -785,6 +798,8 @@ class QEExperimentRuntimeAssetResolver:
         factor_set: list[FactorAsset],
         runtime_assets: RuntimeAssetManifest | None,
         cache_namespace: str | None = None,
+        observation_panel: dict[str, Any] | None = None,
+        reference_factor_set: list[FactorAsset] | None = None,
     ) -> QEExperimentRuntimeSource:
         """Resolve one MULTI_ALPHA leg strictly from parent package-owned assets."""
 
@@ -800,6 +815,8 @@ class QEExperimentRuntimeAssetResolver:
             factor_set_override=factor_set,
             runtime_assets_override=runtime_assets,
             cache_namespace=leg_namespace,
+            observation_panel=observation_panel,
+            reference_factor_set=reference_factor_set,
         )
 
     def load_frozen_source_for_strategy_package(
@@ -826,6 +843,8 @@ class QEExperimentRuntimeAssetResolver:
         factor_set_override: list[FactorAsset] | None = None,
         runtime_assets_override: RuntimeAssetManifest | None = None,
         cache_namespace: str | None = None,
+        observation_panel: dict[str, Any] | None = None,
+        reference_factor_set: list[FactorAsset] | None = None,
     ) -> QEExperimentRuntimeSource:
         package_key = str(package_id or manifest.package_id or "").strip()
         manifest_sha = str(manifest.manifest_sha256 or "").strip().lower()
@@ -849,7 +868,8 @@ class QEExperimentRuntimeAssetResolver:
         )
         if namespace:
             source_dir = source_dir / namespace
-        self._reset_cache_dir(source_dir)
+        cache_lifetime = self._new_cache_dir(source_dir)
+        source_dir = Path(cache_lifetime.name)
         factors_dir = source_dir / "factors"
         model_dir = source_dir / "mlruns" / "package_asset" / "artifacts"
         factors_dir.mkdir(parents=True, exist_ok=True)
@@ -857,9 +877,18 @@ class QEExperimentRuntimeAssetResolver:
 
         factor_names: list[str] = []
         factors = list(factor_set_override) if factor_set_override is not None else list(manifest.factor_set)
+        model_factor_names = {_runtime_factor_name(factor, package_id=package_key) for factor in factors}
+        by_name = {_runtime_factor_name(factor, package_id=package_key): factor for factor in factors}
+        for factor in reference_factor_set or []:
+            name = _runtime_factor_name(factor, package_id=package_key)
+            if name in by_name and by_name[name].sha256 != factor.sha256:
+                raise PackageAssetInvalidError("reference factor conflicts with a frozen model factor")
+            by_name[name] = factor
+        factors = list(by_name.values())
         for factor in factors:
             factor_name = _runtime_factor_name(factor, package_id=package_key)
-            factor_names.append(factor_name)
+            if factor_name in model_factor_names:
+                factor_names.append(factor_name)
             payload = self._read_package_asset_bytes(
                 asset_ref=factor.asset_ref,
                 expected_sha256=factor.sha256,
@@ -874,19 +903,19 @@ class QEExperimentRuntimeAssetResolver:
                 package_id=package_key,
             )
 
-        model_payload = self._read_package_asset_bytes(
-            asset_ref=model_asset.asset_ref,
-            expected_sha256=model_asset.sha256,
-            package_id=package_key,
-            asset_kind="model_weight",
-            logical_name=str(model_asset.model_id),
-        )
-        _write_inside_runtime_source(
-            model_dir / "params.pkl",
-            model_payload,
-            source_dir=source_dir,
-            package_id=package_key,
-        )
+        try:
+            self.asset_store.materialize_file(
+                model_asset.asset_ref, model_dir / "params.pkl",
+                sha256=model_asset.sha256, size_bytes=model_asset.size_bytes,
+            )
+        except PackageAssetInvalidError as exc:
+            raise PackageAssetInvalidError(
+                exc.message,
+                context={
+                    **(exc.context or {}), "package_id": package_key,
+                    "asset_kind": "model_weight", "logical_name": str(model_asset.model_id),
+                },
+            ) from exc
         if model_asset.preprocessor_asset is not None:
             processor = model_asset.preprocessor_asset
             processor_payload = self._read_package_asset_bytes(
@@ -920,6 +949,8 @@ class QEExperimentRuntimeAssetResolver:
         source_evidence = manifest.source_evidence if isinstance(manifest.source_evidence, dict) else {}
         backtest_context = manifest.backtest_context if isinstance(manifest.backtest_context, dict) else {}
         custom_params = _manifest_runtime_custom_params(manifest, runtime_assets_override=runtime_assets_override)
+        if observation_panel is not None:
+            custom_params["observation_panel"] = dict(observation_panel)
         data_split = _manifest_runtime_data_split(source_evidence, backtest_context)
         experiment_id = _manifest_runtime_experiment_id(manifest)
         return QEExperimentRuntimeSource(
@@ -936,6 +967,7 @@ class QEExperimentRuntimeAssetResolver:
             source_workspace_type="strategy_package_asset_store",
             package_id=package_key,
             manifest_sha256=manifest_sha,
+            cache_lifetime=cache_lifetime,
         )
 
     def _materialize_alpha158_conf(
@@ -1863,6 +1895,7 @@ class QEExperimentRuntimeAssetResolver:
             custom_params=custom_params,
             data_split=data_split,
             model_params_origin=model_params_origin,
+            cache_lifetime=getattr(asset_workspace, "cache_lifetime", None),
             qe_task_id=qe_task_id,
             qe_loop_id=qe_loop_id,
             execution_node_id=execution_node_id,
@@ -1884,6 +1917,14 @@ class QEExperimentRuntimeAssetResolver:
         if artifact_config and not isinstance(artifact_config, dict):
             raise RuntimeConfigInvalidError("selection_artifact_config must be an object")
 
+        input_readiness = None
+        if "input_readiness_by_package" in artifact_config:
+            from backend.services.data_integrity.inputs import check_binding, InputReadinessError
+            input_readiness = artifact_config["input_readiness_by_package"].get(package_id)
+            check_binding(input_readiness)
+            if input_readiness["manifest_sha256"] != manifest_sha256:
+                raise InputReadinessError("workspace manifest differs from input readiness binding")
+
         source_conf = self._resolve_conf_path(source)
         factor_source_dir = self._resolve_factor_source_dir(source)
         factor_order_resolution = self._build_factor_order(
@@ -1894,6 +1935,9 @@ class QEExperimentRuntimeAssetResolver:
             factor_source_dir,
             factor_order_resolution.dynamic_factors,
         )
+        observation_panel = (source.custom_params or {}).get("observation_panel")
+        if observation_panel is not None:
+            factor_files.update(self._resolve_factor_files(factor_source_dir, observation_panel["reference_factor_names"]))
         model_source_path, model_candidate_count = self._resolve_model_params_path(source, artifact_config)
 
         cache_key = manifest_sha256[:16] if manifest_sha256 else "unfrozen_manifest"
@@ -1901,11 +1945,15 @@ class QEExperimentRuntimeAssetResolver:
         if namespace:
             cache_key = f"{cache_key}__{namespace}"
         workspace_path = self.cache_root / package_id / cache_key
-        self._reset_cache_dir(workspace_path)
+        cache_lifetime = self._new_cache_dir(workspace_path)
+        workspace_path = Path(cache_lifetime.name)
         (workspace_path / "model").mkdir(parents=True, exist_ok=True)
 
         model_dest = workspace_path / "model" / "params.pkl"
-        shutil.copy2(model_source_path, model_dest)
+        if source.model_params_origin == "package_asset":
+            os.link(model_source_path, model_dest)
+        else:
+            shutil.copy2(model_source_path, model_dest)
         model_code_source = source.asset_workspace_path / "model.py"
         if model_code_source.exists() and model_code_source.is_file():
             shutil.copy2(model_code_source, workspace_path / "model" / "model.py")
@@ -1980,6 +2028,8 @@ class QEExperimentRuntimeAssetResolver:
                 {
                     "schema_version": 1,
                     "task_id": package_id,
+                    "input_readiness": input_readiness,
+                    "observation_panel": observation_panel,
                     "source": AUTHORITATIVE_SELECTION_SOURCE_TYPE,
                     "primary_assets": {
                         "model_weight_relpath": "model/params.pkl",
@@ -2031,6 +2081,8 @@ class QEExperimentRuntimeAssetResolver:
             model_candidate_count=model_candidate_count,
             dataset_processor_path=dataset_processor_dest,
             model_params_origin=source.model_params_origin,
+            cache_lifetime=cache_lifetime,
+            source_cache_lifetime=source.cache_lifetime,
         )
 
     def _materialize_runtime_source_from_node(
@@ -2047,7 +2099,7 @@ class QEExperimentRuntimeAssetResolver:
     ) -> tuple[Path, ModelParamsOrigin]:
         """Materialize a QE runtime source workspace from the node API.
 
-        Returns the (source_dir, origin) tuple. ``origin`` is ``'node'`` when
+        Returns (source_dir, origin). ``origin`` is ``'node'`` when
         ``download_mlruns_params`` succeeded; ``'cache'`` only when both
         ``allow_cache_fallback=True`` AND the node fetch failed but a local
         cache hit replaced the params.
@@ -2066,7 +2118,9 @@ class QEExperimentRuntimeAssetResolver:
             / _safe_cache_component(qe_task_id)
             / _safe_cache_component(qe_loop_id)
         )
-        self._reset_cache_dir(source_dir)
+        cache_lifetime = self._new_cache_dir(source_dir)
+        source_dir = _RuntimeCachePath(cache_lifetime.name)
+        source_dir.cache_lifetime = cache_lifetime
 
         # Mutable origin holder threaded into the inner async closure so the
         # return value reflects the actual provenance of params.pkl.
@@ -2227,17 +2281,20 @@ class QEExperimentRuntimeAssetResolver:
                 },
             ) from exc
 
-    def _reset_cache_dir(self, path: Path) -> None:
+    def _new_cache_dir(self, path: Path) -> tempfile.TemporaryDirectory:
         cache_root = self.cache_root.resolve(strict=False)
         target = path.resolve(strict=False)
         if target == cache_root or cache_root not in target.parents:
             raise ArtifactGenerationFailedError(
-                "refusing to reset a path outside the StrategyPackage runtime cache",
+                "refusing to create a path outside the StrategyPackage runtime cache",
                 context={"path": str(path), "cache_root": str(self.cache_root)},
             )
-        if path.exists():
-            shutil.rmtree(path)
         path.mkdir(parents=True, exist_ok=True)
+        # One atomic request directory per materialization, including remote
+        # sources. Never erase another reader sharing the package/seed/date.
+        # The source/prepared objects own the lifetime; prepared also retains
+        # the source lease. The last reader releases only its own scratch tree.
+        return tempfile.TemporaryDirectory(prefix="request_", dir=path)
 
     async def _download_workspace_file(
         self,

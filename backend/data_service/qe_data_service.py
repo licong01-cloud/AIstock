@@ -85,6 +85,11 @@ class _DataCache:
 
     def get(self, func_name: str, instruments: List[str], start_date: str, end_date: str) -> Optional[pd.DataFrame]:
         key = self._make_key(func_name, instruments, start_date, end_date)
+        from backend.db.pg_pool import captured_read_cache
+        captured = captured_read_cache()
+        if captured is not None:
+            value = captured.get((id(self), key))
+            return value.copy() if value is not None else None
         with self._lock:
             entry = self._store.get(key)
             if entry is None:
@@ -98,6 +103,11 @@ class _DataCache:
     def set(self, func_name: str, instruments: List[str], start_date: str, end_date: str,
             df: pd.DataFrame, ttl_seconds: Optional[int] = None) -> None:
         key = self._make_key(func_name, instruments, start_date, end_date)
+        from backend.db.pg_pool import captured_read_cache
+        captured = captured_read_cache()
+        if captured is not None:
+            captured[(id(self), key)] = df.copy()
+            return
         ttl = ttl_seconds if ttl_seconds is not None else self._default_ttl
         with self._lock:
             self._store[key] = (df, time.time() + ttl)
@@ -264,7 +274,7 @@ def _build_multiindex_df(df: pd.DataFrame, prefix: str) -> pd.DataFrame:
     return result.sort_index()
 
 
-def _load_sw_l2_member_intervals(conn, ts_codes: List[str]) -> pd.DataFrame:
+def _load_sw_l2_member_intervals(conn, ts_codes: List[str], *, window=None) -> pd.DataFrame:
     """加载给定股票的申万 L2 归属区间（in_date/out_date）。数据量小（每股少量区间）。"""
     if not ts_codes:
         return pd.DataFrame(columns=["ts_code", "l2_code", "in_date", "out_date"])
@@ -274,8 +284,27 @@ def _load_sw_l2_member_intervals(conn, ts_codes: List[str]) -> pd.DataFrame:
         FROM market.sw_index_member
         WHERE ts_code IN ({placeholders})
     """
+    params = ts_codes
+    if window is not None:
+        start, end = window
+        # merge_asof chooses the most recent start before testing its end.
+        # Keep that anchor even when it expired, then add changes in the window.
+        sql = f"""
+            WITH relevant AS (
+                SELECT ts_code, l2_code, in_date, out_date
+                FROM market.sw_index_member
+                WHERE ts_code IN ({placeholders}) AND in_date <= %s
+            ), anchors AS (
+                SELECT ts_code, max(in_date) AS in_date
+                FROM relevant WHERE in_date < %s GROUP BY ts_code
+            )
+            SELECT r.ts_code, r.l2_code, r.in_date, r.out_date FROM relevant r
+            LEFT JOIN anchors a ON a.ts_code = r.ts_code AND a.in_date = r.in_date
+            WHERE r.in_date >= %s OR a.ts_code IS NOT NULL
+        """
+        params = [*ts_codes, end, start, start]
     with conn.cursor() as cur:
-        cur.execute(sql, ts_codes)
+        cur.execute(sql, params)
         rows = cur.fetchall()
     return pd.DataFrame(rows, columns=["ts_code", "l2_code", "in_date", "out_date"])
 
@@ -689,6 +718,8 @@ def load_bak_basic(
     instruments: List[str],
     start_date: Union[str, date],
     end_date: Union[str, date],
+    *,
+    pointwise_only: bool = False,
 ) -> pd.DataFrame:
     """
     加载历史基本面数据，输出 bb_* 前缀字段。
@@ -704,12 +735,14 @@ def load_bak_basic(
         instruments, source="load_bak_basic", start_date=start, end_date=end
     )
 
-    cached = _CACHE.get("load_bak_basic", ts_codes, start.isoformat(), end.isoformat())
+    cached = None if pointwise_only else _CACHE.get("load_bak_basic", ts_codes, start.isoformat(), end.isoformat())
     if cached is not None:
         logger.debug("load_bak_basic: 缓存命中")
         return cached
 
     placeholders = ",".join(["%s"] * len(ts_codes))
+    listing_join = "" if pointwise_only else "INNER JOIN market.stock_basic s ON b.ts_code = s.ts_code"
+    listing_rule = "" if pointwise_only else "AND b.trade_date >= s.list_date + INTERVAL '365 days'"
     sql = f"""
         SELECT b.trade_date, b.ts_code,
                b.pe_dyn, b.total_assets, b.liquid_assets, b.fixed_assets,
@@ -717,10 +750,10 @@ def load_bak_basic(
                b.undp, b.per_undp, b.rev_yoy, b.profit_yoy,
                b.gpr, b.npr, b.holder_num
         FROM market.bak_basic b
-        INNER JOIN market.stock_basic s ON b.ts_code = s.ts_code
+        {listing_join}
         WHERE b.ts_code IN ({placeholders})
           AND b.trade_date >= %s AND b.trade_date <= %s
-          AND b.trade_date >= s.list_date + INTERVAL '365 days'
+          {listing_rule}
         ORDER BY b.trade_date, b.ts_code
     """
     params = ts_codes + [start.isoformat(), end.isoformat()]
@@ -733,8 +766,66 @@ def load_bak_basic(
 
     df = df.rename(columns=BAK_BASIC_FIELD_MAP)
     result = _build_multiindex_df(df, "bb_")
-    _CACHE.set("load_bak_basic", ts_codes, start.isoformat(), end.isoformat(), result)
+    if not pointwise_only:
+        _CACHE.set("load_bak_basic", ts_codes, start.isoformat(), end.isoformat(), result)
     return result
+
+
+
+def load_bak_basic_growth_history(
+    instruments: List[str], start: date, end: date, *, keep_from: date,
+) -> pd.DataFrame:
+    """Read the two raw growth fields with lossless run-length compression before the model window."""
+    ts_codes = _normalize_and_validate_instruments(
+        instruments, source="load_bak_basic_growth_history", start_date=start, end_date=end,
+    )
+    if not start <= keep_from <= end:
+        raise ValueError("Quarterly growth history boundaries are invalid")
+    sql = """
+        WITH observations AS (
+            SELECT b.trade_date, b.ts_code, b.rev_yoy, b.profit_yoy,
+                   lag(b.rev_yoy) OVER by_stock AS previous_revenue,
+                   lag(b.profit_yoy) OVER by_stock AS previous_profit
+            FROM market.bak_basic b
+            INNER JOIN market.stock_basic s ON b.ts_code = s.ts_code
+            WHERE b.ts_code = ANY(%s) AND b.trade_date BETWEEN %s AND %s
+              AND b.trade_date >= s.list_date + INTERVAL '365 days'
+            WINDOW by_stock AS (PARTITION BY b.ts_code ORDER BY b.trade_date)
+        )
+        SELECT trade_date, ts_code, rev_yoy, profit_yoy
+        FROM observations
+        WHERE trade_date >= %s OR rev_yoy IS DISTINCT FROM previous_revenue
+                              OR profit_yoy IS DISTINCT FROM previous_profit
+        ORDER BY trade_date, ts_code
+    """
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(sql, (ts_codes, start, end, keep_from))
+        observations = pd.DataFrame.from_records(
+            cur.fetchall(), columns=["trade_date", "ts_code", "rev_yoy", "profit_yoy"],
+            coerce_float=True,
+        )
+    observations["datetime"] = pd.to_datetime(observations.pop("trade_date"))
+    observations["instrument"] = observations.pop("ts_code").map(_normalize_instrument)
+    return observations.set_index(["datetime", "instrument"]).rename(
+        columns={"rev_yoy": "bb_rev_yoy", "profit_yoy": "bb_profit_yoy"},
+    ).astype("float32")
+
+
+def project_bak_basic_listings(frame: pd.DataFrame, instruments: List[str], start: date, end: date) -> pd.DataFrame:
+    """Apply the native BAK listing rule to pointwise rows in the caller's snapshot."""
+    if frame.empty:
+        return frame
+    ts_codes = _normalize_and_validate_instruments(instruments, source="load_bak_basic", start_date=start, end_date=end)
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("""
+            SELECT ts_code, list_date + INTERVAL '365 days'
+            FROM market.stock_basic
+            WHERE ts_code = ANY(%s) AND list_date IS NOT NULL
+        """, (ts_codes,))
+        eligible_dates = dict(cur.fetchall())
+    days = frame.index.get_level_values("datetime")
+    eligible = pd.to_datetime(frame.index.get_level_values("instrument").map(eligible_dates))
+    return frame.loc[days >= eligible]
 
 
 def load_cyq_perf(
@@ -785,6 +876,9 @@ def load_sector_data(
     instruments: List[str],
     start_date: Union[str, date],
     end_date: Union[str, date],
+    *,
+    restrict_membership_window: bool = False,
+    pointwise_only: bool = False,
 ) -> pd.DataFrame:
     """
     加载申万 L2 行业板块数据（展开到个股级别），输出 sw2_* 前缀字段
@@ -800,7 +894,7 @@ def load_sector_data(
         instruments, source="load_sector_data", start_date=start, end_date=end
     )
 
-    cached = _CACHE.get("load_sector_data", ts_codes, start.isoformat(), end.isoformat())
+    cached = None if pointwise_only else _CACHE.get("load_sector_data", ts_codes, start.isoformat(), end.isoformat())
     if cached is not None:
         logger.debug("load_sector_data: 缓存命中")
         return cached
@@ -820,32 +914,43 @@ def load_sector_data(
         df = pd.read_sql(sql, conn, params=params)
         if df.empty:
             return pd.DataFrame()
-        l2_code_map = load_sw_l2_code_map(conn)
-        members = _load_sw_l2_member_intervals(conn, ts_codes)
-
-    # 按 (datetime,instrument) 编码 l2_code_id（PIT as-of，见 _asof_l2_codes）。
-    # 用 pandas merge_asof 而非逐行 SQL LATERAL：后者在全市场规模下会 statement timeout。
-    l2_codes = _asof_l2_codes(df["trade_date"], df["ts_code"], members)
-    l2_index = pd.MultiIndex.from_arrays(
-        [pd.to_datetime(df["trade_date"]), df["ts_code"].apply(_normalize_instrument)],
-        names=["datetime", "instrument"],
-    )
-    encoded = pd.Series(
-        np.asarray(encode_l2_codes(l2_codes, l2_code_map), dtype=np.int16),
-        index=l2_index,
-    )
-    encoded = encoded[~encoded.index.duplicated(keep="last")]
-
-    # sw2_* 数值列（float32，逐值不变）
-    result = _build_multiindex_df(df, "sw2_")
-    # 追加整数 l2_code_id（未知/未匹配=-1），按索引对齐；不改任何 sw2_* 值
-    result["l2_code_id"] = (
-        encoded.reindex(result.index).fillna(UNKNOWN_L2_CODE_ID).astype(np.int16)
-    )
-    _warn_low_l2_code_coverage(result)
+        result = _build_multiindex_df(df, "sw2_")
+        if pointwise_only:
+            return result
+        window = (start, end) if restrict_membership_window else None
+        result = _project_sector_membership(conn, result, ts_codes, window=window)
 
     _CACHE.set("load_sector_data", ts_codes, start.isoformat(), end.isoformat(), result)
     return result
+
+
+def _project_sector_membership(conn, frame: pd.DataFrame, ts_codes: List[str], *, window) -> pd.DataFrame:
+    from backend.db.pg_pool import captured_read_cache
+
+    cache = captured_read_cache()
+    cache_key = ("qe_data_service.sw_l2_code_map",)
+    l2_code_map = cache.get(cache_key) if cache is not None else None
+    if l2_code_map is None:
+        l2_code_map = load_sw_l2_code_map(conn)
+        if cache is not None:
+            cache[cache_key] = l2_code_map
+    members = (_load_sw_l2_member_intervals(conn, ts_codes, window=window)
+               if window is not None else _load_sw_l2_member_intervals(conn, ts_codes))
+    l2_codes = _asof_l2_codes(frame.index.get_level_values("datetime"),
+                             frame.index.get_level_values("instrument"), members)
+    result = frame.copy(deep=False)
+    result["l2_code_id"] = np.asarray(encode_l2_codes(l2_codes, l2_code_map), dtype=np.int16)
+    _warn_low_l2_code_coverage(result)
+    return result
+
+
+def project_sector_membership(frame: pd.DataFrame, instruments: List[str], start: date, end: date) -> pd.DataFrame:
+    """Resolve the industry reference for visible rows under the current snapshot."""
+    if frame.empty:
+        return frame
+    ts_codes = _normalize_and_validate_instruments(instruments, source="load_sector_data", start_date=start, end_date=end)
+    with get_conn() as conn:
+        return _project_sector_membership(conn, frame, ts_codes, window=(start, end))
 
 
 def load_margin_detail(
@@ -972,7 +1077,7 @@ def compute_daily_basic_precomputed_factors(
     else:
         out["liquidity_vol_ratio"] = np.nan
 
-    return out.sort_index()
+    return out if out.index.is_monotonic_increasing else out.sort_index()
 
 
 def _asof_fill_static_prefixes_to_target_index(
@@ -981,6 +1086,7 @@ def _asof_fill_static_prefixes_to_target_index(
     *,
     prefixes: Iterable[str] = LIVE_ASOF_STATIC_PREFIXES,
     columns: Iterable[str] = LIVE_ASOF_STATIC_COLUMNS,
+    assembly_timings: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     """Fill slow PIT datasets onto the live daily-bar index from DB rows only."""
     if df is None or df.empty or not isinstance(df.index, pd.MultiIndex):
@@ -998,25 +1104,56 @@ def _asof_fill_static_prefixes_to_target_index(
     if not fill_cols:
         return df.reindex(target_index)
 
-    target_index = target_index.drop_duplicates()
-    union_index = df.index.union(target_index).drop_duplicates()
-    filled_source = df[fill_cols].reindex(union_index)
-
-    if "datetime" not in filled_source.index.names or "instrument" not in filled_source.index.names:
+    if not target_index.is_unique:
+        target_index = target_index.drop_duplicates()
+    same_domain = df.index.names == target_index.names and df.index.equals(target_index)
+    union_index = target_index if same_domain else df.index.union(target_index)
+    if not union_index.is_unique:
+        union_index = union_index.drop_duplicates()
+    if "datetime" not in union_index.names or "instrument" not in union_index.names:
         return df.reindex(target_index)
-
-    filled = (
-        filled_source.reorder_levels(["instrument", "datetime"])
-        .sort_index()
-        .groupby(level="instrument", group_keys=False)
-        .ffill()
-        .reorder_levels(["datetime", "instrument"])
-        .sort_index()
-        .reindex(target_index)
-    )
+    if not target_index.is_monotonic_increasing:
+        target_index = target_index.sort_values()
     result = df.reindex(target_index)
-    result.loc[:, fill_cols] = filled
-    return result.sort_index()
+    if list(union_index.names) == ["datetime", "instrument"]:
+        # In date-major order each instrument's subsequence is chronological.
+        # Forward fill can work on the interleaved rows without sorting a
+        # second complete copy of the wide history in each direction.
+        if not union_index.is_monotonic_increasing:
+            union_index = union_index.sort_values()
+        if same_domain or union_index.equals(target_index):
+            fill_input = result[fill_cols]
+        else:
+            fill_input = df[fill_cols].reindex(union_index)
+        # The instrument codes already describe the chronological subsequence
+        # of each stock. Avoid materializing a full string instrument column.
+        codes = fill_input.index.codes[1]
+        groups = codes if not (codes < 0).any() else None
+        filled = (fill_input.groupby(groups, sort=False).ffill() if groups is not None else
+                  fill_input.groupby(level="instrument", sort=False).ffill())
+    else:
+        filled = (
+            df[fill_cols].reindex(union_index)
+            .reorder_levels(["instrument", "datetime"]).sort_index()
+            .groupby(level="instrument", group_keys=False).ffill()
+            .reorder_levels(["datetime", "instrument"]).sort_index()
+        )
+    filled = filled if filled.index.equals(target_index) else filled.reindex(target_index)
+    started = time.perf_counter()
+    if result.columns.is_unique:
+        target_dtypes = result.dtypes
+        for position, column in zip(result.columns.get_indexer(fill_cols), fill_cols, strict=True):
+            if target_dtypes[column] == filled[column].dtype:
+                # The row index and dtype already match. Replacing the
+                # column avoids a wide pandas label-based update.
+                result.isetitem(position, filled[column])
+            else:
+                result.loc[:, column] = filled[column]
+    else:
+        result.loc[:, fill_cols] = filled
+    if assembly_timings is not None:
+        assembly_timings["asof_writeback"] += time.perf_counter() - started
+    return result
 
 
 def build_static_factors(
@@ -1025,6 +1162,9 @@ def build_static_factors(
     end_date: Union[str, date],
     *,
     asof_fill_slow_static: bool = False,
+    asof_fill_prefixes: Iterable[str] = LIVE_ASOF_STATIC_PREFIXES,
+    price_history: pd.DataFrame | None = None,
+    assembly_timings: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     """
     构建完整的 static_factors 数据集，与 generate_static_factors_bundle.py 生成的
@@ -1062,9 +1202,10 @@ def build_static_factors(
     df_cp_raw = load_cyq_perf(instruments, start_date, end_date)
     df_sd_raw = load_sector_data(instruments, start_date, end_date)
     df_md_raw = load_margin_detail(instruments, start_date, end_date)
-    df_pv     = load_daily_pv(instruments, start_date, end_date)
+    df_pv = price_history if price_history is not None else load_daily_pv(instruments, start_date, end_date)
 
     # 2. 计算派生因子
+    started = time.perf_counter()
     df_mf_derived  = compute_moneyflow_derived_factors(df_mf_raw, df_pv)
     df_db_precomp  = compute_daily_basic_precomputed_factors(df_db_raw)
 
@@ -1076,8 +1217,11 @@ def build_static_factors(
             df_pv["close"].groupby(level="instrument").pct_change(10)
         )
         logger.debug(f"  PriceStrength_10D: {df_price_momentum.shape}")
+    if assembly_timings is not None:
+        assembly_timings["derived"] += time.perf_counter() - started
 
     # 3. 合并（与 generate_static_factors_bundle.py 的 left join 逻辑一致）
+    started = time.perf_counter()
     dfs: List[pd.DataFrame] = []
     for name, df in [
         ("daily_basic_raw",  df_db_raw),
@@ -1101,19 +1245,38 @@ def build_static_factors(
         return pd.DataFrame()
 
     df_merged = dfs[0].sort_index()
+    unique_index = all(df.index.is_unique and df.index.names == df_merged.index.names for df in dfs)
+    aligned = [df_merged]
+    columns = df_merged.columns
     for df_next in dfs[1:]:
-        df_next = df_next.sort_index()
-        overlap = df_merged.columns.intersection(df_next.columns)
+        overlap = columns.intersection(df_next.columns)
         if len(overlap) > 0:
             df_next = df_next.drop(columns=overlap)
         if df_next.empty:
             continue
-        df_merged = df_merged.join(df_next, how="left")
+        if unique_index:
+            # Align each source to the original left domain once. Joining one
+            # table at a time repeatedly copies all columns joined so far.
+            aligned.append(df_next if df_next.index.equals(df_merged.index) else df_next.reindex(df_merged.index))
+            columns = columns.append(df_next.columns)
+        else:
+            df_merged = df_merged.join(df_next.sort_index(), how="left")
+            columns = df_merged.columns
+    if len(aligned) > 1:
+        df_merged = pd.concat(aligned, axis=1, copy=False)
+    if assembly_timings is not None:
+        assembly_timings["left_alignment"] += time.perf_counter() - started
 
     if asof_fill_slow_static and df_pv is not None and not df_pv.empty and isinstance(df_pv.index, pd.MultiIndex):
-        df_merged = _asof_fill_static_prefixes_to_target_index(df_merged, df_pv.index)
+        started = time.perf_counter()
+        df_merged = _asof_fill_static_prefixes_to_target_index(
+            df_merged, df_pv.index, prefixes=asof_fill_prefixes, assembly_timings=assembly_timings,
+        )
+        if assembly_timings is not None:
+            assembly_timings["asof_fill"] += time.perf_counter() - started
 
-    df_merged = df_merged.sort_index()
+    if not df_merged.index.is_monotonic_increasing:
+        df_merged = df_merged.sort_index()
     logger.info(f"build_static_factors: 完成，shape={df_merged.shape}")
     return df_merged
 

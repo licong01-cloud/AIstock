@@ -1,0 +1,340 @@
+{
+  "actual": "Nightly 44594962096 and 44377071505 both time out on shard 2 despite the 600s budget.",
+  "allowed_write_scope": [
+    "backend/tests/simulation_execution/test_localsim_wait_budget_research.py",
+    "backend/tests/simulation_execution/test_localsim_period_research.py",
+    "backend/tests/simulation_execution/test_localsim_period_continuation.py",
+    "noxfile.py",
+    "tests/aistock_validation/bugs/20261120_BUG-2261-simulation-nightly-shard-stalls-on-repeated-wait-budget-fixture-preparat.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2261",
+  "closed_at": "2026-11-20T07:07:18Z",
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized.",
+    "Successful natural Nightly on a post-merge main revision with simulation_core_l2 selected and the full session receipt passing under its existing budget."
+  ],
+  "created_at": "2026-11-20T06:14:37.135585Z",
+  "description": "Nightly 44594962096 and 44377071505 both time out on shard 2 despite the 600s budget.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261120-5f3dc9295498",
+      "timestamp": "2026-11-20T06:14:37.135569Z"
+    }
+  ],
+  "evidence_uris": [
+    "https://github.com/licong01-cloud/AIstock/actions/runs/44594962096"
+  ],
+  "expected": "The complete simulation_core_l2 selection finishes and preserves native continuation and zero-recompute retry assertions within the existing 600 second budget.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/tests/simulation_execution/test_localsim_period_continuation.py",
+      "backend/tests/simulation_execution/test_localsim_period_research.py",
+      "backend/tests/simulation_execution/test_localsim_wait_budget_research.py",
+      "noxfile.py",
+      "tests/aistock_validation/bugs/20261120_BUG-2261-simulation-nightly-shard-stalls-on-repeated-wait-budget-fixture-preparat.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/tests/simulation_execution/test_localsim_period_continuation.py",
+      "backend/tests/simulation_execution/test_localsim_period_research.py",
+      "backend/tests/simulation_execution/test_localsim_wait_budget_research.py",
+      "noxfile.py",
+      "tests/aistock_validation/bugs/20261120_BUG-2261-simulation-nightly-shard-stalls-on-repeated-wait-budget-fixture-preparat.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/tests/simulation_execution/test_localsim_wait_budget_research.py",
+        "backend/tests/simulation_execution/test_localsim_period_research.py",
+        "backend/tests/simulation_execution/test_localsim_period_continuation.py",
+        "noxfile.py"
+      ],
+      "impacted_modules": [
+        "simulation.layer_foundation",
+        "simulation_runtime",
+        "paper_v2",
+        "miniqmt_execution_runtime",
+        "selection_center",
+        "strategy_package",
+        "validation.runner",
+        "validation.center",
+        "validation.guardrails",
+        "validation.module_quality",
+        "tests.backend",
+        "tests.frontend"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/tests/simulation_execution/test_localsim_wait_budget_research.py",
+          "impact_modules": [
+            "simulation_runtime",
+            "paper_v2",
+            "miniqmt_execution_runtime",
+            "selection_center",
+            "strategy_package"
+          ],
+          "primary_module": "simulation.layer_foundation",
+          "risk_level": "critical",
+          "rule_id": "simulation_layer_foundation_tests"
+        },
+        {
+          "file": "backend/tests/simulation_execution/test_localsim_period_research.py",
+          "impact_modules": [
+            "simulation_runtime",
+            "paper_v2",
+            "miniqmt_execution_runtime",
+            "selection_center",
+            "strategy_package"
+          ],
+          "primary_module": "simulation.layer_foundation",
+          "risk_level": "critical",
+          "rule_id": "simulation_layer_foundation_tests"
+        },
+        {
+          "file": "backend/tests/simulation_execution/test_localsim_period_continuation.py",
+          "impact_modules": [
+            "simulation_runtime",
+            "paper_v2",
+            "miniqmt_execution_runtime",
+            "selection_center",
+            "strategy_package"
+          ],
+          "primary_module": "simulation.layer_foundation",
+          "risk_level": "critical",
+          "rule_id": "simulation_layer_foundation_tests"
+        },
+        {
+          "file": "noxfile.py",
+          "impact_modules": [
+            "validation.center",
+            "validation.guardrails",
+            "validation.module_quality",
+            "tests.backend",
+            "tests.frontend"
+          ],
+          "primary_module": "validation.runner",
+          "risk_level": "high",
+          "rule_id": "noxfile_validation_runner"
+        }
+      ],
+      "risk_levels": [
+        "critical",
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/tests/simulation_execution/test_localsim_wait_budget_research.py",
+        "backend/tests/simulation_execution/test_localsim_period_research.py",
+        "backend/tests/simulation_execution/test_localsim_period_continuation.py",
+        "noxfile.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/tests/simulation_execution/test_localsim_wait_budget_research.py",
+      "backend/tests/simulation_execution/test_localsim_period_research.py",
+      "backend/tests/simulation_execution/test_localsim_period_continuation.py",
+      "noxfile.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/tests/simulation_execution/test_localsim_wait_budget_research.py",
+      "backend/tests/simulation_execution/test_localsim_period_research.py",
+      "backend/tests/simulation_execution/test_localsim_period_continuation.py",
+      "noxfile.py"
+    ]
+  },
+  "first_seen_at": "2026-11-20T06:14:37.135585Z",
+  "fix_branch": null,
+  "fix_commit": "ed3e25406707e59ec9b7ef927ba5f3fc52bffa7d",
+  "fixed_at": "2026-11-20T07:07:18Z",
+  "github_issue_number": 7121,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7121",
+  "implementation_and_review": "Use a digest-bound synthetic parent input once per Wait Budget test module. Each child still freezes its own accounts and writes to an isolated path. Keep real resume, immutable artifact retry, the complete test roster and four workers. Balance known large replay files using observed timings. Catalog budget remains 600s.",
+  "last_seen_at": "2026-11-20T06:14:37.135585Z",
+  "module": "paper_v2_selection_center",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7384",
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "python -m nox -s simulation_core_l2",
+  "required_verification": [
+    "l0",
+    "simulation_core_l2",
+    "validation_catalog_integrity"
+  ],
+  "risk_area": "regression",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "fresh_process_evidence": [],
+    "inference_basis": "actual_changed_files",
+    "persistence_basis": "not_required",
+    "planned_target_ids": [],
+    "post_restart_effective_gate": "not_required",
+    "post_restart_receipt_ref": null,
+    "provisional": false,
+    "runtime_identity_match": "not_required",
+    "runtime_impact": "none",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": null,
+    "target_ids": []
+  },
+  "scheduled_acceptance": "pending_post_merge_nightly",
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2261",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "ad68629aa107d1e6",
+    "recorded_at": "2026-12-01T08:50:40.047228Z",
+    "runtime_contract_digest": "4df999da60cd8921d14e1dad10cfc9aae6898b731f8600555a45daa0bae4c538",
+    "runtime_identity_match": "not_required",
+    "runtime_verification": "not_required",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "845f1316007a99e89880ed8b4f51bdc6c980bca1",
+    "source_merge_commit": "ed3e25406707e59ec9b7ef927ba5f3fc52bffa7d",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7384",
+    "validation_evidence": [
+      "Scheduled Nightly https://github.com/licong01-cloud/AIstock/actions/runs/44799137171 repository_dispatch on main, head=23dd1be0c41cf0f394c36ac5d15632968a85c11d, run conclusion=success; plan=simulation_core_l2 actual session success (368.06s). Verified summary artifact 14660599492 sha256:da9fe08d833cdfb7e124eb34886498f446224af9adac398f30e027053b295630 and L3 artifact 14661069314 sha256:600b5ea90f6fe8e9d63280692fec8c90dc69cd2d1d6786cb788847945c390a4d. Scheduled commit contains source merge ed3e25406707e59ec9b7ef927ba5f3fc52bffa7d.",
+      "Source PR https://github.com/licong01-cloud/AIstock/pull/7384 merged, source head=845f1316007a99e89880ed8b4f51bdc6c980bca1, merge=ed3e25406707e59ec9b7ef927ba5f3fc52bffa7d; head-bound CI verdict SUCCESS, https://github.com/licong01-cloud/AIstock/actions/runs/44690562778.",
+      "Later same-group failures in https://github.com/licong01-cloud/AIstock/actions/runs/44939202257 and https://github.com/licong01-cloud/AIstock/actions/runs/45245543774 (L3 artifacts 14721323155 and 14854752336) showed test_frozen_seed_ensemble_distinguishes_decision_date_from_cutoff fixture AttributeError for missing model_asset, a nonzero_exit rather than the original Wait Budget timeout. On https://github.com/licong01-cloud/AIstock/actions/runs/45466799338 head=5fa434df4f9855fe731624a892dba732cebe47f8, simulation_core_l2 actually ran and passed in 395.91s; verified summary artifact 14958216696 sha256:6c9c13d1a2fbd09712c514eb4f6f5ca96c068a0534cb02d0b183f0e616d1f987. That workflow's overall run was failed due to other sessions, including validation_workflow_automation."
+    ],
+    "validation_evidence_digest": "36b08707fc42832fb100101b3f5c8264d9d452a25b20ffe2e673fe9a64f81867"
+  },
+  "status": "fixed",
+  "suspected_modules": [
+    "paper_v2_selection_center"
+  ],
+  "title": "Simulation Nightly shard stalls on repeated Wait Budget fixture preparation",
+  "trigger_condition": {
+    "fingerprint": "5f3dc9295498f2942d97f58c",
+    "source_event_id": "FE-20261120-5f3dc9295498"
+  },
+  "validation_evidence": [
+    "Scheduled Nightly https://github.com/licong01-cloud/AIstock/actions/runs/44799137171 repository_dispatch on main, head=23dd1be0c41cf0f394c36ac5d15632968a85c11d, run conclusion=success; plan=simulation_core_l2 actual session success (368.06s). Verified summary artifact 14660599492 sha256:da9fe08d833cdfb7e124eb34886498f446224af9adac398f30e027053b295630 and L3 artifact 14661069314 sha256:600b5ea90f6fe8e9d63280692fec8c90dc69cd2d1d6786cb788847945c390a4d. Scheduled commit contains source merge ed3e25406707e59ec9b7ef927ba5f3fc52bffa7d.",
+    "Source PR https://github.com/licong01-cloud/AIstock/pull/7384 merged, source head=845f1316007a99e89880ed8b4f51bdc6c980bca1, merge=ed3e25406707e59ec9b7ef927ba5f3fc52bffa7d; head-bound CI verdict SUCCESS, https://github.com/licong01-cloud/AIstock/actions/runs/44690562778.",
+    "Later same-group failures in https://github.com/licong01-cloud/AIstock/actions/runs/44939202257 and https://github.com/licong01-cloud/AIstock/actions/runs/45245543774 (L3 artifacts 14721323155 and 14854752336) showed test_frozen_seed_ensemble_distinguishes_decision_date_from_cutoff fixture AttributeError for missing model_asset, a nonzero_exit rather than the original Wait Budget timeout. On https://github.com/licong01-cloud/AIstock/actions/runs/45466799338 head=5fa434df4f9855fe731624a892dba732cebe47f8, simulation_core_l2 actually ran and passed in 395.91s; verified summary artifact 14958216696 sha256:6c9c13d1a2fbd09712c514eb4f6f5ca96c068a0534cb02d0b183f0e616d1f987. That workflow's overall run was failed due to other sessions, including validation_workflow_automation."
+  ],
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "paper_v2_selection_center",
+        "simulation_core"
+      ],
+      "plans": [
+        "simulation_core_l2"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0",
+      "validation_catalog_integrity"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "paper_v2_selection_center",
+          "simulation_core"
+        ],
+        "plans": [
+          "simulation_core_l2"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0",
+        "validation_catalog_integrity"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

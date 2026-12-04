@@ -1,0 +1,267 @@
+{
+  "actual": "Failure summary: AssertionError: assert 'writes_business_state' in 'unknown_plan_key'",
+  "allowed_write_scope": [
+    "backend/tests/scripts/test_llm_provider_adapter.py",
+    "tests/aistock_validation/bugs/20261201_BUG-2297-validation-runner-ci-failure-requires-triage-test-nightly-scheduler-advi.json",
+    "tests/aistock_validation/bugs/.bug_id_allocator.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2297",
+  "closed_at": "2026-12-01T17:21:28Z",
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-01T17:03:27.674067Z",
+  "description": "Failure summary: AssertionError: assert 'writes_business_state' in 'unknown_plan_key'",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261201-85f918b05c50",
+      "timestamp": "2026-12-01T17:03:27.674045Z"
+    }
+  ],
+  "evidence_uris": [
+    "https://github.com/licong01-cloud/AIstock/actions/runs/46491703687",
+    "https://github.com/licong01-cloud/AIstock/issues/7444",
+    "tmp/issue_workflow/ci-issue-7444/failure-event.json",
+    "tmp/issue_workflow/ci-issue-7444/context-pack.md"
+  ],
+  "expected": "Nightly scheduler advice tests exercise the business-state and manual-confirmation rejection rules with a controlled catalog entry independent of retired plans.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/tests/scripts/test_llm_provider_adapter.py",
+      "tests/aistock_validation/bugs/20261201_BUG-2297-validation-runner-ci-failure-requires-triage-test-nightly-scheduler-advi.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/tests/scripts/test_llm_provider_adapter.py",
+      "tests/aistock_validation/bugs/20261201_BUG-2297-validation-runner-ci-failure-requires-triage-test-nightly-scheduler-advi.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/tests/scripts/test_llm_provider_adapter.py"
+      ],
+      "impacted_modules": [
+        "validation.workflow_automation",
+        "validation.runner",
+        "validation.guardrails"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/tests/scripts/test_llm_provider_adapter.py",
+          "impact_modules": [
+            "validation.runner",
+            "validation.guardrails"
+          ],
+          "primary_module": "validation.workflow_automation",
+          "risk_level": "high",
+          "rule_id": "validation_workflow_remaining_tests"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/tests/scripts/test_llm_provider_adapter.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/tests/scripts/test_llm_provider_adapter.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/tests/scripts/test_llm_provider_adapter.py"
+    ]
+  },
+  "first_seen_at": "2026-12-01T17:03:27.674067Z",
+  "fix_branch": null,
+  "fix_commit": "7cd6e37b62e975579beabe0f4abdc0800a79e570",
+  "fixed_at": "2026-12-01T17:21:28Z",
+  "github_issue_number": 7444,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7444",
+  "last_seen_at": "2026-12-01T17:03:27.674067Z",
+  "module": "validation.runner",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7507",
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "registry_intake_updates_legacy_observation",
+  "reproduce_command": "python -m pytest backend/tests/scripts/test_llm_provider_adapter.py::test_nightly_scheduler_advice_rejects_live_trading_or_business_state_plans -q -p no:cacheprovider",
+  "required_verification": [
+    "l0",
+    "validation_workflow_automation"
+  ],
+  "risk_area": "regression",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "fresh_process_evidence": [],
+    "inference_basis": "actual_changed_files",
+    "persistence_basis": "not_required",
+    "planned_target_ids": [],
+    "post_restart_effective_gate": "not_required",
+    "post_restart_receipt_ref": null,
+    "provisional": false,
+    "runtime_identity_match": "not_required",
+    "runtime_impact": "none",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": null,
+    "target_ids": []
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2297",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "5ad91ba488c7fd75",
+    "recorded_at": "2026-12-01T17:22:41.007391Z",
+    "runtime_contract_digest": "4df999da60cd8921d14e1dad10cfc9aae6898b731f8600555a45daa0bae4c538",
+    "runtime_identity_match": "not_required",
+    "runtime_verification": "not_required",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "2d250de2b10ce363544032bfa51a4688ba64ca0d",
+    "source_merge_commit": "7cd6e37b62e975579beabe0f4abdc0800a79e570",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7507",
+    "validation_evidence": [
+      "rtk nox -s l0 -> passed",
+      "pytest backend/tests/scripts/test_llm_provider_adapter.py::test_nightly_scheduler_advice_rejects_live_trading_or_business_state_plans -q -p no:cacheprovider -> 1 passed",
+      "pytest backend/tests/scripts/test_aistock_validation_budget.py::test_workflow_automation_has_an_honest_production_denominator -q -p no:cacheprovider -> 1 passed",
+      "rtk nox -s validation_workflow_automation -> passed (1044 passed; Nightly intake and offline scheduler smoke successful)"
+    ],
+    "validation_evidence_digest": "dc0bff212929abb6081042af449b095a919dd1f301631cf628b942a71ff6d410"
+  },
+  "status": "fixed",
+  "suspected_modules": [
+    "validation.runner"
+  ],
+  "title": "validation.runner CI failure requires triage: test_nightly_scheduler_advice_rejects_live_trading_or_business_state_plans",
+  "trigger_condition": {
+    "fingerprint": "85f918b05c5064837c41f1a5",
+    "source_event_id": "FE-20261201-85f918b05c50"
+  },
+  "validation_evidence": [
+    "rtk nox -s l0 -> passed",
+    "pytest backend/tests/scripts/test_llm_provider_adapter.py::test_nightly_scheduler_advice_rejects_live_trading_or_business_state_plans -q -p no:cacheprovider -> 1 passed",
+    "pytest backend/tests/scripts/test_aistock_validation_budget.py::test_workflow_automation_has_an_honest_production_denominator -q -p no:cacheprovider -> 1 passed",
+    "rtk nox -s validation_workflow_automation -> passed (1044 passed; Nightly intake and offline scheduler smoke successful)"
+  ],
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "validation.runner",
+        "validation_workflow_automation"
+      ],
+      "plans": [
+        "validation_workflow_automation"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "validation.runner",
+          "validation_workflow_automation"
+        ],
+        "plans": [
+          "validation_workflow_automation"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

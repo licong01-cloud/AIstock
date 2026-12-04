@@ -1,0 +1,296 @@
+{
+  "actual": "Run 46722624864 reports a missing graph artifact and discovery provenance after runner preflight skipped L3; recent scheduled summaries report missing discovery on watermark plans without the discovery queue.",
+  "allowed_write_scope": [
+    ".github/workflows/nightly.yml",
+    "scripts/nightly_active_discovery_summary.py",
+    "backend/tests/scripts/test_nightly_active_discovery_summary.py",
+    "tests/aistock_validation/bugs/20261202_BUG-2299-nightly-summary-misclassifies-unrequested-graph-refresh-and-unselected-d.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2299",
+  "closed_at": "2026-12-02T04:05:34Z",
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-02T03:53:27.346038Z",
+  "description": "Run 46722624864 reports a missing graph artifact and discovery provenance after runner preflight skipped L3; recent scheduled summaries report missing discovery on watermark plans without the discovery queue.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261202-a214b09f41a9",
+      "timestamp": "2026-12-02T03:53:27.346019Z"
+    }
+  ],
+  "evidence_uris": [
+    "https://github.com/licong01-cloud/AIstock/actions/runs/46722624864"
+  ],
+  "expected": "Distinguish intentionally unrequested, skipped, or unselected checks from missing artifacts on executed paths while preserving same-run and HEAD validation.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      ".github/workflows/nightly.yml",
+      "backend/tests/scripts/test_nightly_active_discovery_summary.py",
+      "scripts/nightly_active_discovery_summary.py",
+      "tests/aistock_validation/bugs/20261202_BUG-2299-nightly-summary-misclassifies-unrequested-graph-refresh-and-unselected-d.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      ".github/workflows/nightly.yml",
+      "backend/tests/scripts/test_nightly_active_discovery_summary.py",
+      "scripts/nightly_active_discovery_summary.py",
+      "tests/aistock_validation/bugs/20261202_BUG-2299-nightly-summary-misclassifies-unrequested-graph-refresh-and-unselected-d.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        ".github/workflows/nightly.yml",
+        "scripts/nightly_active_discovery_summary.py",
+        "backend/tests/scripts/test_nightly_active_discovery_summary.py"
+      ],
+      "impacted_modules": [
+        "validation.workflow_automation",
+        "validation.runner",
+        "validation.guardrails"
+      ],
+      "matched_rules": [
+        {
+          "file": ".github/workflows/nightly.yml",
+          "impact_modules": [
+            "validation.runner",
+            "validation.guardrails"
+          ],
+          "primary_module": "validation.workflow_automation",
+          "risk_level": "high",
+          "rule_id": "validation_workflow_automation_github_workflows"
+        },
+        {
+          "file": "scripts/nightly_active_discovery_summary.py",
+          "impact_modules": [
+            "validation.runner",
+            "validation.guardrails"
+          ],
+          "primary_module": "validation.workflow_automation",
+          "risk_level": "high",
+          "rule_id": "validation_workflow_automation_scripts"
+        },
+        {
+          "file": "backend/tests/scripts/test_nightly_active_discovery_summary.py",
+          "impact_modules": [
+            "validation.runner",
+            "validation.guardrails"
+          ],
+          "primary_module": "validation.workflow_automation",
+          "risk_level": "high",
+          "rule_id": "validation_workflow_test_override"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        ".github/workflows/nightly.yml",
+        "scripts/nightly_active_discovery_summary.py",
+        "backend/tests/scripts/test_nightly_active_discovery_summary.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      ".github/workflows/nightly.yml",
+      "scripts/nightly_active_discovery_summary.py",
+      "backend/tests/scripts/test_nightly_active_discovery_summary.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      ".github/workflows/nightly.yml",
+      "scripts/nightly_active_discovery_summary.py",
+      "backend/tests/scripts/test_nightly_active_discovery_summary.py"
+    ]
+  },
+  "first_seen_at": "2026-12-02T03:53:27.346038Z",
+  "fix_branch": null,
+  "fix_commit": "3938a0e1dcf001e255e51e12eef8667747fd86a7",
+  "fixed_at": "2026-12-02T04:05:34Z",
+  "github_issue_number": 7517,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7517",
+  "last_seen_at": "2026-12-02T03:53:27.346038Z",
+  "module": "validation",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7518",
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "validation_workflow_automation"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "fresh_process_evidence": [],
+    "inference_basis": "actual_changed_files",
+    "persistence_basis": "not_required",
+    "planned_target_ids": [],
+    "post_restart_effective_gate": "not_required",
+    "post_restart_receipt_ref": null,
+    "provisional": false,
+    "runtime_identity_match": "not_required",
+    "runtime_impact": "none",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": null,
+    "target_ids": []
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P2",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2299",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "a5391e19e4492987",
+    "recorded_at": "2026-12-02T04:06:30.154519Z",
+    "runtime_contract_digest": "4df999da60cd8921d14e1dad10cfc9aae6898b731f8600555a45daa0bae4c538",
+    "runtime_identity_match": "not_required",
+    "runtime_verification": "not_required",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "65c5ac7492b174e8f8ea79f1a484d17de8687772",
+    "source_merge_commit": "3938a0e1dcf001e255e51e12eef8667747fd86a7",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7518",
+    "validation_evidence": [
+      "validation-receipt: id=f44a0d2b1afadcc9 commit=65c5ac7492b174e8f8ea79f1a484d17de8687772 kind=nox plan=l0 status=passed command=`nox -s l0` result=`passed`",
+      "validation-receipt: id=d910c6e812d57407 commit=65c5ac7492b174e8f8ea79f1a484d17de8687772 kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/scripts/test_nightly_active_discovery_summary.py backend/tests/scripts/test_aistock_validation_budget.py::test_workflow_automation_has_an_honest_production_denominator -q` result=`15 passed`",
+      "validation-receipt: id=501591a483cfc653 commit=65c5ac7492b174e8f8ea79f1a484d17de8687772 kind=workflow_smoke plan=direct status=passed command=`python scripts/aistock_issue_workflow.py workflow-smoke --changed-file .github/workflows/nightly.yml --changed-file scripts/nightly_active_discovery_summary.py --module validation` result=`passed`"
+    ],
+    "validation_evidence_digest": "e0e72bd48154225b018063efe2b6cea1b720ec4fafd3a791ec30e650b78d23b2"
+  },
+  "status": "fixed",
+  "suspected_modules": [
+    "validation"
+  ],
+  "title": "Nightly summary misclassifies unrequested graph refresh and unselected discovery evidence",
+  "trigger_condition": {
+    "fingerprint": "a214b09f41a9899371ed9a5c",
+    "source_event_id": "FE-20261202-a214b09f41a9"
+  },
+  "validation_evidence": [
+    "validation-receipt: id=f44a0d2b1afadcc9 commit=65c5ac7492b174e8f8ea79f1a484d17de8687772 kind=nox plan=l0 status=passed command=`nox -s l0` result=`passed`",
+    "validation-receipt: id=d910c6e812d57407 commit=65c5ac7492b174e8f8ea79f1a484d17de8687772 kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/scripts/test_nightly_active_discovery_summary.py backend/tests/scripts/test_aistock_validation_budget.py::test_workflow_automation_has_an_honest_production_denominator -q` result=`15 passed`",
+    "validation-receipt: id=501591a483cfc653 commit=65c5ac7492b174e8f8ea79f1a484d17de8687772 kind=workflow_smoke plan=direct status=passed command=`python scripts/aistock_issue_workflow.py workflow-smoke --changed-file .github/workflows/nightly.yml --changed-file scripts/nightly_active_discovery_summary.py --module validation` result=`passed`"
+  ],
+  "verification_budget": {
+    "budget": "light",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "validation",
+        "validation_workflow_automation"
+      ],
+      "plans": [
+        "validation_workflow_automation"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "25-35%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": true,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Batch compatible workflow/CI/docs changes into one PR with per-issue evidence.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "light",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "validation",
+          "validation_workflow_automation"
+        ],
+        "plans": [
+          "validation_workflow_automation"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "25-35%"
+    }
+  }
+}

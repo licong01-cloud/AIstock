@@ -14,7 +14,8 @@ from backend.db.pg_pool import get_conn
 from backend.services.canonical_equity_pit import require_canonical_rolling_universe_key
 from backend.services.advisory_model_first.errors import AdvisoryModelFirstError
 from backend.services.advisory_model_first.fresh_hmm import continue_sector_hmm
-from backend.services.industry_code_map import encode_l2_codes, load_sw_l2_code_map
+from backend.services.industry_code_map import encode_l2_codes
+from .active_dataset_inputs_v1 import load_active_dataset_inputs_v1
 from backend.services.stock_universe_pit_service import (
     DEFAULT_ST_PIT_UNIVERSE_KEY,
     require_live_st_pit_universe_key,
@@ -56,6 +57,7 @@ class RealtimeFeatureInputs:
     trading_calendar: pd.DatetimeIndex
     price_range_contexts: Mapping[str, PriceRangeRealtimeContext] = field(default_factory=dict)
     price_range_unavailable: tuple[dict[str, Any], ...] = ()
+    source_dataset: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -139,6 +141,7 @@ class PostgresRealtimeFeatureSource:
         connection_context_factory: ConnectionContextFactory | None = None,
         statement_timeout_ms: int = 300_000,
         deadline_check: Callable[[], None] | None = None,
+        dataset_inputs_loader: Any | None = None,
     ) -> None:
         if statement_timeout_ms <= 0:
             raise ValueError("statement_timeout_ms must be positive")
@@ -147,6 +150,7 @@ class PostgresRealtimeFeatureSource:
         )
         self._statement_timeout_ms = int(statement_timeout_ms)
         self._deadline_check = deadline_check
+        self._dataset_inputs_loader = dataset_inputs_loader or load_active_dataset_inputs_v1
 
     def load(
         self,
@@ -185,6 +189,7 @@ class PostgresRealtimeFeatureSource:
                 },
             )
 
+        released = self._dataset_inputs_loader()
         with self._connection_context_factory() as conn:
             cursor = conn.cursor()
             try:
@@ -256,7 +261,7 @@ class PostgresRealtimeFeatureSource:
                     start_date=candidate_dates[0].date(),
                     end_date=decision_as_of_trade_date,
                 )
-                l2_code_map = load_sw_l2_code_map(conn)
+                l2_code_map = dict(released.code_map)
                 candidate_sector = _encode_l2(candidate_sector, l2_code_map)
                 candidate_static = _attach_sector_projection(candidate_static, candidate_sector)
                 candidate_l2_codes = _decision_l2_codes(candidate_static, decision_as_of_trade_date)
@@ -331,6 +336,7 @@ class PostgresRealtimeFeatureSource:
 
         if self._deadline_check is not None:
             self._deadline_check()
+        released.verify_unchanged()
         return RealtimeFeatureInputs(
             candidate_daily=candidate_daily,
             candidate_static=candidate_static,
@@ -342,6 +348,7 @@ class PostgresRealtimeFeatureSource:
             trading_calendar=trading_calendar,
             price_range_contexts=price_range_contexts,
             price_range_unavailable=price_range_unavailable,
+            source_dataset=dict(released.receipt),
         )
 
     @staticmethod

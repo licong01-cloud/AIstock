@@ -14,7 +14,9 @@ from typing import Any, Iterable, Mapping
 
 from .canonical import canonical_json_bytes, digest_named_fields, ensure_sha256
 from .errors import SourceManifestError
-from .monthly_legacy_prefix import _plain_chain, _relative, _signature
+from .monthly_legacy_prefix import (
+    LegacyMonthlyPrefixError, _plain_chain, _relative, _signature, resolve_legacy_component_pin,
+)
 from .sector_enrichment import FrozenSectorEnricher
 from .shared_sector_context import validate_release_sw_l2_code_map
 from . import sw_l2_quote_policy
@@ -26,9 +28,10 @@ MAPPING_FIELD = "monthly_sector_mapping"
 
 def _validate_binding(value: Any) -> Mapping[str, Any]:
     try:
-        if not isinstance(value, Mapping) or set(value) != {
+        required = {
             "schema_version", "predecessor_manifest_sha256", "code_map_file", "code_map",
-        } or value["schema_version"] != MAPPING_SCHEMA:
+        }
+        if not isinstance(value, Mapping) or not required <= set(value) or set(value) - required - {"historical_classification"} or value["schema_version"] != MAPPING_SCHEMA:
             raise ValueError("binding fields differ")
         ensure_sha256(value["predecessor_manifest_sha256"], field="predecessor_manifest_sha256")
         pin = value["code_map_file"]
@@ -42,6 +45,11 @@ def _validate_binding(value: Any) -> Mapping[str, Any]:
         mapping = validate_release_sw_l2_code_map(value["code_map"])
         if len(mapping.code_to_id) != 131 or sw_l2_quote_policy.taxonomy_digest(mapping.code_to_id) != sw_l2_quote_policy.SW2021_L2_TAXONOMY_DIGEST:
             raise ValueError("approved SW L2 taxonomy differs")
+        if "historical_classification" in value:
+            from .monthly_industry_history import IndustryHistoryProjection
+            history = IndustryHistoryProjection.read(value["historical_classification"])
+            if history.payload["current_code_map"] != value["code_map"]:
+                raise ValueError("historical projection reinterprets current shared IDs")
         return value
     except (KeyError, TypeError, ValueError) as exc:
         raise SourceManifestError(f"monthly predecessor sector mapping invalid: {exc}") from exc
@@ -50,7 +58,7 @@ def _validate_binding(value: Any) -> Mapping[str, Any]:
 def load_predecessor_sector_mapping(prefix: Any) -> Mapping[str, Any]:
     """The caller already resolved the controller-bound predecessor manifest."""
     try:
-        pin = prefix.manifest["components"]["sector_code_map"]
+        pin = resolve_legacy_component_pin(prefix, "sector_code_map")
         relative = _relative(pin["path"])
         path = prefix.root.joinpath(*relative.parts)
         _plain_chain(path)
@@ -66,7 +74,7 @@ def load_predecessor_sector_mapping(prefix: Any) -> Mapping[str, Any]:
             "code_map_file": {key: pin[key] for key in ("path", "sha256", "size")},
             "code_map": json.loads(raw),
         })
-    except (KeyError, TypeError, ValueError, OSError) as exc:
+    except (KeyError, TypeError, ValueError, OSError, LegacyMonthlyPrefixError) as exc:
         raise SourceManifestError(f"monthly predecessor sector mapping unreadable: {exc}") from exc
 
 

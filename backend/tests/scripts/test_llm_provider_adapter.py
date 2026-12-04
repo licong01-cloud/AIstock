@@ -329,18 +329,32 @@ def test_test_plan_advice_blocks_runner_plans_outside_changed_file_selection():
     ]
 
 
-def test_test_plan_advice_blocks_unknown_non_runner_and_production_state_plans():
+@pytest.fixture
+def controlled_advice_catalog(monkeypatch):
+    # Keep authorization scenarios independent of the live catalog.
+    safe = {"enabled": True, "runner_enabled": True, "writes_business_state": False}
+    monkeypatch.setattr(adapter, "_catalog_plans_by_key", lambda *args, **kwargs: {
+        "mocked_ui": dict(safe),
+        "disabled_runner": {**safe, "runner_enabled": False},
+        "production_state": dict(safe, runner_enabled=False, writes_business_state=True, requires_confirmation=True),
+    })
+
+
+def test_test_plan_advice_blocks_unknown_non_runner_and_production_state_plans(controlled_advice_catalog):
     config = adapter.load_config()
 
     unknown = adapter.build_test_plan_advice("deterministic", config, plan_keys=["missing_plan"])
     assert unknown["deterministic_gate"]["workflow_gate"] == "blocked"
     assert unknown["test_plan_advice"][0]["rejection_reasons"] == ["unknown_plan_key"]
 
-    non_runner = adapter.build_test_plan_advice("deterministic", config, plan_keys=["validation_center_ui"])
+    allowed = adapter.build_test_plan_advice("deterministic", config, plan_keys=["mocked_ui"])
+    assert allowed["deterministic_gate"]["workflow_gate"] == "ready"
+
+    non_runner = adapter.build_test_plan_advice("deterministic", config, plan_keys=["disabled_runner"])
     assert non_runner["deterministic_gate"]["workflow_gate"] == "blocked"
     assert "runner_not_enabled" in non_runner["test_plan_advice"][0]["rejection_reasons"]
 
-    business_state = adapter.build_test_plan_advice("deterministic", config, plan_keys=["miniqmt_sim_trading_hours_l5"])
+    business_state = adapter.build_test_plan_advice("deterministic", config, plan_keys=["production_state"])
     assert business_state["deterministic_gate"]["workflow_gate"] == "blocked"
     assert "runner_not_enabled" in business_state["test_plan_advice"][0]["rejection_reasons"]
     assert "writes_business_state" in business_state["test_plan_advice"][0]["rejection_reasons"]
@@ -1146,19 +1160,17 @@ def test_nightly_scheduler_advice_includes_codegraph_and_ua_refs():
     assert payload["llm_invocation_evidence"]["input_policy"] == "changed_files_recent_failures_codegraph_ua_refs_catalog_only"
 
 
-def test_nightly_scheduler_advice_rejects_live_trading_or_business_state_plans():
+def test_nightly_scheduler_advice_rejects_live_trading_or_business_state_plans(controlled_advice_catalog):
     payload = adapter.build_nightly_scheduler_advice(
         "deterministic",
         adapter.load_config(),
-        recent_failure_plan_keys=["miniqmt_sim_trading_hours_l5"],
+        recent_failure_plan_keys=["production_state"],
         codegraph_freshness="fresh",
-        resource_budget_seconds=9000,
     )
 
     item = payload["queue"][0]
     assert item["allowed"] is False
-    assert "writes_business_state" in item["deferred_reason"]
-    assert "requires_confirmation" in item["deferred_reason"]
+    assert {"writes_business_state", "requires_confirmation"} <= set(item["deferred_reason"].split(","))
     assert payload["deterministic_gate"]["workflow_gate"] == "blocked"
 
 

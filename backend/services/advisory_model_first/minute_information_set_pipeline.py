@@ -103,7 +103,7 @@ def prepare_minute_information_set_request(
     n2a_bundle_path: str | Path,
     n1_bundle_path: str | Path,
     source_spike_receipt_path: str | Path,
-    minute_provider_uri: str | Path,
+    minute_provider_uri: str | Path | None = None,
     repository_root: str | Path,
     output_root: str | Path,
     output_path: str | Path,
@@ -111,17 +111,22 @@ def prepare_minute_information_set_request(
     """Freeze one development-only N3 minute information-set request."""
 
     _require_formal_environment()
+    from .active_dataset_inputs_v1 import freeze_global_minute_source_v1
+    published_source = freeze_global_minute_source_v1()
+    if minute_provider_uri is not None and str(minute_provider_uri).rstrip("/") != published_source["provider_uri"]:
+        _raise("new minute requests cannot override the global dataset publication",
+               "ADVISORY_N3_MINUTE_MVE_SOURCE_IDENTITY_MISMATCH")
     leg_path = Path(leg_bundle_path).resolve()
     n2a_path = Path(n2a_bundle_path).resolve()
     n1_path = Path(n1_bundle_path).resolve()
     spike_path = Path(source_spike_receipt_path).resolve()
-    provider_path = Path(minute_provider_uri).resolve()
+    provider_path = Path(published_source["provider_uri"]).resolve()
     repo = Path(repository_root).resolve()
     leg = _read_leg_bundle(leg_path)
     n2a = _read_n2a_bundle(n2a_path)
     n1 = _read_n1_bundle(n1_path)
     spike = _read_source_spike_receipt(spike_path)
-    _validate_bound_sources(leg=leg, n2a=n2a, n1=n1, spike=spike)
+    _validate_bound_sources(leg=leg, n2a=n2a, n1=n1, spike=spike, minute_source=published_source)
     dirty = _cross_os_git_dirty_paths(repo)
     if dirty:
         _raise(
@@ -164,6 +169,7 @@ def prepare_minute_information_set_request(
     inventory, minute_source_content_sha256 = fingerprint_minute_source(
         provider_path=provider_path,
         instruments=tuple(sorted(key_source["instrument"].astype(str).unique())),
+        expected_meta_sha256=published_source["dataset_binding"]["minute_pins"]["meta_export_sha256"],
     )
     source_dataset_identity = n2a["record"].dataset_identity
     route_dataset_identity = leg["record"].dataset_identity
@@ -200,24 +206,31 @@ def prepare_minute_information_set_request(
         dataset_identity=dataset_identity,
         policy_identity=leg["record"].policy_identity,
         minute_provider_uri=provider_path.as_posix(),
+        minute_snapshot_id=published_source["snapshot_id"],
+        global_dataset_binding=published_source["dataset_binding"],
         registry_path=_resolve_bound_path(leg["request"].registry_path).as_posix(),
         route_path=_resolve_bound_path(leg["request"].route_path).as_posix(),
         repository_root=repo.as_posix(),
         repository_commit=commit,
         output_root=Path(output_root).resolve().as_posix(),
     )
+    if freeze_global_minute_source_v1() != published_source:
+        _raise("global dataset publication changed during minute request registration",
+               "ADVISORY_N3_MINUTE_MVE_SOURCE_IDENTITY_MISMATCH")
     _write_immutable_request(Path(output_path).resolve(), request)
     return request
 
 
-def fingerprint_minute_source(*, provider_path: Path, instruments: Sequence[str]) -> tuple[pd.DataFrame, str]:
+def fingerprint_minute_source(*, provider_path: Path, instruments: Sequence[str],
+                              expected_meta_sha256: str | None = None) -> tuple[pd.DataFrame, str]:
     """Hash the exact required minute Bin files and provider control files."""
 
     meta_path = provider_path / "meta_export.json"
     calendar_path = provider_path / "calendars" / "1min.txt"
     manifest_path = provider_path / "instruments" / "all.txt"
     meta = _read_json(meta_path, "ADVISORY_N3_MINUTE_MVE_SOURCE_IDENTITY_MISMATCH")
-    if meta.get("snapshot_id") != "qlib_minute_authoritative_full_candidate_20240102_20260630":
+    if (expected_meta_sha256 is not None and sha256_file(meta_path) != expected_meta_sha256
+            or expected_meta_sha256 is None and meta.get("snapshot_id") != "qlib_minute_authoritative_full_candidate_20240102_20260630"):
         _raise(
             "minute source snapshot identity drift",
             "ADVISORY_N3_MINUTE_MVE_SOURCE_IDENTITY_MISMATCH",
@@ -959,8 +972,11 @@ def _validate_bound_sources(
     n2a: Mapping[str, Any],
     n1: Mapping[str, Any],
     spike: Mapping[str, Any],
+    minute_source: Mapping[str, Any] | None = None,
 ) -> None:
     receipt = leg["receipt"]
+    provider = minute_source["provider_uri"] if minute_source is not None else "/home/lc999/data/qlib_minute_bin"
+    snapshot = minute_source["snapshot_id"] if minute_source is not None else "qlib_minute_authoritative_full_candidate_20240102_20260630"
     invalid = (
         leg["record"].experiment_id != "ADVISORY-N3-LEG-DISAGREEMENT-LEARNABILITY-V1"
         or receipt.selected_trial_count != 0
@@ -983,8 +999,8 @@ def _validate_bound_sources(
         or spike.get("database_accessed") is not False
         or spike.get("network_accessed") is not False
         or spike.get("runtime_mutated") is not False
-        or spike.get("provider_uri") != "/home/lc999/data/qlib_minute_bin"
-        or spike.get("snapshot_id") != "qlib_minute_authoritative_full_candidate_20240102_20260630"
+        or spike.get("provider_uri") != provider
+        or spike.get("snapshot_id") != snapshot
         or spike.get("qlib_version") != "0.9.6.99"
         or spike.get("n2a_key_scope", {}).get("row_count") != 1_710_301
         or spike.get("n2a_key_scope", {}).get("manifest_interval_covered_rows") != 1_710_301
@@ -1029,7 +1045,9 @@ def _load_verified_sources(request: FrozenMinuteInformationSetRequestV1) -> dict
     n2a = _read_n2a_bundle(n2a_path)
     n1 = _read_n1_bundle(n1_path)
     spike = _read_source_spike_receipt(spike_path)
-    _validate_bound_sources(leg=leg, n2a=n2a, n1=n1, spike=spike)
+    stored_source = (dict(provider_uri=request.minute_provider_uri, snapshot_id=request.minute_snapshot_id)
+                     if request.global_dataset_binding is not None else None)
+    _validate_bound_sources(leg=leg, n2a=n2a, n1=n1, spike=spike, minute_source=stored_source)
     _validate_request_source_identities(request=request, leg=leg, n2a=n2a, n1=n1)
     source = _read_parquet(
         n2a_path / "full_universe_signal_outcomes.parquet",
@@ -1054,6 +1072,8 @@ def _load_verified_sources(request: FrozenMinuteInformationSetRequestV1) -> dict
     inventory, source_content_sha256 = fingerprint_minute_source(
         provider_path=provider_path,
         instruments=tuple(sorted(source["instrument"].astype(str).unique())),
+        expected_meta_sha256=(request.global_dataset_binding["minute_pins"]["meta_export_sha256"]
+                              if request.global_dataset_binding is not None else None),
     )
     if (
         source_content_sha256 != request.minute_source_content_sha256

@@ -27,9 +27,8 @@ from backend.services.advisory_model_first.economic_sector_price_readonly_bundle
 )
 from backend.services.advisory_model_first.economic_sector_price_source_v1 import structural_crosswalk_v1
 from backend.services.advisory_model_first.entry_price_daily_service import BoundedEntryReadSession, EntryWorkBudget
-from backend.services.industry_pit.artifact_store import read_candidate_bundle
-from backend.services.industry_pit.resolver import IndustryPitResolver
 from backend.services.strategy_package.runtime_variant import canonical_json_sha256 as sha
+from .active_dataset_inputs_v1 import load_active_dataset_inputs_v1
 
 CONFIG_KEYS = {
     "schema_version",
@@ -44,6 +43,7 @@ CONFIG_KEYS = {
     "price_context_mode",
     "pit_universe_key",
 }
+MODEL_CONFIG_KEYS = {"schema_version", "model_family", "plan_ref", "trained_manifest_ref", "evaluated_manifest_ref"}
 
 
 @dataclass(frozen=True)
@@ -58,10 +58,21 @@ class SectorDailyConfigurationV1:
     pit_universe_key: str | None
     config_sha256: str
     pins: tuple
+    authority_pins: tuple = ()
+    active_dataset: object = None
+
+    @property
+    def source_identity(self):
+        return sha(dict(files=[(str(path), digest, size) for path, digest, size in
+                               (*self.pins, *self.bundle.source_pins, *self.authority_pins)],
+                        global_dataset=self.active_dataset.receipt if self.active_dataset is not None else None))
 
     def verify_unchanged(self):
-        for path, digest, size in self.pins:
-            body = _read_file(path, 2 * 1024**2)
+        if self.active_dataset is not None:
+            self.active_dataset.verify_unchanged()
+        self.bundle.verify_unchanged()
+        for path, digest, size in (*self.pins, *self.authority_pins):
+            body = _read_file(path, max(size, 1))
             if (hashlib.sha256(body).hexdigest(), len(body)) != (digest, size):
                 _invalid("daily configuration or source metadata changed during consumption")
 
@@ -74,14 +85,9 @@ def load_sector_daily_configuration_v1(path):
     reads.total = len(body)
     config = _object(body)
     if (
-        set(config) != CONFIG_KEYS
-        or config["schema_version"] != "economic_sector_daily_config_v1"
+        not (set(config) == CONFIG_KEYS and config["schema_version"] == "economic_sector_daily_config_v1"
+             or set(config) == MODEL_CONFIG_KEYS and config["schema_version"] == "economic_sector_daily_config_v2")
         or config["model_family"] != FAMILY
-        or config["price_context_mode"] not in {"LIVE_DB", "CANONICAL_HISTORICAL"}
-        or config["price_context_mode"] == "LIVE_DB"
-        and config["pit_universe_key"] is not None
-        or config["price_context_mode"] == "CANONICAL_HISTORICAL"
-        and not config["pit_universe_key"]
     ):
         _invalid("daily M1 configuration schema/family/source mode differs")
     bundle = load_sector_research_bundle_v1(
@@ -101,42 +107,33 @@ def load_sector_daily_configuration_v1(path):
         or set(weights) != set(roles.values())
     ):
         _invalid("daily M1 original two-leg recipe is missing")
-    _, snapshot = reads.reference(config["crosswalk_ref"], "sector_daily_crosswalk")
-    _, code_map = reads.reference(config["code_map_ref"], "sector_daily_code_map")
-    _, taxonomy = reads.reference(config["taxonomy_ref"], "sector_daily_taxonomy")
+    active = load_active_dataset_inputs_v1()
+    # Structural feature semantics belong to the frozen model; data namespaces
+    # and company assignments always come from the current shared publication.
+    native_crosswalk = bundle.plan.crosswalk_ref.model_dump()
+    _, snapshot = reads.reference(native_crosswalk, native_crosswalk["role"])
+    code_map = active.code_map_payload
+    taxonomy = {"version": "SW2021", "contract_id": "sw2021_classification_catalog_v1"}
     crosswalk = structural_crosswalk_v1(snapshot, code_map=code_map, taxonomy=taxonomy)
     codes = {
         crosswalk[row["industry_code"]]: row["index_code"]
         for row in snapshot["rows"]
         if crosswalk[row["industry_code"]] is not None
     }
-    resolver = None
-    authority_root = config["classification_authority_root"]
-    if authority_root is not None:
-        root = Path(authority_root)
-        if not root.is_absolute() or root.drive.upper() == "C:" or root.resolve() != root.absolute():
-            _invalid("daily classification authority needs an explicit non-C original path")
-        published = read_candidate_bundle(artifact_root=root, forbidden_roots=(Path(__file__).resolve().parents[3],))
-        receipt = published.classification_receipt
-        if receipt.taxonomy_contract_id != taxonomy["contract_id"] or receipt.taxonomy_version != taxonomy["version"]:
-            _invalid("daily classification taxonomy contradicts the structural crosswalk")
-        resolver = IndustryPitResolver(
-            receipt=receipt,
-            intervals=published.classification_intervals,
-            known_taxonomy_versions=((receipt.taxonomy_contract_id, receipt.taxonomy_version),),
-        )
-        reads.read(root / "candidate_bundle_manifest.json")
+    index_to_industry = {row["index_code"]: row["industry_code"] for row in snapshot["rows"]}
     loaded = SectorDailyConfigurationV1(
         bundle,
         roles,
         weights,
         crosswalk,
         codes,
-        EconomicSectorClassificationSourceV1(resolver=resolver),
-        config["price_context_mode"],
-        config["pit_universe_key"],
-        sha(config),
+        EconomicSectorClassificationSourceV1(active_dataset=active, index_to_industry=index_to_industry),
+        "CANONICAL_HISTORICAL",
+        active.profile.raw["components"]["day_pins"]["universe_key"],
+        sha({key: config[key] for key in MODEL_CONFIG_KEYS}),
         tuple((file, digest, size) for file, (digest, size) in reads.pins.items()),
+        active.pins,
+        active,
     )
     loaded.verify_unchanged()
     return loaded
@@ -153,7 +150,10 @@ class AdvisorySectorDailyServiceV1:
         family_factory=None,
     ):
         self._path = config_path or os.getenv("AISTOCK_ADVISORY_SECTOR_PRICE_CONFIG", "").strip() or None
-        self._load = config_loader or load_sector_daily_configuration_v1
+        if config_loader is None:
+            from .economic_sector_configuration_cache_v1 import cached_sector_configuration
+            config_loader = cached_sector_configuration
+        self._load = config_loader
         self._session = session_factory or (lambda: BoundedEntryReadSession(EntryWorkBudget(30.0)))
         self._list_source = list_source_factory or EconomicSectorPublishedListSourceV1
         self._family = family_factory or self._build_family
@@ -275,6 +275,8 @@ class AdvisorySectorDailyServiceV1:
                 unmodeled_items=receipt["unmodeled_items"],
                 prediction=prediction,
             )
+            if getattr(config, "active_dataset", None) is not None:
+                result["source_dataset"] = dict(config.active_dataset.receipt)
             result["projection_sha256"] = sha(result)
             results.append(result)
         return results
