@@ -9,15 +9,18 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Callable, Mapping, Sequence
 
 import pandas as pd
 
+from backend.services.multi_alpha.combiner import normalize_frozen_prediction_frame
 from backend.services.multi_alpha.orthogonality import normalize_prediction_frame
 from backend.services.selection_center.runtime_profile import parse_selection_runtime_profile
 from backend.services.strategy_package.live_inference import AUTHORITATIVE_SELECTION_SCOPE, win_to_wsl_path
+from backend.services.strategy_package.frozen_multi_alpha_contract import exact_runtime_weights
 from backend.services.strategy_package.models import (
     AlphaComponent,
     AlphaMode,
@@ -27,6 +30,7 @@ from backend.services.strategy_package.models import (
     SelectionScoreArtifactStatus,
     StrategyPackageManifest,
 )
+from backend.services.strategy_package.reference_prices import reference_price_components, reference_price_observations_from_rows
 from backend.services.strategy_package.selection_artifact import (
     SelectionScoreArtifact,
     SELECTION_SCORE_ARTIFACT_CONTRACT_V2,
@@ -84,6 +88,18 @@ class MultiAlphaWeightArtifact:
 
 
 @dataclass(frozen=True)
+class ParentSeedRuntimeSlice:
+    seed_run_id: str
+    model_asset: ModelAsset
+    factor_set: tuple[FactorAsset, ...]
+    runtime_assets: RuntimeAssetManifest
+    factor_artifact_refs: tuple[str, ...] = ()
+    score_dtype: str | None = None
+    observation_panel: Mapping[str, Any] | None = None
+    reference_factors: tuple[FactorAsset, ...] = ()
+
+
+@dataclass(frozen=True)
 class ParentLegRuntimeSlice:
     parent_package_id: str
     parent_manifest_sha256: str
@@ -96,6 +112,10 @@ class ParentLegRuntimeSlice:
     ensemble_method: str
     terminal_weight: float | None
     legacy_child_ref_ignored: bool
+    seed_assets: tuple[ParentSeedRuntimeSlice, ...] = ()
+    seed_cache_namespace: str | None = None
+    observation_panel: Mapping[str, Any] | None = None
+    reference_factors: tuple[FactorAsset, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -104,6 +124,7 @@ class ParentLegLiveInferenceResult:
     live_result: Any
     source: Any
     prepared: Any
+    seed_input_evidence: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -180,11 +201,14 @@ class MultiAlphaWeightService:
         policy = _weight_policy(manifest)
         mode = str(policy.get("mode") or "").strip()
         if mode == "frozen_backtest_terminal_weights":
-            weights = _normalize_positive_weights(
-                _terminal_weights(evidence, expected_leg_ids=leg_ids),
-                reason_code=REASON_WEIGHT_UNAVAILABLE,
-                context={"package_id": manifest.package_id, "mode": mode},
-            )
+            if manifest.alpha_combination_policy.method == "frozen_weighted":
+                weights = exact_runtime_weights(manifest, leg_ids)
+            else:
+                weights = _normalize_positive_weights(
+                    _terminal_weights(evidence, expected_leg_ids=leg_ids),
+                    reason_code=REASON_WEIGHT_UNAVAILABLE,
+                    context={"package_id": manifest.package_id, "mode": mode},
+                )
             return self._artifact(
                 manifest=manifest,
                 apply_date=apply_date,
@@ -466,6 +490,12 @@ class MultiAlphaLivePredictionProvider:
         normalization_method = _normalization_method(manifest)
         runtime_hash = multi_alpha_selection_artifact_runtime_hash_v2(manifest, config)
         leg_slices = _parent_leg_runtime_slices(manifest, evidence=evidence, package_id=package_id)
+        provider = self.live_inference_provider
+        package_seed_slices = ()
+        if len(leg_slices) > 1 and getattr(provider, "can_batch_historical_package", False) is True:
+            seed_ids = [seed_id for leg in leg_slices for seed_id in leg.seed_run_ids]
+            if len(set(seed_ids)) == len(seed_ids):
+                package_seed_slices = tuple(seed for leg in leg_slices for seed in _seed_leg_slices(leg))
 
         artifacts: list[SelectionScoreArtifact] = []
         for current_date in sorted(set(trade_dates)):
@@ -473,6 +503,11 @@ class MultiAlphaLivePredictionProvider:
             leg_frames: dict[str, pd.DataFrame] = {}
             component_metadata: dict[str, Any] = {}
             leg_executions: dict[str, ParentLegLiveInferenceResult] = {}
+            package_seeds = _execute_seed_batch(
+                self, manifest=manifest, slices=package_seed_slices, trade_date=current_date,
+                cutoff_date=cutoff_date, runtime_config=config, inference_backend=inference_backend,
+                historical_read_only=historical_read_only,
+            ) if package_seed_slices else None
             for leg_slice in leg_slices:
                 leg_execution = self._run_parent_leg_live_inference(
                     manifest=manifest,
@@ -482,6 +517,7 @@ class MultiAlphaLivePredictionProvider:
                     runtime_config=config,
                     inference_backend=inference_backend,
                     historical_read_only=historical_read_only,
+                    **({"package_seeds": package_seeds} if package_seeds is not None else {}),
                 )
                 seed_frames = leg_execution.seed_frames
                 leg_executions[leg_slice.leg_id] = leg_execution
@@ -492,6 +528,7 @@ class MultiAlphaLivePredictionProvider:
                     package_id=package_id,
                     trade_date=score_trade_date,
                     allow_empty=True,
+                    strict=manifest.alpha_combination_policy.method == "frozen_weighted",
                 )
                 normalized = _normalize_leg_frame(
                     ensemble,
@@ -519,15 +556,27 @@ class MultiAlphaLivePredictionProvider:
                     "seed_run_ids": list(leg_slice.seed_run_ids),
                     "seed_count": len(seed_frames),
                     "ensemble_method": leg_slice.ensemble_method,
-                    "seed_runtime_mode": "frozen_representative_model_replayed_for_legacy_seed_metadata",
+                    "seed_runtime_mode": ("per_seed_frozen_asset" if manifest.alpha_combination_policy.method == "frozen_weighted"
+                                          else "frozen_representative_model_replayed_for_legacy_seed_metadata"),
                     "legacy_child_ref_ignored": leg_slice.legacy_child_ref_ignored,
                     "candidate_count": int(len(normalized)),
                     "inference_universe_count": leg_execution.live_result.universe_count,
                     "source_read_receipts": list(leg_execution.live_result.source_read_receipts or []),
                     "input_context": dict(leg_execution.live_result.input_context or {}),
                 }
+                if getattr(leg_execution, "seed_input_evidence", None) is not None:
+                    component_metadata[leg_slice.leg_id]["seed_input_evidence"] = leg_execution.seed_input_evidence
+                else:
+                    capture = (leg_execution.live_result.input_context or {}).get("input_capture") or {}
+                    if "partition_refs_artifact" in capture:
+                        node_index = leg_execution.live_result.metadata.get("inference_batch_index")
+                        if not node_index:
+                            from backend.services.advisory_historical_range.input_source_plan import SourcePlanError
 
-            aligned = _align_component_frames(leg_frames, allow_empty=True)
+                            raise SourcePlanError("SOURCE_CAPTURE_REFERENCE_INVALID", component=leg_slice.leg_id)
+                        component_metadata[leg_slice.leg_id]["capture_node_index"] = node_index
+
+            aligned = _align_component_frames(leg_frames, allow_empty=True, strict=manifest.alpha_combination_policy.method == "frozen_weighted")
             component_candidate_universe_size = int(len(aligned))
             raw_empty = component_candidate_universe_size == 0
             if not raw_empty and component_candidate_universe_size < coverage_threshold:
@@ -548,8 +597,13 @@ class MultiAlphaLivePredictionProvider:
                 leg_ids=leg_ids,
                 runtime_config=config,
             )
+            combined_score_dtype = (
+                (evidence.get("frozen_weight_contract") or {}).get("combined_score_dtype")
+                if manifest.alpha_combination_policy.method == "frozen_weighted" else None
+            )
             combined = (
-                _combine_aligned(aligned, weights=weight_artifact.weights, leg_ids=leg_ids)
+                _combine_aligned(aligned, weights=weight_artifact.weights, leg_ids=leg_ids,
+                                 score_dtype=combined_score_dtype)
                 if not raw_empty
                 else pd.DataFrame(columns=[*aligned.columns, "combined_score"])
             )
@@ -655,6 +709,7 @@ class MultiAlphaLivePredictionProvider:
                                 for row in rows
                                 if row.get("reference_price") is not None
                             },
+                            observations=reference_price_observations_from_rows(rows),
                         )
                     ]
                     if include_reference_price
@@ -680,7 +735,8 @@ class MultiAlphaLivePredictionProvider:
                 "runtime_source": "parent_package_asset",
                 "runtime_package_id": package_id,
                 "model_params_origin": "package_asset",
-                "seed_runtime_mode": "frozen_representative_model_replayed_for_legacy_seed_metadata",
+                "seed_runtime_mode": ("per_seed_frozen_asset" if manifest.alpha_combination_policy.method == "frozen_weighted"
+                                      else "frozen_representative_model_replayed_for_legacy_seed_metadata"),
                 "legacy_child_ref_ignored": {
                     leg_slice.leg_id: leg_slice.legacy_child_ref_ignored for leg_slice in leg_slices
                 },
@@ -731,6 +787,15 @@ class MultiAlphaLivePredictionProvider:
                 source_revision_set_hash=provenance.source_revision_set_hash,
                 asset_closure_hash=provenance.asset_closure_hash,
             )
+            from backend.services.advisory_historical_range.historical_predictions import (
+                historical_score_capture_enabled, stage_historical_scores,
+            )
+
+            if historical_score_capture_enabled():
+                stage_historical_scores(
+                    artifact, combined[["instrument", "combined_score"]].itertuples(index=False, name=None),
+                    dtype=combined_score_dtype or "float64",
+                )
             artifacts.append(artifact)
         return artifacts
 
@@ -828,7 +893,88 @@ class MultiAlphaLivePredictionProvider:
         runtime_config: Mapping[str, Any],
         inference_backend: str,
         historical_read_only: bool = False,
+        package_seeds: Mapping[str, ParentLegLiveInferenceResult] | None = None,
     ) -> ParentLegLiveInferenceResult:
+        slices = _seed_leg_slices(leg_slice)
+        provider = getattr(self, "live_inference_provider", None)
+        if package_seeds is not None:
+            executions = {seed.seed_run_ids[0]: package_seeds[seed.seed_run_ids[0]] for seed in slices}
+        elif len(slices) > 1 and getattr(provider, "can_batch_seeds", False) is True:
+            executions = _execute_seed_batch(
+                self, manifest=manifest, slices=slices, trade_date=trade_date, cutoff_date=cutoff_date,
+                runtime_config=runtime_config, inference_backend=inference_backend,
+                historical_read_only=historical_read_only, parent_leg=leg_slice,
+            )
+        else:
+            executions = {
+                seed.seed_run_ids[0]: self._run_single_seed_live_inference(
+                    manifest=manifest, leg_slice=seed, trade_date=trade_date, cutoff_date=cutoff_date,
+                    runtime_config=runtime_config, inference_backend=inference_backend,
+                    historical_read_only=historical_read_only,
+                ) for seed in slices
+            }
+        first = next(iter(executions.values()))
+        if len(executions) == 1:
+            return first
+        # Reuse the existing PIT compatibility checks across seeds, then retain
+        # every seed's read receipts and history-window lineage in the parent.
+        context = _aggregate_parent_leg_input_context(leg_executions=executions, requested_trade_date=trade_date)
+        frames = {seed: execution.seed_frames[seed] for seed, execution in executions.items()}
+        combined = _ensemble_seed_frames(
+            frames, leg_id=leg_slice.leg_id, model_id=leg_slice.model_asset.model_id,
+            package_id=leg_slice.parent_package_id, trade_date=cutoff_date or trade_date, allow_empty=True,
+            strict=manifest.alpha_combination_policy.method == "frozen_weighted",
+        )
+        input_context, source_receipts, seed_evidence = _aggregate_seed_source_plan_evidence(
+            executions=executions,
+            input_context={**first.live_result.input_context, "seed_input_context": context},
+            model_asset_hashes={seed.seed_run_ids[0]: seed.model_asset.sha256 for seed in slices},
+        )
+        return ParentLegLiveInferenceResult(
+            seed_frames=frames,
+            live_result=_CombinedLiveInferenceResult(
+                scores=[{"symbol": row.instrument, "score": float(row.score)} for row in combined.itertuples()],
+                universe_count=int(context["parent_input_universe_count"]),
+                source_read_receipts=source_receipts,
+                input_context=input_context,
+            ),
+            source=first.source, prepared=first.prepared,
+            seed_input_evidence=seed_evidence,
+        )
+
+    def _run_single_seed_live_inference(
+        self,
+        *,
+        manifest: StrategyPackageManifest,
+        leg_slice: ParentLegRuntimeSlice,
+        trade_date: date,
+        cutoff_date: date | None,
+        runtime_config: Mapping[str, Any],
+        inference_backend: str,
+        historical_read_only: bool = False,
+    ) -> ParentLegLiveInferenceResult:
+        source, prepared = self._prepare_seed_live_inference(
+            manifest=manifest, leg_slice=leg_slice, trade_date=trade_date, runtime_config=runtime_config,
+            inference_backend=inference_backend, historical_read_only=historical_read_only,
+        )
+        inference_kwargs: dict[str, Any] = {"workspace": prepared, "trade_date": trade_date, "cutoff_date": cutoff_date}
+        if historical_read_only:
+            inference_kwargs["historical_read_only"] = True
+        try:
+            result = self.live_inference_provider.run(**inference_kwargs)
+        except TradingCoreError as exc:
+            exc.context.setdefault("package_id", leg_slice.parent_package_id)
+            exc.context.setdefault("leg_id", leg_slice.leg_id)
+            exc.context.setdefault("model_id", leg_slice.model_asset.model_id)
+            exc.context.setdefault("runtime_source", "parent_package_asset")
+            raise
+        return self._seed_live_inference_result(manifest=manifest, leg_slice=leg_slice, trade_date=trade_date,
+            cutoff_date=cutoff_date, result=result, source=source, prepared=prepared)
+
+    def _prepare_seed_live_inference(
+        self, *, manifest: StrategyPackageManifest, leg_slice: ParentLegRuntimeSlice, trade_date: date,
+        runtime_config: Mapping[str, Any], inference_backend: str, historical_read_only: bool,
+    ) -> tuple[Any, Any]:
         if not leg_slice.seed_run_ids:
             _raise(
                 "MULTI_ALPHA leg has no seed_run_ids",
@@ -852,6 +998,13 @@ class MultiAlphaLivePredictionProvider:
             historical_cache_namespace = (
                 f"historical_{trade_date.isoformat()}" if historical_read_only else None
             )
+            seed_namespace = leg_slice.seed_cache_namespace
+            source_namespace = seed_namespace
+            if historical_cache_namespace is not None:
+                source_namespace = f"{seed_namespace}__{historical_cache_namespace}" if seed_namespace else historical_cache_namespace
+            panel_kwargs = ({"observation_panel": dict(leg_slice.observation_panel),
+                             "reference_factor_set": list(leg_slice.reference_factors)}
+                            if leg_slice.observation_panel is not None else {})
             source = source_loader(
                 manifest=manifest,
                 package_id=leg_slice.parent_package_id,
@@ -859,9 +1012,12 @@ class MultiAlphaLivePredictionProvider:
                 model_asset=leg_slice.model_asset,
                 factor_set=list(leg_slice.factor_set),
                 runtime_assets=leg_slice.runtime_assets,
-                cache_namespace=historical_cache_namespace,
+                cache_namespace=source_namespace,
+                **panel_kwargs,
             )
             workspace_cache_namespace = f"leg_{leg_slice.leg_id}"
+            if seed_namespace:
+                workspace_cache_namespace = f"{workspace_cache_namespace}__{seed_namespace}"
             if historical_cache_namespace is not None:
                 workspace_cache_namespace = f"{workspace_cache_namespace}__{historical_cache_namespace}"
             prepared = self.runtime_asset_resolver.prepare_workspace(
@@ -873,20 +1029,19 @@ class MultiAlphaLivePredictionProvider:
                 cache_namespace=workspace_cache_namespace,
                 verify_model_code_contract=False,
             )
-            inference_kwargs: dict[str, Any] = {
-                "workspace": prepared,
-                "trade_date": trade_date,
-                "cutoff_date": cutoff_date,
-            }
-            if historical_read_only:
-                inference_kwargs["historical_read_only"] = True
-            result = self.live_inference_provider.run(**inference_kwargs)
         except TradingCoreError as exc:
             exc.context.setdefault("package_id", leg_slice.parent_package_id)
             exc.context.setdefault("leg_id", leg_slice.leg_id)
             exc.context.setdefault("model_id", leg_slice.model_asset.model_id)
             exc.context.setdefault("runtime_source", "parent_package_asset")
             raise
+        return source, prepared
+
+    @staticmethod
+    def _seed_live_inference_result(*, manifest: StrategyPackageManifest, leg_slice: ParentLegRuntimeSlice,
+                                    trade_date: date, cutoff_date: date | None, result: Any, source: Any,
+                                    prepared: Any) -> ParentLegLiveInferenceResult:
+        representative_seed = leg_slice.seed_run_ids[0]
         if result.scores is None or not isinstance(result.scores, list):
             _raise(
                 "MULTI_ALPHA parent leg live inference did not return a score payload",
@@ -904,6 +1059,8 @@ class MultiAlphaLivePredictionProvider:
             seed_run_id=representative_seed,
             trade_date=cutoff_date or trade_date,
             allow_empty=True,
+            strict=manifest.alpha_combination_policy.method == "frozen_weighted",
+            score_dtype=leg_slice.seed_assets[0].score_dtype if leg_slice.seed_assets else None,
         )
         if representative.empty and not _has_positive_actual_universe_count(result):
             _raise(
@@ -915,7 +1072,7 @@ class MultiAlphaLivePredictionProvider:
                 trade_date=trade_date.isoformat(),
             )
         return ParentLegLiveInferenceResult(
-            seed_frames={seed_run_id: representative.copy() for seed_run_id in leg_slice.seed_run_ids},
+            seed_frames={representative_seed: representative},
             live_result=result,
             source=source,
             prepared=prepared,
@@ -968,6 +1125,9 @@ class MultiAlphaLivePredictionProvider:
                 }
                 for leg_id in leg_ids
             }
+            component_scores.update(reference_price_components(
+                reference_prices, symbol, trade_date, required=include_reference_price,
+            ))
             rows.append(
                 {
                     "symbol": symbol,
@@ -987,6 +1147,10 @@ class MultiAlphaLivePredictionProvider:
                     "trade_date": trade_date.isoformat(),
                     "missing_price_count": len(missing_prices),
                     "missing_price_examples": missing_prices[:20],
+                    "reference_price_availability": {
+                        symbol: reference_price_components(reference_prices, symbol, trade_date, required=True)
+                        for symbol in missing_prices[:20]
+                    },
                 },
             )
         return rows
@@ -1094,6 +1258,7 @@ def _legs(evidence: Mapping[str, Any], *, package_id: str) -> list[dict[str, Any
                 "seed_run_ids": seed_run_ids,
                 "ensemble_method": item.get("ensemble_method") or "mean_by_trade_date_instrument",
                 "terminal_weight": item.get("terminal_weight"),
+                "seed_assets": item.get("seed_assets"),
                 "runtime_assets": (
                     item.get("runtime_assets")
                     if isinstance(item.get("runtime_assets"), Mapping)
@@ -1197,6 +1362,57 @@ def _parent_leg_runtime_slices(
             factors=factors,
             runtime_assets=runtime_assets,
         )
+        seed_assets: list[ParentSeedRuntimeSlice] = []
+        seed_ids = tuple(leg["seed_run_ids"])
+        raw_seeds = leg.get("seed_assets")
+        strict = manifest.alpha_combination_policy.method == "frozen_weighted"
+        if strict and raw_seeds is None:
+            _raise("frozen_weighted requires explicit bindings and source precision for every seed", REASON_PARENT_LEG_RUNTIME_ASSETS_INCOMPLETE, package_id=package_id, leg_id=leg_id)
+        if raw_seeds is None and len(seed_ids) == 1:
+            seed_assets.append(ParentSeedRuntimeSlice(seed_ids[0], model_asset, factors, runtime_assets))
+        else:
+            if (
+                not isinstance(raw_seeds, list)
+                or len(raw_seeds) != len(seed_ids)
+                or len(set(seed_ids)) != len(seed_ids)
+                or any(not isinstance(seed, Mapping) for seed in raw_seeds)
+                or [seed.get("seed_run_id") for seed in raw_seeds] != list(seed_ids)
+            ):
+                _raise("MULTI_ALPHA requires one frozen asset binding per seed", REASON_PARENT_LEG_RUNTIME_ASSETS_INCOMPLETE, package_id=package_id, leg_id=leg_id)
+            for seed in raw_seeds:
+                seed_model = model_index.get(str(seed.get("model_id") or ""))
+                if seed_model is None or (seed.get("asset_ref"), seed.get("sha256")) != (seed_model.asset_ref, seed_model.sha256):
+                    _raise("MULTI_ALPHA seed model identity does not match parent assets", REASON_PARENT_LEG_MODEL_ASSET_MISSING, package_id=package_id, leg_id=leg_id, seed_run_id=seed["seed_run_id"])
+                refs = seed.get("factor_artifact_refs")
+                if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+                    _raise("MULTI_ALPHA seed feature refs are required", REASON_PARENT_LEG_FACTOR_REFS_MISSING, package_id=package_id, leg_id=leg_id)
+                seed_factors = tuple(_resolve_parent_factor_ref(ref, factor_index=factor_index, package_id=package_id, leg_id=leg_id, model_id=seed_model.model_id) for ref in refs)
+                if not isinstance(seed.get("runtime_assets"), Mapping):
+                    _raise("MULTI_ALPHA seed runtime schema is required", REASON_PARENT_LEG_RUNTIME_ASSETS_INCOMPLETE, package_id=package_id, leg_id=leg_id)
+                seed_runtime = _leg_runtime_assets(seed, parent_runtime_assets=parent_runtime_assets, package_id=package_id, leg_id=leg_id, model_id=seed_model.model_id)
+                _ensure_leg_runtime_assets_complete(package_id=package_id, leg_id=leg_id, model_id=seed_model.model_id, model_asset=seed_model, factors=seed_factors, runtime_assets=seed_runtime)
+                score_dtype = seed.get("score_dtype")
+                prediction_sha = str(seed.get("source_prediction_sha256") or "")
+                if strict and (score_dtype not in {"float32", "float64"} or len(prediction_sha) != 64
+                               or any(char not in "0123456789abcdef" for char in prediction_sha)):
+                    _raise("frozen seed requires original prediction precision and SHA", REASON_PARENT_LEG_RUNTIME_ASSETS_INCOMPLETE, package_id=package_id, leg_id=leg_id, seed_run_id=seed["seed_run_id"])
+                projection = seed.get("original_model_input_projection") or {}
+                panel = projection.get("observation_panel")
+                reference_factors: tuple[FactorAsset, ...] = ()
+                if panel is not None:
+                    if (not isinstance(panel, Mapping) or panel.get("mode") != "reference_factor_intersection"
+                            or panel.get("schema_version") not in {"qe_observation_panel_v1", "qe_observation_panel_v2"}
+                            or not isinstance(panel.get("reference_factor_names"), list)
+                            or not panel["reference_factor_names"]
+                            or any(not isinstance(ref, str) or not ref.strip() for ref in panel["reference_factor_names"])):
+                        _raise("original observation panel contract is invalid", REASON_PARENT_LEG_RUNTIME_ASSETS_INCOMPLETE, package_id=package_id, leg_id=leg_id)
+                    reference_factors = tuple(_resolve_parent_factor_ref(ref, factor_index=factor_index,
+                        package_id=package_id, leg_id=leg_id, model_id=seed_model.model_id) for ref in panel["reference_factor_names"])
+                seed_assets.append(ParentSeedRuntimeSlice(seed["seed_run_id"], seed_model, seed_factors, seed_runtime,
+                                                         tuple(refs), score_dtype, panel, reference_factors))
+            first_seed = seed_assets[0]
+            if first_seed.model_asset.model_id != model_id or first_seed.factor_set != factors or first_seed.runtime_assets != runtime_assets:
+                _raise("MULTI_ALPHA primary component differs from its first seed", REASON_PARENT_LEG_RUNTIME_ASSETS_INCOMPLETE, package_id=package_id, leg_id=leg_id)
         legacy_ref = str(component.lineage.model_artifact_ref or "").strip()
         slices.append(
             ParentLegRuntimeSlice(
@@ -1211,9 +1427,75 @@ def _parent_leg_runtime_slices(
                 ensemble_method=str(leg.get("ensemble_method") or "mean_by_trade_date_instrument"),
                 terminal_weight=_finite_float(leg.get("terminal_weight")),
                 legacy_child_ref_ignored=legacy_ref.startswith("child_package:"),
+                seed_assets=tuple(seed_assets),
             )
         )
     return slices
+
+
+def _execute_seed_batch(
+    service: MultiAlphaLivePredictionProvider,
+    *,
+    manifest: StrategyPackageManifest,
+    slices: tuple[ParentLegRuntimeSlice, ...],
+    trade_date: date,
+    cutoff_date: date | None,
+    runtime_config: Mapping[str, Any],
+    inference_backend: str,
+    historical_read_only: bool,
+    parent_leg: ParentLegRuntimeSlice | None = None,
+) -> dict[str, ParentLegLiveInferenceResult]:
+    seeds = {seed.seed_run_ids[0]: seed for seed in slices}
+    prepared = {
+        seed_id: service._prepare_seed_live_inference(
+            manifest=manifest, leg_slice=seed, trade_date=trade_date, runtime_config=runtime_config,
+            inference_backend=inference_backend, historical_read_only=historical_read_only,
+        )
+        for seed_id, seed in seeds.items()
+    }
+    try:
+        results = service.live_inference_provider.run_seed_batch(
+            workspaces={seed_id: workspace for seed_id, (_, workspace) in prepared.items()},
+            trade_date=trade_date, cutoff_date=cutoff_date,
+        )
+    except TradingCoreError as exc:
+        exc.context.setdefault("package_id", slices[0].parent_package_id)
+        exc.context.setdefault("runtime_source", "parent_package_asset")
+        failed_seed = parent_leg or seeds.get(exc.context.get("failed_request_id"))
+        if failed_seed is not None:
+            exc.context.setdefault("leg_id", failed_seed.leg_id)
+            exc.context.setdefault("model_id", failed_seed.model_asset.model_id)
+        raise
+    if results.keys() != prepared.keys():
+        _raise("multi-alpha batch result does not match the frozen seed roster", REASON_SEED_PREDICTION_MISSING,
+               package_id=slices[0].parent_package_id, expected_seed_run_ids=list(prepared),
+               observed_seed_run_ids=list(results), **({"leg_id": parent_leg.leg_id} if parent_leg else {}))
+    return {
+        seed_id: service._seed_live_inference_result(
+            manifest=manifest, leg_slice=seeds[seed_id], trade_date=trade_date, cutoff_date=cutoff_date,
+            result=results[seed_id], source=source, prepared=workspace,
+        )
+        for seed_id, (source, workspace) in prepared.items()
+    }
+
+
+def _seed_leg_slices(leg: ParentLegRuntimeSlice) -> tuple[ParentLegRuntimeSlice, ...]:
+    """Project each actual fitted seed into the existing per-model runtime contract."""
+    seeds = leg.seed_assets
+    if not seeds and len(leg.seed_run_ids) == 1:
+        seeds = (ParentSeedRuntimeSlice(leg.seed_run_ids[0], leg.model_asset, leg.factor_set, leg.runtime_assets),)
+    if not seeds or tuple(seed.seed_run_id for seed in seeds) != leg.seed_run_ids:
+        _raise("MULTI_ALPHA seed assets do not cover the roster", REASON_PARENT_LEG_RUNTIME_ASSETS_INCOMPLETE, package_id=leg.parent_package_id, leg_id=leg.leg_id)
+    return tuple(replace(
+        leg, model_asset=seed.model_asset, factor_set=seed.factor_set, runtime_assets=seed.runtime_assets,
+        seed_run_ids=(seed.seed_run_id,), seed_assets=(seed,),
+        observation_panel=seed.observation_panel, reference_factors=seed.reference_factors,
+        seed_cache_namespace=(f"seed_{hashlib.sha256(seed.seed_run_id.encode()).hexdigest()[:16]}" if len(seeds) > 1 else None),
+        component=leg.component.model_copy(update={
+            "model_id": seed.model_asset.model_id,
+            "lineage": leg.component.lineage.model_copy(update={"factor_artifact_refs": list(seed.factor_artifact_refs or leg.component.lineage.factor_artifact_refs)}),
+        }),
+    ) for seed in seeds)
 
 
 def _runtime_config_for_parent_leg(
@@ -1524,6 +1806,8 @@ def _live_result_to_frame(
     seed_run_id: str,
     trade_date: date,
     allow_empty: bool = False,
+    strict: bool = False,
+    score_dtype: str | None = None,
 ) -> pd.DataFrame:
     if not rows:
         if allow_empty:
@@ -1541,7 +1825,9 @@ def _live_result_to_frame(
     for row in rows:
         symbol = row.get("symbol") or row.get("instrument")
         score = _finite_float(row.get("score"))
-        if symbol is None or score is None:
+        if symbol is None or score is None or (strict and isinstance(row.get("score"), bool)):
+            if strict:
+                _raise("frozen seed returned an invalid score or symbol", REASON_SEED_PREDICTION_MISSING, package_id=package_id, leg_id=leg_id, seed_run_id=seed_run_id)
             continue
         normalized.append({"trade_date": trade_date, "instrument": str(symbol), "score": score})
     if not normalized:
@@ -1554,7 +1840,17 @@ def _live_result_to_frame(
             seed_run_id=seed_run_id,
             trade_date=trade_date.isoformat(),
         )
-    return normalize_prediction_frame(pd.DataFrame(normalized), run_id=f"{leg_id}:{seed_run_id}")
+    frame = pd.DataFrame(normalized)
+    if strict:
+        if score_dtype not in {"float32", "float64"}:
+            _raise("frozen seed source precision is unavailable", REASON_SEED_PREDICTION_MISSING, package_id=package_id, leg_id=leg_id, seed_run_id=seed_run_id)
+        frame["score"] = frame["score"].astype(score_dtype)
+        try:
+            return normalize_frozen_prediction_frame(frame, run_id=f"{leg_id}:{seed_run_id}")
+        except ValueError as exc:
+            _raise("frozen seed contains invalid or duplicate prediction keys", REASON_SEED_PREDICTION_MISSING,
+                   package_id=package_id, leg_id=leg_id, seed_run_id=seed_run_id, upstream_error=str(exc))
+    return normalize_prediction_frame(frame, run_id=f"{leg_id}:{seed_run_id}")
 
 
 def _ensemble_seed_frames(
@@ -1565,11 +1861,23 @@ def _ensemble_seed_frames(
     package_id: str,
     trade_date: date,
     allow_empty: bool = False,
+    strict: bool = False,
 ) -> pd.DataFrame:
+    if strict:
+        try:
+            verified = {seed: normalize_frozen_prediction_frame(frame, run_id=f"{leg_id}:{seed}")
+                        for seed, frame in seed_frames.items()}
+        except ValueError as exc:
+            _raise("frozen seed contains invalid or duplicate prediction keys", REASON_SEED_PREDICTION_MISSING,
+                   package_id=package_id, leg_id=leg_id, upstream_error=str(exc))
+        reference = next(iter(verified.values()), pd.DataFrame(columns=["trade_date", "instrument", "score"]))
+        if any(not reference[["trade_date", "instrument"]].equals(frame[["trade_date", "instrument"]]) for frame in verified.values()):
+            _raise("frozen seed prediction keys differ; sample repair is forbidden", REASON_SEED_PREDICTION_MISSING, package_id=package_id, leg_id=leg_id)
+        seed_frames = verified
     merged: pd.DataFrame | None = None
     for seed_run_id, frame in seed_frames.items():
         selected = frame[["trade_date", "instrument", "score"]].rename(columns={"score": f"score__{seed_run_id}"})
-        merged = selected if merged is None else merged.merge(selected, on=["trade_date", "instrument"], how="inner")
+        merged = selected if merged is None else merged.merge(selected, on=["trade_date", "instrument"], how="outer")
     if merged is None or merged.empty:
         if allow_empty:
             return pd.DataFrame(columns=["trade_date", "instrument", "score"])
@@ -1583,7 +1891,7 @@ def _ensemble_seed_frames(
             seed_run_ids=list(seed_frames),
         )
     score_cols = [col for col in merged.columns if str(col).startswith("score__")]
-    merged["score"] = merged[score_cols].mean(axis=1)
+    merged["score"] = merged[score_cols].mean(axis=1, skipna=not strict)
     return merged[["trade_date", "instrument", "score"]].sort_values(["trade_date", "instrument"]).reset_index(drop=True)
 
 
@@ -1627,7 +1935,15 @@ def _align_component_frames(
     frames: Mapping[str, pd.DataFrame],
     *,
     allow_empty: bool = False,
+    strict: bool = False,
 ) -> pd.DataFrame:
+    if strict and frames:
+        if any(frame.duplicated(["trade_date", "instrument"]).any()
+               or not frame["normalized_score"].abs().lt(float("inf")).all() for frame in frames.values()):
+            _raise("frozen leg contains invalid or duplicate prediction keys", REASON_COMPONENT_COVERAGE_LOW)
+        reference = next(iter(frames.values()))[["trade_date", "instrument"]]
+        if any(not reference.equals(frame[["trade_date", "instrument"]]) for frame in frames.values()):
+            _raise("frozen leg prediction keys differ; intersection is forbidden", REASON_COMPONENT_COVERAGE_LOW)
     merged: pd.DataFrame | None = None
     for leg_id, frame in frames.items():
         selected = frame[["trade_date", "instrument", "raw_score", "normalized_score", "leg_rank"]].rename(
@@ -1648,13 +1964,17 @@ def _align_component_frames(
     return merged.sort_values(["trade_date", "instrument"]).reset_index(drop=True)
 
 
-def _combine_aligned(aligned: pd.DataFrame, *, weights: Mapping[str, float], leg_ids: Sequence[str]) -> pd.DataFrame:
+def _combine_aligned(aligned: pd.DataFrame, *, weights: Mapping[str, float], leg_ids: Sequence[str], score_dtype: str | None = None) -> pd.DataFrame:
     result = aligned.copy()
     result["combined_score"] = 0.0
     for leg_id in leg_ids:
         if leg_id not in weights:
             _raise("MULTI_ALPHA weights are missing a leg", REASON_WEIGHT_UNAVAILABLE, leg_id=leg_id)
         result["combined_score"] += float(weights[leg_id]) * result[f"norm__{leg_id}"]
+    if score_dtype is not None:
+        if score_dtype not in {"float32", "float64"}:
+            _raise("frozen combined prediction precision is invalid", REASON_WEIGHT_UNAVAILABLE)
+        result["combined_score"] = result["combined_score"].astype(score_dtype)
     return result
 
 
@@ -1676,6 +1996,10 @@ def _rank_score(series: pd.Series) -> pd.Series:
 
 def _normalization_method(manifest: StrategyPackageManifest) -> str:
     context = manifest.backtest_context or {}
+    if manifest.alpha_combination_policy.method == "frozen_weighted":
+        if context.get("normalize_method") != "rank":
+            _raise("frozen_weighted requires explicit original rank normalization", REASON_COMPONENT_COVERAGE_LOW, package_id=manifest.package_id)
+        return "rank"
     raw_config = context.get("raw_backtest_config") if isinstance(context, Mapping) else {}
     candidates = [
         context.get("normalize_method") if isinstance(context, Mapping) else None,
@@ -1709,6 +2033,60 @@ def _artifact_config(runtime_config: Mapping[str, Any] | None) -> dict[str, Any]
             context={"selection_artifact_config_type": type(artifact).__name__},
         )
     return dict(artifact)
+
+
+def _aggregate_seed_source_plan_evidence(*, executions, input_context, model_asset_hashes):
+    """Bind a component's shared reads only after verifying every original seed.
+
+    The task contract has four roles per component. Repeated reads of the same
+    four inputs are not extra roles; retain each seed's original proof separately.
+    Legacy inference without an explicit source plan keeps its original envelope.
+    """
+    results = {seed: execution.live_result for seed, execution in executions.items()}
+    if not results:
+        raise DataUnavailableError("MULTI_ALPHA component has no seed input evidence",
+            context={"reason_code": "ADVISORY_PHASE0A2C_SOURCE_RECEIPT_INCOMPLETE"})
+    receipts = [dict(receipt) for result in results.values() for receipt in result.source_read_receipts or []]
+    if all(result.input_context.get("source_plan_receipt") is None for result in results.values()):
+        return input_context, receipts, None
+
+    from backend.services.advisory_historical_range import input_source_plan as sources
+
+    if not results or set(results) != set(model_asset_hashes):
+        raise sources.SourcePlanError("SOURCE_TASK_SEED_ROSTER_MISMATCH")
+    route = next((receipt.get("route") for result in results.values()
+                  if isinstance(receipt := result.input_context.get("source_plan_receipt"), dict)), None)
+    if not isinstance(route, dict):
+        raise sources.SourcePlanError("SOURCE_TASK_SEED_RECEIPT_MISSING")
+    originals, native_receipts, actual_inputs, component_reads = {}, {}, None, None
+    for seed, result in results.items():
+        original = deepcopy(dict(input_context=result.input_context, source_read_receipts=result.source_read_receipts))
+        saved = original["input_context"].get("source_plan_receipt")
+        if not isinstance(saved, dict):
+            raise sources.SourcePlanError("SOURCE_TASK_SEED_RECEIPT_MISSING", seed=seed)
+        verified = sources.input_receipt(route, original)
+        if saved != verified:
+            raise sources.SourcePlanError("SOURCE_TASK_SEED_RECEIPT_MISMATCH", seed=seed)
+        if actual_inputs is None:
+            actual_inputs, component_reads = verified["actual_inputs"], original["source_read_receipts"]
+        elif verified["actual_inputs"] != actual_inputs:
+            raise sources.SourcePlanError("SOURCE_TASK_SEED_INPUTS_MISMATCH", seed=seed)
+        originals[seed] = {**original, "model_asset_sha256": model_asset_hashes[seed]}
+        capture = original["input_context"].get("input_capture") or {}
+        if "partition_refs_artifact" in capture:
+            node_index = result.metadata.get("inference_batch_index")
+            if not node_index:
+                raise sources.SourcePlanError("SOURCE_CAPTURE_REFERENCE_INVALID", seed=seed)
+            originals[seed]["capture_node_index"] = node_index
+        native_receipts[seed] = verified
+    context = deepcopy(input_context)
+    if route.get("qe_native_panel_binding_hash") is not None:
+        context["qe_native_input"] = deepcopy(next(iter(originals.values()))["input_context"]["qe_native_input"])
+    context["seed_input_receipts"] = native_receipts
+    context["seed_model_asset_hashes"] = dict(model_asset_hashes)
+    context["source_plan_receipt"] = sources.input_receipt(route,
+        dict(input_context=context, source_read_receipts=component_reads))
+    return context, component_reads, originals
 
 
 def _aggregate_parent_leg_input_context(
@@ -1806,12 +2184,58 @@ def _aggregate_parent_leg_input_context(
                     "leg_requested_trade_date": str(candidate["requested_trade_date"]),
                 },
             )
+        calendar_identity_source = calendar_dataset_id = candidate["calendar_source"]
+        if candidate["calendar_source"] == "FROZEN_DATASET_FILES":
+            # InferenceEngine records the dataset identifier separately from
+            # the file transport source. Keep its original hash and require
+            # the same complete frozen binding across seeds and parent legs.
+            file_binding_hash = raw_context.get("frozen_file_binding_hash")
+            if (
+                not isinstance(file_binding_hash, str)
+                or len(file_binding_hash) != 64
+                or any(c not in "0123456789abcdef" for c in file_binding_hash)
+                or candidate["calendar_version"] != file_binding_hash
+            ):
+                raise DataUnavailableError(
+                    "MULTI_ALPHA leg frozen file calendar binding is invalid",
+                    context={
+                        "reason_code": "ADVISORY_PHASE0A2C_SOURCE_RECEIPT_INCOMPLETE",
+                        "leg_id": leg_id,
+                    },
+                )
+            calendar_dataset_id = "dataset_files.day_calendar"
+            candidate["frozen_file_binding_hash"] = file_binding_hash
+        elif candidate["calendar_source"] == "FROZEN_PREDICTION_PLAN":
+            from backend.services.advisory_historical_range import input_source_plan as sources
+
+            saved = raw_context.get("source_plan_receipt")
+            route = saved.get("route") if isinstance(saved, dict) else None
+            reads = getattr(result, "source_read_receipts", None) or []
+            if (not isinstance(route, dict) or not route.get("frozen_prefix_cutoff")
+                    or raw_context["window_resolution"] != "frozen_prediction_plan_calendar"
+                    or candidate["calendar_version"] != "market.trading_calendar.v1"
+                    or not any(r.get("source_role") == "trading_calendar"
+                               and r.get("dataset_id") == "file_then_database.trading_calendar" for r in reads)
+                    or saved != sources.input_receipt(route, {
+                        "input_context": raw_context, "source_read_receipts": reads,
+                    })):
+                raise DataUnavailableError(
+                    "MULTI_ALPHA leg prediction calendar binding is invalid",
+                    context={"reason_code": "ADVISORY_PHASE0A2C_SOURCE_RECEIPT_INCOMPLETE", "leg_id": leg_id},
+                )
+            # The original window hash uses the calendar authority identifier.
+            # The verified plan separately binds the file/DB calendar transport.
+            calendar_identity_source = calendar_dataset_id = "market.trading_calendar"
+            candidate["frozen_prediction_prefix"] = raw_context["frozen_prediction_prefix"]
+        native = raw_context.get("qe_native_input")
+        if native is not None:
+            candidate["qe_native_panel_binding_hash"] = native["binding_hash"]
         expected_calendar_identity_hash = _canonical_sha256(
             {
-                "dataset_id": candidate["calendar_source"],
+                "dataset_id": calendar_dataset_id,
                 "effective_trade_date": candidate["effective_trade_date"],
                 "calendar_version": candidate["calendar_version"],
-                "calendar_source": candidate["calendar_source"],
+                "calendar_source": calendar_identity_source,
             }
         )
         if candidate["calendar_identity_hash"] != expected_calendar_identity_hash:

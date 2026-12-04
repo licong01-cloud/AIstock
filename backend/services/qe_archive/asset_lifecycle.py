@@ -9,6 +9,7 @@ publication and workspace cleanup are separate steps.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -452,13 +453,168 @@ def _identity_complete(payload: Mapping[str, Any], identity: Mapping[str, Any]) 
         or payload.get("model_type")
         or _first_recursive((config,), "model_id", "model_type")
     )
+    target_contract = _first_recursive((config,), "absolute_target_replay")
+    if isinstance(target_contract, dict):
+        from backend.services.quantevolver.qe_absolute_targets import normalize_contract
+
+        try:
+            normalize_contract(target_contract)
+        except (ValueError, TypeError, KeyError):
+            pass  # Invalid target identities remain incomplete; never invent a model.
+        else:
+            factors_or_model = True  # A real model-free target asset is the source identity.
     dataset_identity = bool(identity.get("dataset_release_id") or identity.get("dataset_manifest_sha256"))
     registration = _registration(payload)
+    if not factors_or_model:
+        factors_or_model = _registered_frozen_score_replay(payload, config, identity, registration)
     formal_registration = str(registration.get("purpose") or "").strip().lower() in FORMAL_PURPOSES
     # Legacy formal records predate dataset-profile registration. They remain
     # classifiable when their captured config is non-empty; new registered
     # records fail closed if the dataset identity is absent.
     return source_identity and bool(config) and factors_or_model and (dataset_identity or not formal_registration)
+
+
+def _registered_frozen_score_replay(
+    payload: Mapping[str, Any],
+    config: Mapping[str, Any],
+    identity: Mapping[str, Any],
+    registration: Mapping[str, Any],
+) -> bool:
+    """Recognize the registered source of a model-less, completed score replay."""
+    flags = _mapping(config.get("runtime_flags"))
+    provenance = _mapping(flags.get("frozen_run_provenance"))
+    dataset = _mapping(flags.get("_qe_active_dataset_summary"))
+    binding = _mapping(flags.get("_qe_direct_v2_dataset_binding"))
+    manifest = provenance.get("data_sha256")
+    release = dataset.get("release_id")
+    seed = provenance.get("seed")
+    task = payload.get("task_id")
+    loop_index = registration.get("loop_index")
+    metrics = _metrics(payload)
+    days = metrics.get("n_trading_days")
+    if not (
+        payload.get("source_system") == "qe"
+        and payload.get("run_type") == "single_experiment"
+        and str(payload.get("status") or "").strip().lower() in SUCCESS_STATUSES
+        and registration.get("schema_version") == "qe_run_registration_v1"
+        and registration.get("run_kind") == "single"
+        and registration.get("purpose") == "research"
+        and _nonempty_text(task)
+        and registration.get("task_id") == task
+        and type(loop_index) is int and loop_index > 0
+        and payload.get("loop_id") in (f"Loop{loop_index}", f"{task}_Loop{loop_index}")
+        and type(seed) is int and seed == registration.get("random_seed") == flags.get("random_seed")
+        and _nonempty_text(provenance.get("study")) and provenance["study"] == flags.get("research_study")
+        and type(provenance.get("rows")) is int and provenance["rows"] > 0
+        and all(type(provenance.get(key)) is int and provenance[key] == value
+                for key, value in (("fit", 0), ("predict", 0), ("account", 1)))
+        and type(days) is int and days > 0
+        and _finite_metric(metrics.get("final_nav"))
+        and _sha256_text(provenance.get("score_sha256"))
+        and _sha256_text(manifest) and manifest == dataset.get("dataset_manifest_sha256") == identity.get("dataset_manifest_sha256")
+        and _nonempty_text(release) and release == registration.get("dataset_release_id") == binding.get("release_id")
+    ):
+        return False
+    return _frozen_score_sources(provenance)
+
+
+def _frozen_score_sources(provenance: Mapping[str, Any]) -> bool:
+    arm = provenance.get("arm")
+    if arm in ("AF_G0_TCN", "AF_SELF_ONLY"):
+        return _nested_frozen_score_sources(provenance, include_tcn=arm == "AF_G0_TCN")
+
+    if "gat_sources" in provenance:
+        sources = provenance["gat_sources"]
+        weights = (provenance.get("af_share"), provenance.get("gat_share"))
+        # Some frozen producers recorded the research arm and its graph relation
+        # separately. Recognize that pair without rewriting the archived identity.
+        graph_blend = arm == "blend" or (
+            arm == "AF_PLUS_G0" and provenance.get("relation") == "industry_embedding_only"
+        )
+        if not (
+            graph_blend
+            and _nonempty_text(provenance.get("af_source_run"))
+            and _sha256_text(provenance.get("af_source_score_sha256"))
+            and all(_finite_metric(weight) and 0 < weight < 1 for weight in weights)
+            and math.isclose(sum(weights), 1.0, rel_tol=0.0, abs_tol=1e-12)
+            and isinstance(sources, list) and sources
+        ):
+            return False
+        seen = set()
+        for source in sources:
+            if not (isinstance(source, Mapping) and _nonempty_text(source.get("task_id"))
+                    and type(source.get("loop_index")) is int and source["loop_index"] > 0
+                    and _sha256_text(source.get("sha256"))):
+                return False
+            key = (source["task_id"], source["loop_index"])
+            if key in seen:
+                return False
+            seen.add(key)
+        return True
+    # The original AF/TCN controls and blends use the earlier source fields.
+    return bool(
+        _nonempty_text(provenance.get("af_run_id"))
+        and _sha256_text(provenance.get("af_score_sha256"))
+        and _sha256_text(provenance.get("contract_sha256"))
+        and (arm == "af" or (arm == "blend" and _nonempty_text(provenance.get("tcn_task_id"))
+                            and _sha256_text(provenance.get("tcn_score_sha256"))))
+    )
+
+
+def _nested_frozen_score_sources(provenance: Mapping[str, Any], *, include_tcn: bool) -> bool:
+    """Validate the recorded producer identities and mixing weights of the new score replays."""
+    sources = _mapping(provenance.get("sources"))
+    weights = _mapping(provenance.get("weights"))
+    af = _mapping(sources.get("af"))
+    if not (_nonempty_text(af.get("run_id")) and _sha256_text(af.get("sha256"))):
+        return False
+
+    if include_tcn:
+        tcn = _mapping(sources.get("tcn"))
+        if not (
+            sources.keys() == {"af", "g0", "tcn"}
+            and weights == {"AF": 0.75, "G0": 0.125, "TCN": 0.125}
+            and _nonempty_text(tcn.get("task"))
+            and _sha256_text(tcn.get("sha256"))
+        ):
+            return False
+        graph_leg, task_key, loop_key = "g0", "task_id", "loop_index"
+    else:
+        if sources.keys() != {"af", "self_only"} or weights != {"AF": 0.75, "SELF_ONLY": 0.25}:
+            return False
+        graph_leg, task_key, loop_key = "self_only", "task", "loop"
+
+    graph_sources = sources[graph_leg]
+    if not isinstance(graph_sources, list) or len(graph_sources) != 3:
+        return False
+    seen = set()
+    seeds = set()
+    for item in graph_sources:
+        source = _mapping(item)
+        task, loop = source.get(task_key), source.get(loop_key)
+        if not (_nonempty_text(task) and type(loop) is int and loop > 0 and _sha256_text(source.get("sha256"))):
+            return False
+        if (task, loop) in seen:
+            return False
+        seen.add((task, loop))
+        if include_tcn:
+            seed = source.get("seed")
+            if type(seed) is not int or seed < 0 or seed in seeds:
+                return False
+            seeds.add(seed)
+    return True
+
+
+def _nonempty_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _sha256_text(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _finite_metric(value: Any) -> bool:
+    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def _registration(payload: Mapping[str, Any]) -> dict[str, Any]:

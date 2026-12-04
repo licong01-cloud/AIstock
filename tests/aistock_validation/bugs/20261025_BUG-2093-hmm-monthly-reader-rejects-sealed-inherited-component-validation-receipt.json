@@ -1,0 +1,310 @@
+{
+  "actual": "monthly component validation is incomplete on ded1 and active afa9158.",
+  "allowed_write_scope": [
+    "backend/services/hmm_risk/monthly_release_input.py",
+    "backend/tests/hmm_risk/test_monthly_release_input.py",
+    "tests/aistock_validation/bugs/20261025_BUG-2093-hmm-monthly-reader-rejects-sealed-inherited-component-validation-receipt.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2093",
+  "closed_at": "2026-12-01T06:10:27.065938Z",
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-10-25T07:15:35.167658Z",
+  "description": "monthly component validation is incomplete on ded1 and active afa9158.",
+  "design_compliance_review": {
+    "business_logic_unchanged": "No model, feature, preprocessing, threshold, strategy, HMM fit, producer or dataset changes.",
+    "no_silent_errors": "Unknown scopes, partial/nonzero counters, broken chains, hash drift, duplicates, missing pins, cycles and excessive depth fail closed.",
+    "no_simplified_delivery": "Full inherited closure, manifest, lineage and amendment verification; every changed/new physical pin rehashed; explicit counters preserved.",
+    "no_unapproved_gates": "Existing release evidence and fresh-process consumer only; no new approval, default or restart."
+  },
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261025-83c656fa88b2",
+      "timestamp": "2026-10-25T07:15:35.167641Z"
+    }
+  ],
+  "evidence_uris": [
+    "tmp/handoff/hmm-l2-h1-matching-asset-20261025/h1_delivery_status.json"
+  ],
+  "expected": "Accept only verified inherited unchanged pins plus complete changed-pin evidence; reject unknown/conflicting receipts.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/hmm_risk/monthly_release_input.py",
+      "backend/tests/hmm_risk/test_monthly_release_input.py",
+      "tests/aistock_validation/bugs/20261025_BUG-2093-hmm-monthly-reader-rejects-sealed-inherited-component-validation-receipt.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/services/hmm_risk/monthly_release_input.py",
+      "backend/tests/hmm_risk/test_monthly_release_input.py",
+      "tests/aistock_validation/bugs/20261025_BUG-2093-hmm-monthly-reader-rejects-sealed-inherited-component-validation-receipt.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/hmm_risk/monthly_release_input.py",
+        "backend/tests/hmm_risk/test_monthly_release_input.py"
+      ],
+      "impacted_modules": [
+        "hmm.risk"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/hmm_risk/monthly_release_input.py",
+          "impact_modules": [],
+          "primary_module": "hmm.risk",
+          "risk_level": "high",
+          "rule_id": "hmm_risk_services"
+        },
+        {
+          "file": "backend/tests/hmm_risk/test_monthly_release_input.py",
+          "impact_modules": [],
+          "primary_module": "hmm.risk",
+          "risk_level": "high",
+          "rule_id": "hmm_risk_services"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/hmm_risk/monthly_release_input.py",
+        "backend/tests/hmm_risk/test_monthly_release_input.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/hmm_risk/monthly_release_input.py",
+      "backend/tests/hmm_risk/test_monthly_release_input.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/hmm_risk/monthly_release_input.py",
+      "backend/tests/hmm_risk/test_monthly_release_input.py"
+    ]
+  },
+  "first_seen_at": "2026-10-25T07:15:35.167658Z",
+  "fix_branch": null,
+  "fix_commit": "f7b329dff9ed1362e739bbf68e56c4490581bb1b",
+  "fixed_at": "2026-10-25T07:42:30Z",
+  "github_issue_number": 6693,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/6693",
+  "last_seen_at": "2026-10-25T07:15:35.167658Z",
+  "module": "hmm.risk",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/6697",
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "hmm_risk_pr_slice"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/hmm-risk/risk-l2/overview?run_id=88341607f8772bcb97d1832cd1941f92971f35d62c1f0c8ed90261a8c8df7d26",
+    "fresh_process_evidence": [
+      "Native afa9158 inherited closure fresh-process PASS; module SHA40524336172cd2fe80eb6429c3fb72399ed5784b4c6d95dd2c06856aa1d49e92; 1964 physical hashes/stamps checked; 52.81s; receipt F:/Dev/AIstock/tmp/handoff/qe-hmm-mainline-long-plan-20261025/run_v1/h1_active_execution_20261025/inherited_closure_fresh_process_receipt.json; service control=false, dataset_write=false.",
+      "Native afa9158 inherited closure fresh-process PASS; 1964 files hashed; source module SHA40524336172cd2fe80eb6429c3fb72399ed5784b4c6d95dd2c06856aa1d49e92; no services or dataset writes.",
+      "Native afa9158 inherited closure fresh-process -> passed: 1964 files hashed; module SHA40524336172cd2fe80eb6429c3fb72399ed5784b4c6d95dd2c06856aa1d49e92; no writes or restart",
+      "Native afa9158 inherited closure fresh-process -> passed: 1964 file hashes; no writes or restart",
+      "Formal frozen-file full stock-fact H1 inference completed on commit 966714a6c9e47037992a0231080cd69320153d1b; 125 days x131 L2; two fresh children bitwise equal; fits=0; acceptance receipt 9a68086cd466eae97ffe0cd1ea61d440d0688ee4716ac9daa5762f8f09865a99; prediction file SHA a21f228d22f37aea474bd61a6dd4601bc2818db0da52ebbf1873256b4af2d5d2; no backend restart or dataset writes.",
+      "Native afa9158 full frozen-file inference and inherited closure -> passed: 125 dates, 131 sectors, 1964 physical hashes, two fresh children bitwise equal, fits=0, acceptance 9a68086cd466eae97ffe0cd1ea61d440d0688ee4716ac9daa5762f8f09865a99; no restart"
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_cleanup_receipts/hmm-retire-20261201-135541/BUG-2093-fresh-runtime.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2093",
+      "business_smoke_semantic": {
+        "contract_id": "hmm_risk_l2_overview",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "e49ea55d85a17e74db97ae002f4da0d40fbf7b0441f6386d5a270dbc76470bf6",
+      "contract_digest": "51084985982911a4051d381c15be5c641b53541271f1dad703657717eb0d4ba2",
+      "expected_identity": "f7b329dff9ed1362e739bbf68e56c4490581bb1b",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-01T06:10:18.253308Z",
+      "mode": "read_only",
+      "observed_identity": "7929640dac0d68f6ac324b6545dd9bd97f1c9045",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "2d69e43c9f642255656d818068e687490c6668609a93d0e64cb8719b6b7701da",
+      "receipt_sha256": "777adecf569a26da249003d8d5f3c84b1f4522898d20e9104f11019ec7a375f4",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "77339ecbfc6a163df88076286cff0c8d02026e4d2fe22a8e6b046622970da8d1",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
+    "provisional": false,
+    "runtime_identity_match": true,
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2093",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "eeab0dd8af4c93c3",
+    "recorded_at": "2026-10-25T07:43:18.032254Z",
+    "runtime_contract_digest": "51084985982911a4051d381c15be5c641b53541271f1dad703657717eb0d4ba2",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "4491ead920cb304bfcda369fdc968978180da467",
+    "source_merge_commit": "f7b329dff9ed1362e739bbf68e56c4490581bb1b",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/6697",
+    "validation_evidence": [
+      "validation-receipt: id=0ea3a5e4b8bd5173 commit=4491ead920cb304bfcda369fdc968978180da467 kind=nox plan=l0 status=passed command=`python -m nox -s l0 -- --changed-only` result=`passed`",
+      "validation-receipt: id=e3cf0e245a50ccc7 commit=4491ead920cb304bfcda369fdc968978180da467 kind=pytest plan=direct status=passed command=`rtk pytest backend/tests/hmm_risk/test_monthly_release_input.py -q` result=`passed: 50 tests`"
+    ],
+    "validation_evidence_digest": "2ed542db8ac452bbd344eed3dff45feba94b5753ae7c1f676a6f610a240d2d02"
+  },
+  "status": "verified",
+  "suspected_modules": [
+    "hmm.risk"
+  ],
+  "title": "HMM monthly reader rejects sealed inherited component validation receipts",
+  "trigger_condition": {
+    "fingerprint": "83c656fa88b2215e58518535",
+    "source_event_id": "FE-20261025-83c656fa88b2"
+  },
+  "validation_evidence": [
+    "rtk pytest backend/tests/hmm_risk/test_monthly_release_input.py -q --tb=short -> 50 passed",
+    "rtk ruff check changed Python files -> passed",
+    "git diff --check -> passed",
+    "validation-receipt: id=0ea3a5e4b8bd5173 commit=4491ead920cb304bfcda369fdc968978180da467 kind=nox plan=l0 status=passed command=`python -m nox -s l0 -- --changed-only` result=`passed`",
+    "validation-receipt: id=e3cf0e245a50ccc7 commit=4491ead920cb304bfcda369fdc968978180da467 kind=pytest plan=direct status=passed command=`rtk pytest backend/tests/hmm_risk/test_monthly_release_input.py -q` result=`passed: 50 tests`"
+  ],
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "hmm.risk",
+        "hmm_risk_pr_slice"
+      ],
+      "plans": [
+        "hmm_risk_pr_slice"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "hmm.risk",
+          "hmm_risk_pr_slice"
+        ],
+        "plans": [
+          "hmm_risk_pr_slice"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

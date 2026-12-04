@@ -301,7 +301,34 @@ def fit_predict(panel: Mapping[str, Any]) -> dict[str, Any]:
                 ],
             }
         )
+    parameters, fit_stats = fit_parameters(fit_rows)
+    predictions, inactive_changed = predictions_from_parameters(panel["rows"], plan["dev"], codes, parameters)
+    return receipt(
+        {
+            "schema_version": VERSION + "_sealed",
+            "contract": CONTRACT,
+            "status": "PREDICTIONS_SEALED",
+            "feature_sha256": panel["receipt_sha256"],
+            "input_identity": panel["input_identity"],
+            "parameters": parameters,
+            "model_sha256": canonical_sha256(parameters),
+            **fit_stats,
+            "inactive_changed_rows": inactive_changed,
+            "predictions": predictions,
+            "fits": 1,
+            "target_accessed": False,
+            "tail_accessed": False,
+        }
+    )
+
+
+def fit_parameters(fit_rows):
+    """Shared unchanged estimator; callers supply only mature training rows."""
+    if not fit_rows or {r[3] for r in fit_rows} != {0, 1}:
+        raise fail("training requires both event classes", "train_label_evidence_insufficient")
     x = np.asarray([r[2] for r in fit_rows], dtype=np.float64)
+    if x.ndim != 2 or x.shape[1] != len(ALL_CORE_FEATURES) or not np.isfinite(x).all():
+        raise fail("training requires finite original 20D", "fit_failed")
     y = np.asarray([r[3] for r in fit_rows], dtype=np.int64)
     mean, scale = x.mean(axis=0), x.std(axis=0, ddof=0)
     # Exact constant columns can acquire tiny std from mean summation rounding.
@@ -334,11 +361,44 @@ def fit_predict(panel: Mapping[str, Any]) -> dict[str, Any]:
         "classes": model.classes_.tolist(),
         "iterations": model.n_iter_.tolist(),
     }
-    predictions = []
-    inactive_changed = 0
-    for day in plan["dev"]:
+    return parameters, {
+        "fit_rows": len(fit_rows),
+        "fit_dates": len(dates),
+        "sample_weight_sum": float(weights.sum()),
+    }
+
+
+def predictions_from_parameters(rows, days, codes, parameters):
+    """Restore only the approved sklearn inference state; never estimate anything."""
+    mean = np.asarray(parameters["mean"], dtype=np.float64)
+    scale = np.asarray(parameters["scale"], dtype=np.float64)
+    if any(type(v) is not bool for v in parameters["active"]):
+        raise fail("active mask is not boolean", "identity_mismatch")
+    active = np.asarray(parameters["active"], dtype=bool)
+    coef = np.asarray(parameters["coef"], dtype=np.float64)
+    intercept = np.asarray(parameters["intercept"], dtype=np.float64)
+    if (
+        mean.shape != (20,)
+        or scale.shape != (20,)
+        or active.shape != (20,)
+        or not active.any()
+        or coef.shape != (1, int(active.sum()))
+        or intercept.shape != (1,)
+        or parameters["classes"] != [0, 1]
+        or (scale[active] <= 0).any()
+        or (scale[~active] != 0).any()
+        or not all(np.isfinite(v).all() for v in (mean, scale, coef, intercept))
+    ):
+        raise fail("frozen logistic/scaler shape or values differ", "identity_mismatch")
+    model = LogisticRegression(**PARAMS)
+    model.coef_, model.intercept_ = coef, intercept
+    model.classes_ = np.asarray(parameters["classes"], dtype=np.int64)
+    model.n_features_in_ = int(active.sum())
+    model.n_iter_ = np.asarray(parameters["iterations"], dtype=np.int32)
+    predictions, inactive_changed = [], 0
+    for day in days:
         for code in codes:
-            source = panel["rows"][day][code]
+            source = rows[day][code]
             value = source["features"]
             probability = None
             if value is not None:
@@ -353,7 +413,7 @@ def fit_predict(panel: Mapping[str, Any]) -> dict[str, Any]:
             predictions.append(
                 {
                     "trade_date": day,
-                    "as_of_date": plan["as_of"][day],
+                    "as_of_date": source["as_of_date"],
                     "sector_code": code,
                     "probability": probability,
                     "warning": probability >= 0.20 if probability is not None else None,
@@ -363,25 +423,7 @@ def fit_predict(panel: Mapping[str, Any]) -> dict[str, Any]:
                     "volatility_Nd": value[ALL_CORE_FEATURES.index("volatility_Nd")] if value is not None else None,
                 }
             )
-    return receipt(
-        {
-            "schema_version": VERSION + "_sealed",
-            "contract": CONTRACT,
-            "status": "PREDICTIONS_SEALED",
-            "feature_sha256": panel["receipt_sha256"],
-            "input_identity": panel["input_identity"],
-            "parameters": parameters,
-            "model_sha256": canonical_sha256(parameters),
-            "fit_rows": len(fit_rows),
-            "fit_dates": len(dates),
-            "sample_weight_sum": float(weights.sum()),
-            "inactive_changed_rows": inactive_changed,
-            "predictions": predictions,
-            "fits": 1,
-            "target_accessed": False,
-            "tail_accessed": False,
-        }
-    )
+    return predictions, inactive_changed
 
 
 def _counts(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:

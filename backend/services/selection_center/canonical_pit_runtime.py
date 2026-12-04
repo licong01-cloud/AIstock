@@ -25,6 +25,7 @@ from backend.services.canonical_equity_pit import (
     PitConsumerBinding,
     canonical_rule_parameters_digest,
     legacy_rule_parameters_digest,
+    require_canonical_new_task_binding,
 )
 from backend.services.trading_core.errors import InvalidStateTransitionError, RuntimeConfigInvalidError
 
@@ -288,6 +289,37 @@ def migrate_runtime_config_to_canonical_pointer(runtime_config: Mapping[str, Any
     return migrated
 
 
+def canonical_pit_observation_date(runtime_config: Mapping[str, Any], *, trade_date: date) -> date:
+    """Advisory's fixed D observes PIT; its T remains the recommendation date.
+
+    Ordinary trading/release admissions continue to require T coverage. An
+    Advisory date cannot be inferred from an arbitrary artifact cutoff alone.
+    """
+    context = runtime_config.get("advisory_date_context")
+    if context is None:
+        return trade_date
+    if not isinstance(context, Mapping):
+        raise CanonicalPitRuntimeError("advisory_date_context must be an object")
+    raw = context.get("selection_as_of_trade_date")
+    if raw is None:
+        return trade_date
+    try:
+        observed = date.fromisoformat(raw) if isinstance(raw, str) else None
+    except ValueError as exc:
+        raise CanonicalPitRuntimeError("Advisory PIT observation date must be an ISO date") from exc
+    artifact = runtime_config.get("selection_artifact_config", runtime_config.get("selection_artifact"))
+    if (observed is None or observed >= trade_date
+            or context.get("target_trade_date") != trade_date.isoformat()
+            or runtime_config.get("selection_price_mode") != "DAILY_DB_ONLY"
+            or not isinstance(artifact, Mapping) or artifact.get("cutoff_date") != raw
+            or artifact.get("fixed_cutoff") is not True or artifact.get("cutoff_policy") != "FIXED_CUTOFF"):
+        raise CanonicalPitRuntimeError(
+            "Advisory PIT observation date conflicts with its fixed D/T context",
+            context={"target_trade_date": trade_date.isoformat(), "selection_as_of_trade_date": raw},
+        )
+    return observed
+
+
 def freeze_canonical_pit_runtime_binding(
     runtime_config: Mapping[str, Any],
     *,
@@ -320,6 +352,15 @@ def freeze_canonical_pit_runtime_binding(
         binding = (authority_resolver or CanonicalPitAuthorityResolver()).resolve_live_binding()
     except Exception as exc:
         raise CanonicalPitRuntimeError("canonical PIT authority pointer cannot be resolved") from exc
+    try:
+        require_canonical_new_task_binding(binding, consumer="selection", trade_date=trade_date)
+    except ValueError as exc:
+        raise CanonicalPitRuntimeError(
+            f"canonical PIT admission rejected: {exc}",
+            context={"requested_trade_date": trade_date.isoformat(),
+                     "coverage_start": binding.coverage_start.isoformat() if binding.coverage_start else None,
+                     "coverage_end": binding.coverage_end.isoformat() if binding.coverage_end else None},
+        ) from exc
     lease = SelectionPitRuntimeLease.from_binding(binding).require_trade_date(trade_date)
     config[CANONICAL_PIT_RUNTIME_LEASE_KEY] = lease.as_dict()
     return config, lease
@@ -365,17 +406,46 @@ def require_canonical_pit_generation_current(
     if raw is None:
         raise CanonicalPitRuntimeError("canonical PIT runtime lease is required")
     lease = SelectionPitRuntimeLease.from_mapping(raw)
+    resolver = authority_resolver or CanonicalPitAuthorityResolver()
     try:
-        current = SelectionPitRuntimeLease.from_binding(
-            (authority_resolver or CanonicalPitAuthorityResolver()).resolve_live_binding()
-        )
+        current_binding = resolver.resolve_live_binding()
     except Exception as exc:
         raise CanonicalPitGenerationDriftError(
             "canonical PIT authority cannot be re-read for generation validation",
             context={"expected_generation": lease.activation_generation},
         ) from exc
+    return require_compatible_canonical_pit_binding(
+        lease, current_binding=current_binding, authority_resolver=resolver,
+    )
+
+
+def require_compatible_canonical_pit_binding(
+    lease: SelectionPitRuntimeLease,
+    *,
+    current_binding: PitConsumerBinding,
+    authority_resolver: CanonicalPitAuthorityResolver,
+) -> SelectionPitRuntimeLease:
+    """Validate a pinned prefix against an already resolved authority; never rebind."""
+
+    try:
+        current = SelectionPitRuntimeLease.from_binding(current_binding)
+    except Exception as exc:
+        raise CanonicalPitGenerationDriftError("canonical PIT authority binding is invalid") from exc
     expected = _runtime_identity(lease)
     observed = _runtime_identity(current)
+    # The policy/activation identity stays pinned. A maintenance-only extension
+    # is compatible solely when the shared producer verified the old membership
+    # prefix unchanged. Never rewrite the saved lease or extend its date scope.
+    if (observed != expected and observed[:8] == expected[:8]
+            and current.coverage_start == lease.coverage_start and current.coverage_end >= lease.coverage_end):
+        verify_prefix = getattr(authority_resolver, "verifies_rolling_predecessor", None)
+        if verify_prefix is not None:
+            try:
+                if verify_prefix(current=current_binding, source_digest=lease.state_source_digest,
+                                 coverage_start=lease.coverage_start, coverage_end=lease.coverage_end):
+                    return lease
+            except Exception as exc:
+                raise CanonicalPitGenerationDriftError("PIT rolling predecessor cannot be verified") from exc
     if observed != expected:
         raise CanonicalPitGenerationDriftError(
             "canonical PIT authority changed during an active session",

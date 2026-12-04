@@ -1,0 +1,454 @@
+{
+  "actual": "Independent module source references survive global publication updates.",
+  "allowed_write_scope": [
+    "backend/services/advisory_model_first/economic_sector_daily_service_v1.py",
+    "backend/services/advisory_model_first/economic_sector_configuration_cache_v1.py",
+    "backend/services/advisory_model_first/economic_sector_snapshot_service_v1.py",
+    "backend/services/advisory_model_first/economic_sector_classification_source_v1.py",
+    "backend/services/advisory_model_first/realtime_feature_source.py",
+    "backend/services/advisory_model_first/minute_information_set_contracts.py",
+    "backend/services/advisory_model_first/minute_information_set_pipeline.py",
+    "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
+    "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py",
+    "tests/aistock_validation/bugs/20261202_BUG-2301-advisory-m1-and-realtime-features-bypass-the-active-global-dataset-relea.json",
+    "backend/services/advisory_model_first/model_inference.py",
+    "backend/tests/advisory_model_first/test_economic_sector_daily_service_v1.py",
+    "backend/tests/advisory_model_first/test_economic_sector_configuration_cache_v1.py",
+    "backend/tests/advisory_model_first/test_economic_sector_snapshot_service_v1.py",
+    "backend/tests/advisory_model_first/test_realtime_feature_source.py",
+    "backend/tests/advisory_model_first/test_minute_information_set_contracts.py",
+    "backend/tests/advisory_model_first/test_minute_information_set_pipeline.py",
+    "backend/services/advisory_model_first/lstm_observation_policy_v1.py",
+    "backend/services/advisory_model_first/lstm_spo_shadow_v1.py",
+    "scripts/advisory_lstm_prospective_confirmation.py",
+    "backend/tests/advisory_model_first/test_meta_label_runtime_inference.py"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2301",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-02T07:10:53.103791Z",
+  "description": "Independent module source references survive global publication updates.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261202-9d500c042ace",
+      "timestamp": "2026-12-02T07:10:53.103776Z"
+    },
+    {
+      "action": "scope_expansion",
+      "actor": "codex",
+      "timestamp": "2026-12-02T08:28:56.113077+00:00",
+      "note": "CI run 46837545651 exposed the existing MetaLabel feature-source test double missing the new source_dataset contract; add the affected test file to update its fixture and verify source receipt propagation. No product scope expansion."
+    }
+  ],
+  "evidence_uris": [],
+  "expected": "New operations resolve the globally published dataset once and preserve its immutable identity through capture; subsequent operations automatically follow publication changes.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261202_BUG-2301-advisory-m1-and-realtime-features-bypass-the-active-global-dataset-relea.json",
+      "backend/services/advisory_model_first/economic_sector_classification_source_v1.py",
+      "backend/services/advisory_model_first/economic_sector_daily_service_v1.py",
+      "backend/services/advisory_model_first/lstm_spo_shadow_v1.py",
+      "backend/services/advisory_model_first/minute_information_set_contracts.py",
+      "backend/services/advisory_model_first/minute_information_set_pipeline.py",
+      "backend/services/advisory_model_first/model_inference.py",
+      "backend/services/advisory_model_first/realtime_feature_source.py",
+      "backend/tests/advisory_model_first/test_minute_information_set_contracts.py",
+      "backend/tests/advisory_model_first/test_minute_information_set_pipeline.py",
+      "scripts/advisory_lstm_prospective_confirmation.py",
+      "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
+      "backend/services/advisory_model_first/lstm_observation_policy_v1.py",
+      "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py"
+    ],
+    "added_files": [
+      "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
+      "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py",
+      "backend/services/advisory_model_first/lstm_observation_policy_v1.py"
+    ],
+    "changed_files": [
+      "tests/aistock_validation/bugs/20261202_BUG-2301-advisory-m1-and-realtime-features-bypass-the-active-global-dataset-relea.json",
+      "backend/services/advisory_model_first/economic_sector_classification_source_v1.py",
+      "backend/services/advisory_model_first/economic_sector_daily_service_v1.py",
+      "backend/services/advisory_model_first/lstm_spo_shadow_v1.py",
+      "backend/services/advisory_model_first/minute_information_set_contracts.py",
+      "backend/services/advisory_model_first/minute_information_set_pipeline.py",
+      "backend/services/advisory_model_first/model_inference.py",
+      "backend/services/advisory_model_first/realtime_feature_source.py",
+      "backend/tests/advisory_model_first/test_minute_information_set_contracts.py",
+      "backend/tests/advisory_model_first/test_minute_information_set_pipeline.py",
+      "scripts/advisory_lstm_prospective_confirmation.py",
+      "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
+      "backend/services/advisory_model_first/lstm_observation_policy_v1.py",
+      "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/advisory_model_first/economic_sector_daily_service_v1.py",
+        "backend/services/advisory_model_first/economic_sector_configuration_cache_v1.py",
+        "backend/services/advisory_model_first/economic_sector_snapshot_service_v1.py",
+        "backend/services/advisory_model_first/economic_sector_classification_source_v1.py",
+        "backend/services/advisory_model_first/realtime_feature_source.py",
+        "backend/services/advisory_model_first/minute_information_set_contracts.py",
+        "backend/services/advisory_model_first/minute_information_set_pipeline.py",
+        "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
+        "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py"
+      ],
+      "impacted_modules": [
+        "advisory.model_first"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/advisory_model_first/economic_sector_daily_service_v1.py",
+          "impact_modules": [],
+          "primary_module": "advisory.model_first",
+          "risk_level": "high",
+          "rule_id": "advisory_model_first_training"
+        },
+        {
+          "file": "backend/services/advisory_model_first/economic_sector_configuration_cache_v1.py",
+          "impact_modules": [],
+          "primary_module": "advisory.model_first",
+          "risk_level": "high",
+          "rule_id": "advisory_model_first_training"
+        },
+        {
+          "file": "backend/services/advisory_model_first/economic_sector_snapshot_service_v1.py",
+          "impact_modules": [],
+          "primary_module": "advisory.model_first",
+          "risk_level": "high",
+          "rule_id": "advisory_model_first_training"
+        },
+        {
+          "file": "backend/services/advisory_model_first/economic_sector_classification_source_v1.py",
+          "impact_modules": [],
+          "primary_module": "advisory.model_first",
+          "risk_level": "high",
+          "rule_id": "advisory_model_first_training"
+        },
+        {
+          "file": "backend/services/advisory_model_first/realtime_feature_source.py",
+          "impact_modules": [],
+          "primary_module": "advisory.model_first",
+          "risk_level": "high",
+          "rule_id": "advisory_model_first_training"
+        },
+        {
+          "file": "backend/services/advisory_model_first/minute_information_set_contracts.py",
+          "impact_modules": [],
+          "primary_module": "advisory.model_first",
+          "risk_level": "high",
+          "rule_id": "advisory_model_first_training"
+        },
+        {
+          "file": "backend/services/advisory_model_first/minute_information_set_pipeline.py",
+          "impact_modules": [],
+          "primary_module": "advisory.model_first",
+          "risk_level": "high",
+          "rule_id": "advisory_model_first_training"
+        },
+        {
+          "file": "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
+          "impact_modules": [],
+          "primary_module": "advisory.model_first",
+          "risk_level": "high",
+          "rule_id": "advisory_model_first_training"
+        },
+        {
+          "file": "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py",
+          "impact_modules": [],
+          "primary_module": "advisory.model_first",
+          "risk_level": "high",
+          "rule_id": "advisory_model_first_training"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/advisory_model_first/economic_sector_daily_service_v1.py",
+        "backend/services/advisory_model_first/economic_sector_configuration_cache_v1.py",
+        "backend/services/advisory_model_first/economic_sector_snapshot_service_v1.py",
+        "backend/services/advisory_model_first/economic_sector_classification_source_v1.py",
+        "backend/services/advisory_model_first/realtime_feature_source.py",
+        "backend/services/advisory_model_first/minute_information_set_contracts.py",
+        "backend/services/advisory_model_first/minute_information_set_pipeline.py",
+        "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
+        "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/advisory_model_first/economic_sector_daily_service_v1.py",
+      "backend/services/advisory_model_first/economic_sector_configuration_cache_v1.py",
+      "backend/services/advisory_model_first/economic_sector_snapshot_service_v1.py",
+      "backend/services/advisory_model_first/economic_sector_classification_source_v1.py",
+      "backend/services/advisory_model_first/realtime_feature_source.py",
+      "backend/services/advisory_model_first/minute_information_set_contracts.py",
+      "backend/services/advisory_model_first/minute_information_set_pipeline.py",
+      "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
+      "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py",
+      "backend/services/advisory_model_first/model_inference.py",
+      "backend/tests/advisory_model_first/test_economic_sector_daily_service_v1.py",
+      "backend/tests/advisory_model_first/test_economic_sector_configuration_cache_v1.py",
+      "backend/tests/advisory_model_first/test_economic_sector_snapshot_service_v1.py",
+      "backend/tests/advisory_model_first/test_realtime_feature_source.py",
+      "backend/tests/advisory_model_first/test_minute_information_set_contracts.py",
+      "backend/tests/advisory_model_first/test_minute_information_set_pipeline.py",
+      "backend/services/advisory_model_first/lstm_observation_policy_v1.py",
+      "backend/services/advisory_model_first/lstm_spo_shadow_v1.py",
+      "scripts/advisory_lstm_prospective_confirmation.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/advisory_model_first/economic_sector_daily_service_v1.py",
+      "backend/services/advisory_model_first/economic_sector_configuration_cache_v1.py",
+      "backend/services/advisory_model_first/economic_sector_snapshot_service_v1.py",
+      "backend/services/advisory_model_first/economic_sector_classification_source_v1.py",
+      "backend/services/advisory_model_first/realtime_feature_source.py",
+      "backend/services/advisory_model_first/minute_information_set_contracts.py",
+      "backend/services/advisory_model_first/minute_information_set_pipeline.py",
+      "backend/services/advisory_model_first/active_dataset_inputs_v1.py",
+      "backend/tests/advisory_model_first/test_active_dataset_inputs_v1.py",
+      "backend/services/advisory_model_first/model_inference.py",
+      "backend/tests/advisory_model_first/test_economic_sector_daily_service_v1.py",
+      "backend/tests/advisory_model_first/test_economic_sector_configuration_cache_v1.py",
+      "backend/tests/advisory_model_first/test_economic_sector_snapshot_service_v1.py",
+      "backend/tests/advisory_model_first/test_realtime_feature_source.py",
+      "backend/tests/advisory_model_first/test_minute_information_set_contracts.py",
+      "backend/tests/advisory_model_first/test_minute_information_set_pipeline.py",
+      "backend/services/advisory_model_first/lstm_observation_policy_v1.py",
+      "backend/services/advisory_model_first/lstm_spo_shadow_v1.py",
+      "scripts/advisory_lstm_prospective_confirmation.py"
+    ]
+  },
+  "first_seen_at": "2026-12-02T07:10:53.103791Z",
+  "fix_branch": null,
+  "fix_commit": null,
+  "fixed_at": null,
+  "fresh_process_readback": {
+    "database_connections": 0,
+    "ignored_legacy_data_references_not_read": true,
+    "module_config_unchanged": true,
+    "source_dataset": {
+      "classification_knowledge_time_inferred": false,
+      "component_hashes": {
+        "components/sector_context_candidate_v1/component_receipt.json": "7a160e12cd844a1e733c512f7650b13e9e9919e0f4103641888899c1523ddc6f",
+        "components/sector_context_candidate_v1/industry_l2_history_authority.json": "2964cf8002fd4fecc0fb3c457202eed98d0c78f879303feae4538922dc7f5668",
+        "components/sector_context_candidate_v1/sector_code_map.json": "671d5479f0f19a5b92123bd9b77c98af1d1c4635bfb37175755d0d94de970a91",
+        "components/sector_context_candidate_v1/sector_membership_spans.parquet": "683cf1b13c0cadf0896fe268238f73423209c125f44bc39f2f3e988a905f9ff4"
+      },
+      "cutoff": "2026-11-30",
+      "dataset_manifest_sha256": "36d8746929291d1b617da6ed197bd249bd8bfd9e564ed2924c0a15606689be91",
+      "generation": "20261130-monthly-v2-unified",
+      "profile_sha256": "9427aa01d7b0311f31534029b3fdcc0fa42472fe11d184a07a23d272da181a6e",
+      "release_id": "qe_hmm_full_v2_20261130",
+      "schema_version": "advisory_active_dataset_inputs_v1"
+    },
+    "training_fits": 0
+  },
+  "github_issue_number": 7523,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7523",
+  "last_seen_at": "2026-12-02T07:10:53.103791Z",
+  "module": "advisory.model_first",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "pre_execution_review": {
+    "code_context": "scoped graph is stale and omits current symbols; use exact symbol references and direct tests",
+    "correctness": [
+      "new operations follow global publication; same-operation drift fails closed",
+      "frozen model identity and historical request identity remain unchanged",
+      "UNKNOWN and missing availability evidence stay UNKNOWN"
+    ],
+    "coverage": [
+      "M1 environment loader and configuration cache",
+      "scheduler snapshot version identity",
+      "realtime model code map",
+      "new minute request source resolution"
+    ],
+    "scope": "source-only automatic global dataset consumption",
+    "side_effects": "no training, new replay, production DDL/DML, notifications or service control",
+    "status": "reviewed"
+  },
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "advisory_modeling_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/programs/advp_3126dd77f9774d94850f37ad012f640f/sector-entry-price?target_trade_date=2026-10-09&list_version_id=advlv_3008bb61441ba279cf48133c38a23232",
+    "fresh_process_evidence": [
+      "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2301-fresh-process-v2.json"
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": false,
+    "runtime_identity_match": "pending",
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "source_review": {
+    "completeness": "passed",
+    "correctness": "passed",
+    "partial_or_placeholder_delivery": "none",
+    "runtime_activation": "pending user-owned restart; no production writes or task starts",
+    "silent_error_or_fake_success": "none",
+    "unapproved_gates_or_manual_controls": "none; global source binding is the explicitly requested invariant",
+    "unapproved_semantic_changes": "none; registered observation RULE hash unchanged; UNKNOWN preserved",
+    "final_followup": "Minute provider URI now comes from the shared node resolver; the module neither appends a provider directory nor imposes a private layout suffix. Published provider URI is part of the immutable request identity."
+  },
+  "status": "open",
+  "suspected_modules": [
+    "advisory.model_first"
+  ],
+  "title": "Advisory M1 and realtime features bypass the active global dataset release",
+  "trigger_condition": {
+    "fingerprint": "9d500c042ace8557ae66a3e9",
+    "source_event_id": "FE-20261202-9d500c042ace"
+  },
+  "validation": [
+    {
+      "evidence": "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2301-tests.xml",
+      "kind": "direct_regression",
+      "result": "passed",
+      "tests": 107
+    },
+    {
+      "kind": "final_affected_regression",
+      "tests": 23,
+      "result": "passed",
+      "evidence": "X:/AIstock_temp/ADVISORY/global-dataset-follow-20261202/BUG-2301-node-resolver-tests.xml"
+    }
+  ],
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "advisory.model_first",
+        "advisory_modeling"
+      ],
+      "plans": [
+        "advisory_modeling_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "advisory.model_first",
+          "advisory_modeling"
+        ],
+        "plans": [
+          "advisory_modeling_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

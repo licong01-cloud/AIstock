@@ -18,6 +18,7 @@ from backend.services.trading_core.errors import DataUnavailableError, StrategyP
 
 from .components import StrategyPackageComponentService
 from .frozen_runtime_self_check import FrozenRuntimeSelfCheckService, attach_runtime_asset_admission
+from .frozen_multi_alpha_contract import combined_prediction_contract, durable_prediction_ref, freeze_source_contract, prediction_contract
 from .manifest import freeze_manifest
 from .models import (
     AlphaCombinationPolicy,
@@ -46,6 +47,7 @@ MULTI_ALPHA_PROMOTION_PROVIDER_VERSION = "multi_alpha_package_promotion_v1"
 MULTI_ALPHA_SIGNAL_ADMISSION_SCHEMA = "multi_alpha_signal_admission_v1"
 MULTI_ALPHA_COMBINED_SIGNAL_SMOKE_SCHEMA = "multi_alpha_parent_combined_signal_smoke_v1"
 SUPPORTED_P0_WEIGHTING_SCHEME = "ic_weighted"
+SUPPORTED_WEIGHTING_SCHEMES = (SUPPORTED_P0_WEIGHTING_SCHEME, "frozen_weighted")
 
 
 @dataclass(frozen=True)
@@ -86,6 +88,7 @@ class _ParentLegAssetPlan:
     terminal_weight: float
     manifest: StrategyPackageManifest
     seed_provenance: tuple[SeedProvenance, ...]
+    seed_assets: tuple[dict[str, Any], ...] = ()
     materialization: dict[str, Any] = field(default_factory=dict)
 
 
@@ -104,6 +107,7 @@ class MultiAlphaPackagePromotionService:
         asset_freezer: PackageAssetFreezeService | None = None,
         frozen_runtime_self_check: FrozenRuntimeSelfCheckService | Any | None = None,
         prediction_ref_roots: Sequence[str | Path] | None = None,
+        original_context_resolver: Any | None = None,
     ) -> None:
         self.combine_repository = combine_repository or MultiAlphaCombineBacktestRepository()
         if component_service is not None:
@@ -125,6 +129,7 @@ class MultiAlphaPackagePromotionService:
                 frozen_runtime_self_check=self.frozen_runtime_self_check,
             )
         self.prediction_ref_roots = tuple(Path(root) for root in (prediction_ref_roots or ()))
+        self.original_context_resolver = original_context_resolver
 
     def promote_from_combine_run(
         self,
@@ -139,6 +144,7 @@ class MultiAlphaPackagePromotionService:
         secondary_topk: Sequence[int] | None = None,
         package_name: str | None = None,
         promotion_gate: Mapping[str, Any] | None = None,
+        original_context_bridge: bool = False,
     ) -> MultiAlphaPackagePromotionResult:
         run_id = _required_text(combine_backtest_run_id, "combine_backtest_run_id")
         scheme = _required_text(weighting_scheme, "weighting_scheme")
@@ -148,12 +154,12 @@ class MultiAlphaPackagePromotionService:
                 confirmation=confirmation,
                 expected_confirmation=MULTI_ALPHA_PACKAGE_PROMOTE_CONFIRMATION,
             )
-        if scheme != SUPPORTED_P0_WEIGHTING_SCHEME:
+        if scheme not in SUPPORTED_WEIGHTING_SCHEMES:
             _fail(
-                "P0 multi-alpha package promotion only supports ic_weighted",
+                "multi-alpha package promotion supports ic_weighted and explicit frozen_weighted",
                 reason_code="multi_alpha_scheme_not_succeeded",
                 weighting_scheme=scheme,
-                supported_weighting_schemes=[SUPPORTED_P0_WEIGHTING_SCHEME],
+                supported_weighting_schemes=list(SUPPORTED_WEIGHTING_SCHEMES),
             )
         try:
             topk_value = int(topk)
@@ -201,6 +207,14 @@ class MultiAlphaPackagePromotionService:
         _validate_promotion_gate(scheme_result, promotion_gate or {}, run_id=run_id, weighting_scheme=scheme)
 
         backtest_config = _as_mapping(run.get("backtest_config_json") or {}, field_name="backtest_config_json")
+        context_bridge = None
+        if original_context_bridge:
+            from .original_context_bridge import OriginalContextResolver
+
+            resolver = self.original_context_resolver or OriginalContextResolver(roots=self.prediction_ref_roots)
+            backtest_config, context_bridge = resolver.resolve(
+                run_id=run_id, scheme=scheme, topk=topk_value, original_config=backtest_config,
+            )
         strategy_snapshot = _build_strategy_snapshot(
             topk=topk_value,
             secondary_topk=secondary_topk_values,
@@ -222,17 +236,31 @@ class MultiAlphaPackagePromotionService:
                 roster_leg_ids=[item["leg_id"] for item in roster],
                 requested_leg_ids=sorted(requested_component_ids),
             )
-        prediction_ref = _extract_prediction_ref(
-            scheme_result,
-            run=run,
-            workspace_roots=self.prediction_ref_roots,
-        )
-        weights = _extract_terminal_weights(
-            scheme_result.get("weights_json"),
-            expected_leg_ids=[item["leg_id"] for item in roster],
-            run_id=run_id,
-            weighting_scheme=scheme,
-        )
+        try:
+            prediction_ref = _extract_prediction_ref(
+                scheme_result,
+                run=run,
+                workspace_roots=self.prediction_ref_roots,
+            )
+        except StrategyPackageValidationError as exc:
+            if scheme != "frozen_weighted" or exc.context.get("reason_code") != "multi_alpha_prediction_ref_missing":
+                raise
+            prediction_ref = durable_prediction_ref(run_id, self.prediction_ref_roots)
+        frozen_contract = None
+        if scheme == "frozen_weighted":
+            frozen_contract = freeze_source_contract(run, scheme_result, roster)
+            frozen_contract.update(combined_prediction_contract(prediction_ref))
+            if topk_value != frozen_contract["source_topk"] or any(value != topk_value for value in secondary_topk_values):
+                _fail_manifest_incomplete("frozen export TopK must match the actual source account", run_id=run_id, source_topk=frozen_contract["source_topk"])
+            weights = dict(frozen_contract["positive_weights"])
+            _validate_weight_policy(weight_policy, run_id=run_id, weighting_scheme=scheme)
+        else:
+            weights = _extract_terminal_weights(
+                scheme_result.get("weights_json"),
+                expected_leg_ids=[item["leg_id"] for item in roster],
+                run_id=run_id,
+                weighting_scheme=scheme,
+            )
 
         leg_evidence = [
             self._prepare_parent_leg_asset_plan(
@@ -240,8 +268,12 @@ class MultiAlphaPackagePromotionService:
                 seed_run_ids=tuple(item["seed_run_ids"]),
                 terminal_weight=weights[item["leg_id"]],
                 run_id=run_id,
+                freeze_prediction_dtype=scheme == "frozen_weighted",
+                expected_prediction_hashes=frozen_contract["source_prediction_sha256"] if frozen_contract else None,
+                freeze_input_projection=original_context_bridge,
             )
             for item in roster
+            if item["leg_id"] in weights
         ]
         _assert_unique_parent_leg_model_ids(leg_evidence, run_id=run_id)
         normalized_weight_policy = _validate_weight_policy(weight_policy, run_id=run_id, weighting_scheme=scheme)
@@ -255,6 +287,11 @@ class MultiAlphaPackagePromotionService:
             weight_policy=normalized_weight_policy,
             scheme_result_id=scheme_result_key,
         )
+        if context_bridge is not None:
+            # New evidence forms a new identity; never overwrite an older package.
+            package_id = "pkg_ma_" + hashlib.sha256(
+                (package_id + context_bridge["bridge_sha256"]).encode()
+            ).hexdigest()[:24]
         manifest = self._build_manifest(
             package_id=package_id,
             package_name=package_name or _default_package_name(leg_evidence, scheme, topk_value, package_id),
@@ -269,7 +306,18 @@ class MultiAlphaPackagePromotionService:
             prediction_ref=prediction_ref,
             weight_policy=normalized_weight_policy,
             strategy_snapshot=strategy_snapshot,
+            frozen_contract=frozen_contract,
         )
+        if original_context_bridge:
+            from .original_input_projection import retain_raw_projection_assets
+
+            manifest = retain_raw_projection_assets(manifest, leg_evidence)
+        if context_bridge is not None:
+            manifest = manifest.model_copy(update={
+                "package_version": "1.0.1",
+                "source_evidence": {**manifest.source_evidence, "original_context_bridge": context_bridge},
+                "backtest_context": {**manifest.backtest_context, "original_context_bridge": context_bridge},
+            })
         frozen = freeze_manifest(manifest)
         self.validator.validate_manifest(frozen)
         frozen_assets = self.asset_freezer.freeze_manifest_assets(frozen)
@@ -302,6 +350,9 @@ class MultiAlphaPackagePromotionService:
         seed_run_ids: tuple[str, ...],
         terminal_weight: float,
         run_id: str,
+        freeze_prediction_dtype: bool = False,
+        expected_prediction_hashes: Mapping[str, str] | None = None,
+        freeze_input_projection: bool = False,
     ) -> _ParentLegAssetPlan:
         if terminal_weight <= 0 or not math.isfinite(terminal_weight):
             _fail_manifest_incomplete(
@@ -311,23 +362,67 @@ class MultiAlphaPackagePromotionService:
                 component_weight=terminal_weight,
             )
         seed_sources = self._resolve_leg_seed_sources(leg_id=leg_id, seed_run_ids=seed_run_ids, run_id=run_id)
-        manifest = self._build_parent_leg_asset_manifest(
-            leg_id=leg_id,
-            seed_run_ids=seed_run_ids,
-            seed_sources=seed_sources,
-            run_id=run_id,
-        )
-        frozen_assets = self.asset_freezer.freeze_manifest_assets(manifest)
-        self.frozen_runtime_self_check.assert_manifest_self_contained(frozen_assets.manifest)
-        component = frozen_assets.manifest.alpha_components[0]
-        model_assets = frozen_assets.manifest.model_asset if isinstance(frozen_assets.manifest.model_asset, list) else [frozen_assets.manifest.model_asset]
-        model = model_assets[0] if model_assets else None
+        seed_manifests: list[StrategyPackageManifest] = []
+        seed_assets: list[dict[str, Any]] = []
+        for index, (seed_ref, provenance) in enumerate(zip(seed_run_ids, seed_sources, strict=True)):
+            score_contract = prediction_contract(seed_ref) if freeze_prediction_dtype else {}
+            if freeze_prediction_dtype and score_contract["source_prediction_sha256"] != (expected_prediction_hashes or {}).get(seed_ref):
+                _fail_manifest_incomplete("original seed prediction differs from frozen execution identity", leg_id=leg_id, seed_ref=seed_ref)
+            manifest = self._build_parent_leg_asset_manifest(
+                leg_id=leg_id, seed_run_ids=(seed_ref,), seed_sources=(provenance,), run_id=run_id,
+            )
+            frozen_assets = self.asset_freezer.freeze_manifest_assets(manifest)
+            seed_manifest = frozen_assets.manifest
+            if freeze_input_projection:
+                from .original_input_projection import project_original_inputs
+
+                seed_manifest = project_original_inputs(seed_manifest)
+            models = seed_manifest.model_asset if isinstance(seed_manifest.model_asset, list) else [seed_manifest.model_asset]
+            if len(models) != 1:
+                _fail_manifest_incomplete("each seed requires exactly one fitted model", leg_id=leg_id, seed_ref=seed_ref)
+            model = models[0]
+            if index:
+                # Alias the model identity, not its bytes: CAS continues to deduplicate weights.
+                suffix = hashlib.sha256(f"{leg_id}:{seed_ref}".encode()).hexdigest()[:16]
+                model = model.model_copy(update={"model_id": f"{model.model_id}__seed_{suffix}"})
+            seed_manifest = seed_manifest.model_copy(update={"model_asset": model})
+            seed_manifests.append(seed_manifest)
+            seed_assets.append({
+                "seed_run_id": seed_ref,
+                "model_id": model.model_id,
+                "asset_ref": model.asset_ref,
+                "sha256": model.sha256,
+                "factor_artifact_refs": list(seed_manifest.alpha_components[0].lineage.factor_artifact_refs),
+                "runtime_assets": (seed_manifest.runtime_assets or RuntimeAssetManifest()).model_dump(mode="json"),
+                **score_contract,
+                **({"original_model_input_projection": seed_manifest.source_evidence["original_model_input_projection"]}
+                   if "original_model_input_projection" in seed_manifest.source_evidence else {}),
+            })
+        primary = seed_manifests[0]
+        source_evidence = dict(primary.source_evidence or {})
+        source_evidence["seed_run_ids"] = list(seed_run_ids)
+        source_evidence["multi_alpha_parent_leg_asset"] = {
+            **source_evidence["multi_alpha_parent_leg_asset"],
+            "seed_run_ids": list(seed_run_ids),
+            "seed_provenance": [source.to_meta() for source in seed_sources],
+            "seed_assets": seed_assets,
+        }
+        manifest = freeze_manifest(primary.model_copy(update={
+            "factor_set": _merge_factor_assets(seed_manifests),
+            "model_asset": _merge_model_assets(seed_manifests),
+            "runtime_assets": _merge_runtime_assets(seed_manifests, package_id=primary.package_id),
+            "source_evidence": source_evidence,
+            "manifest_sha256": None,
+        }))
+        component = primary.alpha_components[0]
+        model = seed_manifests[0].model_asset
         return _ParentLegAssetPlan(
             leg_id=leg_id,
             seed_run_ids=seed_run_ids,
             terminal_weight=terminal_weight,
-            manifest=frozen_assets.manifest,
+            manifest=manifest,
             seed_provenance=tuple(seed_sources),
+            seed_assets=tuple(seed_assets),
             materialization={
                 "leg_id": leg_id,
                 "mode": "parent_leg_inlined_package_asset",
@@ -335,15 +430,16 @@ class MultiAlphaPackagePromotionService:
                 "seed_source_count": len(seed_sources),
                 "model_id": component.model_id,
                 "model_asset_sha256": getattr(model, "sha256", None),
-                "factor_count": len(frozen_assets.manifest.factor_set),
+                "factor_count": len(manifest.factor_set),
+                "seed_assets": seed_assets,
                 "alpha158_enabled": bool(
-                    frozen_assets.manifest.runtime_assets
-                    and frozen_assets.manifest.runtime_assets.alpha158.enabled
+                    manifest.runtime_assets
+                    and manifest.runtime_assets.alpha158.enabled
                 ),
                 "alpha158_schema_sha256": (
-                    frozen_assets.manifest.runtime_assets.alpha158.sha256
-                    if frozen_assets.manifest.runtime_assets
-                    and frozen_assets.manifest.runtime_assets.alpha158.enabled
+                    manifest.runtime_assets.alpha158.sha256
+                    if manifest.runtime_assets
+                    and manifest.runtime_assets.alpha158.enabled
                     else None
                 ),
             },
@@ -356,6 +452,8 @@ class MultiAlphaPackagePromotionService:
         seed_run_ids: tuple[str, ...],
         run_id: str,
     ) -> list[SeedProvenance]:
+        if not seed_run_ids or len(set(seed_run_ids)) != len(seed_run_ids):
+            _fail("seed roster must be nonempty and unique", reason_code="multi_alpha_roster_mismatch", run_id=run_id, leg_id=leg_id)
         resolved: list[SeedProvenance] = []
         for seed_ref in seed_run_ids:
             try:
@@ -577,6 +675,7 @@ class MultiAlphaPackagePromotionService:
         prediction_ref: Mapping[str, str],
         weight_policy: Mapping[str, Any],
         strategy_snapshot: Mapping[str, Any],
+        frozen_contract: Mapping[str, Any] | None = None,
     ) -> StrategyPackageManifest:
         factor_set = _merge_factor_assets([leg.manifest for leg in leg_evidence])
         model_assets = _merge_model_assets([leg.manifest for leg in leg_evidence])
@@ -608,6 +707,7 @@ class MultiAlphaPackagePromotionService:
                     {
                         "leg_id": leg.leg_id,
                         "seed_run_ids": list(leg.seed_run_ids),
+                        **({"seed_assets": list(leg.seed_assets)} if len(leg.seed_assets) > 1 or frozen_contract is not None else {}),
                         "ensemble_method": "mean_by_trade_date_instrument",
                         "terminal_weight": leg.terminal_weight,
                         "model_id": leg.manifest.alpha_components[0].model_id,
@@ -649,6 +749,9 @@ class MultiAlphaPackagePromotionService:
             "runtime_provider_version": MULTI_ALPHA_PROMOTION_PROVIDER_VERSION,
             "raw_backtest_config": _jsonable(run.get("backtest_config_json") or {}),
         }
+        if frozen_contract is not None:
+            source_evidence["multi_alpha"]["frozen_weight_contract"] = _jsonable(frozen_contract)
+            backtest_context["normalize_method"] = "rank"
         return StrategyPackageManifest(
             manifest_version="alpha_core_v1",
             package_id=package_id,
@@ -1200,13 +1303,11 @@ def _with_signal_admission_evidence(
     multi_alpha.pop("paper_admission", None)
     multi_alpha["signal_admission"] = signal_evidence
     source_evidence["multi_alpha"] = multi_alpha
-    return freeze_manifest(
-        manifest.model_copy(
-            update={
-                "source_evidence": source_evidence,
-                "manifest_sha256": None,
-            }
-        )
+    return manifest.model_copy(
+        update={
+            "source_evidence": source_evidence,
+            "manifest_sha256": None,
+        }
     )
 
 

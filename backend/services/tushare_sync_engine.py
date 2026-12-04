@@ -14,7 +14,7 @@ import os
 import time
 import uuid
 from zoneinfo import ZoneInfo
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 
@@ -28,11 +28,18 @@ from .data_sync_targets import (
     DataSyncAttemptRecord,
     DataSyncTargetRecord,
     DataSyncTargetRepository,
+    LATE_PUBLICATION_TAIL_DAYS,
+    PUBLICATION_LAG_DAYS,
+    publication_target_date,
 )
 from .tushare_rate_limiter import get_limiter
-from .tushare_dataset_specs import DAILY_BASIC, DatasetSpec, QueryMode
+from .tushare_event_inputs import EVENT_DATASETS
+from .tushare_us_market_inputs import US_DATASETS
+from .tushare_dataset_specs import (
+    DAILY_BASIC, DatasetSpec, QueryMode, complete_stk_limit_daily_references, stk_limit_prices_valid,
+)
 
-PIT_SOURCE_DATASETS = {"stock_basic", "stock_st", "stock_st_events"}
+PIT_SOURCE_DATASETS = {"stock_basic", "stock_st"}
 FINANCIAL_EVENT_RAW_DATASETS = {
     "tushare_forecast_raw": "forecast",
     "tushare_express_raw": "express",
@@ -44,13 +51,22 @@ ZERO_ROW_VALID_DATASETS = {
     "stock_st",
     "stock_st_events",
     *FINANCIAL_EVENT_RAW_DATASETS,
+    *EVENT_DATASETS,
 }
+DENSE_STOCK_PANELS = frozenset({"bak_basic", "cyq_perf"})
+NULL_PRESERVING_DATASETS = frozenset(LATE_PUBLICATION_TAIL_DAYS) | DENSE_STOCK_PANELS | US_DATASETS
+# Bound one repair attempt, not completeness. Remaining keys retain the same
+# existing date retry target and already committed facts are reused next time.
+DENSE_PANEL_REPAIR_BATCH = 32
+DENSE_CYQ_FIELDS = ("his_low", "his_high", "cost_15pct", "cost_50pct",
+                    "cost_85pct", "weight_avg", "winner_rate")
 
 # BUG-1425: contract version for the daily_basic required-field coverage
 # receipt written into refresh-audit metadata. Must stay in sync with
 # audit_backed_data_health._status_from_audit validation.
 DAILY_BASIC_COVERAGE_RECEIPT_SCHEMA = "daily_basic_required_field_coverage_v1"
 DAILY_BASIC_REQUIRED_FIELD = "turnover_rate_f"
+DAILY_BASIC_REQUIRED_FIELDS = ("turnover_rate", "turnover_rate_f", "volume_ratio", "total_mv", "circ_mv")
 DAILY_BASIC_REQUIRED_RATIO = 0.95
 
 
@@ -94,6 +110,14 @@ def _daily_basic_required_field_coverage_receipt(
         if _is_finite_number(row.get(DAILY_BASIC_REQUIRED_FIELD))
     )
     ratio = finite_count / row_count if row_count > 0 else 0.0
+    # Same finite-field set as the monthly frozen-source contract. Keep the
+    # legacy single-field receipt for existing health readers, but retry if
+    # any mandatory column is late; nullable valuations are excluded.
+    complete_rows = sum(
+        all(_is_finite_number(row.get(field)) for field in DAILY_BASIC_REQUIRED_FIELDS)
+        and all(float(row[field]) > 0 for field in ("total_mv", "circ_mv"))
+        for row in rows
+    )
     return {
         "schema_version": DAILY_BASIC_COVERAGE_RECEIPT_SCHEMA,
         "field": DAILY_BASIC_REQUIRED_FIELD,
@@ -101,6 +125,8 @@ def _daily_basic_required_field_coverage_receipt(
         "row_count": row_count,
         "ratio": ratio,
         "required_ratio": DAILY_BASIC_REQUIRED_RATIO,
+        "required_fields": list(DAILY_BASIC_REQUIRED_FIELDS),
+        "required_fields_ratio": complete_rows / row_count if row_count else 0.0,
         # Batch-local observations, not new completeness thresholds. Nullable
         # valuations may legitimately be NULL; preserve and expose that fact
         # instead of hiding all columns behind a row-count success receipt.
@@ -145,6 +171,49 @@ def _etf_share_size_publication_quality(
         "quality_status": "low_coverage",
         "failure_category": "required_source_field_unpublished",
     }
+
+
+def _stk_limit_publication_quality(
+    rows: List[Dict[str, Any]],
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """Observe this fetched batch, without inventing a stock coverage threshold.
+
+    Individual suspended/unlimited securities may have provider NULLs. A
+    nonempty market batch with no positive pre_close, however, cannot prove
+    publication of the field required by the existing monthly source contract.
+    """
+    positive_count = sum(
+        _is_finite_number(row.get("pre_close")) and float(row["pre_close"]) > 0
+        for row in rows
+    )
+    receipt = {
+        "schema_version": "stk_limit_publication_quality_v1",
+        "scope": "fetched_batch_only",
+        "row_count": len(rows),
+        "pre_close_positive_count": positive_count,
+    }
+    if positive_count:
+        return receipt, {"quality_status": "ok"}
+    return receipt, {
+        "quality_status": "low_coverage",
+        "failure_category": "required_source_field_unpublished",
+    }
+
+
+def _stk_limit_source_prices_valid(reference, upper, lower) -> bool:
+    """Validate raw source facts, not a consumer's executable-limit contract.
+
+    Tushare publishes a zero lower boundary on unlimited sessions (e.g. BJ IPO
+    day). Preserve that fact, never invent a positive lower limit. Consumers
+    retain their separate strict positive-limit / applicability checks.
+    """
+    if stk_limit_prices_valid({"pre_close": reference, "up_limit": upper, "down_limit": lower}):
+        return True
+    return (all(_is_finite_number(value) for value in (reference, upper, lower))
+            and float(reference) > 0 and float(upper) >= float(reference)
+            and float(lower) == 0)
+
+
 _logger = logging.getLogger(__name__)
 
 _DIVIDEND_ECONOMIC_COLUMNS = (
@@ -178,6 +247,7 @@ class SyncResult:
     canonicalized_source_revisions: int = 0
     error: Optional[str] = None
     periods: List[str] | None = None
+    quality_warnings: List[Dict[str, Any]] | None = None
 
     @property
     def ok(self) -> bool:
@@ -195,6 +265,7 @@ class SyncResult:
             "canonicalized_source_revisions": self.canonicalized_source_revisions,
             "error": self.error,
             "periods": self.periods or [],
+            **({"quality_warnings": self.quality_warnings} if self.quality_warnings else {}),
         }
 
 
@@ -248,7 +319,8 @@ def _query_tushare_dataapi(
     fields: str,
     *,
     token: str,
-) -> List[Dict[str, Any]]:
+    with_page_info: bool = False,
+) -> List[Dict[str, Any]] | tuple[List[Dict[str, Any]], Optional[bool]]:
     """Query the tushare dataapi endpoint without masking HTTP errors.
 
     Returns a list of row dicts keyed by the API field names. Only a
@@ -278,30 +350,38 @@ def _query_tushare_dataapi(
         raise TushareHttpError(
             f"tushare {api_name} returned non-JSON body: {exc}"
         ) from exc
+    if not isinstance(result, dict):
+        raise TushareHttpError(f"{api_name} response schema has no result object")
     code = result.get("code")
-    if code != 0:
+    if type(code) is not int or code != 0:
         raise TushareHttpError(
             f"tushare {api_name} code={code}: {result.get('msg')}"
         )
-    data = result.get("data") or {}
-    columns = list(data.get("fields") or [])
-    items = data.get("items") or []
-    if api_name == "daily_basic" and items:
-        # An omitted column is not an explicitly returned provider NULL.
-        # Validate before zip/row.get can fabricate NULLs that the ordinary
-        # upsert would write over existing facts. Other API contracts stay
-        # unchanged; nullable valuations and genuine empty responses remain
-        # valid and use the existing retry/coverage handling.
-        requested = {field.strip() for field in fields.split(",") if field.strip()}
-        if (
-            any(not isinstance(column, str) or not column for column in columns)
-            or len(set(columns)) != len(columns)
-            or not requested.issubset(columns)
-            or not isinstance(items, list)
-            or any(not isinstance(item, (list, tuple)) or len(item) != len(columns) for item in items)
-        ):
-            raise TushareHttpError("daily_basic response schema differs from requested fields or row width")
-    return [dict(zip(columns, item)) for item in items]
+    # BUG-2187: a missing payload is not a completed zero-event query. Do not
+    # coerce None/missing fields/items to [], or zip away malformed cells.
+    data = result.get("data")
+    if not isinstance(data, dict):
+        raise TushareHttpError(f"{api_name} response schema has no data object")
+    columns, items = data.get("fields"), data.get("items")
+    requested = {field.strip() for field in fields.split(",") if field.strip()}
+    if (
+        not isinstance(columns, list)
+        or any(not isinstance(column, str) or not column for column in columns)
+        or len(set(columns)) != len(columns)
+        or not isinstance(items, list)
+        or (items and not requested.issubset(columns))
+        or any(not isinstance(item, (list, tuple)) or len(item) != len(columns) for item in items)
+    ):
+        raise TushareHttpError(f"{api_name} response schema differs from requested fields or row width")
+    # Extra/reordered fields and explicit provider NULL remain legitimate.
+    # Empty fields+items is the provider's valid zero-record response.
+    rows = [dict(zip(columns, item)) for item in items]
+    if with_page_info:
+        has_more = data.get("has_more")
+        if has_more is not None and type(has_more) is not bool:
+            raise TushareHttpError(f"{api_name} response has invalid has_more")
+        return rows, has_more
+    return rows
 
 
 def _parse_ymd(val) -> Optional[dt.date]:
@@ -470,6 +550,7 @@ class TushareSyncEngine:
         self._tushare_token_cache: Optional[str] = None
         self._refresh_audit = DataRefreshAuditRepository()
         self._target_repo = target_repository
+        self._late_recheck_dates: Dict[str, List[dt.date]] = {}
 
     @property
     def pro(self):
@@ -622,8 +703,12 @@ class TushareSyncEngine:
                             time.sleep(2 ** attempt)
             raise RuntimeError(f"Tushare {spec.tushare_api} failed after 3 retries: {last_exc}")
 
+        from .data_integrity.stock_scope import filter_dataset_rows
         if not paginated:
-            return _fetch_once(merged_base)
+            raw_rows = _fetch_once(merged_base)
+            if spec.query_mode == QueryMode.BY_DATE and spec.row_limit > 0 and len(raw_rows) >= spec.row_limit:
+                raise RuntimeError(f"{spec.name} returned {len(raw_rows)} rows; row_limit={spec.row_limit} may indicate truncated Tushare data")
+            return filter_dataset_rows(spec, raw_rows)
 
         all_rows: List[Dict[str, Any]] = []
         offset = int(merged_base.get("offset") or 0)
@@ -633,14 +718,56 @@ class TushareSyncEngine:
             rows = _fetch_once(merged)
             all_rows.extend(rows)
             if len(rows) < page_limit:
-                return all_rows
+                return filter_dataset_rows(spec, all_rows)
             offset += page_limit
         raise RuntimeError(
             f"{spec.name} pagination reached max_pages={max_pages}; "
             "provider may ignore offset or return more data than expected"
         )
 
-    def _upsert_batch(self, conn, spec: DatasetSpec, rows: List[Dict[str, Any]]) -> int:
+    def _complete_stk_limit_references(self, spec, rows, trade_date):
+        if all(_is_finite_number(row.get("pre_close")) and not isinstance(row.get("pre_close"), bool)
+               and float(row["pre_close"]) > 0 for row in rows):
+            return rows, None
+        reference = replace(spec, name="stk_limit_daily_reference", tushare_api="daily",
+                            columns={"ts_code": "text", "trade_date": "date", "pre_close": "numeric"},
+                            api_field_map={})
+        daily_rows = self._fetch_from_tushare(reference, {"trade_date": trade_date.strftime("%Y%m%d")})
+        return complete_stk_limit_daily_references(rows, daily_rows, trade_date)
+
+    def _upsert_batch(self, conn, spec: DatasetSpec, rows: List[Dict[str, Any]], *, reference_fill_only_codes=()) -> int:
+        from .data_integrity.stock_scope import filter_dataset_rows, filter_delisting_panel_rows
+        rows = filter_dataset_rows(spec, rows)
+        rows = filter_delisting_panel_rows(conn, spec, rows)
+        if reference_fill_only_codes:
+            if spec.name != "stk_limit":
+                raise ValueError("reference-only supplement is restricted to stk_limit")
+            codes = set(reference_fill_only_codes)
+            original = [row for row in rows if row["ts_code"] not in codes]
+            supplemented = [row for row in rows if row["ts_code"] in codes]
+            return (self._upsert_plain_batch(conn, spec, original)
+                    + self._upsert_plain_batch(conn, spec, supplemented, fill_only_reference=True))
+        if spec.name == "sw_index_member":
+            from .sw_industry_history_store import store_member_refresh
+
+            return store_member_refresh(conn, rows, lambda accepted: self._upsert_plain_batch(conn, spec, accepted))
+        if spec.name == "stock_basic":
+            from .data_integrity.listing_scope import store_listing_refresh
+            return store_listing_refresh(conn, rows, lambda accepted: self._upsert_plain_batch(conn, spec, accepted))
+        if spec.name in {"vix_index", "stock_daily_afterhours", "index_global", "us_tradecal"}:
+            from .tushare_supplemental_inputs import store_observations
+            return store_observations(conn, spec, rows,
+                                      lambda accepted: self._upsert_plain_batch(conn, spec, accepted))
+        if spec.name == "daily_basic":
+            from .tushare_supplemental_inputs import normalize_rows
+            rows = normalize_rows(spec, rows)
+        inserted = self._upsert_plain_batch(conn, spec, rows)
+        if spec.name == "stock_st_events":
+            from .data_integrity.stock_scope import wake_delisting_panel_validations
+            wake_delisting_panel_validations(conn, rows)
+        return inserted
+
+    def _upsert_plain_batch(self, conn, spec: DatasetSpec, rows: List[Dict[str, Any]], *, fill_only_reference=False) -> int:
         """Upsert rows into target table using execute_values + ON CONFLICT."""
         if not rows:
             return 0
@@ -650,7 +777,19 @@ class TushareSyncEngine:
 
         col_list = ", ".join(col_names)
         conflict_cols = ", ".join(spec.primary_keys)
-        update_set = ", ".join(f"{c}=EXCLUDED.{c}" for c in non_pk)
+        # Late publication retries must not erase finite facts with provider NULLs.
+        # Non-null revisions remain supported; adj_factor and other datasets
+        # retain their own restatement contracts.
+        table = spec.target_table.rsplit(".", 1)[1]
+        update_set = ", ".join(
+            "pre_close=CASE WHEN stk_limit.pre_close IS NULL OR stk_limit.pre_close<=0 "
+            "OR stk_limit.pre_close::text IN ('NaN','Infinity','-Infinity') "
+            "THEN EXCLUDED.pre_close ELSE stk_limit.pre_close END"
+            if fill_only_reference and c == "pre_close" else
+            f"{c}=COALESCE(EXCLUDED.{c}, {table}.{c})"
+            if spec.name in NULL_PRESERVING_DATASETS else f"{c}=EXCLUDED.{c}"
+            for c in non_pk
+        )
 
         sql = f"INSERT INTO {spec.target_table} ({col_list}) VALUES %s"
         if update_set:
@@ -660,9 +799,18 @@ class TushareSyncEngine:
 
         values = []
         for r in rows:
+            if (spec.name == "stk_limit" and all(r.get(c) is not None for c in
+                    ("pre_close", "up_limit", "down_limit"))
+                    and not _stk_limit_source_prices_valid(r["pre_close"], r["up_limit"], r["down_limit"])):
+                raise ValueError("stk_limit.pre_close/up_limit/down_limit: invalid provider price relation")
             vals = []
             for c in col_names:
                 v = r.get(c)
+                if (spec.name in NULL_PRESERVING_DATASETS and col_types[c] == "numeric"
+                        and v is not None and (not _is_finite_number(v)
+                            or (spec.name == "stk_limit" and
+                                (float(v) < 0 or (c != "down_limit" and float(v) == 0))))):
+                    raise ValueError(f"{spec.name}.{c}: non-finite provider fact")
                 if v is not None and col_types[c] == "date":
                     v = _parse_ymd(v)
                 vals.append(v)
@@ -670,9 +818,54 @@ class TushareSyncEngine:
 
         if not values:
             return 0
-        with conn.cursor() as cur:
-            pgx.execute_values(cur, sql, values)
-        return len(values)
+        sector_dependency = spec.target_table in {"market.sw_daily", "market.moneyflow_ts"}
+        owns_transaction = conn.autocommit
+        # Compare the values actually assigned, not the unmerged provider row.
+        # A NULL-only retry must not dirty unchanged finite local facts.
+        if update_set:
+            old_values = ", ".join(f"{table}.{c}" for c in non_pk)
+            # CASE/COALESCE expressions contain commas: build each assignment
+            # from the same per-column rule rather than parsing SQL text.
+            assignments = []
+            for c in non_pk:
+                if fill_only_reference and c == "pre_close":
+                    assignments.append("CASE WHEN stk_limit.pre_close IS NULL OR stk_limit.pre_close<=0 "
+                        "OR stk_limit.pre_close::text IN ('NaN','Infinity','-Infinity') "
+                        "THEN EXCLUDED.pre_close ELSE stk_limit.pre_close END")
+                elif spec.name in NULL_PRESERVING_DATASETS:
+                    assignments.append(f"COALESCE(EXCLUDED.{c}, {table}.{c})")
+                else:
+                    assignments.append(f"EXCLUDED.{c}")
+            assigned = ", ".join(assignments)
+            sql += f" WHERE ROW({old_values}) IS DISTINCT FROM ROW({assigned})"
+        from .data_integrity.catalog import REFERENCE
+        date_key = spec.date_column if spec.date_column in col_names and spec.name not in REFERENCE else None
+        sql += f" RETURNING {date_key or '1'}"
+        if owns_transaction:
+            conn.autocommit = False
+        try:
+            with conn.cursor() as cur:
+                changed = pgx.execute_values(cur, sql, values, fetch=True)
+            from .data_integrity.catalog import canonical_dataset
+            from .data_integrity.repository import mark_changed
+            changed_dates = [row[0] for row in changed or [] if row[0] is not None] if date_key else [dt.datetime.now(ZoneInfo("Asia/Shanghai")).date()] if changed else []
+            if spec.name not in US_DATASETS:
+                mark_changed(conn, canonical_dataset(spec.name), changed_dates,
+                             reason="provider_upsert", source=spec.tushare_api)
+            if sector_dependency:
+                from .sector_data_repair import mark_revision_dates
+
+                mark_revision_dates(conn, [row[0] for row in changed or []], spec.name)
+            if owns_transaction:
+                conn.commit()
+        except Exception:
+            if owns_transaction:
+                conn.rollback()
+            raise
+        finally:
+            if owns_transaction:
+                conn.autocommit = True
+        return len(changed or []) if spec.name in US_DATASETS else len(values)
 
     def _replace_code_batch(
         self,
@@ -689,6 +882,8 @@ class TushareSyncEngine:
         dual-active PIT pollution). The delete and insert run in a single
         transaction so a failure can never leave the code without rows.
         """
+        if spec.target_table in {"market.sw_index_member", "market.sw_index_classify"}:
+            raise RuntimeError("SW history cannot be refreshed through destructive replacement")
         previous_autocommit = conn.autocommit
         conn.autocommit = False
         try:
@@ -706,15 +901,15 @@ class TushareSyncEngine:
             conn.autocommit = previous_autocommit
         return inserted
 
-    def _count_code_rows(self, conn, spec: DatasetSpec, code_val: str) -> int:
-        """Count local rows for one BY_CODE value (empty-mirror guard)."""
+    def _has_code_rows(self, conn, spec: DatasetSpec, code_val: str) -> bool:
+        """Probe one BY_CODE key; empty-mirror guards do not need a full count."""
         with conn.cursor() as cur:
             cur.execute(
-                f"SELECT COUNT(*) FROM {spec.target_table} WHERE {spec.code_param_name} = %s",
+                f"SELECT EXISTS(SELECT 1 FROM {spec.target_table} WHERE {spec.code_param_name} = %s)",
                 (code_val,),
             )
             row = cur.fetchone()
-        return int(row[0]) if row else 0
+        return bool(row[0]) if row else False
 
     def _validate_rows_for_date(
         self,
@@ -746,11 +941,12 @@ class TushareSyncEngine:
             )
         if spec.query_mode == QueryMode.BY_DATE:
             requested = _to_ymd(trade_date)
-            mismatched = [
-                row.get(spec.date_column)
-                for row in rows[:10]
-                if _to_ymd(_parse_ymd(row.get(spec.date_column)) or dt.date.min) != requested
-            ]
+            mismatched = []
+            for row in rows:
+                if _to_ymd(_parse_ymd(row.get(spec.date_column)) or dt.date.min) != requested:
+                    mismatched.append(row.get(spec.date_column))
+                    if len(mismatched) == 10:
+                        break
             if mismatched:
                 raise RuntimeError(
                     f"{spec.name} provider_contract_error returned date outside request "
@@ -775,11 +971,24 @@ class TushareSyncEngine:
             if previous_autocommit is not None:
                 conn.autocommit = False
             with conn.cursor() as cur:
+                if rows:
+                    from .data_integrity.provider import row_identity
+                    columns = list(spec.columns)
+                    cur.execute(f"SELECT {','.join(columns)} FROM {spec.target_table} WHERE {spec.date_column}=%s", (trade_date,))
+                    existing = [dict(zip(columns, values)) for values in cur.fetchall()]
+                    if sorted(row_identity(spec, row, columns) for row in existing) == sorted(
+                            row_identity(spec, row, columns) for row in rows):
+                        conn.commit()
+                        return len(rows)
                 cur.execute(
-                    f"DELETE FROM {spec.target_table} WHERE {spec.date_column} = %s",
+                    f"DELETE FROM {spec.target_table} WHERE {spec.date_column} = %s RETURNING {spec.date_column}",
                     (trade_date,),
                 )
+                deleted_dates = [row[0] for row in cur.fetchall()]
             inserted = self._upsert_batch(conn, spec, rows)
+            if deleted_dates:
+                from .data_integrity.repository import mark_changed
+                mark_changed(conn, spec.name, deleted_dates, reason="provider_date_replacement", source=spec.tushare_api)
             conn.commit()
             return inserted
         except Exception:
@@ -799,6 +1008,13 @@ class TushareSyncEngine:
 
     def _get_incremental_cursor(self, conn, spec: DatasetSpec) -> Optional[dt.date]:
         """Return the safe incremental cursor without treating missing audit as cold start."""
+        if spec.name in EVENT_DATASETS:
+            # Raw risk events share a table. Never seed API A from API B.
+            with conn.cursor() as cur:
+                cur.execute("SELECT max(trade_date) FROM market.dataset_date_refresh_audit "
+                            "WHERE dataset=%s AND data_source='tushare' AND status='success' "
+                            "AND metadata#>>'{event_scan,complete}'='true'", (spec.name,))
+                return cur.fetchone()[0]
         if spec.incremental_cursor_from_audit:
             cursor = self._get_safe_audit_cursor(conn, spec)
             if cursor is not None:
@@ -845,7 +1061,8 @@ class TushareSyncEngine:
             return None
 
         max_success = max(success_dates)
-        can_infer_gaps = spec.query_mode == QueryMode.BY_DATE and spec.name not in ZERO_ROW_VALID_DATASETS
+        can_infer_gaps = (spec.query_mode == QueryMode.BY_DATE and spec.name not in ZERO_ROW_VALID_DATASETS
+                          and spec.name != "vix_index")
         if not can_infer_gaps:
             return max_success
 
@@ -862,7 +1079,8 @@ class TushareSyncEngine:
         return max_success
 
     def _get_physical_cursor(self, conn, spec: DatasetSpec) -> Optional[dt.date]:
-        sql = f"SELECT max({spec.date_column}) FROM {spec.target_table}"
+        from .data_integrity.stock_scope import dataset_scope_sql
+        sql = f"SELECT max({spec.date_column}) FROM {spec.target_table} WHERE TRUE {dataset_scope_sql(spec)}"
         with conn.cursor() as cur:
             cur.execute(sql)
             row = cur.fetchone()
@@ -877,6 +1095,7 @@ class TushareSyncEngine:
         start_date: dt.date,
         end_date: dt.date,
     ) -> tuple[Optional[dt.date], Optional[dt.date]]:
+        from .data_integrity.stock_scope import dataset_scope_sql
         with conn.cursor() as cur:
             cur.execute(
                 f"""
@@ -884,6 +1103,7 @@ class TushareSyncEngine:
                 FROM {spec.target_table}
                 WHERE {spec.date_column} >= %s
                   AND {spec.date_column} < %s
+                  {dataset_scope_sql(spec)}
                 """,
                 (start_date, end_date + dt.timedelta(days=1)),
             )
@@ -963,6 +1183,7 @@ class TushareSyncEngine:
         it records inferred physical gaps as failures and returns the safe cursor
         before the first gap, so max-success cannot jump across unresolved gaps.
         """
+        from .data_integrity.stock_scope import dataset_scope_sql
         with conn.cursor() as cur:
             cur.execute(
                 f"""
@@ -970,6 +1191,7 @@ class TushareSyncEngine:
                        COUNT(*)::bigint AS row_count
                   FROM {spec.target_table}
                  WHERE {spec.date_column} IS NOT NULL
+                 {dataset_scope_sql(spec)}
                  GROUP BY {spec.date_column}::date
                  ORDER BY {spec.date_column}::date
                 """
@@ -985,7 +1207,8 @@ class TushareSyncEngine:
         present_dates = sorted(row_counts)
         min_date = present_dates[0]
         max_date = present_dates[-1]
-        can_infer_gaps = spec.query_mode == QueryMode.BY_DATE and spec.name not in ZERO_ROW_VALID_DATASETS
+        can_infer_gaps = (spec.query_mode == QueryMode.BY_DATE and spec.name not in ZERO_ROW_VALID_DATASETS
+                          and spec.name != "vix_index")
         target_dates = self._date_sequence_for_by_date(conn, spec, min_date, max_date) if can_infer_gaps else present_dates
         if not target_dates:
             target_dates = present_dates
@@ -1059,11 +1282,38 @@ class TushareSyncEngine:
         end_date: dt.date,
     ) -> tuple[dt.date, Dict[str, Any]]:
         """Resolve incremental start from safe audit cursor plus physical seeding."""
+        if spec.name in US_DATASETS:
+            from .tushare_us_market_inputs import incremental_start
+            start, metadata = incremental_start(conn, spec, end_date)
+            with conn.cursor() as cur:
+                cur.execute("SELECT a.trade_date FROM market.dataset_date_refresh_audit a "
+                            "LEFT JOIN market.us_tradecal c ON c.cal_date=a.trade_date "
+                            "WHERE a.dataset=%s AND a.data_source='tushare' AND a.trade_date<%s "
+                            "AND a.quality_status NOT IN ('ok','empty_valid') "
+                            "AND (%s='us_tradecal' OR c.is_open IS DISTINCT FROM 0) "
+                            "ORDER BY a.trade_date LIMIT 7", (spec.name, start, spec.name))
+                self._late_recheck_dates[spec.name] = [row[0] for row in cur.fetchall()]
+            return start, metadata
+        if spec.name in EVENT_DATASETS:
+            from .tushare_event_inputs import incremental_start
+            return incremental_start(self, conn, spec, end_date)
         metadata: Dict[str, Any] = {}
         cursor = self._get_incremental_cursor(conn, spec)
         if cursor is not None:
             metadata["safe_audit_cursor_date"] = cursor.isoformat()
             next_start = self._next_sync_date_after(conn, spec, cursor, end_date)
+            tail = LATE_PUBLICATION_TAIL_DAYS.get(spec.name, 0)
+            if tail:
+                # Bound the automatic recheck to recent published trading dates;
+                # no full-history scan on the daily path.
+                dates = self._iter_sync_dates(conn, spec, end_date - dt.timedelta(days=30), end_date)
+                if dates:
+                    next_start = min(next_start, dates[-tail:][0])
+                    metadata["late_publication_recheck"] = True
+                    metadata["late_publication_tail_days"] = tail
+                pending = self._unclosed_publication_dates(conn, spec, end_date)
+                self._late_recheck_dates[spec.name] = pending
+                metadata["unclosed_publication_dates"] = [day.isoformat() for day in pending]
             if next_start > end_date:
                 metadata["audit_reconciled_to_end_date"] = True
             return next_start, metadata
@@ -1072,6 +1322,39 @@ class TushareSyncEngine:
         if initial_start is not None:
             metadata["initial_fill_from_floor"] = initial_start.isoformat()
         return initial_start or end_date, metadata
+
+    @staticmethod
+    def _unclosed_publication_dates(conn, spec, end_date):
+        # A bounded exact-date queue also repairs facts published after the tail.
+        # Do not widen an old target into a contiguous full-history fetch.
+        with conn.cursor() as cur:
+            if spec.name in EVENT_DATASETS:
+                # A validator waiting on an already completed source query is
+                # not another fetch obligation. Keep actual physical failures
+                # eligible, even if a provider query previously succeeded.
+                cur.execute("""SELECT DISTINCT t.target_date FROM market.data_sync_targets t
+                    LEFT JOIN market.dataset_date_refresh_audit p ON p.dataset=t.dataset
+                      AND p.trade_date=t.target_date AND p.data_source='canonical_db'
+                    LEFT JOIN market.dataset_date_refresh_audit s ON s.dataset=t.dataset
+                      AND s.trade_date=t.target_date AND s.data_source='tushare'
+                    WHERE t.dataset=%s AND t.target_date<=%s AND t.target_date IS NOT NULL
+                      AND t.data_source<>'canonical_db'
+                      AND COALESCE(t.target_scope->>'operation','')<>'VALIDATE_ONLY'
+                      AND t.target_status IN ('pending','retry','final_blocked')
+                      AND NOT COALESCE(s.status='success'
+                        AND s.metadata#>>'{event_scan,complete}'='true'
+                        AND s.metadata#>>'{event_scan,schema_version}'='tushare_event_scan_v1'
+                        AND s.metadata->'integrity_observed_revision'=to_jsonb(p.data_revision)
+                        AND p.validation_status IN ('UNVERIFIED','VALID'),false)
+                    ORDER BY t.target_date LIMIT 5""", (spec.name, end_date))
+                return [row[0] for row in cur.fetchall()]
+            cur.execute(
+                "SELECT DISTINCT target_date FROM market.data_sync_targets "
+                "WHERE dataset=%s AND target_date<=%s AND target_date IS NOT NULL "
+                "AND target_status IN ('pending','retry','final_blocked') "
+                "ORDER BY target_date LIMIT 5", (spec.name, end_date),
+            )
+            return [row[0] for row in cur.fetchall()]
 
     def _target_repo_or_none(self) -> DataSyncTargetRepository | None:
         if self._target_repo is not None:
@@ -1200,14 +1483,95 @@ class TushareSyncEngine:
             count += 1
         return count
 
+    def _stk_limit_readback_quality(self, conn, trade_date):
+        """Verify only real, traded A-share keys for this requested day.
+
+        Suspended securities without trades, funds and indices do not become
+        required keys just because stk_limit happens to contain them. The LEFT
+        JOIN also catches absent rows, not only NULLs in returned provider rows.
+        """
+        with conn.cursor() as cur:
+            cur.execute(r"""SELECT DISTINCT k.ts_code,s.pre_close,s.up_limit,s.down_limit
+                FROM market.kline_daily_raw k
+                LEFT JOIN market.stk_limit s ON s.ts_code=k.ts_code AND s.trade_date=k.trade_date
+                WHERE k.trade_date=%s AND k.adjust_type='none' AND k.close_li>0
+                  AND (k.volume_hand>0 OR k.volume_shares>0)
+                  AND (k.ts_code ~ '^(00|30)[0-9]{4}\.SZ$'
+                    OR k.ts_code ~ '^6[0-9]{5}\.SH$')
+                ORDER BY k.ts_code""", (trade_date,))
+            rows = cur.fetchall()
+        invalid = [code for code, reference, upper, lower in rows
+                   if not _stk_limit_source_prices_valid(reference, upper, lower)]
+        receipt = {"schema_version": "stk_limit_traded_readback_v1", "scope": "requested_date_only",
+                   "trade_date": trade_date.isoformat(), "required_traded_equity_count": len(rows),
+                   "invalid_count": len(invalid), "invalid_sample": invalid[:10],
+                   "source_zero_lower_bound_count": sum(
+                       _is_finite_number(lower) and float(lower) == 0
+                       and _stk_limit_source_prices_valid(reference, upper, lower)
+                       for _, reference, upper, lower in rows)}
+        quality = {"quality_status": "ok"} if not invalid else {
+            "quality_status": "low_coverage", "failure_category": "traded_equity_limit_fact_incomplete"}
+        return receipt, quality
+
     # -- sync strategies ----------------------------------------------------
+
+    def _dense_panel_observation(self, conn, spec, day):
+        """One dated SH/SZ traded scope; never PIT buy eligibility or row-count guesses."""
+        from .data_integrity.validation import PhysicalValidator, rows
+        expected = PhysicalValidator()._traded(conn, day, spec.target_table)
+        from .data_integrity.stock_scope import DELISTING_PANEL_POLICY, delisting_panel_exclusions
+        excluded = delisting_panel_exclusions(conn, spec.name, day, expected)
+        expected = set(expected) - excluded.keys()
+        fields = DENSE_CYQ_FIELDS if spec.name == "cyq_perf" else ()
+        observed = rows(conn, f"SELECT ts_code{',' if fields else ''}{','.join(fields)} "
+                        f"FROM {spec.target_table} WHERE trade_date=%s", (day,))
+        facts = {str(row["ts_code"]).strip(): row for row in observed}
+        if len(facts) != len(observed):
+            raise RuntimeError("dense stock panel duplicate physical identity")
+        missing = expected-facts.keys()
+        invalid = {code for code in expected & facts.keys()
+                   if any(not _is_finite_number(facts[code].get(field)) for field in fields)}
+        return {"expected_rows": len(expected), "valid_rows": len(expected)-len(missing)-len(invalid),
+                "missing_symbols": sorted(missing), "invalid_symbols": sorted(invalid),
+                "applicability_policy": DELISTING_PANEL_POLICY,
+                "excluded_delisting_symbols": sorted(excluded)}
+
+    def _complete_dense_panel(self, conn, spec, day):
+        """Only missing keys use exact provider calls; empty and HTTP failure stay distinct."""
+        observation = self._dense_panel_observation(conn, spec, day)
+        pending = sorted(set(observation["missing_symbols"]) | set(observation["invalid_symbols"]))
+        written, empty = 0, []
+        for code in pending[:DENSE_PANEL_REPAIR_BATCH]:
+            supplement = self._fetch_from_tushare(spec, {spec.date_param_name: _to_ymd(day), "ts_code": code})
+            self._validate_rows_for_date(spec, supplement, day)
+            if len(supplement) > 1 or any(str(row.get("ts_code", "")).strip() != code for row in supplement):
+                raise RuntimeError("dense stock panel exact provider identity differs")
+            if supplement:
+                written += self._upsert_batch(conn, spec, supplement)
+            else:
+                empty.append(code)
+        if written:
+            observation = self._dense_panel_observation(conn, spec, day)
+        return {**observation, "attempted_keys": min(len(pending), DENSE_PANEL_REPAIR_BATCH),
+                "source_empty_symbols": empty, "provider_absence_established": False}, written
 
     def _sync_by_date(
         self, conn, spec: DatasetSpec,
         start_date: dt.date, end_date: dt.date,
         job_id: uuid.UUID,
     ) -> SyncResult:
+        if spec.name in US_DATASETS:
+            from .tushare_us_market_inputs import sync_ranges
+            return sync_ranges(self, conn, spec, start_date, end_date, job_id)
+        if spec.name in EVENT_DATASETS:
+            from .tushare_event_inputs import sync_events
+            return sync_events(self, conn, spec, start_date, end_date, job_id)
+        if spec.name == "vix_index":
+            return self._sync_vix_range(conn, spec, start_date, end_date, job_id)
+        if spec.name == "stock_daily_afterhours":
+            start_date = max(start_date, _parse_ymd(spec.initial_start_date))
         days = self._iter_sync_dates(conn, spec, start_date, end_date)
+        days = sorted(set(days).union(self._late_recheck_dates.get(spec.name, [])))
         result = SyncResult(dataset=spec.name, mode="sync", job_id=job_id,
                             total_batches=len(days))
 
@@ -1217,20 +1581,32 @@ class TushareSyncEngine:
             try:
                 rows = self._fetch_from_tushare(spec, {spec.date_param_name: ymd})
                 self._validate_rows_for_date(spec, rows, d)
+                reference_enrichment = None
+                if spec.name == "stk_limit" and rows:
+                    rows, reference_enrichment = self._complete_stk_limit_references(spec, rows, d)
                 if spec.row_limit > 0 and len(rows) >= spec.row_limit and not spec.fetch_params.get("limit"):
                     raise RuntimeError(
                         f"{spec.name} {spec.date_param_name}={ymd} returned {len(rows)} rows; "
                         f"row_limit={spec.row_limit} may indicate truncated Tushare data"
                     )
                 canonicalized_source_revisions = 0
+                from .data_integrity.stock_scope import filter_dataset_rows
+                rows = filter_dataset_rows(spec, rows)
                 if spec.name == "dividend":
                     rows, canonicalized_source_revisions = _canonicalize_dividend_rows(rows)
                     self._validate_rows_for_date(spec, rows, d)
                 if spec.replace_existing_dates:
                     inserted = self._replace_date_batch(conn, spec, d, rows)
+                elif reference_enrichment is not None and reference_enrichment["filled_reference_count"]:
+                    inserted = self._upsert_batch(conn, spec, rows,
+                        reference_fill_only_codes=[row["ts_code"] for row in reference_enrichment["facts"]])
                 else:
                     inserted = self._upsert_batch(conn, spec, rows)
-                if inserted == 0 and spec.name not in ZERO_ROW_VALID_DATASETS:
+                dense_panel = None
+                if spec.name in DENSE_STOCK_PANELS:
+                    dense_panel, supplemented = self._complete_dense_panel(conn, spec, d)
+                    inserted += supplemented
+                if inserted == 0 and spec.name not in ZERO_ROW_VALID_DATASETS and dense_panel is None:
                     raise RuntimeError(
                         f"{spec.name} {spec.date_param_name}={ymd} returned/wrote 0 rows; "
                         "treating as not ready for audit/self-healing"
@@ -1239,21 +1615,90 @@ class TushareSyncEngine:
                 audit_quality: Dict[str, Any] = {"quality_status": quality_status}
                 if inserted > 0:
                     audit_quality = self._audit_quality_for_rows(spec, inserted)
+                if dense_panel is not None:
+                    complete = ((dense_panel["expected_rows"] > 0 or dense_panel.get("excluded_delisting_symbols"))
+                                and not dense_panel["missing_symbols"]
+                                and not dense_panel["invalid_symbols"])
+                    audit_quality = {"quality_status": "ok" if complete else "low_coverage",
+                        "expected_rows": dense_panel["expected_rows"],
+                        "coverage_ratio": dense_panel["valid_rows"]/dense_panel["expected_rows"]
+                            if dense_panel["expected_rows"] else 1.0 if complete else 0.0}
+                    if not complete:
+                        audit_quality["failure_category"] = "independent_dated_stock_panel_incomplete"
                 audit_metadata = {
                     "tushare_api": spec.tushare_api,
                     "mode": spec.query_mode.value,
                 }
+                if spec.name == "stock_daily_afterhours":
+                    audit_metadata["source_contract"] = {
+                        "volume_unit": "hand_100_shares", "amount_unit": "thousand_CNY",
+                        "source_floor": "2026-07-06", "publication_time_quality": "UNKNOWN",
+                        "vintage_quality": "NON_VINTAGE", "optional_for_daily_complete": True,
+                        "null_field_count": sum(row.get(field) is None for row in rows
+                                                for field in ("ah_vol", "ah_amount")),
+                    }
+                from .data_integrity.provider import provider_scan
+                audit_metadata["provider_scan"] = provider_scan(spec, rows, parameters={spec.date_param_name: ymd})
+                if dense_panel is not None:
+                    audit_metadata["dense_panel_readback"] = dense_panel
+                if spec.name == "suspend_d":
+                    from backend.data_service.suspension_day_authority import publication_quality as suspension_publication_quality
+                    suspension, suspension_quality = suspension_publication_quality(rows, d)
+                    if suspension_quality["quality_status"] == "low_coverage" or audit_quality["quality_status"] in {"ok", "empty_valid"}:
+                        audit_quality.update(suspension_quality)
+                    audit_metadata["suspension_day_authority"] = suspension
                 if spec.name == "etf_share_size":
                     publication_quality, audit_quality = _etf_share_size_publication_quality(rows)
                     audit_metadata["publication_quality"] = publication_quality
+                if spec.name == "stk_limit":
+                    if reference_enrichment is not None:
+                        from .dataset_release.canonical import canonical_json_bytes
+                        import hashlib
+                        audit_metadata["reference_enrichment"] = {
+                            key: value for key, value in reference_enrichment.items() if key != "facts"}
+                        audit_metadata["reference_enrichment"]["facts_sha256"] = hashlib.sha256(
+                            canonical_json_bytes(reference_enrichment["facts"])).hexdigest()
+                    publication_quality, field_quality = _stk_limit_publication_quality(rows)
+                    audit_metadata["publication_quality"] = publication_quality
+                    # Do not downgrade an existing partial-row coverage failure
+                    # to ok merely because one pre_close is published.
+                    if field_quality["quality_status"] != "ok":
+                        audit_quality.update(field_quality)
+                    readback, readback_quality = self._stk_limit_readback_quality(conn, d)
+                    audit_metadata["traded_equity_readback"] = readback
+                    if readback_quality["quality_status"] != "ok":
+                        audit_quality.update(readback_quality)
                 if spec.name == "daily_basic":
                     # BUG-1425: persist the required-field coverage receipt so
                     # the freshness gate can prove turnover_rate_f coverage
                     # instead of failing closed with
                     # required_field_coverage_unproven.
-                    audit_metadata["required_field_coverage"] = (
-                        _daily_basic_required_field_coverage_receipt(rows)
-                    )
+                    coverage = _daily_basic_required_field_coverage_receipt(rows)
+                    audit_metadata["required_field_coverage"] = coverage
+                    # The existing mandatory-field contract must also drive
+                    # the durable retry queue. A receipt alone leaves a late
+                    # field falsely reconciled after the rolling tail expires.
+                    # Nullable valuation fields have no new threshold here.
+                    if (coverage["required_fields_ratio"] < coverage["required_ratio"]
+                            and audit_quality["quality_status"] in {"ok", "empty_valid"}):
+                        audit_quality.update(
+                            quality_status="low_coverage",
+                            failure_category="required_field_coverage_below_threshold",
+                        )
+                if spec.name == "margin_detail" and rows:
+                    # Independently bind the validated provider response, not a
+                    # subsequent database COUNT or the number written by upsert.
+                    from .dataset_release.canonical import canonical_json_bytes
+                    import hashlib
+                    audit_quality["expected_rows"] = len(rows)
+                    audit_quality["coverage_ratio"] = inserted / len(rows)
+                    audit_metadata["provider_publication"] = {
+                        "source": "tushare_response",
+                        "row_count": len(rows),
+                        "source_rows_sha256": hashlib.sha256(canonical_json_bytes(rows)).hexdigest(),
+                    }
+                    if inserted != len(rows):
+                        audit_quality.update(quality_status="low_coverage", failure_category="provider_persistence_count_differs")
                 if canonicalized_source_revisions:
                     audit_metadata["canonicalized_source_revisions"] = (
                         canonicalized_source_revisions
@@ -1261,7 +1706,7 @@ class TushareSyncEngine:
                 self._refresh_audit.record_success(
                     dataset=spec.name,
                     trade_date=d,
-                    row_count=inserted,
+                    row_count=dense_panel["valid_rows"] if dense_panel is not None else inserted,
                     job_id=str(job_id),
                     data_source="tushare",
                     metadata=audit_metadata,
@@ -1269,19 +1714,27 @@ class TushareSyncEngine:
                     conn=conn,
                     **audit_quality,
                 )
+                quality_ok = audit_quality["quality_status"] in {"ok", "empty_valid"}
                 self._record_sync_attempt(
                     target_id,
-                    "reconciled",
+                    "reconciled" if quality_ok else "retry",
                     job_id=job_id,
                     rows_written=inserted,
-                    rows_observed=inserted,
+                    rows_observed=dense_panel["valid_rows"] if dense_panel is not None else inserted,
                     context={"quality_status": audit_quality["quality_status"]},
                 )
                 result.inserted_rows += inserted
                 result.canonicalized_source_revisions += canonicalized_source_revisions
-                result.success_batches += 1
+                if quality_ok:
+                    result.success_batches += 1
+                else:
+                    result.failed_batches += 1
+                    message = f"{spec.name}/{d}: {audit_quality.get('failure_category', 'quality_incomplete')}"
+                    result.error = "; ".join(filter(None, (result.error, message)))[:4000]
             except Exception as exc:
                 result.failed_batches += 1
+                message = f"{spec.name}/{d}: {exc}"
+                result.error = "; ".join(filter(None, (result.error, message)))[:4000]
                 self._log(conn, job_id, "error", f"{spec.name} {d} failed: {exc}")
                 try:
                     failure_category = str(
@@ -1354,7 +1807,7 @@ class TushareSyncEngine:
         end_date: dt.date,
         job_id: uuid.UUID,
     ) -> SyncResult:
-        """Sync event-style Tushare VIP APIs by report period.
+        """Sync financial raw facts by the requested announcement-date window.
 
         The financial raw tables are source-only JSON/version tables. They
         cannot use the generic typed-column upsert path; instead they reuse the
@@ -1366,41 +1819,48 @@ class TushareSyncEngine:
         if logical_dataset is None:
             raise RuntimeError(f"{spec.name}: BY_PERIOD has no financial raw dataset mapping")
 
-        from backend.services.event_signal.financial_event_backfill import (
-            generate_report_periods,
-            period_to_tushare,
-        )
         from backend.services.event_signal.tushare_event_raw_sync import TushareEventRawSyncService
 
-        periods = [period_to_tushare(period) for period in generate_report_periods(start_date, end_date)]
+        # BY_PERIOD remains the registered legacy mode, not the provider clock.
+        # Forecast/express support ann ranges. Fina start/end instead filter
+        # report dates, so exact ann_date queries are necessary (including old
+        # IPO/revised reports). Never revisit full report history for daily sync.
+        windows = ([(day, day) for day in _date_range(start_date, end_date)]
+            if logical_dataset == "fina_indicator" else [(start_date, end_date)])
         result = SyncResult(
             dataset=spec.name,
             mode="sync",
             job_id=job_id,
-            total_batches=len(periods),
-            periods=periods,
+            total_batches=len(windows),
         )
         raw_service = TushareEventRawSyncService()
         errors: list[str] = []
+        period_identities = []
+        completed_dates = set()
+        written_by_date = {}
 
-        for period in periods:
+        for first, last in windows:
             try:
-                summary = raw_service.sync_period(logical_dataset, period=period, job_id=job_id)
+                summary = raw_service.sync_ann_window(logical_dataset, start_date=first, end_date=last, job_id=job_id)
                 result.inserted_rows += int(summary.written_rows or 0)
                 result.success_batches += 1
+                period_identities.extend(getattr(summary, "source_identities", ()))
+                completed_dates.update(_date_range(first, last))
+                for day, count in summary.written_rows_by_date:
+                    written_by_date[day] = written_by_date.get(day, 0) + count
                 self._log(
                     conn,
                     job_id,
                     "info",
                     (
-                        f"{spec.name} period={period} fetched={summary.fetched_rows} "
+                        f"{spec.name} ann_window={first}..{last} fetched={summary.fetched_rows} "
                         f"written={summary.written_rows} skipped={summary.skipped_rows}"
                     ),
                 )
             except Exception as exc:
                 result.failed_batches += 1
-                errors.append(f"{period}: {exc}")
-                self._log(conn, job_id, "error", f"{spec.name} period={period} failed: {exc}")
+                errors.append(f"{first}..{last}: {exc}")
+                self._log(conn, job_id, "error", f"{spec.name} ann_window={first}..{last} failed: {exc}")
 
             try:
                 self._update_progress(conn, job_id, result)
@@ -1414,13 +1874,16 @@ class TushareSyncEngine:
         metadata = {
             "tushare_api": spec.tushare_api,
             "mode": spec.query_mode.value,
-            "periods": periods,
+            "query_axis": "ann_date",
+            "announcement_window": {"start_date": str(start_date), "end_date": str(end_date)},
             "date_column": spec.date_column,
             "sparse_event_dataset": True,
         }
         if errors:
             result.error = "; ".join(errors)[:4000]
             for d in _date_range(start_date, end_date):
+                if d in completed_dates:
+                    continue
                 try:
                     self._refresh_audit.record_failure(
                         dataset=spec.name,
@@ -1435,20 +1898,26 @@ class TushareSyncEngine:
                     )
                 except Exception as audit_exc:
                     self._log(conn, job_id, "error", f"{spec.name} {d} refresh audit failed: {audit_exc}")
-            return result
 
         row_counts = self._table_row_counts_by_date(conn, spec, start_date, end_date)
+        from backend.services.data_integrity.provider import provider_scan, value_identity
+        date_identities = {}
+        for row in period_identities:
+            date_identities.setdefault(value_identity(row["ann_date"], "date"), []).append(row)
         for d in _date_range(start_date, end_date):
+            if d not in completed_dates:
+                continue
             row_count = int(row_counts.get(d, 0))
             quality_status = "ok" if row_count > 0 else "empty_valid"
+            scan = provider_scan(spec, date_identities.get(str(d), []), parameters={"ann_date": str(d)})
             self._refresh_audit.record_success(
                 dataset=spec.name,
                 trade_date=d,
                 row_count=row_count,
                 job_id=str(job_id),
                 data_source="tushare",
-                metadata=metadata,
-                written_rows=row_count,
+                metadata={**metadata, "provider_scan": scan},
+                written_rows=written_by_date.get(str(d), 0),
                 quality_status=quality_status,
                 conn=conn,
             )
@@ -1461,6 +1930,7 @@ class TushareSyncEngine:
         param_sets = spec.single_call_param_sets or [{}]
         result = SyncResult(dataset=spec.name, mode="sync", job_id=job_id,
                             total_batches=len(param_sets))
+        source_rows = []
         for params in param_sets:
             try:
                 rows = self._fetch_from_tushare(spec, params)
@@ -1476,12 +1946,21 @@ class TushareSyncEngine:
                         f"row_limit={spec.row_limit} may indicate truncated Tushare data"
                     )
                 inserted = self._upsert_batch(conn, spec, rows)
+                source_rows.extend(rows)
                 result.inserted_rows += inserted
                 result.success_batches += 1
             except Exception as exc:
                 result.failed_batches += 1
                 result.error = str(exc)
                 self._log(conn, job_id, "error", f"{spec.name} single_call params={params} failed: {exc}")
+
+        if result.ok:
+            from .data_integrity.provider import provider_scan
+            observation_day = dt.datetime.now(ZoneInfo("Asia/Shanghai")).date()
+            self._refresh_audit.record_success(dataset=spec.name, trade_date=observation_day,
+                row_count=len(source_rows), written_rows=result.inserted_rows, data_source="tushare",
+                job_id=str(job_id), conn=conn, metadata={"mode": spec.query_mode.value,
+                    "provider_scan": provider_scan(spec, source_rows, parameters=param_sets)})
 
         try:
             self._update_progress(conn, job_id, result)
@@ -1505,6 +1984,7 @@ class TushareSyncEngine:
         start_date: dt.date,
         end_date: dt.date,
     ) -> Dict[dt.date, int]:
+        from .data_integrity.stock_scope import dataset_scope_sql
         with conn.cursor() as cur:
             cur.execute(
                 f"""
@@ -1512,6 +1992,7 @@ class TushareSyncEngine:
                 FROM {spec.target_table}
                 WHERE {spec.date_column} >= %s
                   AND {spec.date_column} < %s
+                  {dataset_scope_sql(spec)}
                 GROUP BY {spec.date_column}::date
                 """,
                 (start_date, end_date + dt.timedelta(days=1)),
@@ -1588,6 +2069,47 @@ class TushareSyncEngine:
                         conn=conn,
                     )
 
+    def _query_index_market_calendar(self, start, end):
+        """Bounded reference query shared by current collection and dated repair."""
+        for attempt in range(3):
+            get_limiter('hk_tradecal', 200).acquire()
+            try:
+                return _query_tushare_dataapi('hk_tradecal', {'start_date': start, 'end_date': end},
+                    'cal_date,is_open,pretrade_date', token=self._tushare_token())
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(2 ** attempt)
+
+    def _record_index_query_audit(self, spec, start_date, end_date, job_id, codes, rows_by_day):
+        """Publish completed requests, not a post-hoc table-count certificate."""
+        from .data_integrity.provider import provider_scan
+        from .data_integrity.contracts import digest
+        from .data_integrity.index_quote_calendar import capture_index_sessions
+
+        # Capture before opening the audit transaction; no HTTP while holding
+        # DB locks, and no per-index/per-validation calendar network requests.
+        sessions = capture_index_sessions(rows_by_day, self._query_index_market_calendar)
+
+        with get_conn() as conn:
+            days = self._trading_dates_between(conn, start_date, end_date)
+            required = set(self._fetch_code_list(conn, spec))
+            requested = set(codes)
+            complete = bool(required) and required <= requested
+            if not days or set(rows_by_day)-set(days):
+                raise ValueError("index response dates differ from requested trading calendar")
+            parameters = {"start_date": str(start_date), "end_date": str(end_date),
+                          "requested_code_count": len(requested), "requested_codes_sha256": digest(sorted(requested))}
+            for day in days:
+                facts = rows_by_day.get(day, [])
+                self._refresh_audit.record_success(dataset=spec.name, trade_date=day, row_count=len(facts),
+                    written_rows=len(facts), job_id=str(job_id), data_source="tushare", conn=conn,
+                    quality_status="ok" if facts else "empty_valid",
+                    metadata={"mode": spec.query_mode.value, "audit_from_target_table": False,
+                              "provider_query_scope_complete": complete,
+                              **({'index_market_session': sessions[day]} if day in sessions else {}),
+                              "provider_scan": provider_scan(spec, facts, parameters=parameters)})
+
     def _fetch_code_list(self, conn, spec: DatasetSpec) -> List[str]:
         """Fetch ts_code list from DB for BY_CODE mode."""
         if not spec.code_source_sql:
@@ -1605,6 +2127,7 @@ class TushareSyncEngine:
         start_date: Optional[dt.date] = None,
         end_date: Optional[dt.date] = None,
         job_id: Optional[uuid.UUID] = None,
+        review_open_projects: bool = False,
     ) -> SyncResult:
         """Run a full sync for *spec*.
 
@@ -1615,8 +2138,23 @@ class TushareSyncEngine:
         job_id : attach to an existing ingestion_jobs row (API-created)
         """
         today = dt.date.today()
+        if review_open_projects and spec.name != 'stk_seasoned':
+            raise ValueError('project review is only defined for stk_seasoned')
+        self._late_recheck_dates.pop(spec.name, None)
         if end_date is None:
             end_date = today
+            if spec.name in US_DATASETS:
+                from .tushare_us_market_inputs import default_end
+                end_date = default_end(spec.name)
+            if spec.name in PUBLICATION_LAG_DAYS:
+                calendar = TradingCalendarStatusService()
+                latest = calendar.latest_trading_day_on_or_before(today)
+                if latest is None:
+                    raise RuntimeError("publication policy requires latest trading calendar")
+                end_date = publication_target_date(
+                    spec.name, latest, dt.datetime.now(ZoneInfo("Asia/Shanghai")),
+                    lambda day: calendar.latest_trading_day_on_or_before(day - dt.timedelta(days=1)),
+                )
 
         cursor_metadata: Dict[str, Any] = {}
 
@@ -1624,7 +2162,9 @@ class TushareSyncEngine:
         try:
             with get_conn() as conn:
                 self._ensure_target_table_exists(conn, spec)
-                if mode == "incremental" and start_date is None:
+                if review_open_projects:
+                    start_date = end_date  # separate bounded scope review, no history-range cursor
+                elif mode == "incremental" and start_date is None:
                     start_date, cursor_metadata = self._resolve_incremental_start_date(conn, spec, end_date)
 
                 if start_date is not None and start_date > end_date:
@@ -1673,7 +2213,11 @@ class TushareSyncEngine:
 
         # Phase 2: 按模式执行同步（BY_CODE 使用分批连接）
         try:
-            if spec.query_mode == QueryMode.SINGLE_CALL:
+            if review_open_projects:
+                from .tushare_event_inputs import review_seasoned_projects
+                with get_conn() as conn:
+                    result = review_seasoned_projects(self, conn, spec, end_date, job_id)
+            elif spec.query_mode == QueryMode.SINGLE_CALL:
                 with get_conn() as conn:
                     result = self._sync_single_call(conn, spec, job_id)
             elif spec.query_mode == QueryMode.BY_CODE:
@@ -1712,25 +2256,25 @@ class TushareSyncEngine:
             )
 
     def _run_stock_universe_pit_post_sync_hook(self, dataset: str) -> Dict[str, Any]:
-        """Mark/rebuild derived ST PIT universe after source-table sync succeeds."""
+        """Maintain the shared canonical PIT after source-table sync succeeds."""
 
         try:
-            from .stock_universe_pit_service import StockUniversePitService
+            from .stock_universe_pit_service import DEFAULT_ST_PIT_START_DATE, StockUniversePitService
 
-            service = StockUniversePitService()
-            marked = service.mark_dirty(
-                reason="tushare_source_sync_success",
-                source_dataset=dataset,
-            )
-            result: Dict[str, Any] = {"marked_dirty": marked}
-            result["ensure"] = service.ensure_st_pit_universe(
-                strict=False,
-                refresh_policy="source_fingerprint",
-            )
-            return {"ok": True, **result}
+            service = StockUniversePitService(existing_schema_only=True)
+            result = service.advance_canonical_trade_day()
+            if result.get("reason") == "published_canonical_not_ready":
+                # Bootstrap or rebuild a non-ready view from the same snapshot
+                # source. An active ready view only uses the bounded daily roll.
+                result = service.ensure_canonical_pit_universe(start_date=DEFAULT_ST_PIT_START_DATE, strict=False)
+            ready = result.get("status") == "ready"
+            if not ready:
+                _logger.warning("canonical PIT maintenance incomplete after %s: %s", dataset, result)
+            return {"ok": ready, "published_state_preserved_during_build": True, "ensure": result}
         except Exception as exc:  # noqa: BLE001
             # Source sync success must not be turned into a fake failure. The
-            # strict export / paper paths call ensure_st_pit_universe again.
+            # Online consumers never repair facts. Preserve the derived failure
+            # separately so maintenance can retry without re-fetching the source.
             return {"ok": False, "error": str(exc), "source_dataset": dataset}
 
     # -- BY_CODE batched (分批连接，避免长时间持有) -------------------------
@@ -1758,6 +2302,10 @@ class TushareSyncEngine:
         start_ymd = start_date.strftime("%Y%m%d") if start_date else None
         end_ymd = end_date.strftime("%Y%m%d") if end_date else None
 
+        reference_scans = []
+        index_rows_by_day = {}
+        from .data_integrity.index_quote_calendar import HK_EQUITY_INDICES
+
         for batch_start in range(0, len(codes), BATCH_SIZE):
             batch = codes[batch_start:batch_start + BATCH_SIZE]
             with get_conn() as conn:           # 每批独立连接，持有 <2min
@@ -1767,13 +2315,49 @@ class TushareSyncEngine:
                         if not spec.skip_date_params:
                             params["start_date"] = start_ymd
                             params["end_date"] = end_ymd
-                        rows = self._fetch_from_tushare(spec, params)
+                        if spec.name == "sw_index_member":
+                            # No default is_new=Y: ended records explicitly close
+                            # current memberships without deleting missing history.
+                            rows = []
+                            for is_new in ("Y", "N"):
+                                returned = self._fetch_from_tushare(spec, {**params, "is_new": is_new})
+                                if any(row.get("is_new") != is_new for row in returned):
+                                    raise RuntimeError("SW provider ignored requested current/history identity; local facts preserved")
+                                rows.extend(returned)
+                        else:
+                            rows = self._fetch_from_tushare(spec, params)
                         # Row limit check (e.g. index_daily 8000-row cap)
                         if spec.row_limit > 0 and len(rows) >= spec.row_limit:
                             msg = (f"{spec.name} {spec.code_param_name}={code_val} returned {len(rows)} rows "
                                    f"(>= {spec.row_limit}); narrow date range and rerun")
                             self._log(conn, job_id, "error", msg)
                             raise RuntimeError(msg)
+                        index_facts = []
+                        if spec.name == "index_daily":
+                            for row in rows:
+                                day = _parse_ymd(row.get(spec.date_column))
+                                response_code = row.get(spec.code_param_name)
+                                # index_basic can use h00300.CSI while daily
+                                # quotes use H00300.CSI. Keep the real request
+                                # and stored source spelling; case alone is not
+                                # a different index. Other key/date drift fails.
+                                if (day is None or not start_date <= day <= end_date
+                                        or not isinstance(response_code, str)
+                                        or response_code.upper() != code_val.upper()):
+                                    raise ValueError("index provider returned an unexpected code or date")
+                                fact = {"ts_code": response_code, "trade_date": day}
+                                if response_code in HK_EQUITY_INDICES:
+                                    # Keep only the field needed to decide whether
+                                    # a calendar query is necessary, not a second
+                                    # full quote/history panel in memory.
+                                    fact['close'] = row.get('close')
+                                index_facts.append((day, fact))
+                        # All empty-response guards ask the same question for
+                        # this code. Probe once and reuse; nonempty responses
+                        # need no local-history query at all.
+                        local_history_exists = not rows and self._has_code_rows(conn, spec, code_val)
+                        if spec.name == "sw_index_member" and local_history_exists:
+                            raise RuntimeError("SW history refresh returned no rows; local facts preserved")
                         # BUG-930: never mirror an empty upstream payload
                         # over local rows; a transient upstream gap would
                         # otherwise wipe the whole code. BUG-941: a code that
@@ -1782,7 +2366,7 @@ class TushareSyncEngine:
                         # 801786.SI that never had members) is a legitimate
                         # no-op mirror and must not fail the batch.
                         if spec.replace_by_code and not rows:
-                            if self._count_code_rows(conn, spec, code_val) == 0:
+                            if not local_history_exists:
                                 self._log(
                                     conn,
                                     job_id,
@@ -1802,7 +2386,7 @@ class TushareSyncEngine:
                         if spec.replace_by_code:
                             inserted = self._replace_code_batch(conn, spec, code_val, rows)
                         else:
-                            if not rows and self._count_code_rows(conn, spec, code_val) > 0:
+                            if not rows and local_history_exists:
                                 # BUG-947: upsert-mode datasets (e.g. sw_daily)
                                 # accept empty payloads silently; with the HTTP
                                 # error unmasking above a genuine empty here is
@@ -1819,6 +2403,11 @@ class TushareSyncEngine:
                             inserted = self._upsert_batch(conn, spec, rows)
                         result.inserted_rows += inserted
                         result.success_batches += 1
+                        for day, fact in index_facts:
+                            index_rows_by_day.setdefault(day, []).append(fact)
+                        if spec.skip_date_params:
+                            from .data_integrity.provider import provider_scan
+                            reference_scans.append(provider_scan(spec, rows, parameters=params))
                     except Exception as exc:
                         result.failed_batches += 1
                         self._log(conn, job_id, "error", f"{spec.name} {code_val} failed: {exc}")
@@ -1836,7 +2425,18 @@ class TushareSyncEngine:
                     logging.getLogger(__name__).warning("_sync_by_code_batched: progress update failed for job %s: %s", job_id, exc)
 
         try:
-            self._record_by_code_audit(spec, start_date, end_date, job_id, result)
+            if spec.name == "index_daily" and result.ok:
+                self._record_index_query_audit(spec, start_date, end_date, job_id, codes, index_rows_by_day)
+            else:
+                self._record_by_code_audit(spec, start_date, end_date, job_id, result)
+            if spec.skip_date_params and result.ok:
+                from .data_integrity.provider import merge_scans
+                with get_conn() as conn:
+                    self._refresh_audit.record_success(dataset=spec.name,
+                        trade_date=dt.datetime.now(ZoneInfo("Asia/Shanghai")).date(), row_count=result.inserted_rows,
+                        job_id=str(job_id), data_source="tushare", conn=conn,
+                        metadata={"mode": spec.query_mode.value, "provider_scan": merge_scans(spec, reference_scans,
+                            parameters={"requested_codes": list(codes), "skip_date_params": True})})
         except Exception as exc:
             result.failed_batches += 1
             result.error = f"refresh audit failed: {exc}"

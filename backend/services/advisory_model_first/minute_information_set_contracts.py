@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -179,8 +180,11 @@ class FrozenMinuteInformationSetRequestV1(BaseModel):
     minute_source_file_count: int = Field(gt=0)
     dataset_identity: str = Field(pattern=SHA256_PATTERN)
     policy_identity: str = Field(pattern=SHA256_PATTERN)
-    minute_provider_uri: Literal["/home/lc999/data/qlib_minute_bin"] = MINUTE_MVE_PROVIDER_URI
-    minute_snapshot_id: Literal["qlib_minute_authoritative_full_candidate_20240102_20260630"] = MINUTE_MVE_SNAPSHOT_ID
+    # Defaults deserialize already frozen V1 evidence; new preparation always
+    # supplies the shared publication binding instead of selecting these paths.
+    minute_provider_uri: str = MINUTE_MVE_PROVIDER_URI
+    minute_snapshot_id: str = MINUTE_MVE_SNAPSHOT_ID
+    global_dataset_binding: dict[str, Any] | None = None
     qlib_version: Literal["0.9.6.99"] = MINUTE_MVE_QLIB_VERSION
     minute_source_fields: tuple[str, ...] = MINUTE_MVE_SOURCE_FIELDS
     expected_session_wide_single_bar_deficit_dates: tuple[str, ...] = MINUTE_MVE_SESSION_WIDE_SINGLE_BAR_DEFICIT_DATES
@@ -227,6 +231,18 @@ class FrozenMinuteInformationSetRequestV1(BaseModel):
 
     @model_validator(mode="after")
     def validate_request(self) -> "FrozenMinuteInformationSetRequestV1":
+        if self.global_dataset_binding is None:
+            if self.minute_provider_uri != MINUTE_MVE_PROVIDER_URI or self.minute_snapshot_id != MINUTE_MVE_SNAPSHOT_ID:
+                raise ValueError("legacy minute request cannot substitute its frozen provider")
+        else:
+            binding = self.global_dataset_binding
+            if (binding.get("schema_version") != "advisory_active_dataset_inputs_v1"
+                    or binding.get("release_id") != self.minute_snapshot_id
+                    or not self.minute_provider_uri.strip()
+                    or binding.get("minute_provider_uri") != self.minute_provider_uri
+                    or not re.fullmatch(SHA256_PATTERN, str(binding.get("profile_sha256", "")))
+                    or not re.fullmatch(SHA256_PATTERN, str(binding.get("minute_pins", {}).get("meta_export_sha256", "")))):
+                raise ValueError("minute request does not carry a published global source binding")
         if (
             self.objective_contract != ObjectiveContract.ALPHA_RANKING
             or self.study_type != ResearchStudyType.LEARNABILITY_AUDIT
@@ -304,7 +320,10 @@ class FrozenMinuteInformationSetRequestV1(BaseModel):
         return self
 
     def functional_payload(self) -> dict[str, Any]:
-        return self.model_dump(mode="json", exclude={"request_id", "request_sha256", "created_at"})
+        excluded = {"request_id", "request_sha256", "created_at"}
+        if self.global_dataset_binding is None:
+            excluded.add("global_dataset_binding")
+        return self.model_dump(mode="json", exclude=excluded)
 
 
 class MinuteInformationSetReceiptV1(BaseModel):

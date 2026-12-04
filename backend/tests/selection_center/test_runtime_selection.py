@@ -649,7 +649,8 @@ def test_selection_artifact_service_generates_live_inference_artifact_without_ex
     assert [item.symbol for item in run.aggregate_results] == ["000001.SZ", "000002.SZ"]
 
 
-def test_selection_artifact_service_resolves_qe_evolution_loop_source(tmp_path) -> None:
+@pytest.mark.parametrize("formal_assets", [False, True])
+def test_selection_artifact_service_prefers_formal_assets_over_legacy_source(tmp_path, formal_assets) -> None:
     class FakeResolver:
         def __init__(self) -> None:
             self.source_calls: list[dict] = []
@@ -699,6 +700,11 @@ def test_selection_artifact_service_resolves_qe_evolution_loop_source(tmp_path) 
     )
     package_repo.save_manifest(manifest)
     resolver = FakeResolver()
+    if formal_assets:
+        def load_frozen(*, manifest, package_id):
+            resolver.source_calls.append({"package_id": package_id, "manifest_hash": manifest.manifest_sha256})
+            return {"origin": "package_asset"}
+        resolver.load_frozen_source_for_strategy_package = load_frozen
     artifact_service = StrategyPackageSelectionArtifactService(
         package_repository=package_repo,
         artifact_repository=InMemorySelectionScoreArtifactRepository(),
@@ -713,7 +719,7 @@ def test_selection_artifact_service_resolves_qe_evolution_loop_source(tmp_path) 
     )
 
     assert artifact.status.value == "SUCCEEDED"
-    assert resolver.source_calls == [
+    expected = [{"package_id": manifest.package_id, "manifest_hash": manifest.manifest_sha256}] if formal_assets else [
         {
             "source_type": "qe_evolution_loop",
             "source_id": "qe_task",
@@ -721,6 +727,7 @@ def test_selection_artifact_service_resolves_qe_evolution_loop_source(tmp_path) 
             "run_id": "qe_task_L1",
         }
     ]
+    assert resolver.source_calls == expected
 
 
 def test_single_alpha_live_inference_records_natural_raw_empty(tmp_path) -> None:
@@ -2349,7 +2356,7 @@ def test_selection_center_preopen_readiness_does_not_require_daily_basic_gate() 
         runtime_config=runtime_config,
     )
 
-    assert [call["dataset"] for call in refresh_audit.calls] == ["suspend_d", "stk_limit"]
+    assert refresh_audit.calls == []
 
 
 def test_selection_center_runtime_profile_industry_blacklist_backfills() -> None:

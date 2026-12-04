@@ -120,17 +120,6 @@ def _safe_div(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
     return numerator / denominator.mask(denominator == 0, np.nan)
 
 
-def _rolling_sum_by_instrument(series: pd.Series, window: int) -> pd.Series:
-    if series.empty:
-        return series
-    return (
-        series.groupby(level="instrument")
-        .rolling(window=window, min_periods=window)
-        .sum()
-        .reset_index(level=0, drop=True)
-    )
-
-
 def _daily_amount_and_raw_volume(df_pv: pd.DataFrame, index: pd.Index) -> tuple[pd.Series, pd.Series]:
     amount_col = "amount" if "amount" in df_pv.columns else "$amount" if "$amount" in df_pv.columns else None
     volume_col = "volume" if "volume" in df_pv.columns else "$volume" if "$volume" in df_pv.columns else None
@@ -158,7 +147,7 @@ def derive_moneyflow_factors(df_mf: pd.DataFrame, df_pv: pd.DataFrame) -> pd.Dat
     if missing:
         raise ValueError(f"canonical moneyflow fields missing: {missing}")
 
-    df = df_mf.sort_index()
+    df = df_mf if df_mf.index.is_monotonic_increasing else df_mf.sort_index()
     amount, raw_volume = _daily_amount_and_raw_volume(df_pv, df.index)
 
     total_net_amt = pd.to_numeric(df["mf_net_amt"], errors="coerce").astype("float64")
@@ -190,23 +179,40 @@ def derive_moneyflow_factors(df_mf: pd.DataFrame, df_pv: pd.DataFrame) -> pd.Dat
     out["mf_elg_share_in_main_amt"] = _safe_div(elg_net_amt, main_net_amt)
     out["mf_elg_share_in_main_vol"] = _safe_div(elg_net_vol, main_net_vol)
 
+    flows = pd.DataFrame({
+        "mf_total_net_amt": total_net_amt,
+        "mf_main_net_amt": main_net_amt,
+        "mf_elg_net_amt": elg_net_amt,
+        "amount": amount,
+    }, index=df.index)
+    index = out.index
+    instrument_codes = (index.codes[index.names.index("instrument")]
+                        if isinstance(index, pd.MultiIndex) and "instrument" in index.names else None)
+    compact = instrument_codes is not None and index.is_unique and not (instrument_codes < 0).any()
+    if compact:
+        # Rolling only depends on the ordered rows of each instrument. Keep
+        # positional row keys through both windows, restoring the original
+        # MultiIndex once the values are back in date-major order.
+        row_numbers = pd.RangeIndex(len(index))
+        group = flows.set_axis(row_numbers, copy=False).groupby(instrument_codes, sort=False)
+    else:
+        group = flows.groupby(level="instrument")
+    positions = None
     for window in (5, 20):
-        out[f"mf_total_net_amt_{window}d"] = _rolling_sum_by_instrument(total_net_amt, window)
-        out[f"mf_main_net_amt_{window}d"] = _rolling_sum_by_instrument(main_net_amt, window)
-        out[f"mf_elg_net_amt_{window}d"] = _rolling_sum_by_instrument(elg_net_amt, window)
-        amount_window = _rolling_sum_by_instrument(amount, window)
-        out[f"mf_total_net_amt_ratio_{window}d"] = _safe_div(
-            out[f"mf_total_net_amt_{window}d"], amount_window
-        )
-        out[f"mf_main_net_amt_ratio_{window}d"] = _safe_div(
-            out[f"mf_main_net_amt_{window}d"], amount_window
-        )
-        out[f"mf_elg_net_amt_ratio_{window}d"] = _safe_div(
-            out[f"mf_elg_net_amt_{window}d"], amount_window
-        )
-
+        sums = group.rolling(window=window, min_periods=window).sum().droplevel(0)
+        if compact:
+            if positions is None:
+                positions = sums.index.get_indexer(row_numbers)
+            sums = sums.take(positions).set_axis(index, copy=False)
+        else:
+            sums = sums.reindex(index)
+        amount_window = sums["amount"]
+        for flow in ("mf_total_net_amt", "mf_main_net_amt", "mf_elg_net_amt"):
+            out[f"{flow}_{window}d"] = sums[flow]
+        for flow in ("mf_total_net_amt", "mf_main_net_amt", "mf_elg_net_amt"):
+            out[f"{flow}_ratio_{window}d"] = _safe_div(out[f"{flow}_{window}d"], amount_window)
     out.attrs["moneyflow_unit_contract"] = MONEYFLOW_UNIT_CONTRACT_VERSION
-    return out.sort_index()
+    return out
 
 
 def assert_moneyflow_frame_parity(

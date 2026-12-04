@@ -7,10 +7,11 @@ outcomes, but it does not schedule, dispatch, or execute sync jobs.
 from __future__ import annotations
 
 import hashlib
+from contextlib import nullcontext
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -23,6 +24,27 @@ ConnectionProvider = Callable[[], Any]
 TARGET_STATUSES = {"pending", "retry", "final_blocked", "reconciled"}
 ATTEMPT_STATUSES = {"started", "failed", "retry", "final_blocked", "reconciled"}
 JSON_COLUMNS = {"target_scope", "metadata", "context_json"}
+
+# A single publication policy for fetch, health expectations and retry windows.
+PUBLICATION_LAG_DAYS = {"margin_detail": 1, "etf_share_size": 1}
+PUBLICATION_READY_AT = {"margin_detail": time(19, 10), "etf_share_size": time(8, 30)}
+LATE_PUBLICATION_TAIL_DAYS = {"daily_basic": 5, "etf_share_size": 5, "margin_detail": 5, "stk_limit": 5,
+                              "vix_index": 14, "stock_daily_afterhours": 5}
+
+
+def publication_target_date(dataset, latest_trading, now_cn, previous_trading_day):
+    """Latest published date; callback supplies the real trading calendar."""
+    target = latest_trading
+    for _ in range(PUBLICATION_LAG_DAYS.get(dataset, 0)):
+        target = previous_trading_day(target)
+        if target is None:
+            raise ValueError("publication policy requires preceding trading calendar")
+    ready_at = PUBLICATION_READY_AT.get(dataset)
+    if ready_at and latest_trading == now_cn.date() and now_cn.time().replace(tzinfo=None) < ready_at:
+        target = previous_trading_day(target)
+        if target is None:
+            raise ValueError("publication policy requires preceding trading calendar")
+    return target
 
 
 @dataclass(frozen=True)
@@ -68,7 +90,9 @@ class DataSyncTargetRepository:
     def __init__(self, connection_provider: ConnectionProvider = get_conn) -> None:
         self._connection_provider = connection_provider
 
-    def upsert_target(self, record: DataSyncTargetRecord | Mapping[str, Any]) -> dict[str, Any]:
+    def upsert_target(self, record: DataSyncTargetRecord | Mapping[str, Any], *, conn=None) -> dict[str, Any]:
+        if conn is not None and conn.autocommit:
+            raise ValueError("caller-owned target upsert requires a transaction")
         if isinstance(record, Mapping):
             record = DataSyncTargetRecord(**dict(record))
         self._validate_target_status(record.target_status)
@@ -107,19 +131,72 @@ class DataSyncTargetRepository:
             "data_max_at",
             "metadata",
         ]
-        assignments = ", ".join(f"{column} = EXCLUDED.{column}" for column in update_columns)
+        assignments = ", ".join(
+            "metadata = data_sync_targets.metadata || EXCLUDED.metadata" if column == "metadata"
+            else "next_retry_at = CASE WHEN data_sync_targets.data_source='integrity_repair' "
+                 "AND data_sync_targets.target_status IN ('pending','retry') THEN "
+                 "data_sync_targets.next_retry_at "
+                 "ELSE EXCLUDED.next_retry_at END" if column == "next_retry_at"
+            else "required_before = COALESCE(EXCLUDED.required_before, data_sync_targets.required_before)"
+            if column == "required_before" else f"{column} = EXCLUDED.{column}"
+            for column in update_columns
+        )
         sql = f"""
             INSERT INTO market.data_sync_targets ({", ".join(columns)})
             VALUES ({", ".join(["%s"] * len(columns))})
             ON CONFLICT (dataset, data_source, target_key_sha256) DO UPDATE SET
                 {assignments},
                 updated_at = NOW()
+            WHERE NOT (data_sync_targets.dataset='adj_factor'
+                AND data_sync_targets.data_source='integrity_repair'
+                AND data_sync_targets.target_status='final_blocked'
+                AND COALESCE(data_sync_targets.metadata->>'adj_factor_validation_id'
+                    = EXCLUDED.metadata->>'adj_factor_validation_id', FALSE))
             RETURNING *
         """
-        with self._connection_provider() as conn:
+        factor_repair = (record.dataset == "adj_factor" and record.data_source == "integrity_repair"
+                         and target_scope.get("operation") == "FETCH")
+        with (self._connection_provider() if conn is None else nullcontext(conn)) as conn:
             with conn.cursor() as cur:
+                if factor_repair and not row["metadata"].get("adj_factor_validation_id"):
+                    cur.execute("""SELECT validation_id FROM market.dataset_date_refresh_audit
+                        WHERE dataset='adj_factor' AND trade_date=%s AND data_source='canonical_db'
+                          AND data_revision=validated_revision""", (record.target_date,))
+                    proof = cur.fetchone()
+                    if proof and proof[0]:
+                        row["metadata"]["adj_factor_validation_id"] = proof[0]
                 cur.execute(sql, [self._adapt(column, row[column]) for column in columns])
+                if factor_repair:
+                    written = self._rows(cur)
+                    if written:
+                        return written[0]
+                    # The conflict guard preserves an existing target at the same proof.
+                    cur.execute("""SELECT * FROM market.data_sync_targets
+                        WHERE dataset=%s AND data_source=%s AND target_key_sha256=%s""",
+                        (record.dataset, record.data_source, target_key_sha256))
                 return self._row(cur)
+
+    def park_adj_factor_repair(self, target_id: str, *, validation_id: str | None, reason: str) -> bool:
+        """End timed retries only while the exact dated validation is current."""
+        if not validation_id:
+            return False
+        with self._connection_provider() as conn, conn.cursor() as cur:
+            cur.execute("""WITH proof AS (
+                SELECT p.trade_date FROM market.dataset_date_refresh_audit p
+                JOIN market.data_sync_targets t ON t.target_date=p.trade_date
+                WHERE t.target_id=%s AND p.dataset='adj_factor' AND p.data_source='canonical_db'
+                  AND p.validation_id=%s AND p.data_revision=p.validated_revision
+                  AND p.validation_status IN ('INCOMPLETE','UNVERIFIED')
+                FOR SHARE OF p
+            )
+            UPDATE market.data_sync_targets t SET target_status='final_blocked',next_retry_at=NULL,
+                last_error_message=%s,blocked_at=clock_timestamp(),updated_at=clock_timestamp(),
+                metadata=t.metadata || jsonb_build_object('adj_factor_validation_id',%s::text,'failure_category',%s::text)
+            FROM proof WHERE t.target_id=%s AND t.target_date=proof.trade_date
+                AND t.dataset='adj_factor' AND t.data_source='integrity_repair'
+                AND t.target_status IN ('pending','retry')""",
+                (target_id, validation_id, reason, validation_id, reason, target_id))
+            return cur.rowcount == 1
 
     def get_target(self, target_id: str) -> dict[str, Any] | None:
         with self._connection_provider() as conn:
@@ -224,6 +301,8 @@ class DataSyncTargetRepository:
         data_source: str | None = None,
         due_at: datetime | None = None,
         limit: int = 100,
+        exclude_operation: str | None = None,
+        latest_per_dataset: bool = False,
     ) -> list[dict[str, Any]]:
         due_at = due_at or datetime.now(timezone.utc)
         limit = max(1, min(int(limit or 100), 1000))
@@ -238,17 +317,42 @@ class DataSyncTargetRepository:
         if data_source:
             filters.append("data_source = %s")
             params.append(data_source)
+        if exclude_operation:
+            filters.append("COALESCE(target_scope->>'operation','FETCH') <> %s")
+            params.append(exclude_operation)
         params.append(limit)
+        query = f"""
+            SELECT * FROM market.data_sync_targets
+            WHERE {" AND ".join(filters)}
+            ORDER BY priority ASC, COALESCE(required_before, created_at) ASC, created_at ASC
+            LIMIT %s
+        """
+        if latest_per_dataset:
+            # The dispatcher runs at most one retry per dataset. Rank before
+            # LIMIT so one historical backlog cannot hide every other dataset.
+            # Keep explicit priority, due leases and all old targets intact;
+            # validation-only consumers retain the default FIFO order.
+            query = f"""
+                WITH due AS (
+                    SELECT target_id, priority,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY dataset
+                               ORDER BY priority, target_date DESC NULLS LAST,
+                                        COALESCE(required_before, created_at), created_at, target_id
+                           ) AS retry_rank
+                    FROM market.data_sync_targets
+                    WHERE {" AND ".join(filters)}
+                )
+                SELECT target.* FROM market.data_sync_targets AS target
+                JOIN due ON due.target_id = target.target_id
+                ORDER BY due.priority, due.retry_rank, target.target_date DESC NULLS LAST,
+                         COALESCE(target.required_before, target.created_at), target.created_at, target.target_id
+                LIMIT %s
+            """
         with self._connection_provider() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    f"""
-                    SELECT *
-                    FROM market.data_sync_targets
-                    WHERE {" AND ".join(filters)}
-                    ORDER BY priority ASC, COALESCE(required_before, created_at) ASC, created_at ASC
-                    LIMIT %s
-                    """,
+                    query,
                     params,
                 )
                 return self._rows(cur)

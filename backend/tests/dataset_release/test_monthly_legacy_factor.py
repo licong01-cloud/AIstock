@@ -21,7 +21,8 @@ def _frame(dataset, day):
     return pd.DataFrame({name: pd.Series([1 if name == "l2_code_id" else 10.0], index=index, dtype=types[name]) for name in columns})
 
 
-def test_legacy_rolling_state_uses_real_raw_anchor_and_rebases_price_seed(tmp_path):
+@pytest.mark.parametrize("layout", ["legacy", "path_keyed"])
+def test_legacy_rolling_state_uses_real_raw_anchor_and_rebases_price_seed(tmp_path, layout):
     from backend.data_service.security_source_identity import load_security_source_identity_manifest
     from backend.services.dataset_release.monthly_legacy_factor import restore_legacy_factor_state
     from backend.data_service.security_source_identity import DEFAULT_MANIFEST_PATH
@@ -43,6 +44,8 @@ def test_legacy_rolling_state_uses_real_raw_anchor_and_rebases_price_seed(tmp_pa
     def raw_anchor(latest):
         seen.extend(latest.index.tolist())
         return pd.DataFrame([{"ts_code": "000001.SZ", "trade_date": date(2026, 8, 31), "adj_factor": 2.0}])
+    if layout == "path_keyed":
+        prefix = _path_keyed_factor_prefix(prefix)
     state, changes, boundaries = restore_legacy_factor_state(
         prefix, instruments=("000001.SZ",), before=date(2026, 9, 1), denominators={"000001.SZ": 8.0},
         security_identity=load_security_source_identity_manifest(DEFAULT_MANIFEST_PATH),
@@ -60,7 +63,16 @@ def test_legacy_rolling_state_uses_real_raw_anchor_and_rebases_price_seed(tmp_pa
 
 
 @pytest.mark.parametrize("deferred_financing_tail", [False, True])
-def test_official_factor_stage_produces_only_month_and_appends_all_native_aggregates(tmp_path, deferred_financing_tail):
+@pytest.mark.parametrize(
+    ("prior_cutoff", "first_session", "financing_session", "month_cutoff"),
+    [
+        ("2026-08-31", "2026-09-01", "2026-09-29", "2026-09-30"),
+        ("2026-10-30", "2026-11-02", "2026-11-27", "2026-11-30"),
+    ],
+)
+def test_official_factor_stage_produces_only_month_and_appends_all_native_aggregates(
+    tmp_path, deferred_financing_tail, prior_cutoff, first_session, financing_session, month_cutoff,
+):
     from backend.data_service.security_source_identity import DEFAULT_MANIFEST_PATH, load_security_source_identity_manifest
     from backend.services.dataset_release.build_stage import _patch_factor_component
     from backend.services.dataset_release.canonical_stock_transformer import build_qfq_denominator_authority
@@ -69,13 +81,15 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
     from backend.services.dataset_release.factor_materializer import FACTOR_SOURCE_SCHEMAS
     from backend.services.dataset_release.pit import FrozenPitSnapshot, FrozenPitSpan
 
-    prefix, _, _, _, old_path, _, _ = _inputs(tmp_path, "daily_pv", legacy_layout=True)
+    prefix, _, _, _, old_path, _, _ = _inputs(
+        tmp_path, "daily_pv", legacy_layout=True, old_day=prior_cutoff, new_day=first_session,
+    )
     factor = old_path.parent
     inventory_path = prefix.root / "factor-inventory.json"
     inventory = json.loads(inventory_path.read_text())
     for dataset in ("daily_basic", "moneyflow", "bak_basic", "cyq_perf", "sector_data", "margin_detail", "static_factors"):
         path = factor / f"{dataset}.{'parquet' if dataset == 'static_factors' else 'h5'}"
-        frame = _frame(dataset, "2026-08-31")
+        frame = _frame(dataset, prior_cutoff)
         if dataset == "static_factors":
             frame.to_parquet(path)
         else:
@@ -87,19 +101,19 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
     prefix.manifest["components"]["factor_content_manifest"].update(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
     provider = prefix.root / "components/day"
     (provider / "instruments").mkdir(parents=True)
-    (provider / "instruments/all.txt").write_text("000001.SZ\t2026-08-31\t2026-08-31\n")
+    (provider / "instruments/all.txt").write_text(f"000001.SZ\t{prior_cutoff}\t{prior_cutoff}\n")
     (provider / "meta_export.json").write_bytes(b"{}\n")
     prefix.manifest["components"]["day_meta_export"] = {"path": "components/day/meta_export.json", "size": 3, "sha256": hashlib.sha256(b"{}\n").hexdigest()}
     prefix.manifest.pop("dataset_manifest_sha256")
     prefix.manifest["dataset_manifest_sha256"] = hashlib.sha256(canonical_json_bytes(prefix.manifest)).hexdigest()
     raw = canonical_json_bytes(prefix.manifest) + b"\n"
     (prefix.root / "qe_dataset_manifest.json").write_bytes(raw)
-    day = date(2026, 9, 30) if deferred_financing_tail else date(2026, 9, 1)
+    day = date.fromisoformat(month_cutoff if deferred_financing_tail else first_session)
     month_start = day.replace(day=1)
     pit = FrozenPitSnapshot("aistock_equity_pit_canonical_v2", "shsz_a_252td_st_delist_asof_v2", date(2018, 8, 1), day,
         "a" * 64, "b" * 64, "c" * 64, "d" * 64,
-        (FrozenPitSpan("000001.SZ", date(2026, 8, 31), day, None, None),))
-    facts = {"adj_factor": [{"ts_code": "000001.SZ", "trade_date": date(2026, 8, 31), "adj_factor": 2.0},
+        (FrozenPitSpan("000001.SZ", prefix.cutoff, day, None, None),))
+    facts = {"adj_factor": [{"ts_code": "000001.SZ", "trade_date": prefix.cutoff, "adj_factor": 2.0},
                             {"ts_code": "000001.SZ", "trade_date": day, "adj_factor": 8.0}]}
     for dataset, columns in FACTOR_SOURCE_SCHEMAS.items():
         if dataset == "adj_factor":
@@ -110,7 +124,7 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
                           "volume_hand": 1, "amount_li": 600000}]
     facts["sector_data"][0]["l2_code_id"] = 1
     if deferred_financing_tail:
-        facts["margin_detail"][0]["trade_date"] = date(2026, 9, 29)
+        facts["margin_detail"][0]["trade_date"] = date.fromisoformat(financing_session)
     calls = []
     def frames(dataset, partition_key, *, start, end, max_rows, instruments):
         calls.append((dataset, start, end))
@@ -121,7 +135,7 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
     source = SimpleNamespace(iter_factor_frames=frames, ordered_partitions=ordered,
         security_source_identity=load_security_source_identity_manifest(DEFAULT_MANIFEST_PATH),
         qfq_authority=build_qfq_denominator_authority(facts["adj_factor"], pit_snapshot=pit, cutoff=day),
-        factor_partition_plan=lambda *, start: ({"partition_key": "2026-09", "start": month_start, "end": day},),
+        factor_partition_plan=lambda *, start: ({"partition_key": f"{month_start:%Y-%m}", "start": month_start, "end": day},),
         qfq_source_summary={"source_precedence": "db_then_tushare_missing_keys_conflict_fail_v1", "overlap_mismatch_cells": 0},
         factor_overlay_summary={"source_precedence": "database_then_provider_missing_keys_conflict_fail_v1", "overlap_mismatch_cells": 0, "provider_override_rows": 0})
     staging = tmp_path / "staging"
@@ -130,7 +144,7 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
         pressure_ladder={"row_group_rows": (3,)}, resource_policy=SimpleNamespace(validation_read_chunk_rows=100_000))
     invocation = SimpleNamespace(staging_root=staging, pressure_rung=0, profile=profile,
         build_inputs={"source_bundle_sha256": "e" * 64, "monthly_legacy_predecessor": {
-            "predecessor": {"candidate_root": str(prefix.root), "cutoff": "2026-08-31", "release_id": "august", "dataset_manifest_sha256": prefix.manifest["dataset_manifest_sha256"]},
+            "predecessor": {"candidate_root": str(prefix.root), "cutoff": prior_cutoff, "release_id": prefix.release_id, "dataset_manifest_sha256": prefix.manifest["dataset_manifest_sha256"]},
             "predecessor_manifest_ref": {"id": "qe_dataset_manifest.json", "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "dataset_manifest_sha256": prefix.manifest["dataset_manifest_sha256"]}}},
         plan={"actions": [{"component": Component.FACTOR_H5_STATIC.value, "action": ComponentAction.INCREMENTAL.value}]})
     old_bytes = old_path.read_bytes()
@@ -150,11 +164,11 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
     assert verification["historical_values_read"] == 0
     assert (staging / "factor_bundle/security_source_identity.json").read_bytes() == DEFAULT_MANIFEST_PATH.read_bytes()
     assert receipt["alias_coverage"]["validation_scope"] == "month_delta"
-    assert receipt["alias_coverage"]["month_start"] == "2026-09-01"
+    assert receipt["alias_coverage"]["month_start"] == month_start.isoformat()
     assert not (staging / ".factor-month/factor_source_chunks/.alias-month-readback.h5").exists()
     if deferred_financing_tail:
         margin = pd.read_hdf(staging / "factor_bundle/margin_detail.h5", "data")
-        assert margin.index.get_level_values("datetime").max() == pd.Timestamp("2026-09-29")
+        assert margin.index.get_level_values("datetime").max() == pd.Timestamp(financing_session)
         assert day not in margin.index.get_level_values("datetime").date
     import copy
     drifted = copy.deepcopy(receipt)
@@ -170,12 +184,12 @@ def test_official_factor_stage_produces_only_month_and_appends_all_native_aggreg
             predecessor_manifest_sha256=prefix.manifest["dataset_manifest_sha256"], source_bundle_sha256="e" * 64)
 
 
-def _inputs(tmp_path, dataset, *, legacy_layout=False):
+def _inputs(tmp_path, dataset, *, legacy_layout=False, old_day="2026-08-31", new_day="2026-09-01"):
     root = tmp_path / "august"
     factor = root / "components/factors"
     factor.mkdir(parents=True)
     (factor / "meta.json").write_bytes(b"{}\n")
-    old = _frame(dataset, "2026-08-31")
+    old = _frame(dataset, old_day)
     if dataset == "daily_pv":
         old["factor"] = pd.Series(0.5, index=old.index, dtype="float32")
         old["volume"] = pd.Series(100.0, index=old.index, dtype="float32")
@@ -196,9 +210,16 @@ def _inputs(tmp_path, dataset, *, legacy_layout=False):
     inventory = {"schema_version": "qe_factor_component_pin_inventory_v1", "files": [
         {"path": old_path.relative_to(root).as_posix(), "size": old_path.stat().st_size, "sha256": hashlib.sha256(old_path.read_bytes()).hexdigest()},
     ]}
+    if dataset == "static_factors":
+        for auxiliary in ("bak_basic", "cyq_perf", "margin_detail"):
+            path = factor / f"{auxiliary}.h5"
+            old.loc[:, list(FACTOR_H5_SCHEMAS[auxiliary])].to_hdf(
+                path, key="data", format="table", data_columns=["datetime", "instrument"])
+            inventory["files"].append({"path": path.relative_to(root).as_posix(), "size": path.stat().st_size,
+                                       "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
     inventory_path = root / "factor-inventory.json"
     inventory_path.write_bytes(canonical_json_bytes(inventory) + b"\n")
-    manifest = {"release_id": "august", "cutoff_trade_date": "2026-08-31", "components": {
+    manifest = {"release_id": "august", "cutoff_trade_date": old_day, "components": {
         key: {"path": path.relative_to(root).as_posix(), "size": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
         for key, path in (("factor_meta", factor / "meta.json"), ("factor_content_manifest", inventory_path))
     }}
@@ -206,10 +227,10 @@ def _inputs(tmp_path, dataset, *, legacy_layout=False):
     raw = canonical_json_bytes(manifest) + b"\n"
     (root / "qe_dataset_manifest.json").write_bytes(raw)
     prefix = load_legacy_prefix(root, expected_manifest_sha256=manifest["dataset_manifest_sha256"],
-                                expected_file_sha256=hashlib.sha256(raw).hexdigest(), expected_cutoff=date(2026, 8, 31), expected_release_id="august")
+                                expected_file_sha256=hashlib.sha256(raw).hexdigest(), expected_cutoff=date.fromisoformat(old_day), expected_release_id="august")
     source = tmp_path / "source"
     source.mkdir()
-    new = _frame(dataset, "2026-09-01")
+    new = _frame(dataset, new_day)
     if dataset == "daily_pv":
         for name in ("open", "high", "low", "close"):
             new[name] = pd.Series(6.0, index=new.index, dtype="float32")
@@ -221,6 +242,40 @@ def _inputs(tmp_path, dataset, *, legacy_layout=False):
     target = tmp_path / "september/factor_bundle"
     target.mkdir(parents=True)
     return prefix, source, sealed, target, old_path, old, new
+
+
+def _path_keyed_factor_prefix(prefix):
+    """Publish the same tiny fixture with individual pins, as unified assembly does."""
+    components = prefix.manifest["components"]
+    meta = components["factor_meta"]
+    inventory = json.loads((prefix.root / components["factor_content_manifest"]["path"]).read_bytes())
+    old_root = (prefix.root / meta["path"]).parent
+    new_root = prefix.root / "components/factor_h5_static_candidate_v2"
+    old_root.rename(new_root)
+    pins = [{**pin, "path": (new_root / (prefix.root / pin["path"]).name).relative_to(prefix.root).as_posix()}
+            for pin in [meta, *inventory["files"]]]
+    body = {key: value for key, value in prefix.manifest.items() if key not in {"components", "dataset_manifest_sha256"}}
+    body["components"] = {pin["path"].replace("/", "__"): pin for pin in pins}
+    body["dataset_manifest_sha256"] = hashlib.sha256(canonical_json_bytes(body)).hexdigest()
+    raw = canonical_json_bytes(body) + b"\n"
+    (prefix.root / "qe_dataset_manifest.json").write_bytes(raw)
+    return load_legacy_prefix(prefix.root, expected_manifest_sha256=body["dataset_manifest_sha256"],
+                              expected_file_sha256=hashlib.sha256(raw).hexdigest(),
+                              expected_cutoff=prefix.cutoff, expected_release_id=prefix.release_id)
+
+
+def test_path_keyed_factor_append_uses_existing_file_pins_and_preserves_nan(tmp_path):
+    from backend.services.dataset_release.monthly_legacy_factor import append_legacy_factor_aggregate
+    prefix, source, sealed, target, _, old, new = _inputs(tmp_path, "daily_basic")
+    prefix = _path_keyed_factor_prefix(prefix)
+    manifest_before = canonical_json_bytes(prefix.manifest)
+    old_path = prefix.root / "components/factor_h5_static_candidate_v2/daily_basic.h5"
+    before = old_path.read_bytes()
+    append_legacy_factor_aggregate(prefix, dataset="daily_basic", source_root=source,
+        chunks=(sealed,), target_root=target, target_cutoff=date(2026, 9, 30),
+        source_receipt_sha256="e" * 64, max_rows=1)
+    pd.testing.assert_frame_equal(pd.read_hdf(target / "daily_basic.h5", "data"), pd.concat([old, new]))
+    assert old_path.read_bytes() == before and canonical_json_bytes(prefix.manifest) == manifest_before
 
 
 def _append(tmp_path, dataset):
@@ -238,6 +293,48 @@ def _append(tmp_path, dataset):
     assert receipt["historical_business_audit_performed"] is False
     assert receipt["publication_allowed"] is False
     return actual, old, new
+
+
+@pytest.mark.parametrize("dataset", ["bak_basic", "cyq_perf", "margin_detail"])
+@pytest.mark.parametrize("missing_row", [False, True])
+def test_static_inherited_prefix_uses_frozen_auxiliary_facts_not_filled_values(tmp_path, dataset, missing_row):
+    from backend.services.dataset_release.monthly_legacy_factor import append_legacy_factor_aggregate
+    prefix, source, chunk, target, old_path, old, new = _inputs(tmp_path, "static_factors")
+    h5 = old_path.with_name(dataset + ".h5")
+    facts = pd.read_hdf(h5, "data")
+    column = FACTOR_H5_SCHEMAS[dataset][0]
+    if missing_row:
+        facts.index = pd.MultiIndex.from_tuples([(pd.Timestamp("2026-08-31"), "000002.SZ")], names=facts.index.names)
+    else:
+        facts[column] = float("nan")
+    facts.to_hdf(h5, "data", format="table", data_columns=["datetime", "instrument"], mode="w")
+    inventory_path = prefix.root / "factor-inventory.json"
+    inventory = json.loads(inventory_path.read_bytes())
+    entry = next(v for v in inventory["files"] if v["path"] == h5.relative_to(prefix.root).as_posix())
+    entry.update(size=h5.stat().st_size, sha256=hashlib.sha256(h5.read_bytes()).hexdigest())
+    raw = canonical_json_bytes(inventory) + b"\n"
+    inventory_path.write_bytes(raw)
+    prefix.manifest["components"]["factor_content_manifest"].update(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    before = old_path.read_bytes()
+    append_legacy_factor_aggregate(prefix, dataset="static_factors", source_root=source,
+        chunks=(chunk,), target_root=target, target_cutoff=date(2026, 9, 30), source_receipt_sha256="e"*64, max_rows=1)
+    actual = pd.read_parquet(target / "static_factors.parquet")
+    assert pd.isna(actual.loc[old.index[0], column])
+    untouched = [v for v in old.columns if v not in FACTOR_H5_SCHEMAS[dataset]]
+    pd.testing.assert_frame_equal(actual.loc[old.index, untouched], old[untouched])
+    pd.testing.assert_frame_equal(actual.loc[new.index], new)
+    assert old_path.read_bytes() == before
+
+
+def test_append_accepts_last_trading_day_before_calendar_month_end(tmp_path):
+    from backend.services.dataset_release.monthly_legacy_factor import append_legacy_factor_aggregate
+    prefix, source, chunk, target, old_path, old, new = _inputs(
+        tmp_path, "daily_basic", old_day="2026-10-30", new_day="2026-11-02")
+    before = old_path.read_bytes()
+    append_legacy_factor_aggregate(prefix, dataset="daily_basic", source_root=source,
+        chunks=(chunk,), target_root=target, target_cutoff=date(2026, 11, 30), source_receipt_sha256="e"*64)
+    pd.testing.assert_frame_equal(pd.read_hdf(target / "daily_basic.h5", "data"), pd.concat([old, new]))
+    assert old_path.read_bytes() == before
 
 
 def test_native_factor_price_append_reanchors_only_qfq_fields(tmp_path):

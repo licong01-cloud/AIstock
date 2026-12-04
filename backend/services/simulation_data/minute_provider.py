@@ -8,9 +8,13 @@ the run.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal, ROUND_HALF_UP
+from threading import RLock
 from typing import TYPE_CHECKING, Any, Mapping
 
 
@@ -42,6 +46,7 @@ from backend.services.simulation_data.daily_context_provider import (
     DbStStatusProvider,
     DbSuspendStatusProvider,
 )
+from backend.services.simulation_data.historical_minute import current_database_minute_block, read_database_minute_rows
 from backend.services.simulation_data.tdx_causal_minute import (
     _require_st_status,
 )
@@ -60,6 +65,39 @@ class _InjectedLimitProviderStStatusProvider:
             is_st=False,
             source="injected_limit_provider.non_st_unit_test_fixture",
         )
+
+
+@dataclass(frozen=True)
+class _HistoricalBars:
+    limits: DailyLimitPrice
+    bars: tuple[MinuteBar, ...]
+    database_rows: tuple | None
+
+
+@dataclass
+class HistoricalMinuteDay:
+    trade_date: date
+    source: MinuteDataSource
+    bars: dict[tuple[str, str], _HistoricalBars] = field(default_factory=dict)
+    lock: Any = field(default_factory=RLock)
+
+
+_HISTORICAL_MINUTE_DAY: ContextVar[HistoricalMinuteDay | None] = ContextVar(
+    "historical_minute_day", default=None,
+)
+
+
+def current_historical_minute_day() -> HistoricalMinuteDay | None:
+    return _HISTORICAL_MINUTE_DAY.get()
+
+
+@contextmanager
+def use_historical_minute_day(day: HistoricalMinuteDay | None):
+    token = _HISTORICAL_MINUTE_DAY.set(day)
+    try:
+        yield
+    finally:
+        _HISTORICAL_MINUTE_DAY.reset(token)
 
 
 class SimulationMinuteMarketDataProvider:
@@ -88,6 +126,70 @@ class SimulationMinuteMarketDataProvider:
         else:
             self.st_status_provider = DbStStatusProvider(conn_factory=self.conn_factory)
         self.tdx_fetcher = tdx_fetcher or fetch_minute_kline_tdx
+        self._historical_day: tuple[date, MinuteDataSource] | None = None
+        self._historical_rows: dict[str, tuple] = {}
+        self._historical_bars: dict[str, _HistoricalBars] = {}
+
+    def prepare_historical_day(
+        self, *, trade_date: date, source: MinuteDataSource, symbols: tuple[str, ...],
+    ) -> None:
+        """Capture the completed-day market inputs owned by this execution plan."""
+        self._historical_day = None
+        self._historical_bars.clear()
+        self._historical_rows.clear()
+        if source is MinuteDataSource.DATASET_FILES:
+            self._historical_day = (trade_date, source)
+        elif source is MinuteDataSource.DB_HISTORICAL and self.conn_factory is get_conn:
+            block = current_database_minute_block()
+            if block is not None and trade_date in block.days:
+                self._historical_rows = block.capture_day(symbols, trade_date)
+                self._historical_day = (trade_date, source)
+
+    def prepare_historical_valuation(
+        self, *, trade_date: date, source: MinuteDataSource, symbols: tuple[str, ...],
+    ) -> None:
+        day = current_historical_minute_day()
+        if (day is not None and (day.trade_date, day.source) == (trade_date, source)
+                and self._historical_day != (trade_date, source)):
+            self.prepare_historical_day(trade_date=trade_date, source=source, symbols=symbols)
+
+    def _historical_minute_identity(self, source: MinuteDataSource) -> str | None:
+        return source.value if source is MinuteDataSource.DB_HISTORICAL else None
+
+    def _validate_shared_minute_bars(self, symbol: str, trade_date: date) -> None:
+        """Validate file observations on an adapter that did not read those bars."""
+
+    def _load_historical_bars(
+        self, *, symbol: str, trade_date: date, source: MinuteDataSource, limit_price: DailyLimitPrice,
+    ) -> tuple[MinuteBar, ...]:
+        retained = self._historical_bars.get(symbol)
+        if retained is not None and retained.limits == limit_price:
+            return retained.bars
+
+        rows = self._historical_rows.get(symbol)
+        day = current_historical_minute_day()
+        identity = self._historical_minute_identity(source)
+        if day is not None and (day.trade_date, day.source) == (trade_date, source) and identity is not None:
+            key = (identity, symbol)
+            with day.lock:
+                shared = day.bars.get(key)
+            if shared is not None and shared.limits == limit_price and shared.database_rows == rows:
+                self._validate_shared_minute_bars(symbol, trade_date)
+                self._historical_bars[symbol] = shared
+                return shared.bars
+        else:
+            day = None
+
+        bars = tuple(self._build_minute_bars(
+            symbol=symbol, trade_date=trade_date, source=source, limit_price=limit_price,
+            raw_bars=self._load_raw_bars(symbol, trade_date, source),
+        ))
+        retained = _HistoricalBars(limit_price, bars, rows)
+        self._historical_bars[symbol] = retained
+        if day is not None:
+            with day.lock:
+                day.bars[key] = retained
+        return bars
 
     def load_symbol_input(
         self,
@@ -151,16 +253,23 @@ class SimulationMinuteMarketDataProvider:
                     )
                 suspend_status = self.suspend_status_provider.get_suspend_status(symbol, trade_date)
 
-        raw_bars = self._load_raw_bars(symbol, trade_date, source)
-        minute_bars = self._build_minute_bars(
-            symbol=symbol,
-            trade_date=trade_date,
-            raw_bars=raw_bars,
-            limit_price=limit_price,
-            source=source,
-            require_suspend_status=require_suspend_status,
-            suspend_status=suspend_status,
-        )
+        reusable = (self._historical_day == (trade_date, source) and
+                    (source is MinuteDataSource.DATASET_FILES or symbol in self._historical_rows)
+                    and (not require_suspend_status or suspend_status is not None))
+        if reusable:
+            bars = self._load_historical_bars(
+                symbol=symbol, trade_date=trade_date, source=source, limit_price=limit_price,
+            )
+            # Keep the execution stream's status and the stricter valuation
+            # stream's daily status separate. Neither caller may mutate the cache.
+            status = {"is_suspended": bool(suspend_status.is_suspended)} if suspend_status is not None else None
+            minute_bars = [bar.model_copy(update=status) for bar in bars]
+        else:
+            minute_bars = self._build_minute_bars(
+                symbol=symbol, trade_date=trade_date, source=source, limit_price=limit_price,
+                raw_bars=self._load_raw_bars(symbol, trade_date, source),
+                require_suspend_status=require_suspend_status, suspend_status=suspend_status,
+            )
         if len(minute_bars) < min_bars:
             raise DataUnavailableError(
                 "insufficient minute bars for requested execution context",
@@ -204,7 +313,7 @@ class SimulationMinuteMarketDataProvider:
     ) -> MinuteExecutionMarketInput:
         """Load a completed historical day with no realtime fallback."""
 
-        if source != MinuteDataSource.DB_HISTORICAL:
+        if source not in {MinuteDataSource.DB_HISTORICAL, MinuteDataSource.DATASET_FILES}:
             raise DataUnavailableError(
                 "completed-day minute feed requires an explicit historical DB source",
                 context={"symbol": symbol, "trade_date": trade_date.isoformat(), "source": source.value},
@@ -542,21 +651,10 @@ class SimulationMinuteMarketDataProvider:
                     "current_date": date.today().isoformat(),
                 },
             )
-        with self.conn_factory() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT trade_time, open_li, high_li, low_li, close_li,
-                           volume_hand, amount_li
-                    FROM market.kline_minute_raw
-                    WHERE ts_code = %s
-                      AND trade_time >= %s::date
-                      AND trade_time < %s::date + interval '1 day'
-                    ORDER BY trade_time ASC
-                    """,
-                    (symbol, trade_date, trade_date),
-                )
-                rows = cur.fetchall()
+        if self._historical_day == (trade_date, MinuteDataSource.DB_HISTORICAL) and symbol in self._historical_rows:
+            rows = self._historical_rows[symbol]
+        else:
+            rows = read_database_minute_rows(self.conn_factory, symbol, trade_date)
         if not rows:
             raise DataUnavailableError(
                 "historical DB returned no minute bars",

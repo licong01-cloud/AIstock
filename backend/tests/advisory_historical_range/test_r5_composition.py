@@ -29,6 +29,30 @@ def test_outcome_producer_identity_includes_planner_semantics(tmp_path: Path) ->
     assert after != before
 
 
+def test_candidate_code_release_covers_shared_historical_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.services.advisory_historical_range import composition
+    from backend.services.advisory_historical_range.code_release import HistoricalRangeCodeReleaseResolver
+
+    closure = composition._R5_CODE_RELEASE_CLOSURE  # noqa: SLF001 - producer identity contract
+    for relative_path in closure:
+        source = tmp_path / relative_path
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("frozen source\n", encoding="utf-8")
+    monkeypatch.setattr(HistoricalRangeCodeReleaseResolver, "_git_commit", lambda self: "a" * 40)
+    resolver = HistoricalRangeCodeReleaseResolver(repository_root=tmp_path, closure_paths=closure)
+    for relative_path in (
+        "backend/services/advisory_historical_range/historical_predictions.py",
+        "backend/services/advisory_historical_range/feature_panel_store.py",
+        "backend/data_service/frozen_dataset.py",
+        "backend/services/strategy_package/multi_alpha_live.py",
+        "backend/services/strategy_package/selection_artifact.py",
+    ):
+        previous = resolver.resolve()
+        assert relative_path in dict(previous.file_content_hashes)
+        (tmp_path / relative_path).write_text("changed source\n", encoding="utf-8")
+        assert resolver.resolve().code_release_hash != previous.code_release_hash
+
+
 def test_explicit_db_configuration_has_no_legacy_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in ("TDX_DB_HOST", "TDX_DB_PORT", "TDX_DB_NAME", "TDX_DB_USER", "TDX_DB_PASSWORD"):
         monkeypatch.delenv(key, raising=False)
@@ -36,6 +60,42 @@ def test_explicit_db_configuration_has_no_legacy_defaults(monkeypatch: pytest.Mo
         explicit_historical_range_connection_factory()
     assert error.value.http_status == 503
     assert "TDX_DB_HOST" in error.value.context["missing_configuration"]
+
+
+def test_control_plane_pool_reuses_connections_and_resets_readonly(monkeypatch):
+    from backend.services.advisory_historical_range import composition
+    events = []
+
+    class Connection:
+        closed = False
+        def __enter__(self):
+            return self
+        def __exit__(self, exc_type, *_):
+            events.append("rollback" if exc_type else "commit")
+        def rollback(self):
+            events.append("reset_transaction")
+        def set_session(self, **kwargs):
+            events.append(kwargs)
+
+    class Pool:
+        def __init__(self, *_args, **_kwargs):
+            self.connection = Connection()
+            events.append("create_pool")
+        def getconn(self):
+            return self.connection
+        def putconn(self, conn, *, close):
+            assert conn is self.connection and not close
+
+    monkeypatch.setattr(composition, "ThreadedConnectionPool", Pool)
+    pool = composition._HistoricalRangeConnectionPool(dsn="test-dsn", capacity=1)
+    with pool.connection() as first:
+        pass
+    with pytest.raises(ValueError, match="business error"), pool.connection() as second:
+        assert second is first
+        raise ValueError("business error")
+    assert events.count("create_pool") == 1
+    assert "commit" in events and "rollback" in events
+    assert events[-1] == {"readonly": False, "autocommit": False, "isolation_level": "READ COMMITTED"}
 
 
 def test_mutation_composition_fails_before_any_business_write(monkeypatch: pytest.MonkeyPatch) -> None:

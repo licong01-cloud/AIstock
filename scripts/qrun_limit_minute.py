@@ -1642,7 +1642,11 @@ def _is_minute_nested_backtest(config: dict) -> bool:
     executor = port_config.get("executor") or {}
     backtest = port_config.get("backtest") or {}
     exchange_kwargs = backtest.get("exchange_kwargs") or {}
-    return executor.get("class") == "NestedExecutor" and str(exchange_kwargs.get("freq")) == "1min"
+    nested = executor.get("class") == "NestedExecutor" or (
+        executor.get("class") == "BoundedTerminalNestedExecutor"
+        and executor.get("module_path") == "qe_terminal_interval_executor"
+    )
+    return nested and str(exchange_kwargs.get("freq")) == "1min"
 
 
 def _read_instrument_spans(path: Path) -> dict[str, list[tuple[pd.Timestamp, pd.Timestamp]]]:
@@ -2215,7 +2219,20 @@ def main():
                             help="train and generate pred.pkl without portfolio backtest")
     mode_group.add_argument("--pred-backtest", type=str, metavar="PRED_PKL",
                             help="run IC analysis and portfolio backtest from an existing prediction pkl")
+    mode_group.add_argument("--historical-prediction-range", type=Path, metavar="RANGE_JSON",
+                            help="run native prediction backtest from an Advisory or LocalSIM forecast range")
+    parser.add_argument("--historical-prediction-root", type=Path,
+                        help="owner root containing the forecast range and its daily artifacts")
+    parser.add_argument("--historical-prediction-sha256", type=str,
+                        help="expected SHA-256 of the forecast range")
+    mode_group.add_argument("--absolute-target-replay", action="store_true",
+                            help="run one hash-pinned absolute-target account without a model or prediction")
     args = parser.parse_args()
+    if args.historical_prediction_range is not None:
+        if args.historical_prediction_root is None or args.historical_prediction_sha256 is None:
+            parser.error("--historical-prediction-range requires its owner root and expected SHA-256")
+    elif args.historical_prediction_root is not None or args.historical_prediction_sha256 is not None:
+        parser.error("historical prediction root and SHA-256 require --historical-prediction-range")
 
     start_phase_publisher()
     try:
@@ -2233,6 +2250,13 @@ def _run_main(args):
     rendered = render_yaml_template(args.yaml_path)
     yaml = YAML(typ="safe", pure=True)
     config = yaml.load(rendered)
+    absolute_target_mode = bool(getattr(args, "absolute_target_replay", False))
+    if config.get("absolute_target_replay") is not None or absolute_target_mode:
+        if not absolute_target_mode or config.get("absolute_target_replay") is None:
+            raise ValueError("QE_ABSOLUTE_TARGET_EXPLICIT_MODE_REQUIRED")
+    if config.get("qe_frozen_inference") is not None or Path("qe_frozen_inference_manifest.json").exists():
+        from qe_frozen_inference import validate_mode as validate_frozen_mode
+        validate_frozen_mode(config, backtest_only=bool(args.backtest_only))
 
     # BUG-989 zero-DB data plane: rebuild qe_event_risk_policy.json from the
     # frozen qlib bin dataset (pinned by qe_frozen_build_spec.json) before
@@ -2305,7 +2329,8 @@ def _run_main(args):
 
     experiment_name = config.get("experiment_name", "workflow")
     seed_ensemble = _get_seed_ensemble_config(config)
-    if seed_ensemble and (args.backtest_only or args.train_only or args.pred_backtest):
+    historical_prediction_range = getattr(args, "historical_prediction_range", None)
+    if seed_ensemble and (args.backtest_only or args.train_only or args.pred_backtest or historical_prediction_range):
         raise RuntimeError("qe_runtime.ensemble is only supported in full submit mode")
 
     runner_mode = "full"
@@ -2318,6 +2343,29 @@ def _run_main(args):
             _run_seed_portfolio_ensemble(config, experiment_name, seed_ensemble)
         else:
             raise ValueError(f"unsupported seed ensemble level: {seed_ensemble['level']}")
+    elif absolute_target_mode:
+        from qlib.workflow import R
+        from qe_absolute_target_record import run_absolute_account
+
+        runner_mode = "absolute_target_replay"
+        transition_runtime_phase("backtest", metadata={"runner_mode": runner_mode})
+        with R.start(experiment_name=experiment_name):
+            recorder = R.get_recorder()
+            _write_qe_current_recorder(recorder, runner_mode, experiment_name)
+            run_absolute_account(config, recorder)
+            save_minute_trades_from_recorder(recorder, output_dir=os.getcwd())
+    elif historical_prediction_range is not None:
+        from backend.services.advisory_historical_range.historical_predictions import load_qe_prediction_range
+
+        runner_mode = "pred_backtest"
+        transition_runtime_phase("backtest", metadata={"runner_mode": runner_mode})
+        source_sha256 = args.historical_prediction_sha256
+        prediction_frame = load_qe_prediction_range(
+            root=args.historical_prediction_root, manifest_path=historical_prediction_range,
+            expected_sha256=source_sha256,
+        )
+        _run_pred_backtest(config, experiment_name, None,
+                           prediction_frame=prediction_frame, historical_source_sha256=source_sha256)
     elif args.pred_backtest:
         runner_mode = "pred_backtest"
         # Pred-backtest mode: use an externally supplied prediction file.
@@ -2346,7 +2394,10 @@ def _run_main(args):
     transition_runtime_phase("finalize", metadata={"runner_mode": runner_mode})
 
 
-def _run_pred_backtest(config: dict, experiment_name: str, pred_path: Path):
+def _run_pred_backtest(
+    config: dict, experiment_name: str, pred_path: Path | None, *,
+    prediction_frame: Any = None, historical_source_sha256: str | None = None,
+):
     """从已有的 prediction pkl 文件直接执行 IC分析 + 选股 + 分钟线回测。
 
     用于多Alpha统一回测：主节点合并各组 pred.pkl 后，用 combined prediction
@@ -2364,17 +2415,19 @@ def _run_pred_backtest(config: dict, experiment_name: str, pred_path: Path):
     from qlib.workflow import R
     from qlib.data.dataset import Dataset
 
-    replay_source_ref = _load_prediction_replay_source_ref(pred_path)
-
-    # 1. 加载 prediction
-    pred_df = _load_pickle_with_size_bound(
-        pred_path,
-        max_bytes=_pickle_max_bytes(
-            PRED_BACKTEST_PICKLE_MAX_BYTES_ENV,
-            DEFAULT_PRED_BACKTEST_PICKLE_MAX_BYTES,
-        ),
-        purpose="pred-backtest prediction pickle",
-    )
+    if pred_path is None:
+        replay_source_ref = {"sha256": historical_source_sha256}
+        pred_df = prediction_frame
+    else:
+        replay_source_ref = _load_prediction_replay_source_ref(pred_path)
+        pred_df = _load_pickle_with_size_bound(
+            pred_path,
+            max_bytes=_pickle_max_bytes(
+                PRED_BACKTEST_PICKLE_MAX_BYTES_ENV,
+                DEFAULT_PRED_BACKTEST_PICKLE_MAX_BYTES,
+            ),
+            purpose="pred-backtest prediction pickle",
+        )
 
     if isinstance(pred_df, pd.Series):
         pred_df = pred_df.to_frame("score")
@@ -2415,6 +2468,10 @@ def _run_pred_backtest(config: dict, experiment_name: str, pred_path: Path):
             "请检查 conf.yaml 的 dataset 配置和数据路径。"
         )
     original_prediction_rows = len(pred_df)
+    if pred_path is None:
+        from backend.services.advisory_historical_range.historical_predictions import align_qe_prediction_instruments
+
+        pred_df = align_qe_prediction_instruments(pred_df, raw_label)
     pred_df = _filter_pred_backtest_to_dataset(pred_df, raw_label)
     if replay_source_ref is not None:
         replay_result = {
@@ -2575,6 +2632,46 @@ def _load_backtest_only_model_from_loose_params(mlruns_dir: Path):
     return None, None
 
 
+def _run_frozen_inference(config: dict, experiment_name: str):
+    """Generate once with original fitted processors, then audit before any backtest."""
+    import copy
+    from qlib.utils import init_instance_by_config
+    from qlib.workflow import R
+    from qlib.model.trainer import fill_placeholder
+    from qe_frozen_inference import consume, require
+
+    _validate_backtest_recorder_isolation_manifest()
+    source_dir = Path(os.environ.get(SOURCE_PARAMS_ENV, "source_model"))
+    with R.start(experiment_name=experiment_name):
+        recorder = R.get_recorder()
+        recorder_ref = _write_qe_current_recorder(recorder, "frozen_inference", experiment_name)
+        with consume(config, source_dir) as pipeline:
+            task = fill_placeholder(copy.deepcopy(config["task"]),
+                                    {"<MODEL>": pipeline.model, "<DATASET>": pipeline.dataset})
+            records = task.get("record", [])
+            if isinstance(records, dict):
+                records = [records]
+            require(sum(item.get("class") == "SignalRecord" for item in records) == 1,
+                    "QE_FROZEN_ONE_SIGNAL_RECORD_REQUIRED")
+            require(any("PortAna" in item.get("class", "") for item in records), "QE_FROZEN_PORT_ANALYSIS_REQUIRED")
+            for item in records:
+                is_signal = item.get("class") == "SignalRecord"
+                require(is_signal or pipeline.prediction_checked, "QE_FROZEN_SIGNAL_MUST_PRECEDE_ANALYSIS")
+                record = init_instance_by_config(item, recorder=recorder, default_module="qlib.workflow.record_temp",
+                                                 try_kwargs={"model": pipeline.model, "dataset": pipeline.dataset})
+                record.generate()
+                if is_signal:
+                    pipeline.check_prediction(recorder.load_object("pred.pkl"))
+                    pipeline.result["executable_prediction_panel_sha256"] = _prediction_panel_sha256(recorder.load_object("pred.pkl"))
+            _validate_pred_backtest_has_execution(recorder, config, recorder.load_object("pred.pkl"))
+        # Fit guards are removed before serializing original weights and fitted processors.
+        recorder.save_objects(**{"config": config, "params.pkl": pipeline.model, "dataset": pipeline.dataset,
+                                 "qe_frozen_inference_receipt.pkl": pipeline.result})
+        _persist_sector_risk_overlay(recorder, config)
+        _maybe_upload_prediction_store(recorder, recorder_ref, "frozen_inference", experiment_name, config)
+    print("[INFO] Frozen inference completed: verified zero refit and original prediction overlap")
+
+
 def _run_backtest_only(config: dict, experiment_name: str):
     """从已有 mlruns 加载训练好的模型，只执行信号生成 + 回测。
 
@@ -2585,6 +2682,8 @@ def _run_backtest_only(config: dict, experiment_name: str):
     from qlib.data.dataset import Dataset
     from qlib.model.trainer import fill_placeholder
 
+    if config.get("qe_frozen_inference") is not None:
+        return _run_frozen_inference(config, experiment_name)
     task_config = config.get("task")
     source_params_dir = Path(os.environ.get(SOURCE_PARAMS_ENV, "source_model"))
     model, params_path = _load_backtest_only_model_from_loose_params(source_params_dir)

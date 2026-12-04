@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import json
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -24,7 +25,10 @@ from backend.services.strategy_package.multi_alpha_simulation_dry_run import (
 )
 from backend.services.strategy_package.multi_alpha_promotion import MultiAlphaPackagePromotionService
 from backend.services.strategy_package.package_asset import StrategyPackageAssetType
+from backend.services.strategy_package.package_asset_store import LocalPackageAssetStore
 from backend.services.strategy_package.qe_source_resolver import QEExperimentSourceResolver
+from backend.services.strategy_package.r2719_parent_preview import ParentPreviewInput, preview_native_parent
+from backend.services.strategy_package.r2719_release import load_signed, prepare_release, read_original_clock, read_original_day, register_release
 from backend.services.strategy_package.repository import StrategyPackageRecord
 from backend.services.strategy_package.runtime_config import build_default_runtime_config_bundle
 from backend.services.strategy_package.runtime_variant import RuntimeVariantKind, RuntimeVariantValidationStatus
@@ -59,6 +63,13 @@ class CreateFromQEEvolutionLoopRequest(BaseModel):
     resolve_runtime_assets: bool = False
 
 
+class CreateVerifiedR2719Request(BaseModel):
+    asset_ref: str = Field(min_length=1)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    size_bytes: int = Field(gt=0)
+    created_by: str = Field(min_length=1)
+
+
 class CreateFromCandidateStrategyPackageRequest(BaseModel):
     manifest_json: dict[str, Any] | None = None
 
@@ -73,6 +84,7 @@ class CreateFromMultiAlphaCombineRunRequest(BaseModel):
     component_package_ids: dict[str, str] | None = None
     weight_policy: dict[str, Any] = Field(default_factory=dict)
     promotion_gate: dict[str, Any] = Field(default_factory=dict)
+    original_context_bridge: bool = False
     confirmation: str = Field(min_length=1)
 
 
@@ -374,6 +386,26 @@ def create_package_from_qe_evolution_loop(req: CreateFromQEEvolutionLoopRequest)
         _raise_http(exc)
 
 
+@router.post("/from-verified-r2719")
+def create_package_from_verified_r2719(req: CreateVerifiedR2719Request) -> dict[str, Any]:
+    try:
+        store = LocalPackageAssetStore()
+        try:
+            bundle = json.loads(load_signed(store, req.model_dump()))
+        except (UnicodeError, ValueError) as exc:
+            raise StrategyPackageValidationError("R2719 asset is not a verified JSON source bundle") from exc
+        if not isinstance(bundle, dict):
+            raise StrategyPackageValidationError("R2719 source bundle must be a JSON object")
+        release = prepare_release(bundle, store=store)
+        service = StrategyPackageService()
+        record, variants = register_release(release, service.repository, created_by=req.created_by)
+        return {"ok": True, "package_id": record.package_id, "source_id": release.manifest.source.source_id,
+                "manifest_sha256": record.manifest_sha256, "package_status": record.package_status.value,
+                "runtime_variant_ids": {clock: variant.variant_id for clock, variant in variants.items()}}
+    except TradingCoreError as exc:
+        _raise_http(exc)
+
+
 @router.post("/from-candidate/{candidate_id}")
 def create_package_from_candidate(
     candidate_id: str,
@@ -402,6 +434,7 @@ def create_package_from_multi_alpha_combine_run(req: CreateFromMultiAlphaCombine
             component_package_ids=req.component_package_ids,
             weight_policy=req.weight_policy,
             promotion_gate=req.promotion_gate,
+            original_context_bridge=req.original_context_bridge,
             confirmation=req.confirmation,
         )
         return result.to_response()
@@ -439,6 +472,28 @@ def list_qe_strategy_package_sources(source_kind: str = "all", limit: int = 200)
             limit=limit,
         )
         return {"ok": True, "sources": sources}
+    except TradingCoreError as exc:
+        _raise_http(exc)
+
+
+@router.get("/{package_id}/r2719/original-account/{trade_date}")
+def get_r2719_original_account_day(package_id: str, trade_date: date, clock: str) -> dict[str, Any]:
+    try:
+        manifest = StrategyPackageService().get_package(package_id).current_manifest()
+        return {"ok": True, "decision": read_original_day(manifest, LocalPackageAssetStore(), clock=clock, day=trade_date)}
+    except TradingCoreError as exc:
+        _raise_http(exc)
+
+
+@router.post("/{package_id}/r2719/runtime-variants/{variant_id}/parent-decision-preview")
+def preview_r2719_parent_decision(package_id: str, variant_id: str, req: ParentPreviewInput) -> dict[str, Any]:
+    try:
+        service = StrategyPackageService()
+        manifest = service.get_package(package_id).current_manifest()
+        variant = service.repository.get_runtime_variant(package_id, variant_id)
+        clock = variant.variant_config.get("strategy_config", {}).get("dividend_settlement", "")
+        expected_signal = read_original_clock(manifest, LocalPackageAssetStore(), clock=clock, trade_date=req.account.trade_date)
+        return {"ok": True, "decision": preview_native_parent(manifest, variant, req, expected_signal_date=expected_signal)}
     except TradingCoreError as exc:
         _raise_http(exc)
 
