@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import csv
+import math
 import os
 from datetime import date
 from pathlib import Path
@@ -161,6 +162,24 @@ def test_stock_csv_receipt_dates_match_exact_serialized_boundaries(tmp_path: Pat
             rows = list(csv.DictReader(handle))
         assert item["start"] == rows[0]["date"]
         assert item["end"] == rows[-1]["date"]
+
+
+def test_minute_csv_preserves_unknown_volume_only_for_positive_amount(tmp_path):
+    row = next(_rows("minute_bin")) | {"volume": None, "amount": 38.0}
+    _write_ordered_stock_csvs(
+        [row], csv_root=tmp_path, dataset="minute_bin",
+        cutoff=date(2026, 7, 31), checkpoint=lambda: None,
+    )
+    with (tmp_path / f'{row["instrument"]}.csv').open(encoding="utf-8", newline="") as handle:
+        observed = next(csv.DictReader(handle))
+    assert math.isnan(float(observed["volume"]))
+    assert float(observed["amount"]) == 38.0
+    (tmp_path / "bad").mkdir()
+    with pytest.raises(DailyMinuteMaterializationError, match="volume"):
+        _write_ordered_stock_csvs(
+            [row | {"amount": 0.0}], csv_root=tmp_path / "bad", dataset="minute_bin",
+            cutoff=date(2026, 7, 31), checkpoint=lambda: None,
+        )
 
 
 def _pit(cutoff: date):

@@ -1128,6 +1128,9 @@ def _normalize_row(raw: Mapping[str, Any], *, fields: Sequence[str], dataset: st
     }
     for field in fields:
         try:
+            if dataset == "minute_bin" and field == "volume" and raw[field] is None and float(raw["amount"]) > 0:
+                output[field] = "nan"
+                continue
             value = float(raw[field])
         except (TypeError, ValueError) as exc:
             raise DailyMinuteMaterializationError(f"stock source {field} is not numeric") from exc

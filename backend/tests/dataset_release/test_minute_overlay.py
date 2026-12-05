@@ -181,7 +181,7 @@ def test_provider_attempt_receipt_hashes_secret_like_exception_text() -> None:
 
 def test_equal_normalized_provider_bytes_have_provider_independent_content_hash() -> None:
     tdx_result = MinuteOverlayBuilder(
-        fetch_tdx_rows=lambda *_args: _tdx_rows(),
+        fetch_tdx_rows=lambda *_args: [row | {"VolumeShares": 10_000} for row in _tdx_rows()],
         fetch_tushare_rows=lambda *_args: (),
         policy=POLICY,
     ).build_one(MinuteGap(CODE, DAY), _database())
@@ -193,6 +193,27 @@ def test_equal_normalized_provider_bytes_have_provider_independent_content_hash(
 
     assert tdx_result.provider_content_sha256 == tushare_result.provider_content_sha256
     assert tdx_result.overlay_content_sha256 == tushare_result.overlay_content_sha256
+
+
+def test_minute_overlay_seals_sub_hand_shares_from_both_providers() -> None:
+    tdx = _tdx_rows()
+    tdx[-1].update(Volume=0, VolumeShares=4, Amount=40_000)
+    tushare = _tushare_rows()
+    tushare[-1].update(vol=4, amount=40)
+    cas = FakeCAS()
+    for tdx_rows in (tdx, tdx[:-1]):
+        result = MinuteOverlayBuilder(
+            fetch_tdx_rows=lambda *_args: tdx_rows,
+            fetch_tushare_rows=lambda *_args: tushare,
+            policy=POLICY,
+            cas=cas,
+        ).build_one(MinuteGap(CODE, DAY), _database())
+        row = result.overlay_rows[0]
+        assert row["volume_hand"] == 0 and row["volume_shares"] == 4
+        assert row == cas.payloads[-1]["rows"][0]
+        assert len(row["volume_shares_sha256"]) == 64
+    assert cas.payloads[1]["rows"][0]["volume_shares_source"] == "tdx_wire_shares"
+    assert cas.payloads[3]["rows"][0]["volume_shares_source"] == "tushare_stk_mins"
 
 
 def test_provider_database_overlap_mismatch_is_terminal_without_fallback() -> None:

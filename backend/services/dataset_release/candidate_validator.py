@@ -4693,9 +4693,16 @@ def _stream_minute_csv_parity(
                             )
                         actual_columns.append(np.asarray(values_bin[offsets], dtype=np.float64))
                     actual = np.column_stack(actual_columns)
-                    if not np.isfinite(expected).all() or not np.isfinite(actual).all():
+                    volume_index = MINUTE_FIELDS.index("volume")
+                    amount_index = MINUTE_FIELDS.index("amount")
+                    known = np.ones(expected.shape, dtype=bool)
+                    known[:, volume_index] = ~(
+                        np.isnan(expected[:, volume_index]) & np.isnan(actual[:, volume_index])
+                        & (expected[:, amount_index] > 0) & (actual[:, amount_index] > 0)
+                    )
+                    if not np.isfinite(expected[known]).all() or not np.isfinite(actual[known]).all():
                         raise CandidateValidationError(f"minute canonical/bin value is non-finite: {instrument}")
-                    equal = np.isclose(actual, expected, rtol=2e-6, atol=1e-3)
+                    equal = ~known | np.isclose(actual, expected, rtol=2e-6, atol=1e-3)
                     if not bool(equal.all()):
                         location = np.argwhere(~equal)[0]
                         raise CandidateValidationError(
@@ -4703,7 +4710,7 @@ def _stream_minute_csv_parity(
                             f"{instrument}:{timestamp_values[int(location[0])]}:"
                             f"{MINUTE_FIELDS[int(location[1])]}"
                         )
-                    maximum_delta = max(maximum_delta, float(np.max(np.abs(actual - expected))))
+                    maximum_delta = max(maximum_delta, float(np.max(np.abs(actual[known] - expected[known]))))
                     unique_days, counts = np.unique(timestamp_values.astype("U10"), return_counts=True)
                     for day, count in zip(unique_days, counts):
                         day_counts[str(day)] = day_counts.get(str(day), 0) + int(count)
@@ -4786,7 +4793,10 @@ def _validate_candidate_format_smoke(
         )
         for field in MINUTE_FIELDS
     }
-    if not all(math.isfinite(value) for value in (*daily_values.values(), *minute_values.values())):
+    minute_unknown_volume = math.isnan(minute_values["volume"]) and minute_values["amount"] > 0
+    checked_minute = (value for field, value in minute_values.items()
+                      if field != "volume" or not minute_unknown_volume)
+    if not all(math.isfinite(value) for value in (*daily_values.values(), *checked_minute)):
         raise CandidateValidationError("candidate format smoke loaded non-finite features")
 
     benchmark_rows = 0

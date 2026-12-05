@@ -177,7 +177,8 @@ def patch_minute_fields(*, rows, daily: Path, minute: Path, day_calendar, minute
             normalized = _normalize_raw_values(row, source='minute', ordinal=len(transformed))
             result = _transform_raw_row(normalized, timestamp=datetime.fromisoformat(stamp),
                 qfq=anchors['factor'][day], limit={'up_limit': anchors['up_limit_price'][day],
-                    'down_limit': anchors['down_limit_price'][day], 'pre_close': anchors['prev_close'][day]})
+                    'down_limit': anchors['down_limit_price'][day], 'pre_close': anchors['prev_close'][day]},
+                minute=True)
             transformed.append((positions[stamp], result))
         for field in QLIB_STOCK_FIELDS:
             relative = f'features/{code}/{field}.1min.bin'
@@ -197,9 +198,10 @@ def patch_minute_fields(*, rows, daily: Path, minute: Path, day_calendar, minute
             changed = 0
             for position, result in transformed:
                 index = position - left + 1
+                unknown_volume = field == 'volume' and result[field] is None
                 with np.errstate(over='ignore', invalid='ignore'):
-                    value = np.float32(result[field])
-                if not np.isfinite(value):
+                    value = np.float32(np.nan if unknown_volume else result[field])
+                if not np.isfinite(value) and not unknown_volume:
                     raise ValueError('minute correction is not finite float32')
                 previous = patched[index]
                 if np.isfinite(previous) and previous != value:
@@ -207,7 +209,8 @@ def patch_minute_fields(*, rows, daily: Path, minute: Path, day_calendar, minute
                 if not np.isfinite(previous):
                     if not np.isnan(previous):
                         raise ValueError('minute correction found infinity instead of missing value')
-                    patched[index], changed = value, changed + 1
+                    if not unknown_volume or values is None or not old_left <= position <= old_right:
+                        patched[index], changed = value, changed + 1
             if changed:
                 patches[relative] = patched.tobytes()
                 filled += changed

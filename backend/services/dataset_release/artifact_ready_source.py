@@ -53,6 +53,7 @@ from .minute_overlay import (
     MinuteSourceConflict,
     MinuteOverlayError,
     RAW_MINUTE_COLUMNS,
+    _frame_value_records,
     _parse_trade_time,
     _validate_raw_values,
     normalize_database_rows,
@@ -3584,19 +3585,11 @@ def _minute_effective_content_digest(
 ) -> str:
     database = normalize_database_rows(database_rows, gap)
     overlay = normalize_database_rows(overlay_rows, gap)
-    columns = (
-        "open_li",
-        "high_li",
-        "low_li",
-        "close_li",
-        "volume_hand",
-        "amount_li",
-    )
-    effective: dict[datetime, tuple[int, ...]] = {}
+    effective: dict[str, dict[str, Any]] = {}
     for frame, source in ((database, "database"), (overlay, "overlay")):
-        for row in frame.itertuples(index=False):
-            observed = row.trade_time
-            values = tuple(int(getattr(row, column)) for column in columns)
+        for row in _frame_value_records(frame):
+            observed = row["trade_time"]
+            values = {key: val for key, val in row.items() if key != "ts_code"}
             if observed in effective and effective[observed] != values:
                 raise MinuteSourceConflict(f"minute {source} conflicts with immutable effective value")
             effective[observed] = values
@@ -3607,13 +3600,7 @@ def _minute_effective_content_digest(
         {
             "ts_code": gap.ts_code,
             "trade_date": gap.trade_date,
-            "rows": [
-                {
-                    "trade_time": observed.isoformat(sep=" "),
-                    **dict(zip(columns, values, strict=True)),
-                }
-                for observed, values in sorted(effective.items())
-            ],
+            "rows": [effective[observed] for observed in sorted(effective)],
         },
     )
 

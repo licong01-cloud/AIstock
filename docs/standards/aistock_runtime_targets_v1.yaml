@@ -195,6 +195,7 @@ targets:
       - backend/services/dataset_release/build_stage.py
       - backend/services/dataset_release/candidate_validator.py
       - backend/services/dataset_release/canonical_stock_transformer.py
+      - backend/services/dataset_release/daily_minute_materializer.py
       - backend/services/dataset_release/factor_materializer.py
       - backend/services/dataset_release/source_fact_history.py
       - backend/services/dataset_release/index_contract.py
@@ -270,6 +271,8 @@ targets:
           - backend/services/dataset_release/artifact_ready_build_source.py
           - backend/services/dataset_release/build_stage.py
           - backend/services/dataset_release/canonical_stock_transformer.py
+          - backend/services/dataset_release/daily_minute_materializer.py
+          - backend/services/dataset_release/minute_overlay.py
           - backend/services/dataset_release/candidate_validator.py
           - backend/services/dataset_release/factor_materializer.py
           - backend/services/dataset_release/source_fact_history.py
@@ -314,6 +317,8 @@ targets:
           - backend/services/dataset_release/artifact_ready_source.py
           - backend/services/dataset_release/candidate_validator.py
           - backend/services/dataset_release/canonical_stock_transformer.py
+          - backend/services/dataset_release/daily_minute_materializer.py
+          - backend/services/dataset_release/minute_overlay.py
           - backend/services/dataset_release/monthly_repair_journal.py
           - backend/services/dataset_release/monthly_postgres_source.py
           - backend/services/dataset_release/monthly_frozen_source_audit.py
@@ -371,7 +376,6 @@ targets:
           - backend/services/dataset_release/build_processor.py
           - backend/services/dataset_release/index_contract.py
           - backend/services/dataset_release/index_sources.py
-          - backend/services/dataset_release/minute_overlay.py
           - backend/services/dataset_release/process_liveness.py
           - backend/services/dataset_release/profile.py
           - backend/services/dataset_release/resolution_processor.py

@@ -663,6 +663,7 @@ class CanonicalStockTransformer:
                     timestamp=row["trade_time"],
                     qfq=qfq,
                     limit=limit,
+                    minute=True,
                 )
                 report.output_rows += 1
                 yield output
@@ -1028,11 +1029,13 @@ def _transform_raw_row(
     timestamp: datetime,
     qfq: float,
     limit: Mapping[str, Any],
+    minute: bool = False,
 ) -> dict[str, Any]:
     raw_open = float(row["open_li"]) / PRICE_UNIT_DIVISOR
     raw_high = float(row["high_li"]) / PRICE_UNIT_DIVISOR
     raw_low = float(row["low_li"]) / PRICE_UNIT_DIVISOR
     raw_close = float(row["close_li"]) / PRICE_UNIT_DIVISOR
+    shares = raw_volume_shares(row)
     output = {
         "datetime": _format_timestamp(timestamp),
         "instrument": str(row["ts_code"]),
@@ -1040,7 +1043,7 @@ def _transform_raw_row(
         "high": raw_high * qfq,
         "low": raw_low * qfq,
         "close": raw_close * qfq,
-        "volume": raw_volume_shares(row) / qfq,
+        "volume": None if minute and shares == 0 and row["amount_li"] > 0 else shares / qfq,
         "amount": float(row["amount_li"]) / PRICE_UNIT_DIVISOR,
         "factor": qfq,
         "up_limit_price": float(limit["up_limit"]),
@@ -1049,7 +1052,7 @@ def _transform_raw_row(
         "limit_up": float(raw_close >= float(limit["up_limit"]) - VALUE_COMPARE_ABS_TOL),
         "limit_down": float(raw_close <= float(limit["down_limit"]) + VALUE_COMPARE_ABS_TOL),
     }
-    _validate_output(output)
+    _validate_output(output, minute=minute)
     return output
 
 
@@ -1085,10 +1088,15 @@ def _format_timestamp(value: datetime) -> str:
     return value.date().isoformat() if value.time() == time() else value.isoformat(sep=" ")
 
 
-def _validate_output(row: Mapping[str, Any]) -> None:
+def _validate_output(row: Mapping[str, Any], *, minute: bool = False) -> None:
     if tuple(key for key in row if key not in {"datetime", "instrument"}) != QLIB_STOCK_FIELDS:
         raise CanonicalStockTransformError("canonical stock output field order differs")
-    if any(not math.isfinite(float(row[field])) for field in QLIB_STOCK_FIELDS):
+    unknown_volume = minute and row["volume"] is None and row["amount"] > 0
+    if any(
+        row[field] is None or not math.isfinite(float(row[field]))
+        for field in QLIB_STOCK_FIELDS
+        if field != "volume" or not unknown_volume
+    ):
         raise CanonicalStockTransformError("canonical stock output contains non-finite values")
 
 

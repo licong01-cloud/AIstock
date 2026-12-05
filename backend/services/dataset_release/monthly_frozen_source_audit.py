@@ -109,6 +109,7 @@ class GateCounter:
     quality_warning_refs: list[Mapping[str, Any]] = field(default_factory=list)
     emit: Callable[[Mapping[str, Any]], None] | None = None
     expected_keys: Any = field(default_factory=hashlib.sha256)
+    unknown_minute_volume_rows: int = 0
 
     @property
     def status(self) -> str:
@@ -178,6 +179,7 @@ class MinuteSummary:
     date_mismatch: bool = False
     placeholder_1300_count: int = 0
     opening_index: int = 240
+    unknown_volume_rows: int = 0
 
     def add(self, row: Mapping[str, Any]) -> None:
         stamp = row["trade_time"]
@@ -221,6 +223,8 @@ class MinuteSummary:
         except MonthlySourceAuditError:
             self.invalid = True
             return
+        if value["vol"] == 0 and value["amount"] > 0:
+            self.unknown_volume_rows += 1
         # Empty opening quotes are not executed opening prices. Track the
         # earliest traded label independently of iteration order; keep all
         # labels, extrema, closing quotes and turnover in the summary.
@@ -387,6 +391,7 @@ def audit_month_rows(
                 key, [{}] if summary is not None else [], valid=lambda _: True, exception=exception("kline_minute_raw")
             )
             if summary is not None:
+                gate.unknown_minute_volume_rows += summary.unknown_volume_rows
                 bad = summary.invalid or summary.count != 240 or summary.labels.bit_count() != 240
                 reason = "minute_session_invalid"
                 details = {
@@ -943,6 +948,8 @@ def audit_frozen_source(
             {
                 **gate.payload(),
                 "issues_ref": issues_path.relative_to(artifact_root).as_posix(),
+                **({"unknown_minute_volume_rows": counter.unknown_minute_volume_rows}
+                   if counter.unknown_minute_volume_rows else {}),
                 "database_write_performed": False,
                 "runtime_fallback": False,
             },
