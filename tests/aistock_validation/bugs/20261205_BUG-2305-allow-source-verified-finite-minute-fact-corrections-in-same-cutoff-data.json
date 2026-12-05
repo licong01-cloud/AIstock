@@ -4,7 +4,7 @@
     "backend/services/dataset_release/monthly_unified.py",
     "scripts/dataset_release_margin_detail_correction.py",
     "backend/services/dataset_release/monthly_minute_fact_adoption.py",
-    "backend/tests/dataset_release/test_monthly_minute_fact_adoption.py",
+    "backend/tests/dataset_release/test_monthly_unified_v2.py",
     "tests/aistock_validation/bugs/20261205_BUG-2305-allow-source-verified-finite-minute-fact-corrections-in-same-cutoff-data.json"
   ],
   "assigned_agent": null,
@@ -29,12 +29,12 @@
   "expected": "Expected behavior should be restored.",
   "file_scope_contract": {
     "added_files": [
-      "backend/services/dataset_release/monthly_minute_fact_adoption.py",
-      "backend/tests/dataset_release/test_monthly_minute_fact_adoption.py"
+      "backend/services/dataset_release/monthly_minute_fact_adoption.py"
     ],
     "changed_files": [
       "backend/services/dataset_release/monthly_unified.py",
-      "scripts/dataset_release_margin_detail_correction.py"
+      "scripts/dataset_release_margin_detail_correction.py",
+      "backend/tests/dataset_release/test_monthly_unified_v2.py"
     ],
     "changed_files_source": "planned_intake",
     "ownership": {
@@ -42,7 +42,7 @@
         "backend/services/dataset_release/monthly_unified.py",
         "scripts/dataset_release_margin_detail_correction.py",
         "backend/services/dataset_release/monthly_minute_fact_adoption.py",
-        "backend/tests/dataset_release/test_monthly_minute_fact_adoption.py"
+        "backend/tests/dataset_release/test_monthly_unified_v2.py"
       ],
       "impacted_modules": [
         "qlib_data",
@@ -85,7 +85,7 @@
           "rule_id": "qlib_monthly_dataset_release"
         },
         {
-          "file": "backend/tests/dataset_release/test_monthly_minute_fact_adoption.py",
+          "file": "backend/tests/dataset_release/test_monthly_unified_v2.py",
           "impact_modules": [
             "qe.core",
             "local_data",
@@ -103,7 +103,7 @@
         "backend/services/dataset_release/monthly_unified.py",
         "scripts/dataset_release_margin_detail_correction.py",
         "backend/services/dataset_release/monthly_minute_fact_adoption.py",
-        "backend/tests/dataset_release/test_monthly_minute_fact_adoption.py"
+        "backend/tests/dataset_release/test_monthly_unified_v2.py"
       ],
       "unmatched_files": []
     },
@@ -111,14 +111,14 @@
       "backend/services/dataset_release/monthly_unified.py",
       "scripts/dataset_release_margin_detail_correction.py",
       "backend/services/dataset_release/monthly_minute_fact_adoption.py",
-      "backend/tests/dataset_release/test_monthly_minute_fact_adoption.py"
+      "backend/tests/dataset_release/test_monthly_unified_v2.py"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
       "backend/services/dataset_release/monthly_unified.py",
       "scripts/dataset_release_margin_detail_correction.py",
       "backend/services/dataset_release/monthly_minute_fact_adoption.py",
-      "backend/tests/dataset_release/test_monthly_minute_fact_adoption.py"
+      "backend/tests/dataset_release/test_monthly_unified_v2.py"
     ]
   },
   "first_seen_at": "2026-12-05T13:54:59.581107Z",
@@ -144,7 +144,11 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
+    "fresh_process_evidence": [
+      "Fresh standalone controller loaded the tracked proof and profile validators: 79 keys, 206 exact binary paths, candidate d1b5497ea966518f89639bf21196f412142e6c836e581d3d83368ca960e60ad3; evidence SHA256 50600238853eaa73691c7d1c55c7be8d88533363f4a8330468fc8ee955ffa187",
+      "Controller, WSL and node1 native Qlib readback and running-node dataset identity passed; evidence SHA256 4bd328fc36706e2f7e89aa5df61f71f1a86e95a999d007faf65d255b17de45e9",
+      "Fresh process ran the actual adoption, authorization and CAS activation endpoints against copied operation history and an isolated profile using the sealed production candidate, resulting in ACTIVATED_VERIFIED. Production active SHA read back unchanged. Receipt SHA256 c76cf41477b1516bfbd8c38f1ed9c4554befb4fbcbec879607e63eac0c28ddf4"
+    ],
     "inference_basis": "planned_scope",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
@@ -154,7 +158,8 @@
     "target_id": "worker-scheduler",
     "target_ids": [
       "worker-scheduler"
-    ]
+    ],
+    "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md"
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",

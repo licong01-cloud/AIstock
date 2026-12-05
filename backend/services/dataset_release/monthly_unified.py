@@ -1349,6 +1349,7 @@ class MonthlyReleaseService:
         from .monthly_quote_adoption import QUOTE_SCHEMAS, validate_quote_adoption
         from .monthly_suspension_adoption import SCHEMAS as SUSPENSION_SCHEMAS, validate_suspension_adoption
         from .monthly_late_publication import SCHEMA as LATE_SCHEMA, READBACK_SCHEMA as LATE_READBACK, validate_late_financing_adoption
+        from .monthly_minute_fact_adoption import SCHEMAS as MINUTE_FACT_SCHEMAS, validate_minute_fact_adoption
         from .monthly_minute_adoption import (
             SCHEMAS as MINUTE_SCHEMAS, AMENDMENT as MINUTE_AMENDMENT,
             validate_minute_adoption, verify_pending_predecessor, retire_pending_predecessor,
@@ -1394,7 +1395,7 @@ class MonthlyReleaseService:
             ):
                 raise MonthlyReleaseNotReady("HMM adoption evidence binds another manifest")
             schemas.add(schema)
-            if schema in QUOTE_SCHEMAS | {LATE_SCHEMA, LATE_READBACK} | MINUTE_SCHEMAS | SUSPENSION_SCHEMAS and schema in typed_evidence:
+            if schema in QUOTE_SCHEMAS | {LATE_SCHEMA, LATE_READBACK} | MINUTE_SCHEMAS | SUSPENSION_SCHEMAS | MINUTE_FACT_SCHEMAS and schema in typed_evidence:
                 raise MonthlyReleaseConflict("adoption evidence schema is duplicated")
             typed_evidence[schema] = value
             normalized_evidence.append(
@@ -1413,10 +1414,24 @@ class MonthlyReleaseService:
         late_financing = bool({LATE_SCHEMA, LATE_READBACK}.intersection(schemas))
         minute_repair = bool(MINUTE_SCHEMAS.intersection(schemas))
         suspension_repair = bool(SUSPENSION_SCHEMAS.intersection(schemas))
+        minute_fact = bool(MINUTE_FACT_SCHEMAS.intersection(schemas))
         supersession = None
-        if profile.get("schema_version") == "aistock_active_dataset_profile_v4" and not (late_financing or quote_only or minute_repair or suspension_repair):
-            raise MonthlyReleaseNotReady("v4 adoption requires its typed late-financing proof")
-        if suspension_repair:
+        if profile.get("schema_version") == "aistock_active_dataset_profile_v4" and not (late_financing or quote_only or minute_repair or suspension_repair or minute_fact):
+            raise MonthlyReleaseNotReady("v4 adoption requires a typed successor proof")
+        if minute_fact:
+            if any((late_financing, quote_only, minute_repair, suspension_repair)) or not MINUTE_FACT_SCHEMAS.issubset(schemas):
+                raise MonthlyReleaseNotReady("minute fact proof is incomplete or mixed")
+            try:
+                validate_minute_fact_adoption(
+                    predecessor_root=Path(predecessor.candidate_root),
+                    predecessor_profile=_read_json(predecessor.path, label="minute fact predecessor"),
+                    predecessor_profile_sha256=expected_predecessor,
+                    candidate=candidate, profile=profile, manifest=manifest,
+                    evidence=typed_evidence, required_nodes=REQUIRED_NODES,
+                )
+            except (ValueError, KeyError, TypeError, OSError, RuntimeError, ArithmeticError, AssertionError) as exc:
+                raise MonthlyReleaseNotReady(f"minute fact successor adoption proof failed: {exc}") from exc
+        elif suspension_repair:
             if minute_repair or quote_only or late_financing or not SUSPENSION_SCHEMAS.issubset(schemas):
                 raise MonthlyReleaseNotReady("suspension successor proof is incomplete or mixed")
             try:
@@ -1484,7 +1499,7 @@ class MonthlyReleaseService:
                 verify_pending_predecessor(self, supersession, expected_predecessor, target_profile_hash)
             activated_ancestors = self._verified_adoption_ancestors(
                 product_profile, target_cutoff, expected_predecessor,
-            ) if minute_repair or late_financing or quote_only or suspension_repair else set()
+            ) if any((minute_fact, minute_repair, late_financing, quote_only, suspension_repair)) else set()
             for child in self.store.operations.iterdir():
                 request_path = child / "request.json"
                 if not request_path.is_file():
@@ -1587,7 +1602,7 @@ class MonthlyReleaseService:
                 "node_roots": actual_node_roots,
                 "target_roots": {"controller": str(candidate), **actual_node_roots},
                 "required_consumers": list(REQUIRED_CONSUMERS),
-                "actions": {component: (ComponentAction.SELECTIVE_REBUILD.value if (suspension_repair and component == "suspend") or (quote_only and component == "minute") or (late_financing and component == "factor") or (minute_repair and (component in {"minute", "factor"} or (
+                "actions": {component: (ComponentAction.SELECTIVE_REBUILD.value if (suspension_repair and component == "suspend") or ((quote_only or minute_fact) and component == "minute") or (late_financing and component == "factor") or (minute_repair and (component in {"minute", "factor"} or (
                                         component == "day" and any(p.startswith('components/daily_bin_candidate/') for p in typed_evidence[MINUTE_AMENDMENT].get('additional_fact_amendment', {}).get('files', {})))))
                                         else ComponentAction.REUSE.value) for component in COMPONENTS},
                 "adoption_ref": _content_ref(
