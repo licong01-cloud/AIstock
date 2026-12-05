@@ -28,15 +28,24 @@
   "evidence_uris": [],
   "expected": "Expected behavior should be restored.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/dataset_release/monthly_minute_fact_adoption.py",
+      "backend/services/dataset_release/monthly_unified.py",
+      "backend/tests/dataset_release/test_monthly_unified_v2.py",
+      "scripts/dataset_release_margin_detail_correction.py",
+      "tests/aistock_validation/bugs/20261205_BUG-2305-allow-source-verified-finite-minute-fact-corrections-in-same-cutoff-data.json"
+    ],
     "added_files": [
       "backend/services/dataset_release/monthly_minute_fact_adoption.py"
     ],
     "changed_files": [
+      "backend/services/dataset_release/monthly_minute_fact_adoption.py",
       "backend/services/dataset_release/monthly_unified.py",
+      "backend/tests/dataset_release/test_monthly_unified_v2.py",
       "scripts/dataset_release_margin_detail_correction.py",
-      "backend/tests/dataset_release/test_monthly_unified_v2.py"
+      "tests/aistock_validation/bugs/20261205_BUG-2305-allow-source-verified-finite-minute-fact-corrections-in-same-cutoff-data.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/dataset_release/monthly_unified.py",
@@ -149,17 +158,21 @@
       "Controller, WSL and node1 native Qlib readback and running-node dataset identity passed; evidence SHA256 4bd328fc36706e2f7e89aa5df61f71f1a86e95a999d007faf65d255b17de45e9",
       "Fresh process ran the actual adoption, authorization and CAS activation endpoints against copied operation history and an isolated profile using the sealed production candidate, resulting in ACTIVATED_VERIFIED. Production active SHA read back unchanged. Receipt SHA256 c76cf41477b1516bfbd8c38f1ed9c4554befb4fbcbec879607e63eac0c28ddf4"
     ],
-    "inference_basis": "planned_scope",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "worker-scheduler"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "worker-scheduler",
     "target_ids": [
       "worker-scheduler"
-    ],
-    "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md"
+    ]
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
