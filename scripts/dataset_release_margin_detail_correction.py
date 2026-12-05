@@ -218,6 +218,9 @@ def seal(args):
         _component_groups, _content_summary, CONSUMER_CONTRACT_SCHEMA,
         SOURCE_READINESS_SCHEMA, COMPONENT_VALIDATION_SCHEMA, RELEASE_LINEAGE_SCHEMA,
     )
+    from backend.services.dataset_release.monthly_minute_fact_adoption import (
+        REPORT as MINUTE_FACT_REPORT, SCHEMA as MINUTE_FACT_SCHEMA, validate_minute_fact_files,
+    )
     from backend.services.dataset_release.monthly_profile_candidate import SealedMonthlyProfileCandidateBuilder
     from backend.services.dataset_release.monthly_worker import ProducerContext
     from backend.services.dataset_release.monthly_worker_runtime import build_monthly_worker_runtime
@@ -241,6 +244,7 @@ def seal(args):
     predecessor = json.loads(predecessor_path.read_text(encoding="utf-8"))
     correction = json.loads((args.component / "component-amendment.json").read_text(encoding="utf-8"))
     minute_amendment = correction.get("schema_version") == "aistock_monthly_minute_coverage_amendment_v1"
+    minute_fact = correction.get("schema_version") == MINUTE_FACT_SCHEMA
     physical_profile_path = Path(correction["predecessor_profile"]["path"])
     if file_pin(physical_profile_path)["sha256"] != correction["predecessor_profile"]["sha256"]:
         raise ValueError("physical correction predecessor changed before sealing")
@@ -260,8 +264,9 @@ def seal(args):
     layout["components"]["factor"] = _content_summary(by_path, prefix="components/factor_h5_static_candidate_v2/")
     if correction.get('additional_fact_amendment'):
         layout['components']['day'] = _content_summary(by_path, prefix='components/daily_bin_candidate/')
-    if minute_amendment:
+    if minute_amendment or minute_fact:
         layout["components"]["minute"] = _content_summary(by_path, prefix="components/minute_bin_candidate/")
+    if minute_amendment:
         proof = json.loads((args.component / "full-window-validation.json").read_text(encoding="utf-8"))
         if (proof.get("status") != "PASS" or proof.get("physical_unexplained_gap_days_after") != 0
                 or proof.get("generation") != draft["generation"]
@@ -287,6 +292,11 @@ def seal(args):
     _write(temporary, manifest)
     os.replace(temporary, manifest_path)
     identity = manifest["dataset_manifest_sha256"]
+    if minute_fact:
+        validate_minute_fact_files(
+            predecessor_root=Path(correction["predecessor_candidate_root"]),
+            candidate=root, manifest=manifest, repair=correction,
+        )
     reference = {"id": predecessor_path.name, **file_pin(predecessor_path)}
     plan = {"candidate_root": str(root), "profile_candidate": str(args.output),
         "generation": draft["generation"], "revision": manifest["revision"],
@@ -297,7 +307,8 @@ def seal(args):
             "generation": predecessor["generation"], "release_id": predecessor["release_id"],
             "cutoff": predecessor["cutoff"], "candidate_root": predecessor["controller_paths"]["candidate_root"],
             "dataset_manifest_sha256": predecessor["components"]["dataset_manifest_sha256"]}}
-    context = ProducerContext(stage="DERIVE", operation_id=("minute-amendment-" if minute_amendment else "margin-amendment-") + identity[:16], attempt=1,
+    operation_prefix = "minute-amendment-" if minute_amendment or minute_fact else "margin-amendment-"
+    context = ProducerContext(stage="DERIVE", operation_id=operation_prefix + identity[:16], attempt=1,
         request={}, plan=plan, prior_receipts={"BUILD": {"scope": {"dataset_manifest_sha256": identity}}})
     derive_receipt = args.component / "derive-scope.json"
     if derive_receipt.exists():
@@ -327,16 +338,29 @@ def seal(args):
         "source-readiness.json", "component-validation.json", "release-lineage.json")]
     inherited = {"path": str(Path(correction["predecessor_candidate_root"]) / "release_closure_receipt.json"),
                  "sha256": physical_profile["components"]["release_closure_sha256"]}
-    amendment_path = "reports/minute-coverage-amendment.json" if minute_amendment else "reports/late-financing-amendment.json"
+    if minute_fact:
+        amendment_path = MINUTE_FACT_REPORT
+        validation_scope = "EXACT_SOURCE_VERIFIED_MINUTE_KEYS"
+        validation_detail = {"minute_fact_amendment_ref": by_path[amendment_path],
+                             "minute_keys_verified": correction["verified_stock_minutes"]}
+    elif minute_amendment:
+        amendment_path = "reports/minute-coverage-amendment.json"
+        validation_scope = "FULL_EXECUTION_WINDOW_AND_EXACT_MINUTE_REPAIRS"
+        validation_detail = {"minute_full_window_validation_ref": by_path[proof_relative],
+                             "minute_cells_filled": correction["filled_cells"]}
+    else:
+        amendment_path = "reports/late-financing-amendment.json"
+        validation_scope = "EXACT_LATE_FACT_DATE_AND_INHERITED_PINS"
+        validation_detail = {"raw_rows_added": correction["raw_rows_added"],
+                             "static_cells_changed": correction["static_cells_changed"]}
     _write(source_path, {"schema_version": SOURCE_READINESS_SCHEMA, "dataset_manifest_sha256": identity,
         "inherited_unchanged_readiness": inherited, "late_fact_amendment_ref": by_path[amendment_path],
         "source_freeze": True, "database_write": False, "unexplained_gap_count": 0, "status": "PASS"})
     _write(validation_path, {"schema_version": COMPONENT_VALIDATION_SCHEMA, "dataset_manifest_sha256": identity,
         "deployment_content_sha256": manifest["deployment_content_sha256"], "manifest_component_count": len(by_path),
         "logical_components": sorted(groups), "derived_asset_count": len(derived_pins),
-        "validation_scope": "FULL_EXECUTION_WINDOW_AND_EXACT_MINUTE_REPAIRS" if minute_amendment else "EXACT_LATE_FACT_DATE_AND_INHERITED_PINS", "inherited_unchanged_readiness": inherited,
-        **({"minute_full_window_validation_ref": by_path[proof_relative], "minute_cells_filled": correction["filled_cells"]}
-           if minute_amendment else {"raw_rows_added": correction["raw_rows_added"], "static_cells_changed": correction["static_cells_changed"]}),
+        "validation_scope": validation_scope, "inherited_unchanged_readiness": inherited,
+        **validation_detail,
         "historical_content_revalidated": False, "status": "PASS"})
     _write(lineage_path, {"schema_version": RELEASE_LINEAGE_SCHEMA, "dataset_manifest_sha256": identity,
         "release_id": plan["release_id"], "revision": plan["revision"], "cutoff_trade_date": plan["target_cutoff"],

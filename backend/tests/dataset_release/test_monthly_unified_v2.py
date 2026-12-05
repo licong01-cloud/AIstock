@@ -8,6 +8,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+from struct import pack
 from typing import Any, Mapping
 from types import SimpleNamespace
 
@@ -15,7 +16,14 @@ import numpy as np
 import pytest
 
 from backend.services.dataset_release import monthly_unified as monthly_subject
-from backend.services.dataset_release.canonical import canonical_json_bytes
+from backend.services.dataset_release.canonical import canonical_json_bytes, digest_named_fields
+from backend.services.dataset_release.monthly_consumer_layout import CONSUMER_LAYOUT_RECEIPT_SCHEMA
+from backend.services.dataset_release.monthly_local_validation import _content_summary
+from backend.services.dataset_release.monthly_minute_fact_adoption import (
+    LAYOUT, LAYOUTS, PREFIX, PROOF, READBACK, REPORT, SCHEMA,
+    validate_minute_fact_adoption, validate_minute_fact_files,
+)
+
 from backend.services.dataset_release.monthly_unified import (
     AUTHORIZATION_SCHEMA,
     CONSUMER_READBACK_SCHEMA,
@@ -2010,3 +2018,134 @@ def test_ready_correction_never_inherits_old_automatic_activation(tmp_path):
     assert result['last_error'] is None
     assert service.active_profile.read_bytes() == active
     assert operation not in service.store.pending_operation_ids()
+
+
+def _fact_digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _write_minute_fact_test_file(root, name, content):
+    payload = content if isinstance(content, bytes) else canonical_json_bytes(content)
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    return {"path": name, "sha256": _fact_digest(payload), "size": len(payload)}
+
+
+def _fact_test_manifest(root, files, revision, source):
+    value = dict(release_id="qe_hmm_full_v2_20261130", cutoff_trade_date="2026-11-30", revision=revision,
+                 components=files, source_contract=source)
+    value["deployment_content_sha256"] = _fact_digest(canonical_json_bytes(files))
+    value["deployment_snapshot_id"] = value["release_id"] + "_" + value["deployment_content_sha256"][:16]
+    value["dataset_manifest_sha256"] = _fact_digest(canonical_json_bytes(value))
+    return value, _write_minute_fact_test_file(root, "qe_dataset_manifest.json", value)
+
+
+@pytest.fixture
+def amendment(tmp_path):
+    base, target = tmp_path / "base", tmp_path / "target"
+    code = "688651.SH"
+    minute = "2026-07-21 14:40:00"
+    base_files, new_files = {}, {}
+    for layout in LAYOUTS:
+        for relative, old, new in (
+            ("calendars/1min.txt", b"2026-07-21 14:39:00\n2026-07-21 14:40:00\n", b"2026-07-21 14:39:00\n2026-07-21 14:40:00\n"),
+            ("features/688651.sh/factor.1min.bin", pack("<fff", 0, 2, 2), pack("<fff", 0, 2, 2)),
+            ("features/688651.sh/amount.1min.bin", pack("<fff", 0, 810, 80), pack("<fff", 0, 810, 80)),
+            ("features/688651.sh/volume.1min.bin", pack("<fff", 0, 200, 0), pack("<fff", 0, 200, 2)),
+        ):
+            path = layout + "/" + relative
+            base_files[path] = _write_minute_fact_test_file(base, path, old)
+            new_files[path] = _write_minute_fact_test_file(target, path, new)
+    before_layout = {"components": {"minute": _content_summary(base_files, prefix=LAYOUTS[0] + "/")}}
+    before_layout["consumer_layout_digest"] = digest_named_fields(CONSUMER_LAYOUT_RECEIPT_SCHEMA, before_layout)
+    base_files[LAYOUT] = _write_minute_fact_test_file(base, LAYOUT, before_layout)
+    old, old_pin = _fact_test_manifest(base, base_files, "predecessor", {})
+    profile_sha = "a" * 64
+    witness_name = "provider-exact-shares.json"
+    witness = _write_minute_fact_test_file(target, PREFIX + witness_name, {"params": {"ts_code": code, "freq": "1min"},
+                    "rows": [{"ts_code": code, "trade_time": minute, "vol": 4, "amount": 80,
+                              "open": 20, "high": 20, "low": 20, "close": 20}]})
+    new_files[witness["path"]] = witness
+    plan = _write_minute_fact_test_file(target, PREFIX + "source-plan-reused-wire-v2.json", {
+        "schema_version": "aistock_exact_minute_fact_repair_v1", "active_manifest_sha256": old["dataset_manifest_sha256"],
+        "facts": [{"before": {"ts_code": code, "trade_time": minute + "+08:00", "amount_li": 80000,
+                              "volume_hand": 0, "volume_shares": None,
+                              "open_li": 20000, "high_li": 20000, "low_li": 20000, "close_li": 20000},
+                   "authority": {"file": witness_name, "sha256": witness["sha256"], "bytes": witness["size"],
+                                 "format": "tushare_stk_mins_exact_shares"}}],
+    })
+    new_files[plan["path"]] = plan
+    prod = _write_minute_fact_test_file(target, PREFIX + "production-readback-v2.json", {
+        "status": "PASS", "target": "aistock.market.kline_minute_raw", "plan_sha256": plan["sha256"],
+        "active_manifest_sha256": old["dataset_manifest_sha256"], "active_profile_sha256": profile_sha, "rows_verified": 1,
+        "facts": [{"ts_code": code, "minute_end": minute + "+08:00", "before_amount_li": 80000, "after_amount_li": 80000,
+                   "before_volume_shares": None, "after_volume_shares": 4, "volume_shares_source": "tushare_stk_mins",
+                   "volume_shares_sha256": witness["sha256"]}],
+    })
+    new_files[prod["path"]] = prod
+    patch = _write_minute_fact_test_file(target, PREFIX + "patch.json", {
+        "schema_version": "aistock_private_november_minute_patch_v1", "base_manifest_sha256": old["dataset_manifest_sha256"],
+        "base_active_profile_sha256": profile_sha, "source_production_readback_sha256": prod["sha256"],
+        "source_plan_sha256": plan["sha256"], "keys": [{"symbol": code, "minute": minute, "raw_volume_shares": 4,
+            "before": {"amount": 80, "volume": 0, "factor": 2}, "after": {"amount": 80, "volume": 2, "factor": 2}}],
+    })
+    new_files[patch["path"]] = patch
+    preview = _write_minute_fact_test_file(target, PREFIX + "readback.json", {"status": "PASS", "patch_sha256": patch["sha256"], "verified_minutes": 1})
+    new_files[preview["path"]] = preview
+    repair = {"schema_version": SCHEMA, "predecessor_manifest_sha256": old["dataset_manifest_sha256"],
+              "predecessor_manifest_file_sha256": old_pin["sha256"], "predecessor_profile_sha256": profile_sha,
+              "patch_sha256": patch["sha256"], "verified_stock_minutes": 1}
+    new_files[REPORT] = _write_minute_fact_test_file(target, REPORT, repair)
+    after_layout = {"components": {"minute": _content_summary(new_files, prefix=LAYOUTS[0] + "/")}}
+    after_layout["consumer_layout_digest"] = digest_named_fields(CONSUMER_LAYOUT_RECEIPT_SCHEMA, after_layout)
+    new_files[LAYOUT] = _write_minute_fact_test_file(target, LAYOUT, after_layout)
+    source = {"minute_fact_correction": {k: repair[k] for k in (
+        "predecessor_manifest_sha256", "predecessor_manifest_file_sha256", "patch_sha256", "verified_stock_minutes")}}
+    source["minute_fact_correction"]["amendment_sha256"] = new_files[REPORT]["sha256"]
+    successor, new_pin = _fact_test_manifest(target, new_files, "successor", source)
+    old_profile = dict(generation="before", components={"dataset_manifest_sha256": old["dataset_manifest_sha256"],
+                         "dataset_manifest_file_sha256": old_pin["sha256"]},
+                       controller_paths={"candidate_root": str(base)}, node_bindings={})
+    new_profile = dict(generation="after", components={"dataset_manifest_sha256": successor["dataset_manifest_sha256"],
+                         "dataset_manifest_file_sha256": new_pin["sha256"]},
+                       controller_paths={"candidate_root": str(target)}, node_bindings={})
+    proof = {"schema_version": READBACK, "status": "PASS", "patch_sha256": patch["sha256"],
+             "dataset_manifest_sha256": successor["dataset_manifest_sha256"], "nodes": {"controller": {
+                 "status": "PASS", "dataset_identity_complete": True, "root": str(target),
+                 "dataset_manifest_sha256": successor["dataset_manifest_sha256"],
+                 "dataset_manifest_file_sha256": new_pin["sha256"], "changed_binary_paths_verified": 2,
+                 "layouts": {name: {"verified_minutes": 1, "values_sha256": "b"*64} for name in LAYOUTS}}}}
+    _write_minute_fact_test_file(target, PROOF, proof)
+    return {"predecessor_root": base, "predecessor_profile": old_profile, "predecessor_profile_sha256": profile_sha,
+            "candidate": target, "profile": new_profile, "manifest": successor, "evidence": {SCHEMA: repair, READBACK: proof},
+            "required_nodes": ("controller",)}
+
+
+def test_exact_finite_volume_replacement(amendment):
+    validate_minute_fact_adoption(**amendment)
+
+
+def test_rejects_unapproved_neighbor_even_when_manifest_matches(amendment):
+    base, target = amendment["predecessor_root"], amendment["candidate"]
+    successor = amendment["manifest"]
+    path = LAYOUTS[0] + "/features/688651.sh/volume.1min.bin"
+    successor["components"][path] = _write_minute_fact_test_file(target, path, pack("<fff", 0, 999, 2))
+    successor, _ = _fact_test_manifest(target, successor["components"], "successor", successor["source_contract"])
+    with pytest.raises(ValueError, match="unexpected minute bytes"):
+        validate_minute_fact_files(predecessor_root=base, candidate=target, manifest=successor,
+                                   repair=amendment["evidence"][SCHEMA])
+
+
+def test_rejects_node_receipt_for_other_root(amendment):
+    proof = amendment["evidence"][READBACK]
+    proof["nodes"]["controller"]["root"] = "somewhere else"
+    _write_minute_fact_test_file(amendment["candidate"], PROOF, proof)
+    with pytest.raises(ValueError, match="node identity differs"):
+        validate_minute_fact_adoption(**amendment)
+
+
+def test_rejects_vendor_witness_drift(amendment):
+    _write_minute_fact_test_file(amendment["candidate"], PREFIX + "provider-exact-shares.json", {"vol": 5})
+    with pytest.raises(ValueError, match="pin differs"):
+        validate_minute_fact_adoption(**amendment)
