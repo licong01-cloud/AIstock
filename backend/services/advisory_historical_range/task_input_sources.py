@@ -37,6 +37,8 @@ def native_input_policy(program, *, global_pit=False):
         required.append("suspend")
     if profile.industry_blacklist:
         required.append("sector")
+    if getattr(program.admitted_package_projection, "account_decision_method", None) is not None and "sector" not in required:
+        required.append("sector")
     policy = {"policy_hash": selection_runtime_profile_sha256(profile),
             "universe_key": CANONICAL_PIT_UNIVERSE_KEY, "rule_version": CANONICAL_PIT_RULE_VERSION,
             "reader_contract": sources.READER_CONTRACT, "required_components": required}
@@ -95,10 +97,16 @@ def freeze_program_input_sources(*, request, date_plan, frozen_programs):
     programs = []
     runtime_pit_identity = None
     for program in frozen_programs:
+        calendar = trading_calendar
+        if (getattr(program.admitted_package_projection,"account_decision_method",None) is not None
+                and mode in {"FILE_ONLY","DATABASE_ONLY"}):
+            from backend.services.advisory_account_decision.source_plan import historical_account_calendar
+            calendar = historical_account_calendar(date_plan=date_plan,program=program,snapshot=snapshot,mode=mode)
         plan = sources.build_source_plan(mode=mode, consumer_scope="ADVISORY",
             run_id=_source_run_id(request, program, date_plan), days=_days(date_plan, program),
-            trading_calendar=trading_calendar,
-            native_policy=native_input_policy(program, global_pit=mode != "FILE_ONLY"), file_source=snapshot,
+            trading_calendar=calendar,
+            native_policy=native_input_policy(program, global_pit=mode != "FILE_ONLY" or
+                getattr(program.admitted_package_projection,"account_decision_method",None) is not None), file_source=snapshot,
             runtime_pit_identity=runtime_pit_identity, package_identity=(program.package_id, program.manifest_sha256))
         if runtime_pit_identity is None:
             runtime_pit_identity = plan.get("runtime_pit_identity")

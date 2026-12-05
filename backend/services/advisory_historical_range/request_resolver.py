@@ -189,7 +189,12 @@ class HistoricalRangeProgramResolver:
         )
         for program in frozen:
             binding = program.admitted_package_projection.canonical_pit_binding
-            if binding is not None and request.end_trade_date > binding.release_cutoff:
+            account_method = getattr(program.admitted_package_projection,"account_decision_method",None)
+            if account_method is not None and request.selection_input_source_mode is None:
+                raise RuntimeConfigInvalidError("Role-based Advisory history requires its normal sealed dataset source plan",
+                    context={"reason_code":"ADVISORY_ACCOUNT_SOURCE_PLAN_REQUIRED"})
+            if (binding is not None and request.end_trade_date > binding.release_cutoff
+                    and account_method is None):
                 raise RuntimeConfigInvalidError(
                     "historical range exceeds the canonical package release cutoff",
                     context={
@@ -258,6 +263,12 @@ class HistoricalRangeProgramResolver:
             resolved_package = self._package_resolver.resolve(package_id)
             resolved_packages[package_id] = resolved_package
         manifest = resolved_package.manifest
+        from backend.services.strategy_package.r2719_policy import R2719_COMBINATION
+        if manifest.alpha_combination_policy.method == R2719_COMBINATION:
+            from backend.services.advisory_account_decision.contracts import require_account_binding
+            account = require_account_binding(runtime_config)
+            if (account.package_id,account.manifest_sha256) != (manifest.package_id,manifest.manifest_sha256):
+                raise RuntimeConfigInvalidError("Historical Advisory account binding differs from its package")
         projection = resolved_package.admitted_projection
         return HistoricalRangeFrozenProgramV1(
             research_program_id=research_program_id,

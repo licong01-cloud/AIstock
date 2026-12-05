@@ -490,6 +490,10 @@ rules:
       - backend/routers/advisory.py
       - backend/services/advisory_historical_range/**
       - backend/tests/advisory_historical_range/**
+      - backend/services/advisory_account_decision/**
+      - backend/routers/advisory_account_decision.py
+      - backend/tests/advisory_account_decision/**
+      - backend/db/migrations/add_advisory_account_decision_snapshot_20261206.sql
       - backend/db/migrations/add_advisory_historical_range_phase1r_20260719.sql
       - backend/db/migrations/add_advisory_historical_range_r4_outcome_bridge_20260723.sql
       - backend/db/migrations/fix_advisory_historical_range_batch_queued_aggregate_20260721.sql

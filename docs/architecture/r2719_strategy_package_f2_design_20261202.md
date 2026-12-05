@@ -47,6 +47,7 @@ R2884、R2886 选择已有 R2719 双钟账户作为制包来源。R2719 在主�
 - F-007 LocalSIM 基于自己的账户状态依次生成原始卖席、图调整后的卖席和末买调整后的买席，随后由现有 TWAP 执行与入账。
 - F-008 在相同资金与起点下验收 R2719，可从历史回放追至最新完整交易日，随后延续该账户进入日常模拟。
 - F-009 策略包按决策方式校验资产。分角色策略复用一次性资产回执，权重合成策略保留原有验收。
+- F-010 荐股按 manifest 决策方式消费共享角色模型及账户决策，绑定自身账户的不可变决策前快照；历史与实时名单保留角色分数、实际买卖计划、原因和输入身份。
 - F-011 一次请求自动解析已验配置、平台 TWAP 和文件切换，原子创建暂停账户与回放。同请求准确读回，独立账户不受其他账户在途活动阻塞。
 - F-012 回放页提供一键准备和明确待启动状态，失败返回缺失的数据或配置，授权后由原调度执行。
 - F-013 LocalSIM 使用原生分角色资产准入，从原管理配置生成默认运行档案，并为新账户和回放统一绑定平台 TWAP。历史转实时校验目标账户写入和盘前边界。
@@ -72,6 +73,7 @@ R2884、R2886 选择已有 R2719 双钟账户作为制包来源。R2719 在主�
 | F-007 | `r2719_account_decision`、`localsim_account_decision`、`corporate_actions`、LocalSIM 经济提交和 TWAP | backend/tests/simulation_runtime/test_localsim_replay_close_valuation.py、artifact:X:/AIstock_temp/LOCALSIM/r2719-formal-candidate-20261205/corporate-actions-four-session-scheduler-verified.json、corporate-actions-shared-source-parity.json | passed | |
 | F-008 | 现有 LocalSIM 历史回放、数据来源计划与实时接续 | artifact:X:/AIstock_temp/LOCALSIM/r2719-production-ready-20261206/active-native-four-session-with-exact-retry.json、dev-live-file-r2719-one-click-prepare.json；backend/tests/simulation_runtime/test_localsim_replay_lifecycle_owner.py | passed | |
 | F-009 | `account_decision_contract`、`frozen_runtime_self_check`、`r2719_release` 和 `asset_eligibility` | backend/tests/strategy_package/test_account_decision_contract.py 与 artifact:tmp/handoff/r2719-localsim-20261205/dev-automatic-asset-admission-readback.json | passed | |
+| F-010 | `advisory_account_decision`、荐股实时和历史正常入口 | `pytest backend/tests/advisory_account_decision`；artifact:tmp/handoff/advisory-r2719-20261206/snapshot-dev-acceptance-1796501566324841900.json；真实角色联调尚待共享提交 | pending | 本窗口仅交付荐股；共享角色模型和 LocalSIM 由原窗口交付，不接管其未提交源码。 |
 | F-011 | `LocalSimProductControlPlaneService.prepare_replay`、`LocalSimProductAuthority.resolve_replay_preparation` | backend/tests/simulation_runtime/test_localsim_input_source_plan.py、backend/tests/simulation_runtime/test_localsim_product_authority.py、artifact:X:/AIstock_temp/LOCALSIM/r2719-production-ready-20261206/dev-live-file-r2719-one-click-prepare.json | passed | |
 | F-012 | `POST /simulation-runtime/localsim/replays/prepare` 与 LocalSIM 回放页 | frontend/tests/paper-v2/localsim-unified-control-plane.spec.ts | passed | |
 | F-013 | StrategyPackage 按消费入口准入、`resolve_replay_preparation`、LocalSIM 开户和实时接续 | artifact:X:/AIstock_temp/LOCALSIM/r2719-formal-candidate-20261205/dev-r2719-automatic-config-twap-20261206.json、backend/tests/simulation_runtime/test_localsim_replay_lifecycle_owner.py、frontend/tests/paper-v2/localsim-unified-control-plane.spec.ts | passed | |
@@ -101,6 +103,29 @@ LocalSIM 从输入计划读回固定的清算资产，并按登记日索引。11
 分角色策略按已登记方法识别，包 ID 和假设一份组合权重不参与分流。一次性资产自检校验五个角色的代码、权重、处理器和特征契约，回执绑定角色配置与实际拟合窗口。荐股历史输入保留角色顺序与各自的窗口。资产资格和正式消费仍分别核对，因为账户无关的选股入口无法产出分角色买卖计划。模拟盘和荐股在接通同一账户决策服务后，分别核对自身账户来源和业务输出。
 
 LocalSIM 准入只检查自己使用的资产契约。已验分角色包的默认档案从源账户的盘前到账时钟、持仓规则和费率生成，校验原审计的内容身份。平台为新建账户和回放绑定同一 TWAP，旧请求的执行策略字段留作审计。历史回放转实时确认同一账户的写入状态，并在注册实时绑定的事务内再次核对目标账户与在途经济记录。
+
+## F-010 荐股接入实施与验收
+
+本轮用户授权为执行 `advisory-r2719-integration-prompt.md`。共享依赖由模拟盘窗口提交，荐股在独立分支开发，最终联调绑定其正式提交；生产策略启用、正式回放、通知、训练和后端启停均不在本轮范围。
+
+1. 账户绑定保存在荐股现有版本化 binding 的 runtime config，明确 account、snapshot stream、包 manifest 和运行 variant。荐股接收自身账户或虚拟组合生产的决策前快照，保存原 ledger/source 身份；不从荐股 rank、参考组合收益或 QE 原账反推持仓。完整应收状态是必填输入，已知为零也必须显式提供。
+2. 快照按账户、stream、包 manifest 和决策时钟不可变保存。相同身份相同内容重试复用，不同内容冲突报错。公司行动应收、可用现金、可卖股数、原股报价和交易资格一并绑定，缺项不补零。
+3. 复用共享 `account_decision_contract`、`AccountDecisionWorker` 和 `build_account_decision`。两颗 LSTM 不合成，GAT 仅在规则实际选出可比较卖席时调用；五日广度及未知处理由共享规则负责。历史预测分段批量准备，账户计划和名单按日期顺序生成；实时使用荐股自己的决策时钟和数据库/PIT。
+4. 荐股输出账户计划及原因，保留数量、预算、原始席、主排序和末买分、图比较来源、快照与 variant 哈希。账户计划不被普通 rank 轮换政策再覆盖，也不伪装为真实成交。荐股和 LocalSIM 的 ledger、名单和发布回执分离。
+   账户已有持仓但此前无荐股跟踪记录时，卖出计划作为独立账户建议保留，使用既有 WATCH 容器和明确的 `ACCOUNT_SELL_PLAN_UNTRACKED` 原因及 SELL 订单信息，不伪造 ENTER/EXIT episode 或历史成本与收益；中文说明明确区分未跟踪账户卖出与已跟踪荐股退出。缺少模型评分的账户持仓对外排名和评分保持未知。
+5. DEV 验收覆盖空仓、真实卖席、应收缺失/身份错配/过期及数据漂移、文件/数据库边界、实时同日期、精确重试和既有权重包不变。使用现有 DEV 小事务并回滚，不批量导入生产数据。先记录执行前审核和具体样本预算，再运行实际模型验证；所有运行和源码关系写回本条，不以 mock 通过替代真实样本。
+
+允许改动范围为 `backend/services/advisory_account_decision/**`、荐股正常入口及其 composition/仓储、荐股路由、`backend/services/data_integrity/consumers.py` 的角色窗口依赖分流、明确命名的快照 migration、直接相关 tests、`noxfile.py`/`tests/aistock_validation/catalog/file_ownership.yaml` 的直接测试映射和本设计的 F-010；不修改模拟盘窗口的未提交文件。源代码审核覆盖正确性与完整性两轮，最终证据绑定交付提交。源合入与生产迁移、用户重启及启用分别报告。
+
+2026-12-06 独立开发检查点（未完成 F-010）：
+
+- 荐股分支 `feat/advisory-r2719-20261206` 基于 `b068e8317a2bf6302bf6abbe023fd12c5c5dca6b`。共享候选仍为模拟盘窗口 `615d889ef794d39d41a758a6c469cc448de8918f` 上的未提交文件；用户已选择由该窗口提交，荐股不覆盖、移植或提交其工作区。
+- 已实现快照发布/精确读回 API、不可变快照仓储、共享角色服务适配、实时选股与发布适配、目标日参考跟踪及历史候选/名单适配。每日依赖检查按已准入角色窗口读取，避免将五角色包误拆成加权组合。非原生 HMM、行业过滤或排序覆盖配置显式报错，不静默忽略。账户计划与荐股参考收益分开披露；缺分数的初始持仓仅保留账户建议，不制造数字排名、历史入场或成本。
+- 本轮选定回归收集 104 项：首轮 103 通过，一项因桥接器要求 X 盘而测试临时目录落在 C 盘失败；使用新的 X 盘隔离临时目录单独重跑该项通过。覆盖新适配契约、当前参考跟踪、候选 CAS 读回/重试，以及原有加权发布、候选、名单、输入计划和依赖投影。模型及账户决策输入在这些测试中存在注入边界，这不是实际模型或 F-010 业务验收。
+- 当前快照 DDL/仓储已在既有 `aistock_dev@127.0.0.1:5433` 用两条隔离快照验证并整体回滚；同内容重试、异内容拒绝、完整时钟、不可更新/删除、缺失/空值约束和独立回滚读回均通过。回执 `artifact:tmp/handoff/advisory-r2719-20261206/snapshot-dev-acceptance-1796501566324841900.json`。未连接生产库执行变更，未运行角色模型、训练、正式回放或发送通知。
+- 两轮当前 Agent 审查已修正派生回执冒充普通策略、候选返回必需字段、CAS 规范化读回、缺价等待、未跟踪卖出和未知排名/成本披露。完整性审查仍未通过：须等待共享正式 SHA，消解候选历史解析器的 `require_snapshot_selection_method` 拒绝分支，再完成真实空仓/卖席、文件与数据库边界、同日期实时、精确重试、DEV 名单持久化及回滚。超出原有名单容量的账户计划目前会明确拒绝，不截断或改变原账户计划；此边界尚待真实样本覆盖及最终设计核对。
+- 原窗口共享角色模型、预测及荐股条目的设计变更尚未进入本分支，接入正式源提交时合并双方设计记录，不覆盖原窗口验收状态。新目录测试已映射到既有 `advisory_historical_range_backend`，确保后续 CI 实际收集执行。当前仅为本地开发检查点，不创建或合入待验收 PR，不宣称生产就绪。最终源码、运行版本、数据集、角色分数与名单同源对照回执需在依赖交付后补齐。
+
 
 ## 发布与回滚
 

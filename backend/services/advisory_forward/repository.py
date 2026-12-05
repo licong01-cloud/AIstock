@@ -312,6 +312,10 @@ class AdvisoryForwardPGRepository:
                     if not bindings or summaries(bindings) != publication_payload["input_readiness"]:
                         raise InputReadinessError("publication input binding summary differs")
                     verify_current(conn, bindings, lock=True)
+                account_receipt = review_run.runtime_config_json.get("advisory_account_decision_receipt")
+                if account_receipt is not None:
+                    from backend.services.advisory_account_decision.service import AdvisoryAccountDecisionService
+                    AdvisoryAccountDecisionService().verify_receipt(account_receipt, conn=conn)
                 # Decide eligibility at the actual publication transaction, not
                 # at inference start: inference may cross the target open.
                 cur.execute("SELECT clock_timestamp() AS published_at")

@@ -368,7 +368,8 @@ class HistoricalRangeDayExecutor:
                 request_ref=claim.request_ref,
                 included_symbols={
                     item.symbol for item in candidate_payload.candidates if item.membership_status == "INCLUDED"
-                },
+                } | set(candidate_payload.raw_inference_receipt.get("advisory_account_decision_receipt",{})
+                        .get("snapshot",{}).get("holdings",{})),
                 previous_marks_by_symbol=previous_marks,
                 predecessor_day_receipt_ref=claim.previous_day_receipt_ref,
                 decision_cutoff=_decision_cutoff(claim.decision_trade_date),
