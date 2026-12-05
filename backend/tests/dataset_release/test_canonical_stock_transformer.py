@@ -195,6 +195,19 @@ def test_minute_transform_is_exact_240_session_with_same_12_value_semantics() ->
     assert metrics.full_frames_materialized == 0
 
 
+def test_minute_exact_shares_unknown_shares_and_observed_zero_are_distinct() -> None:
+    source = _minute_day(DAY2)
+    source[0].update(volume_hand=0, volume_shares=4, amount_li=80_000)
+    source[1].update(volume_hand=0, volume_shares=None, amount_li=38_000)
+    source[2].update(volume_hand=0, volume_shares=None, amount_li=0)
+    rows = list(CanonicalStockTransformer().transform_minute(
+        _spec(start=DAY2), minute_rows=source,
+        adj_factor_rows=_adj(), stk_limit_rows=_limits(DAY2), suspend_rows=[],
+    ))
+    assert [row["volume"] for row in rows[:3]] == [4.0, None, 0.0]
+    assert [row["amount"] for row in rows[:3]] == [80.0, 38.0, 0.0]
+
+
 def test_minute_transform_drops_one_0930_auction_row_but_rejects_duplicates() -> None:
     spec = _spec(start=DAY2)
     rows = list(

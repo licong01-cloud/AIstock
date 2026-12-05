@@ -85,6 +85,22 @@ def test_patch_duplicate_and_noncalendar_rows_fail_closed(tmp_path):
                 day_calendar=['2024-12-16'], minute_calendar=['2024-12-16 09:30:00'])
 
 
+def test_minutes_repaired_from_source_keep_unknown_volume_and_protect_existing_finite_values(tmp_path):
+    daily, minute = _providers(tmp_path)
+    stamps = ['2024-12-16 09:30:00']
+    source = _rows()
+    source[0].update(volume_hand=0, amount_li=38000)
+    args = dict(rows=source, daily=daily, minute=minute,
+                day_calendar=['2024-12-16'], minute_calendar=stamps)
+    patches, receipt = patch_minute_fields(**args)
+    relative = 'features/600811.sh/volume.1min.bin'
+    assert np.isnan(np.frombuffer(patches[relative], dtype='<f4')[1])
+    assert receipt['filled_cells'] == 12
+    _bin(minute / relative, [0, 0])
+    with pytest.raises(ValueError, match='overwrite'):
+        patch_minute_fields(**args)
+
+
 def test_history_capture_uses_daily_fact_catalog_not_pit_and_same_snapshot(tmp_path, monkeypatch):
     from backend.services.dataset_release import monthly_minute_repair
     provider = tmp_path / 'components/minute'

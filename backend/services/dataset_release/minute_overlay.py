@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from .profile import ResourcePolicy, validate_resource_policy
-from .canonical_stock_transformer import MINUTE_OPENING_AUCTION_TIME, MINUTE_SESSION_TIMES
+from .canonical_stock_transformer import MINUTE_OPENING_AUCTION_TIME, MINUTE_SESSION_TIMES, PRECISION_FIELDS
 
 from .errors import DatasetReleaseError
 
@@ -37,6 +37,7 @@ RAW_MINUTE_COLUMNS = (
     "amount_li",
 )
 RAW_VALUE_COLUMNS = RAW_MINUTE_COLUMNS[2:]
+MINUTE_FACT_COLUMNS = (*RAW_MINUTE_COLUMNS, *PRECISION_FIELDS)
 CHINA_TZ = ZoneInfo("Asia/Shanghai")
 EXPECTED_FULL_DAY_BARS = 240
 
@@ -415,11 +416,11 @@ def normalize_database_rows(
 ) -> pd.DataFrame:
     frame = rows.copy() if isinstance(rows, pd.DataFrame) else pd.DataFrame(list(rows))
     if frame.empty:
-        return pd.DataFrame(columns=RAW_MINUTE_COLUMNS)
+        return pd.DataFrame(columns=MINUTE_FACT_COLUMNS)
     missing = [column for column in RAW_MINUTE_COLUMNS if column not in frame.columns]
     if missing:
         raise MinuteSourceConflict(f"database minute rows missing columns: {missing}")
-    frame = frame.loc[:, RAW_MINUTE_COLUMNS].copy()
+    frame = frame.reindex(columns=MINUTE_FACT_COLUMNS)
     frame["trade_time"] = frame["trade_time"].map(_parse_trade_time)
     frame["ts_code"] = frame["ts_code"].astype(str).str.upper()
     if set(frame["ts_code"]) != {gap.ts_code}:
@@ -463,7 +464,7 @@ def normalize_provider_rows(
                 trade_time=trade_time,
             )
         )
-    frame = pd.DataFrame(normalized, columns=RAW_MINUTE_COLUMNS)
+    frame = pd.DataFrame(normalized, columns=MINUTE_FACT_COLUMNS)
     _validate_raw_values(frame, source=provider)
     _validate_keys(frame, source=provider, expected_full=True, gap=gap)
     return frame.sort_values(["ts_code", "trade_time"]).reset_index(drop=True)
@@ -528,7 +529,7 @@ def _normalize_provider_window_rows(
     for trade_date in gaps_by_date:
         if trade_date in errors_by_date:
             continue
-        frame = pd.DataFrame(rows_by_date[trade_date], columns=RAW_MINUTE_COLUMNS)
+        frame = pd.DataFrame(rows_by_date[trade_date], columns=MINUTE_FACT_COLUMNS)
         frames_by_date[trade_date] = frame.sort_values(["ts_code", "trade_time"]).reset_index(drop=True)
     return frames_by_date, errors_by_date
 
@@ -555,17 +556,36 @@ def _normalize_provider_row(
             ),
             "amount_li": _integer(_extract(raw, "amount_li", "Amount", "amount"), "amount"),
         }
+        shares = _extract(raw, "volume_shares", "VolumeShares")
+        if shares is not None:
+            shares = _integer(shares, "volume_shares")
+            if shares < 0 or shares // 100 != values["volume_hand"]:
+                raise MinuteProviderInvalid("TDX exact shares disagree with whole hands")
     elif provider == "tushare":
+        shares = _integer(raw.get("vol"), "vol")
+        if shares < 0:
+            raise MinuteProviderInvalid("Tushare minute volume is negative")
         values = {
             "open_li": _scaled(raw.get("open"), Decimal("1000"), "open"),
             "high_li": _scaled(raw.get("high"), Decimal("1000"), "high"),
             "low_li": _scaled(raw.get("low"), Decimal("1000"), "low"),
             "close_li": _scaled(raw.get("close"), Decimal("1000"), "close"),
-            "volume_hand": _scaled(raw.get("vol"), Decimal("0.01"), "vol"),
+            "volume_hand": shares // 100,
             "amount_li": _scaled(raw.get("amount"), Decimal("1000"), "amount"),
         }
     else:
         raise ValueError(f"unsupported minute provider: {provider}")
+    # Preserve both the supplier's share fact and a pin to its normalized witness.
+    if shares is not None:
+        values.update(
+            volume_shares=shares,
+            volume_shares_source="tdx_wire_shares" if provider == "tdx" else "tushare_stk_mins",
+            volume_shares_sha256=_payload_sha256({
+                "provider": provider, "ts_code": ts_code, "trade_time": trade_time.isoformat(),
+                "shares": shares, "prices_amount_hands": values,
+                "volume_wire": _extract(raw, "VolumeWire", "volume_wire") if provider == "tdx" else None,
+            }),
+        )
     return {"trade_time": trade_time, "ts_code": ts_code, **values}
 
 
@@ -575,7 +595,7 @@ def _validate_normalized_provider_frame(
     provider: str,
     gap: MinuteGap,
 ) -> pd.DataFrame:
-    if tuple(frame.columns) != RAW_MINUTE_COLUMNS:
+    if tuple(frame.columns) != MINUTE_FACT_COLUMNS:
         raise MinuteProviderInvalid(f"{provider} normalized columns differ")
     observed_codes = set(frame["ts_code"].astype(str))
     if observed_codes and observed_codes != {gap.ts_code}:
@@ -616,6 +636,12 @@ def missing_key_overlay(
                     "provider": int(row[2]),
                 }
             )
+    left_shares = overlap["volume_shares_db"]
+    right_shares = overlap["volume_shares_provider"]
+    if (left_shares.notna() & right_shares.notna() & left_shares.ne(right_shares)).any():
+        raise MinuteSourceConflict(
+            f"minute provider/database exact shares disagree for {gap.ts_code} {gap.trade_date}"
+        )
     if mismatches:
         raise MinuteSourceConflict(
             f"minute provider/database overlap mismatch for {gap.ts_code} {gap.trade_date}: {mismatches}"
@@ -760,7 +786,7 @@ def _overlay_payload(
 
 def _frame_records(frame: pd.DataFrame) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    for row in frame.loc[:, RAW_MINUTE_COLUMNS].itertuples(index=False):
+    for row in frame.loc[:, MINUTE_FACT_COLUMNS].itertuples(index=False):
         records.append(
             {
                 "trade_time": row.trade_time.isoformat(sep=" "),
@@ -773,6 +799,15 @@ def _frame_records(frame: pd.DataFrame) -> list[dict[str, Any]]:
                 "amount_li": int(row.amount_li),
             }
         )
+        if not pd.isna(row.volume_shares):
+            exact = _integer(row.volume_shares, "volume_shares")
+            if exact < 0:
+                raise MinuteProviderInvalid("exact minute shares are negative")
+            records[-1].update(
+                volume_shares=exact,
+                volume_shares_source=None if pd.isna(row.volume_shares_source) else row.volume_shares_source,
+                volume_shares_sha256=None if pd.isna(row.volume_shares_sha256) else row.volume_shares_sha256,
+            )
     return records
 
 
@@ -802,9 +837,16 @@ def _frame_content_sha256(gap: MinuteGap, kind: str, frame: pd.DataFrame) -> str
             "kind": kind,
             "ts_code": gap.ts_code,
             "trade_date": gap.trade_date.isoformat(),
-            "rows": _frame_records(frame),
+            "rows": _frame_value_records(frame),
         }
     )
+
+
+def _frame_value_records(frame: pd.DataFrame) -> list[dict[str, Any]]:
+    return [
+        {key: value for key, value in row.items() if key not in PRECISION_FIELDS[1:]}
+        for row in _frame_records(frame)
+    ]
 
 
 def _put_json(cas: JsonCAS | None, payload: Mapping[str, Any]) -> Mapping[str, Any] | str | None:

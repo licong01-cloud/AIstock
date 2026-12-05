@@ -13,7 +13,11 @@
     "backend/tests/dataset_release/test_daily_minute_materializer.py",
     "scripts/dataset_release_minute_fact_repair.py",
     "backend/tests/scripts/test_dataset_release_minute_fact_repair.py",
-    "tests/aistock_validation/bugs/20261205_BUG-2304-preserve-exact-minute-share-volumes-and-repair-evidenced-tdx-amount-resi.json"
+    "tests/aistock_validation/bugs/20261205_BUG-2304-preserve-exact-minute-share-volumes-and-repair-evidenced-tdx-amount-resi.json",
+    "docs/standards/aistock_runtime_targets_v1.yaml",
+    "noxfile.py",
+    "backend/services/dataset_release/monthly_minute_coverage.py",
+    "backend/tests/dataset_release/test_monthly_minute_coverage.py"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2304",
@@ -52,7 +56,11 @@
       "backend/services/dataset_release/monthly_frozen_source_audit.py",
       "backend/tests/dataset_release/test_minute_overlay.py",
       "backend/tests/dataset_release/test_canonical_stock_transformer.py",
-      "backend/tests/dataset_release/test_daily_minute_materializer.py"
+      "backend/tests/dataset_release/test_daily_minute_materializer.py",
+      "docs/standards/aistock_runtime_targets_v1.yaml",
+      "noxfile.py",
+      "backend/services/dataset_release/monthly_minute_coverage.py",
+      "backend/tests/dataset_release/test_monthly_minute_coverage.py"
     ],
     "changed_files_source": "planned_intake",
     "ownership": {
@@ -241,7 +249,11 @@
       "backend/tests/dataset_release/test_canonical_stock_transformer.py",
       "backend/tests/dataset_release/test_daily_minute_materializer.py",
       "scripts/dataset_release_minute_fact_repair.py",
-      "backend/tests/scripts/test_dataset_release_minute_fact_repair.py"
+      "backend/tests/scripts/test_dataset_release_minute_fact_repair.py",
+      "docs/standards/aistock_runtime_targets_v1.yaml",
+      "noxfile.py",
+      "backend/services/dataset_release/monthly_minute_coverage.py",
+      "backend/tests/dataset_release/test_monthly_minute_coverage.py"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
@@ -256,7 +268,11 @@
       "backend/tests/dataset_release/test_canonical_stock_transformer.py",
       "backend/tests/dataset_release/test_daily_minute_materializer.py",
       "scripts/dataset_release_minute_fact_repair.py",
-      "backend/tests/scripts/test_dataset_release_minute_fact_repair.py"
+      "backend/tests/scripts/test_dataset_release_minute_fact_repair.py",
+      "docs/standards/aistock_runtime_targets_v1.yaml",
+      "noxfile.py",
+      "backend/services/dataset_release/monthly_minute_coverage.py",
+      "backend/tests/dataset_release/test_monthly_minute_coverage.py"
     ]
   },
   "first_seen_at": "2026-12-05T04:29:45.460302Z",
@@ -282,18 +298,16 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
+    "fresh_process_evidence": [
+      "WSL independent Qlib 0.9.6.99 D.features fresh process, 8 exact rows, canonical CSV/bin parity and source-byte pins; receipt SHA256 cd6dc262b23ad2ba5df4bd13e83653fb6518bd15fbb430a1804080b632992ff0"
+    ],
     "inference_basis": "planned_scope",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
     "provisional": true,
     "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
-    "target_id": null,
-    "target_ids": [
-      "backend-main",
-      "worker-scheduler"
-    ]
+    "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md"
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
@@ -413,5 +427,15 @@
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-45%"
     }
+  },
+  "scope_expansion_reason": "The monthly CSV/bin materializer is invoked by the dataset release BUILD processor and worker, and needs an exact worker-scheduler catalog entry alongside its already catalogued BUILD callers. Add the directly changed tests to the existing Qlib CI collection. The monthly SOURCE factory owns MinuteOverlayBuilder; keep the legacy shared match without making that helper alone evidence of an active legacy worker. Historical gap materialization calls the shared minute transform and must preserve typed unknown volume without permitting finite predecessor overwrites.",
+  "fix_summary": "Preserve normalized provider share quantities through immutable minute overlays and construction. Encode positive amount with unresolved zero/share quantity as native Qlib NaN, keep known zero-turnover volumes unchanged, and validate exactly the missing-volume mask. Provide a pinned exact-key operator for historical amount and share corrections with existing-DEV real SQL readback and independent production dry-run.",
+  "dev_validation_evidence": {
+    "initial_exact_keys": 6,
+    "prod_mutation": false,
+    "plan_sha256": "456564b90188cf341a947bfdda1181945f184a36f18456141cfa45aac8a8e528",
+    "dev_receipt_sha256": "aa19550770b513e3afa908fd7fac051eb0e1561ba8233ad0051211adf64429f6",
+    "production_dry_run_sha256": "fb3153895f011582c9ee007e96115a1a799bd59b0723ed94bd47f44b6f727d8c",
+    "matched_rows": 6
   }
 }
