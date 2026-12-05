@@ -1417,7 +1417,7 @@ class MonthlyReleaseService:
         minute_fact = bool(MINUTE_FACT_SCHEMAS.intersection(schemas))
         supersession = None
         if profile.get("schema_version") == "aistock_active_dataset_profile_v4" and not (late_financing or quote_only or minute_repair or suspension_repair or minute_fact):
-            raise MonthlyReleaseNotReady("v4 adoption requires a typed successor proof")
+            raise MonthlyReleaseNotReady("v4 adoption requires its typed late-financing proof")
         if minute_fact:
             if any((late_financing, quote_only, minute_repair, suspension_repair)) or not MINUTE_FACT_SCHEMAS.issubset(schemas):
                 raise MonthlyReleaseNotReady("minute fact proof is incomplete or mixed")
