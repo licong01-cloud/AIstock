@@ -132,8 +132,8 @@
   },
   "first_seen_at": "2026-12-05T13:54:59.581107Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "b2a4d3bab68034e667001a026749195b58c7e970",
+  "fixed_at": "2026-12-05T14:25:18Z",
   "github_issue_number": 7544,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7544",
   "last_seen_at": "2026-12-05T13:54:59.581107Z",
@@ -141,6 +141,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7545",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -165,6 +166,7 @@
       "worker-scheduler"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
@@ -176,7 +178,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2305",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "dcdbc62a491d5295",
+    "recorded_at": "2026-12-05T14:26:48.694576Z",
+    "runtime_contract_digest": "030e3dda72008edb83703df558ad43b6fa93b39b9343a3cb6f86efaa0a17af9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "2d22fa93808567a71ee33666db8d7abd79563f7f",
+    "source_merge_commit": "b2a4d3bab68034e667001a026749195b58c7e970",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7545",
+    "validation_evidence": [
+      "python -m nox -s l0 -- backend/services/dataset_release/monthly_unified.py backend/services/dataset_release/monthly_minute_fact_adoption.py scripts/dataset_release_margin_detail_correction.py backend/tests/dataset_release/test_monthly_unified_v2.py -> passed with zero blocking findings",
+      "rtk pytest backend/tests/dataset_release/test_monthly_existing_adoption.py backend/tests/dataset_release/test_monthly_minute_adoption.py backend/tests/dataset_release/test_monthly_unified_v2.py backend/tests/scripts/test_monthly_unified_dataset_release.py -q -> 179 passed, 1 skipped"
+    ],
+    "validation_evidence_digest": "c7eda2be79b9d732b22387f3892dc644e7924cdb2ab3accf422f58adf1f93a78"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "local_data"
   ],
@@ -185,6 +209,10 @@
     "fingerprint": "f599a8f607d99620e7839207",
     "source_event_id": "FE-20261205-f599a8f607d9"
   },
+  "validation_evidence": [
+    "python -m nox -s l0 -- backend/services/dataset_release/monthly_unified.py backend/services/dataset_release/monthly_minute_fact_adoption.py scripts/dataset_release_margin_detail_correction.py backend/tests/dataset_release/test_monthly_unified_v2.py -> passed with zero blocking findings",
+    "rtk pytest backend/tests/dataset_release/test_monthly_existing_adoption.py backend/tests/dataset_release/test_monthly_minute_adoption.py backend/tests/dataset_release/test_monthly_unified_v2.py backend/tests/scripts/test_monthly_unified_dataset_release.py -q -> 179 passed, 1 skipped"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
