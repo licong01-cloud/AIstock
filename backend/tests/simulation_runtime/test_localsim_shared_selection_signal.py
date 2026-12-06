@@ -395,12 +395,31 @@ def test_default_localsim_routes_to_own_writer_and_injected_service_stays_explic
 
     monkeypatch.setattr("backend.services.simulation_runtime.localsim_selection_signal.LocalSimSelectionSignalService", factory)
     binding = SimpleNamespace(broker_backend=SimulationBrokerBackend.LOCAL_SIM, package_id="unlisted-package")
-    kwargs = dict(binding=binding, runtime_release=object(), trade_date=TRADE_DATE, data_source="DB_HISTORICAL",
+    release = SimpleNamespace(release_config_json={})
+    kwargs = dict(binding=binding, runtime_release=release, trade_date=TRADE_DATE, data_source="DB_HISTORICAL",
                   runtime_config={"selection_artifact_config": {"auto_generate": True}}, created_by="contract")
     assert scheduler._run_selection_sync(**kwargs) == "own-independent-service"
     assert calls[0]["package_ids"] == ["unlisted-package"]
+    assert calls[0]["runtime_release"] is release
+
+    role_release = SimpleNamespace(release_config_json={
+        "metadata": {"localsim_runtime_profile_config": {
+            "runtime_variant_materialized_config": {"strategy_config": {"strategy_family": "r2719"}},
+        }},
+    })
+    role_calls = []
+    scheduler._account_decision_service = lambda: SimpleNamespace(
+        run_selection=lambda **inputs: role_calls.append(inputs) or "role-account-service",
+    )
+    role_kwargs = {**kwargs, "runtime_release": role_release}
+    assert scheduler._run_selection_sync(**role_kwargs) == "role-account-service"
+    assert role_calls[0]["release"] is role_release
+    assert len(calls) == 1
+
     scheduler._selection_service_injected = True
     assert scheduler._run_selection_sync(**kwargs) == "explicit-existing-service"
+    assert scheduler._run_selection_sync(**role_kwargs) == "explicit-existing-service"
+    assert len(role_calls) == 1
 
 
 def test_parity_comparison_verifies_lineage_and_does_not_mask_other_stage_values(tmp_path):
