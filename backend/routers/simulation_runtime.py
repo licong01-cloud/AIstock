@@ -43,6 +43,7 @@ from backend.services.simulation_runtime.localsim_product_control import (
     LocalSimProductControlPlaneService,
     LocalSimReplayCancelRequestV1,
     LocalSimReplayCreateRequestV1,
+    LocalSimReplayPrepareRequestV1,
     LocalSimRuntimeProfileCreateRequestV1,
     LocalSimRuntimeProfileResponseV1,
     LocalSimRuntimeProfileRetireRequestV1,
@@ -489,6 +490,17 @@ def create_localsim_replay(
         _raise_localsim_http(exc)
 
 
+@router.post("/localsim/replays/prepare", response_model=LocalSimControlResponseV1)
+def prepare_localsim_replay(
+    request: LocalSimReplayPrepareRequestV1,
+    service: LocalSimProductControlPlaneService = Depends(get_localsim_product_service),
+) -> LocalSimControlResponseV1:
+    try:
+        return service.prepare_replay(request, created_by="aistock_api")
+    except TradingCoreError as exc:
+        _raise_localsim_http(exc)
+
+
 @router.get("/localsim/replays", response_model=LocalSimListResponseV1)
 def list_localsim_replays(
     simulation_account_id: str | None = Query(None),
@@ -514,7 +526,10 @@ def get_localsim_replay(
     service: LocalSimQueryService = Depends(get_localsim_query_service),
 ) -> LocalSimControlResponseV1:
     try:
-        return LocalSimControlResponseV1(replay=service.repository.get_replay_job(replay_job_id))
+        replay = service.repository.get_replay_job(replay_job_id)
+        return LocalSimControlResponseV1(
+            replay=replay, account=service.repository.get_account(replay.simulation_account_id),
+        )
     except TradingCoreError as exc:
         _raise_localsim_http(exc)
 
@@ -562,7 +577,7 @@ def create_localsim_runtime_profile(
     readiness: LocalSimCutoverReadiness = Depends(get_localsim_readiness),
 ) -> LocalSimRuntimeProfileResponseV1:
     try:
-        readiness.require_ready()
+        readiness.require_independent_account_ready(operation="create_runtime_profile")
         return LocalSimRuntimeProfileResponseV1(
             profile=service.create_profile_for_package(
                 package_id=request.package_id,
@@ -585,7 +600,7 @@ def create_localsim_runtime_profile_version(
     readiness: LocalSimCutoverReadiness = Depends(get_localsim_readiness),
 ) -> LocalSimRuntimeProfileResponseV1:
     try:
-        readiness.require_ready()
+        readiness.require_independent_account_ready(operation="create_runtime_profile_version")
         profile, version = service.create_version(
             profile_id=profile_id,
             expected_profile_version=request.expected_profile_version,

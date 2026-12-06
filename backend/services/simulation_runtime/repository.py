@@ -1879,6 +1879,24 @@ def _merge_local_sim_economic_event(
                 context={"reason_code": "LOCALSIM_PROJECTION_OUTBOX_MISSING", "run_id": run_id},
             )
         return merge_states(), existing_receipt, existing_outbox, False
+    from backend.services.trading_core.corporate_actions import DISTRIBUTION_STATE_KEY, DistributionState
+
+    incoming_distribution = projection_payload.get(DISTRIBUTION_STATE_KEY)
+    existing_distribution = (
+        existing_outbox.projection_payload.get(DISTRIBUTION_STATE_KEY) if existing_outbox is not None else None
+    )
+    if incoming_distribution is not None:
+        distribution = DistributionState.model_validate(incoming_distribution)
+        if (distribution.trade_date != trade_date or distribution.portfolio_id != projection_payload.get("portfolio_id")
+                or economic_facts.get("distribution_state_sha256") != canonical_json_sha256(incoming_distribution)):
+            raise InvalidStateTransitionError("LocalSIM corporate distribution state identity conflicts")
+    if existing_distribution is not None and (
+        incoming_distribution is None or existing_distribution["phase"] == "CLOSE"
+    ):
+        raise InvalidStateTransitionError(
+            "LocalSIM cannot replace or reopen a sealed corporate distribution state",
+            context={"reason_code": "LOCALSIM_CORPORATE_ACTION_PHASE_CONFLICT", "run_id": run_id},
+        )
     if existing_outbox is not None and existing_outbox.status != LocalSimProjectionOutboxStatus.PROJECTED:
         raise InvalidStateTransitionError(
             "LocalSIM cannot commit a new economic event while projection outbox is pending",

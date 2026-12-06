@@ -9,7 +9,7 @@ from backend.services.simulation_runtime.localsim_control import LocalSimControl
 from backend.services.simulation_runtime.localsim_product_control import LocalSimHistoricalSourceResolutionV1
 from backend.services.simulation_runtime.localsim_replay import LocalSimHistoricalDayRunner, LocalSimReplayCoordinator
 from backend.services.simulation_runtime.localsim_replay_runtime import (
-    LocalSimHistoricalReplayDayExecutor, LocalSimReplayLifecycleOwner,
+    LocalSimHistoricalReplayDayExecutor, LocalSimReplayLifecycleOwner, LocalSimReplaySafeBoundaryAuthority,
 )
 from backend.services.simulation_runtime.models import SimulationDailyRunStatus
 from backend.services.simulation_runtime.successor_models import LocalSimReplayStatus, LocalSimSafeBoundaryDecisionV1
@@ -52,7 +52,7 @@ class _SafeBoundaryAuthority:
         self.eligible = eligible
         self.trade_date = trade_date
 
-    def evaluate(self, *, as_of_time: datetime) -> LocalSimSafeBoundaryDecisionV1:
+    def evaluate(self, *, job, as_of_time: datetime) -> LocalSimSafeBoundaryDecisionV1:
         return LocalSimSafeBoundaryDecisionV1(
             eligible=self.eligible,
             evaluated_at=as_of_time,
@@ -98,6 +98,35 @@ class _ProductAuthority:
             tail_policy_sha256="c" * 64,
             release_validation_evidence=lambda: {"admission_receipt_id": "admission_1"},
         )
+
+
+@pytest.mark.parametrize(("writer_account", "own_run_count", "structural_blocker", "reason"), [
+    ("other_account", 0, None, "LOCALSIM_REPLAY_PREOPEN_SAFE_BOUNDARY"),
+    ("target_account", 0, None, "LOCALSIM_REPLAY_WRITER_BUSY"),
+    ("other_account", 1, None, "LOCALSIM_REPLAY_ECONOMIC_RUN_IN_FLIGHT"),
+    ("other_account", 0, "orphan_ledger_scope_count:1", "LOCALSIM_REPLAY_CUTOVER_NOT_READY"),
+])
+def test_replay_activation_checks_only_its_writers(writer_account, own_run_count, structural_blocker, reason):
+    job = SimpleNamespace(simulation_account_id="target_account", binding_id="historic", live_binding_id=None)
+
+    def read(*, simulation_account_id):
+        assert simulation_account_id == job.simulation_account_id
+        blockers = [structural_blocker] if structural_blocker else []
+        if own_run_count:
+            blockers.append(f"in_flight_economic_run_count:{own_run_count}")
+        return SimpleNamespace(blockers=blockers, in_flight_economic_run_count=own_run_count)
+
+    watchdog = {"in_flight_count": 1, "in_flight": [
+        {"strategy_id": writer_account, "binding_id": "old_writer", "broker_backend": "local_sim"},
+    ]}
+    authority = LocalSimReplaySafeBoundaryAuthority(
+        readiness=SimpleNamespace(read=read),
+        lifecycle_scheduler=SimpleNamespace(status=lambda: {"binding_watchdog": watchdog}),
+        trading_calendar_service=SimpleNamespace(status=lambda **_: {"is_trading_day": True}),
+    )
+    at_open = authority.evaluate(job=job, as_of_time=NOW)
+    assert at_open.reason_code == reason
+    assert at_open.eligible is (reason == "LOCALSIM_REPLAY_PREOPEN_SAFE_BOUNDARY")
 
 
 class _FailAtomicActivationRepository(InMemoryLocalSimSuccessorRepository):

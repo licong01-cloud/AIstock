@@ -210,6 +210,11 @@ class LocalSimReplayCoordinator:
                 "LocalSIM replay job CAS failed",
                 context={"reason_code": "LOCALSIM_REPLAY_CAS_CONFLICT"},
             )
+        if self.repository.get_account(job.simulation_account_id).status is not SimulationAccountStatus.ACTIVE:
+            raise InvalidStateTransitionError(
+                "LocalSIM replay requires an active account",
+                context={"reason_code": "LOCALSIM_REPLAY_ACCOUNT_NOT_ACTIVE"},
+            )
         if job.status not in {
             LocalSimReplayStatus.CREATED,
             LocalSimReplayStatus.RUNNING_HISTORICAL,

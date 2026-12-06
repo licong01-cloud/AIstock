@@ -19,7 +19,7 @@ from backend.services.strategy_package.models import StrategyPackageManifest
 from backend.services.trading_core.errors import RuntimeConfigInvalidError
 from backend.services.trading_core.ledger import FeeModel
 
-from .localsim_runtime_profile import LocalSimRuntimeProfileConfigV1
+from .localsim_runtime_profile import LocalSimRuntimeProfileConfigRequestV1, LocalSimRuntimeProfileConfigV1
 from .localsim_file_inputs import current_file_dataset, frozen_file_binding
 from .localsim_input_source_plan import current_source_day, current_source_plan, day_route, frozen_source_plan
 from .models import canonical_json_sha256
@@ -73,7 +73,7 @@ def selection_config_from_localsim_profile(
     return projected
 
 
-def fee_model_from_localsim_profile(config: LocalSimRuntimeProfileConfigV1) -> FeeModel:
+def fee_model_from_localsim_profile(config: LocalSimRuntimeProfileConfigV1 | LocalSimRuntimeProfileConfigRequestV1) -> FeeModel:
     policy = config.fee_policy
     if set(policy) - {"open_cost", "close_cost", "min_cost"}:
         raise RuntimeConfigInvalidError(

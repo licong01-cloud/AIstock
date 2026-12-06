@@ -140,6 +140,7 @@ class LocalSimControlPlaneService:
         effective_to: date | None = None,
         created_by: str,
         created_reason: str | None = None,
+        replay_preparation_sha256: str | None = None,
     ) -> tuple[SimulationAccountV1, SimulationLedgerScopeV1, StrategyRuntimeRelease, SimulationReleaseBinding]:
         """Build one canonical bundle without persistence for larger atomic commands."""
 
@@ -151,9 +152,10 @@ class LocalSimControlPlaneService:
             admission_receipt_id=admission_receipt_id,
             initial_capital=initial_capital,
             lineage_source_legacy_account_id=None,
-            status=SimulationAccountStatus.ACTIVE,
+            status=SimulationAccountStatus.PAUSED if replay_preparation_sha256 else SimulationAccountStatus.ACTIVE,
             created_by=created_by,
             now=now,
+            replay_preparation_sha256=replay_preparation_sha256,
         )
         ledger_scope = self._build_native_ledger_scope(account=account, created_by=created_by, now=now)
         audit = dict(requested_execution_policy_audit or {})
@@ -665,6 +667,7 @@ class LocalSimControlPlaneService:
         status: SimulationAccountStatus,
         created_by: str,
         now: datetime,
+        replay_preparation_sha256: str | None = None,
     ) -> SimulationAccountV1:
         account_config = {
             "schema_version": SIMULATION_ACCOUNT_SCHEMA,
@@ -677,6 +680,8 @@ class LocalSimControlPlaneService:
         }
         if lineage_source_legacy_account_id is not None:
             account_config["lineage_source_legacy_account_id"] = str(lineage_source_legacy_account_id).strip()
+        if replay_preparation_sha256 is not None:
+            account_config["replay_preparation_sha256"] = replay_preparation_sha256
         account_hash = canonical_json_sha256(account_config)
         return SimulationAccountV1(
             account_id=f"simacct_{account_hash[:16]}",

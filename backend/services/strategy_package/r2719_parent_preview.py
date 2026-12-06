@@ -6,9 +6,12 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
-from backend.services.trading_core.errors import RuntimeConfigInvalidError
+from backend.services.trading_core.errors import DataUnavailableError, RuntimeConfigInvalidError
 
+from .frozen_runtime_self_check import RUNTIME_ASSET_ADMISSION_KEY
+from .manifest import compute_manifest_sha256
 from .models import SourceType, StrategyPackageManifest
+from .r2719_account_decision import AccountDecisionHolding, build_account_decision
 from .r2719_policy import (
     BuySeat,
     EntryQuote,
@@ -100,7 +103,37 @@ class SellParentPreview(BaseModel):
     pair_features: PairScores | None
 
 
-ParentPreviewInput = Annotated[BuyParentPreview | SellParentPreview, Field(discriminator="phase")]
+class DecisionHolding(SellableHolding):
+    symbol: str
+    prior_mark_cny: FiniteFloat | None = Field(gt=0)
+
+
+class UnscoredGraphPair(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pair: tuple[str, str]
+    reason: Literal["UNKNOWN_FULL_GRAPH_KEY"]
+
+
+class AccountPlanPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    phase: Literal["day_plan"]
+    account: AccountState
+    receivable_value_cny: FiniteFloat = Field(ge=0)
+    ordered_holdings: list[DecisionHolding]
+    ranked_main: list[str]
+    main_scores: dict[str, FiniteFloat]
+    last_buy_scores: dict[str, FiniteFloat]
+    raw_quotes: dict[str, BuyQuote]
+    forced_exits: set[str]
+    sell_blocked: set[str]
+    sell_graph: PairScores | UnscoredGraphPair | None
+
+
+ParentPreviewInput = Annotated[
+    BuyParentPreview | SellParentPreview | AccountPlanPreview, Field(discriminator="phase"),
+]
 
 
 def preview_native_parent(
@@ -111,8 +144,14 @@ def preview_native_parent(
     expected_signal_date: date,
 ) -> dict:
     evidence = manifest.source_evidence.get("r2719")
+    manifest_matches = variant.manifest_sha256 == manifest.manifest_sha256
+    if not manifest_matches and RUNTIME_ASSET_ADMISSION_KEY in manifest.source_evidence:
+        original_evidence = {name: value for name, value in manifest.source_evidence.items()
+                             if name not in {RUNTIME_ASSET_ADMISSION_KEY, "account_decision_input_assets"}}
+        original = manifest.model_copy(update={"source_evidence": original_evidence})
+        manifest_matches = variant.manifest_sha256 == compute_manifest_sha256(original)
     if (manifest.source.source_type != SourceType.VERIFIED_QE_REPLAY or not evidence
-            or variant.package_id != manifest.package_id or variant.manifest_sha256 != manifest.manifest_sha256
+            or variant.package_id != manifest.package_id or not manifest_matches
             or variant.locked_core_hash != derive_locked_core_hash(manifest)
             or request.account.dataset_manifest_sha256 != evidence["dataset_manifest_sha256"]
             or request.account.signal_date != expected_signal_date):
@@ -122,7 +161,9 @@ def preview_native_parent(
     original = evidence["accounts"].get(clock)
     if original is None or original["original_profile"] != variant.variant_config:
         raise RuntimeConfigInvalidError("R2719 preview requires an original verified native runtime variant")
-    if isinstance(request, BuyParentPreview):
+    if isinstance(request, AccountPlanPreview):
+        outcome = _preview_account_plan(variant, request)
+    elif isinstance(request, BuyParentPreview):
         ranked = request.ranked_top
         buy_symbols = [row.symbol for row in request.native_seats_after_sell]
         params = strategy["params"]
@@ -160,7 +201,7 @@ def preview_native_parent(
         result = replace_voluntary_sell(original, pair, signal_date=request.account.signal_date, pair_features=graph)
         outcome = {"sell_pair": pair, "voluntary_sells": result}
     canonical_input = request.model_dump(mode="json")
-    for field in ("current_holdings", "forced_exits"):
+    for field in ("current_holdings", "forced_exits", "sell_blocked"):
         if field in canonical_input:
             canonical_input[field].sort()
     return {
@@ -174,3 +215,37 @@ def preview_native_parent(
         "input_sha256": canonical_json_sha256(canonical_input),
         **outcome,
     }
+
+
+def _preview_account_plan(variant: StrategyPackageRuntimeVariant, request: AccountPlanPreview) -> dict:
+    holdings = {
+        row.symbol: AccountDecisionHolding(row.held_shares, row.sellable_shares, row.prior_mark_cny, row.quoted)
+        for row in request.ordered_holdings
+    }
+    if len(holdings) != len(request.ordered_holdings):
+        raise RuntimeConfigInvalidError("Account decision holdings may not repeat a symbol")
+
+    def graph_for(pair: tuple[str, str]) -> GraphPair | None:
+        features = request.sell_graph
+        if features is None or features.pair != pair:
+            raise DataUnavailableError("Account decision graph input is missing for the chosen sell pair",
+                                       context={"pair": list(pair), "trade_date": request.account.trade_date.isoformat()})
+        if isinstance(features, UnscoredGraphPair):
+            return None
+        return GraphPair(features.residuals, features.breadth)
+
+    original_profile = variant.variant_config
+    params = {**original_profile["strategy_config"]["params"], "topk": original_profile["portfolio_policy"]["topk"]}
+    parent_lot = original_profile["execution_policy"]["exchange"]["trade_unit"]
+    if any(quote.minimum_shares != parent_lot for quote in request.raw_quotes.values()):
+        raise RuntimeConfigInvalidError("Account decision quote does not match the original lot contract")
+    plan = build_account_decision(
+        signal_date=request.account.signal_date, scores=request.main_scores, ranking=tuple(request.ranked_main),
+        last_buy_scores=request.last_buy_scores, holdings=holdings, spendable_cash_cny=request.account.spendable_cash,
+        receivable_value_cny=request.receivable_value_cny, graph_pair=graph_for,
+        buy_quotes={symbol: EntryQuote(**quote.model_dump()) for symbol, quote in request.raw_quotes.items()},
+        forced_exits=request.forced_exits, sell_blocked=request.sell_blocked, params=params,
+    )
+    if plan.sell_pair is None and request.sell_graph is not None:
+        raise RuntimeConfigInvalidError("Account decision graph input was provided without a sell pair")
+    return {"plan": asdict(plan)}

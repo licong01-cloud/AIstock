@@ -15,7 +15,7 @@ import queue
 import inspect
 import threading
 import time as monotonic_time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -100,6 +100,7 @@ from backend.services.trading_core.errors import (
     RuntimeConfigInvalidError,
 )
 from backend.services.trading_core.models import AccountSnapshot, OrderSide, PositionLot, RunStatus
+from backend.services.trading_core.corporate_actions import DistributionState, advance_distributions
 
 from .bridges import (
     LocalSimExecutionBridge,
@@ -347,6 +348,8 @@ class SimulationRunContext:
     pre_trade_tradability: dict[str, dict[str, Any]] = field(default_factory=dict)
     target_total_equity: float | None = None
     target_equity_context: dict[str, Any] = field(default_factory=dict)
+    account_decision_receivables_cny: float | None = None
+    distribution_state: DistributionState | None = None
 
 
 class SimulationRunContextProvider(Protocol):
@@ -720,8 +723,14 @@ class ProductionSimulationRunContextProvider:
             trade_date=trade_date,
         )
         try:
+            from .localsim_account_decision import (
+                distribution_clock, is_account_decision_release, previous_account_session,
+            )
             from .localsim_native_context import is_native_account_binding, load_native_account_context
 
+            use_distributions = is_account_decision_release(runtime_release)
+            distribution_state = None
+            previous_session = previous_account_session(trade_date) if use_distributions else None
             if is_native_account_binding(binding):
                 from .successor_repository import LocalSimSuccessorRepository
 
@@ -741,15 +750,17 @@ class ProductionSimulationRunContextProvider:
             else:
                 portfolio = paper_repository.get_portfolio(portfolio_id)
             economic_context = None
-            if self._position_loader is None and self._use_durable_localsim_context:
+            if use_distributions or self._position_loader is None and self._use_durable_localsim_context:
                 from .localsim_economic_context import pending_economic_context
 
                 economic_context = pending_economic_context(
                     runtime_repository=self._runtime_repository or SimulationRuntimeRepository(),
                     paper_repository=paper_repository, strategy_id=binding.strategy_id,
-                    portfolio_id=portfolio_id, trade_date=trade_date)
+                    portfolio_id=portfolio_id, trade_date=trade_date, include_projected=use_distributions)
             if economic_context is not None:
-                positions, cash, economic_context_evidence = economic_context
+                positions, cash, economic_context_evidence = economic_context[:3]
+                if use_distributions:
+                    distribution_state = economic_context[3]
             else:
                 positions = (
                     self._load_positions_with_injected_loader(binding.strategy_id, trade_date)
@@ -764,6 +775,30 @@ class ProductionSimulationRunContextProvider:
                 strategy_id=binding.strategy_id,
                 binding_id=binding.binding_id,
             )
+            if use_distributions:
+                if distribution_state is None:
+                    if (trade_date != binding.effective_from or positions
+                            or cash != float(portfolio.initial_cash)):
+                        raise DataUnavailableError(
+                            "LocalSIM role account requires a verified previous close",
+                            context={"reason_code": "LOCALSIM_ACCOUNT_DISTRIBUTION_PREDECESSOR_MISSING"},
+                        )
+                    source_sha256 = canonical_json_sha256({"portfolio_id": portfolio_id, "first_session": str(trade_date)})
+                else:
+                    source_sha256 = distribution_state.record_source_sha256
+                    if distribution_state.trade_date not in (previous_session, trade_date):
+                        raise DataUnavailableError(
+                            "LocalSIM role account is missing an intervening close",
+                            context={"reason_code": "LOCALSIM_ACCOUNT_DISTRIBUTION_SESSION_GAP"},
+                        )
+                if distribution_state is None or distribution_state.trade_date != trade_date:
+                    opening = advance_distributions(
+                        portfolio_id=portfolio_id, trade_date=trade_date, phase="OPEN",
+                        clock=distribution_clock(runtime_release), state=distribution_state, positions=positions,
+                        record_terms=(), record_source_sha256=source_sha256,
+                    )
+                    distribution_state, positions = opening.state, opening.positions
+                    cash = float(Decimal(str(cash)) + opening.cash_delta)
         except (DataUnavailableError, RuntimeConfigInvalidError):
             raise
         except Exception as exc:  # noqa: BLE001
@@ -776,10 +811,13 @@ class ProductionSimulationRunContextProvider:
                     "trade_date": trade_date.isoformat(),
                 },
             ) from exc
+        mark_symbols = set(positions)
+        if distribution_state is not None and planning_market_data:
+            mark_symbols.update(distribution_state.shares_receivable())
         prices = (
             self._load_prices_for_positions(
-                positions,
-                trade_date,
+                mark_symbols,
+                previous_session if use_distributions else trade_date,
                 strategy_id=binding.strategy_id,
                 binding_id=binding.binding_id,
             )
@@ -859,6 +897,11 @@ class ProductionSimulationRunContextProvider:
             local_broker=local_broker,
             paper_repository=paper_repository,
             cash=cash,
+            account_decision_receivables_cny=(
+                float(distribution_state.receivable_value(prices))
+                if distribution_state is not None and planning_market_data else None
+            ),
+            distribution_state=distribution_state,
             target_total_equity=target_total_equity,
             target_equity_context=target_equity_context,
             context_diagnostics={
@@ -1662,7 +1705,7 @@ class ProductionSimulationRunContextProvider:
 
     def _load_prices_for_positions(
         self,
-        positions: dict[str, PositionLot],
+        positions: Collection[str],
         trade_date: date,
         *,
         strategy_id: str,
@@ -3038,6 +3081,7 @@ class SimulationLifecycleScheduler:
         self._localsim_successor_repository = localsim_successor_repository
         self.selection_service = selection_service or StrategyPackageSelectionService(repository=self.repository)
         self._selection_service_injected = selection_service is not None
+        self._localsim_account_decision_service = None
         self._localsim_selection_service = None
         self.orchestrator = orchestrator or SimulationLifecycleOrchestrator(
             repository=self.repository,
@@ -6743,6 +6787,8 @@ class SimulationLifecycleScheduler:
     def _refresh_post_close_local_sim_valuations(
         self, *, trade_date: date, strategy_id: str | None, limit: int, as_of_time: datetime | None
     ) -> list[dict[str, Any]]:
+        from .localsim_account_decision import is_account_decision_release
+
         if not self._is_post_close_reconcile_time(as_of_time=as_of_time):
             return []
         results: list[dict[str, Any]] = []
@@ -6751,10 +6797,19 @@ class SimulationLifecycleScheduler:
                 broker_backend=SimulationBrokerBackend.LOCAL_SIM, strategy_id=strategy_id, status=status, limit=limit
             ):
                 persistence = run.run_payload_json.get("local_sim_persistence")
-                if run.trade_date != trade_date or not isinstance(persistence, dict) or not persistence.get("terminal"):
+                if run.trade_date != trade_date:
                     continue
+                role_account = bool(run.execution_plan_id) and is_account_decision_release(
+                    self.repository.get_strategy_runtime_release(run.release_id)
+                )
+                if not isinstance(persistence, dict) or not persistence.get("terminal"):
+                    if not (role_account and run.status == SimulationDailyRunStatus.SUCCEEDED
+                            and run.run_payload_json.get("broker_called") is False):
+                        continue
+                    persistence = {}
                 snapshot_time = persistence.get("snapshot_time")
-                if snapshot_time and self._scheduler_time(datetime.fromisoformat(snapshot_time)).time() >= time(15, 0):
+                if (snapshot_time and self._scheduler_time(datetime.fromisoformat(snapshot_time)).time() >= time(15, 0)
+                        and (not role_account or run.run_payload_json.get("local_sim_close_valuation_v1"))):
                     continue
                 result = self._run_recovery_item_isolated(
                     stage="POST_CLOSE_LOCALSIM_VALUATION", run=run, raise_on_error=False,
@@ -6776,7 +6831,7 @@ class SimulationLifecycleScheduler:
             runtime_release=release, binding=binding, plan=plan, trade_date=run.trade_date, as_of_time=close_time
         )
         states = self._configure_local_sim_runtime_scope(
-            binding=binding, run=run, plan=plan, context=context, restore=True, as_of_time=close_time
+            binding=binding, run=run, plan=plan, context=context, restore=bool(plan.intents), as_of_time=close_time,
         )
         if any(not state.is_terminal for state in states):
             raise DataUnavailableError(
@@ -12013,6 +12068,13 @@ class SimulationLifecycleScheduler:
         prediction_block_days: tuple[date, ...] = (),
         prepared_selection_only: bool = False,
     ) -> StrategyPackageSelectionResult:
+        from .localsim_account_decision import is_account_decision_release
+
+        if not self._selection_service_injected and is_account_decision_release(runtime_release):
+            return self._account_decision_service().run_selection(
+                binding=binding, release=runtime_release, trade_date=trade_date,
+                data_source=data_source, runtime_config=runtime_config, created_by=created_by,
+            )
         service = self.selection_service
         if (
             not self._selection_service_injected
@@ -12039,6 +12101,14 @@ class SimulationLifecycleScheduler:
                if prediction_block_days and service is self._localsim_selection_service else {}),
             **({"prepared_selection_only": True} if prepared_selection_only else {}),
         )
+
+    def _account_decision_service(self):
+        from .localsim_account_decision import LocalSimAccountDecisionService
+
+        with self._selection_inference_lock:
+            if self._localsim_account_decision_service is None:
+                self._localsim_account_decision_service = LocalSimAccountDecisionService()
+            return self._localsim_account_decision_service
 
     def require_historical_prediction_batch(
         self,
@@ -12088,8 +12158,20 @@ class SimulationLifecycleScheduler:
             NATIVE_FROZEN_PREDICTION_BLOCK_DAYS, prediction_date_blocks,
         )
         from .localsim_input_source_plan import localsim_plan_inputs
+        from .localsim_account_decision import is_account_decision_release
 
         from backend.services.advisory_historical_range.historical_predictions import publish_prediction_range
+
+        if is_account_decision_release(runtime_release):
+            remaining = []
+            for trade_date in dates:
+                existing = self.repository.get_simulation_daily_run_by_key(
+                    strategy_id=binding.strategy_id, binding_id=binding.binding_id, trade_date=trade_date,
+                )
+                if existing is None or not (existing.execution_plan_id or existing.status is SimulationDailyRunStatus.SUCCEEDED):
+                    remaining.append(trade_date)
+            self._account_decision_service().prepare_range(release=runtime_release, plan=source_plan, dates=remaining)
+            return
 
         config = StrategyPackageSelectionService.release_selection_runtime_config(runtime_release)
         references = []
@@ -16140,6 +16222,12 @@ class SimulationLifecycleScheduler:
             binding=binding,
             context=context,
         )
+        account_kwargs = {}
+        if selection.account_decision_signals is not None:
+            plan, identity = self._account_decision_service().build_account_plan(
+                selection=selection, release=runtime_release, context=context, pre_trade_tradability=pre_trade_tradability,
+            )
+            account_kwargs = {"account_decision_plan": plan, "account_inputs_sha256": identity}
         build_result = self.orchestrator.build_execution_plan(
             runtime_release=runtime_release,
             binding=binding,
@@ -16156,6 +16244,7 @@ class SimulationLifecycleScheduler:
             target_total_equity=target_total_equity,
             target_equity_context=target_equity_context,
             created_by=created_by,
+            **account_kwargs,
         )
         if binding.broker_backend != SimulationBrokerBackend.LOCAL_SIM:
             return build_result
@@ -16234,9 +16323,12 @@ class SimulationLifecycleScheduler:
         require_realtime_quote: bool | None = None,
         as_of_time: datetime | None = None,
     ) -> dict[str, dict[str, Any]]:
+        valuation_symbols = set(context.current_positions)
+        if context.distribution_state is not None:
+            valuation_symbols.update(context.distribution_state.shares_receivable())
         symbols = sorted(
             {
-                *context.current_positions.keys(),
+                *valuation_symbols,
                 *[str(symbol).strip() for symbol in candidate_symbols if str(symbol).strip()],
             }
         )
@@ -16247,7 +16339,7 @@ class SimulationLifecycleScheduler:
                 and context.market_data_source in {MinuteDataSource.DB_HISTORICAL.value, MinuteDataSource.DATASET_FILES.value}
                 and getattr(self.context_provider, "provider_mode", None) == "production"):
             return self.context_provider.load_historical_pre_trade_tradability(
-                symbols=symbols, trade_date=trade_date, valuation_symbols=list(context.current_positions),
+                symbols=symbols, trade_date=trade_date, valuation_symbols=sorted(valuation_symbols),
             )
         frozen_daily_statuses: dict[str, dict[str, Any]] = {}
         planning_as_of = scheduler_time(as_of_time)
@@ -16328,6 +16420,18 @@ class SimulationLifecycleScheduler:
     ) -> SimulationPlanBuildResult:
         if build_result.rebalance.order_intents:
             return build_result
+        if build_result.account_decision_plan is not None:
+            updated = self.repository.update_simulation_daily_run(build_result.run.run_id, payload_patch={
+                "no_rebalance_evidence": {
+                    "schema_version": "native_account_no_rebalance_v1",
+                    "target_trade_date": build_result.selection_evidence.target_trade_date.isoformat(),
+                    "selection_evidence_id": build_result.selection_evidence.evidence_id,
+                    "execution_plan_id": build_result.execution_plan.plan_id,
+                    "reason_code": ("NATIVE_ACCOUNT_NO_EMITTABLE_ORDERS" if build_result.account_decision_plan.orders
+                                    else "NATIVE_ACCOUNT_NO_PROPOSED_ORDERS"),
+                },
+            })
+            return replace(build_result, run=updated)
 
         target_by_symbol = {target.symbol: target for target in build_result.target_positions}
         decision_by_symbol = {decision.symbol: decision for decision in build_result.rebalance.trading_rule_decisions}

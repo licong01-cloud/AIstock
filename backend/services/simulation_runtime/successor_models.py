@@ -225,6 +225,12 @@ class SimulationAccountV1(BaseModel):
         }
         if self.lineage_source_legacy_account_id is not None:
             expected["lineage_source_legacy_account_id"] = self.lineage_source_legacy_account_id
+        if "replay_preparation_sha256" in self.account_config_json:
+            if self.lineage_source_legacy_account_id is not None:
+                raise ValueError("a replay preparation requires an independent account")
+            expected["replay_preparation_sha256"] = _sha256_text(
+                self.account_config_json["replay_preparation_sha256"]
+            )
         if self.account_config_json != expected:
             raise ValueError("account_config_json does not match immutable account fields")
         return self

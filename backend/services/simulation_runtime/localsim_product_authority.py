@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Mapping, Protocol
+from pydantic import ValidationError
 
 from backend.services.hmm_training_service import HMMTrainingService
+from backend.services.selection_center.canonical_pit_runtime import migrate_runtime_config_to_canonical_pointer
+from backend.services.strategy_package.account_decision_contract import uses_account_decision
 from backend.services.strategy_package.execution_policy import (
     ExecutionPolicyValidationStatus,
+    LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID,
     ValidatedExecutionPolicy,
+    local_sim_twap_only_policy_snapshot,
 )
 from backend.services.strategy_package.models import PackageStatus
 from backend.services.strategy_package.repository import StrategyPackageRepository
-from backend.services.strategy_package.runtime_variant import RuntimeVariantValidationStatus
+from backend.services.strategy_package.runtime_variant import (
+    RuntimeVariantKind, RuntimeVariantValidationStatus, build_runtime_variant,
+)
 from backend.services.strategy_package.service import StrategyPackageService
 from backend.services.trading_core.errors import RuntimeConfigInvalidError
 
+from .localsim_native_context import fee_model_from_localsim_profile
 from .localsim_runtime_profile import (
     LocalSimRuntimeProfileConfigRequestV1,
     LocalSimRuntimeProfileConfigV1,
@@ -42,6 +51,13 @@ class HMMSnapshotAuthorityProtocol(Protocol):
 
 
 @dataclass(frozen=True)
+class LocalSimPlatformTwapPolicy:
+    policy_id: str
+    policy_sha256: str
+    policy_json: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class LocalSimResolvedProductAuthorityV1:
     package_id: str
     manifest_sha256: str
@@ -50,12 +66,21 @@ class LocalSimResolvedProductAuthorityV1:
     admission_receipt_payload: dict[str, Any]
     runtime_profile: LocalSimRuntimeProfileV1
     runtime_profile_version: LocalSimRuntimeProfileVersionV1
-    execution_policy: ValidatedExecutionPolicy
+    execution_policy: ValidatedExecutionPolicy | LocalSimPlatformTwapPolicy
     tail_policy_version_id: str
     tail_policy_sha256: str
     tail_policy_json: dict[str, Any]
 
     def release_validation_evidence(self) -> dict[str, Any]:
+        policy = self.execution_policy
+        policy_evidence = {"policy_id": policy.policy_id, "policy_sha256": policy.policy_sha256}
+        if isinstance(policy, LocalSimPlatformTwapPolicy):
+            policy_evidence.update(validation_status="RUNTIME_MODE_POLICY", source="localsim_twap_only_policy")
+        else:
+            policy_evidence.update(
+                validation_status=policy.validation_status.value, source_backtest_id=policy.source_backtest_id,
+                source_backtest_status=policy.source_backtest_status,
+            )
         return {
             "schema_version": "localsim_product_authority_evidence_v1",
             "admission_receipt": {
@@ -71,13 +96,7 @@ class LocalSimResolvedProductAuthorityV1:
                 "config_sha256": self.runtime_profile_version.config_sha256,
                 "validation_evidence": self.runtime_profile_version.validation_evidence,
             },
-            "execution_policy": {
-                "policy_id": self.execution_policy.policy_id,
-                "policy_sha256": self.execution_policy.policy_sha256,
-                "validation_status": self.execution_policy.validation_status.value,
-                "source_backtest_id": self.execution_policy.source_backtest_id,
-                "source_backtest_status": self.execution_policy.source_backtest_status,
-            },
+            "execution_policy": policy_evidence,
             "tail_policy": {
                 "policy_version_id": self.tail_policy_version_id,
                 "policy_sha256": self.tail_policy_sha256,
@@ -144,15 +163,128 @@ class LocalSimProductAuthority:
         }
         return materialized, evidence
 
+    def resolve_replay_preparation(self, *, package_id: str, created_by: str) -> LocalSimResolvedProductAuthorityV1:
+        record = self._package_record(package_id)
+        receipt = self._admission_receipt(record)
+        versions = []
+        for profile in self.profile_repository.list_profiles(package_id=package_id, limit=200):
+            if profile.status is not LocalSimRuntimeProfileStatus.ACTIVE or profile.manifest_sha256 != record.manifest_sha256:
+                continue
+            version = next((item for item in self.profile_repository.list_versions(profile_id=profile.profile_id, limit=200)
+                            if item.validation_status is LocalSimRuntimeProfileValidationStatus.VALIDATED
+                            and item.config_json.get("canonical_pit_authority_profile")), None)
+            if version is not None:
+                versions.append(version)
+        defaults = [item for item in versions
+                    if item.config_json.get("metadata", {}).get("default_for_new_replays") is True]
+        candidates = defaults or versions[:1]
+        if not defaults:
+            manifest = record.current_manifest()
+            config = manifest.source_evidence.get("localsim_default_profile")
+            if config is None and not candidates and uses_account_decision(manifest):
+                config = self._verified_account_role_profile(manifest, created_by=created_by)
+            if config is not None:
+                candidates = [self._materialize_published_profile(record, config, created_by=created_by)]
+        if len(candidates) != 1:
+            self._fail(
+                "LocalSIM preparation requires one published default runtime profile",
+                "LOCALSIM_REPLAY_DEFAULT_PROFILE_UNRESOLVED",
+                package_id=package_id, profile_version_ids=[item.profile_version_id for item in candidates],
+            )
+        profile = candidates[0]
+        fee_model_from_localsim_profile(LocalSimRuntimeProfileConfigV1.model_validate(profile.config_json))
+        return self._resolve_product(
+            record=record, receipt=receipt, runtime_profile_version_id=profile.profile_version_id,
+            execution_policy_version_id=LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID,
+        )
+
+    def _materialize_published_profile(self, record, config, *, created_by):
+        from .localsim_runtime_profile_service import LocalSimRuntimeProfileService
+
+        service = LocalSimRuntimeProfileService(repository=self.profile_repository, authority=self)
+        if not isinstance(config, Mapping):
+            self._fail("Published LocalSIM runtime profile must be an object",
+                       "LOCALSIM_REPLAY_DEFAULT_PROFILE_INVALID", package_id=record.package_id)
+        try:
+            requested = LocalSimRuntimeProfileConfigRequestV1.model_validate(
+                migrate_runtime_config_to_canonical_pointer(config)
+            )
+        except ValidationError as exc:
+            raise RuntimeConfigInvalidError(
+                "Published LocalSIM runtime profile is malformed",
+                context={"reason_code": "LOCALSIM_REPLAY_DEFAULT_PROFILE_INVALID", "package_id": record.package_id},
+            ) from exc
+        requested = requested.model_copy(update={"metadata": {**requested.metadata, "default_for_new_replays": True}})
+        fee_model_from_localsim_profile(requested)
+        profile = service.create_profile(
+            package_id=record.package_id, manifest_sha256=record.manifest_sha256,
+            profile_name="策略包默认回放配置", created_by=created_by,
+        )
+        _, version = service.create_version(
+            profile_id=profile.profile_id, expected_profile_version=profile.version,
+            config_json=requested.model_dump(mode="json"), created_by=created_by,
+        )
+        return version
+
+    def _verified_account_role_profile(self, manifest, *, created_by):
+        from backend.services.strategy_package.r2719_release import load_signed
+        from backend.services.strategy_package.r2719_replay import AUDIT
+
+        clock = "PAY_DATE_BEFORE_ORDERS"
+        native = manifest.source_evidence.get("r2719") or {}
+        account = native.get("accounts", {}).get(clock)
+        if not isinstance(account, Mapping):
+            self._fail("Account decision package requires the verified pre-order dividend clock",
+                       "LOCALSIM_REPLAY_DEFAULT_PROFILE_UNRESOLVED", package_id=manifest.package_id)
+        original = account["original_profile"]
+        audit_ref = account["tapes"][AUDIT]
+        store = self.package_service.frozen_runtime_self_check.runtime_asset_resolver.asset_store
+        audit = json.loads(load_signed(store, audit_ref))
+        if audit.get("status") != "PASS_NATIVE_SCENARIO_ACCOUNT":
+            self._fail("Account decision source audit has not passed", "LOCALSIM_REPLAY_DEFAULT_PROFILE_INVALID",
+                       package_id=manifest.package_id)
+        config = {key: original[key] for key in ("strategy_config", "portfolio_policy")}
+        strategy = config["strategy_config"]
+        if strategy["dividend_settlement"] != clock:
+            self._fail("Account decision strategy clock conflicts with its source",
+                       "LOCALSIM_REPLAY_DEFAULT_PROFILE_INVALID", package_id=manifest.package_id)
+        exchange = original["execution_policy"]["exchange"]
+        requested = LocalSimRuntimeProfileConfigRequestV1(
+            daily_strategy={"strategy_id": "score_weighted_topk_dropout_v2",
+                            "strategy_version": manifest.package_version, "top_k": config["portfolio_policy"]["topk"]},
+            hmm={"enabled": False},
+            risk_policy={"enabled": strategy["params"]["risk_policy_enabled"]},
+            fee_policy={key: exchange[key] for key in ("open_cost", "close_cost", "min_cost")},
+        )
+        fee_model_from_localsim_profile(requested)
+        variant = self.package_repository.save_runtime_variant(build_runtime_variant(
+            manifest, variant_name="LocalSIM 分角色默认配置", variant_kind=RuntimeVariantKind.COMBINED,
+            variant_config=config, validation_status=RuntimeVariantValidationStatus.VALIDATION_PASSED,
+            validation_evidence={
+                "scope": "verified_account_profile_projection", "source_profile_sha256": canonical_json_sha256(original),
+                "source_audit_sha256": audit_ref["sha256"], "dividend_settlement": clock,
+            },
+            created_by=created_by,
+        ))
+        return {**requested.model_dump(mode="json"), "runtime_variant_id": variant.variant_id,
+                "runtime_variant_hash": variant.variant_hash}
+
     def resolve_product(
         self,
         *,
         package_id: str,
         runtime_profile_version_id: str,
-        execution_policy_version_id: str,
+        execution_policy_version_id: str = LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID,
     ) -> LocalSimResolvedProductAuthorityV1:
         record = self._package_record(package_id)
-        admission_receipt_id, admission_hash, admission_payload = self._admission_receipt(record)
+        return self._resolve_product(
+            record=record, receipt=self._admission_receipt(record),
+            runtime_profile_version_id=runtime_profile_version_id,
+            execution_policy_version_id=execution_policy_version_id,
+        )
+
+    def _resolve_product(self, *, record, receipt, runtime_profile_version_id, execution_policy_version_id):
+        admission_receipt_id, admission_hash, admission_payload = receipt
         profile_version = self.profile_repository.get_version(runtime_profile_version_id)
         profile = self.profile_repository.get_profile(profile_version.profile_id)
         if profile.status is not LocalSimRuntimeProfileStatus.ACTIVE:
@@ -169,21 +301,7 @@ class LocalSimProductAuthority:
                 "LOCALSIM_RUNTIME_PROFILE_PACKAGE_MISMATCH",
             )
 
-        policy = self.package_repository.get_execution_policy(package_id, execution_policy_version_id)
-        if policy.package_id != package_id or policy.manifest_sha256 != record.manifest_sha256:
-            self._fail(
-                "LocalSIM execution policy is not bound to the requested package identity",
-                "LOCALSIM_EXECUTION_POLICY_PACKAGE_MISMATCH",
-            )
-        if policy.validation_status is not ExecutionPolicyValidationStatus.BACKTEST_VALIDATED:
-            self._fail("LocalSIM execution policy is not validated", "LOCALSIM_EXECUTION_POLICY_NOT_VALIDATED")
-        if str(policy.algo_code or "").strip().upper() != "TWAP":
-            self._fail(
-                "LocalSIM effective execution policy must be TWAP",
-                "LOCALSIM_TWAP_ONLY_POLICY_REQUIRED",
-                execution_policy_version_id=execution_policy_version_id,
-                algo_code=policy.algo_code,
-            )
+        policy = self._resolve_execution_policy(record, execution_policy_version_id)
         tail_json = _tail_policy_snapshot(policy.policy_json)
         tail_hash = canonical_json_sha256(tail_json)
         return LocalSimResolvedProductAuthorityV1(
@@ -200,6 +318,28 @@ class LocalSimProductAuthority:
             tail_policy_json=tail_json,
         )
 
+    def _resolve_execution_policy(self, record, execution_policy_version_id):
+        if execution_policy_version_id == LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID:
+            snapshot = local_sim_twap_only_policy_snapshot()
+            return LocalSimPlatformTwapPolicy(snapshot["policy_version_id"], snapshot["policy_sha256"], snapshot["policy_json"])
+        package_id = record.package_id
+        policy = self.package_repository.get_execution_policy(package_id, execution_policy_version_id)
+        if policy.package_id != package_id or policy.manifest_sha256 != record.manifest_sha256:
+            self._fail(
+                "LocalSIM execution policy is not bound to the requested package identity",
+                "LOCALSIM_EXECUTION_POLICY_PACKAGE_MISMATCH",
+            )
+        if policy.validation_status is not ExecutionPolicyValidationStatus.BACKTEST_VALIDATED:
+            self._fail("LocalSIM execution policy is not validated", "LOCALSIM_EXECUTION_POLICY_NOT_VALIDATED")
+        if str(policy.algo_code or "").strip().upper() != "TWAP":
+            self._fail(
+                "LocalSIM effective execution policy must be TWAP",
+                "LOCALSIM_TWAP_ONLY_POLICY_REQUIRED",
+                execution_policy_version_id=execution_policy_version_id,
+                algo_code=policy.algo_code,
+            )
+        return policy
+
     def _package_record(self, package_id: str) -> Any:
         record = self.package_repository.get(package_id)
         if record.package_status is PackageStatus.RETIRED:
@@ -207,7 +347,7 @@ class LocalSimProductAuthority:
         return record
 
     def _require_package_admission(self, record: Any) -> dict[str, Any]:
-        admission = self.package_service.paper_simulation_admission(record.package_id, governance_limit=0)
+        admission = self.package_service.paper_simulation_admission(record.package_id, governance_limit=0, consumer="localsim")
         if admission.get("manifest_sha256") != record.manifest_sha256:
             self._fail("StrategyPackage admission manifest drifted", "LOCALSIM_PACKAGE_ADMISSION_DRIFT")
         if not admission.get("paper_simulation_allowed"):
@@ -228,6 +368,11 @@ class LocalSimProductAuthority:
                 "LOCALSIM_PACKAGE_STATUS_EVENT_MISSING",
             )
         status_event = matching[-1]
+        event_context = dict(status_event.context)
+        rollback = event_context.pop("rollback_restore", None)
+        if rollback is not None:
+            # The package status event owns the old manifest. The runtime release binds its identity.
+            event_context["rollback_restore_sha256"] = canonical_json_sha256(rollback)
         asset = dict(admission.get("asset_eligibility") or {})
         checks = []
         for check in asset.get("checks") or []:
@@ -254,7 +399,7 @@ class LocalSimProductAuthority:
                 "from_status": status_event.from_status.value if status_event.from_status else None,
                 "to_status": status_event.to_status.value,
                 "reason": status_event.reason,
-                "context": status_event.context,
+                "context": event_context,
                 "created_at": _iso_utc(status_event.created_at),
             },
             "asset_eligibility": {

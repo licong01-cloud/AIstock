@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { localSimApi } from "@/lib/simulation/localsim/api";
-import { configRequest, loadHmmChoices, packageLabel, policyLabel, profileLabel, useControlCatalog, type HmmChoice } from "@/lib/simulation/localsim/control-catalog";
+import { configRequest, loadHmmChoices, packageLabel, profileLabel, useControlCatalog, type HmmChoice } from "@/lib/simulation/localsim/control-catalog";
+import { onlyInFlightBlocker } from "@/lib/simulation/localsim/presentation";
 import { human, READ_ERROR, safeDate } from "@/lib/simulation/localsim/workbench";
 import { useLocalSimReadback } from "@/lib/simulation/localsim/use-readback";
 import { LocalSimReadbackStatus } from "../components/readback-status";
@@ -11,7 +12,7 @@ import styles from "../localsim.module.css";
 
 export default function ConfigurePage(){
   const catalog=useControlCatalog(),readiness=useLocalSimReadback(localSimApi.readiness),scheduler=useLocalSimReadback(localSimApi.schedulerVerification);
-  const [profileId,setProfileId]=useState(""),[versionId,setVersionId]=useState(""),[policyId,setPolicyId]=useState("");
+  const [profileId,setProfileId]=useState(""),[versionId,setVersionId]=useState("");
   const [profileName,setProfileName]=useState("日常模拟配置"),[accountName,setAccountName]=useState("日常模拟账户"),[capital,setCapital]=useState("5000000");
   const [effective,setEffective]=useState(""),[config,setConfig]=useState(configRequest()),[topK,setTopK]=useState(20),[weight,setWeight]=useState("0.1"),[commission,setCommission]=useState("3");
   const [hmm,setHmm]=useState<HmmChoice[]>([]),[hmmError,setHmmError]=useState(""),[hmmRevision,setHmmRevision]=useState(0);
@@ -22,10 +23,10 @@ export default function ConfigurePage(){
   }).catch(()=>{if(valid)setError(READ_ERROR);});return()=>{valid=false;};},[]);
   useEffect(()=>{setProfileId(catalog.profiles[0]?.profile_id||"");},[catalog.profiles]);
   useEffect(()=>{setVersionId(catalog.versions.find(v=>v.profile_id===profileId)?.profile_version_id||"");},[catalog.versions,profileId]);
-  useEffect(()=>{setPolicyId(catalog.policies[0]?.policy_id||"");},[catalog.policies]);
   useEffect(()=>{const c=configRequest(catalog.versions.find(v=>v.profile_version_id===versionId));setConfig(c);let preferred:number|undefined;try{const v=JSON.parse(sessionStorage.getItem("localsim-configure-selection")||"null");if(v?.packageId===catalog.packageId&&Number.isInteger(v.topK)&&v.topK>0&&v.topK<=10000)preferred=v.topK;}catch{}setTopK(preferred||c.daily_strategy.top_k);setWeight(String(c.risk_policy.max_position_weight??""));setCommission(String(c.fee_policy.commission_bps??""));},[versionId,catalog.versions,catalog.packageId]);
   useEffect(()=>{if(!config.hmm.enabled)return;let valid=true;loadHmmChoices().then(v=>{if(valid){setHmm(v);setHmmError("");}}).catch(()=>{if(valid)setHmmError("市场状态模型目录未读取成功；不能使用未核验的快照。");});return()=>{valid=false;};},[config.hmm.enabled,hmmRevision]);
-  const ready=readiness.data?.ready===true&&!readiness.stale&&!readiness.error&&!catalog.loading&&!catalog.error;
+  const ready=readiness.data&&(readiness.data.ready||onlyInFlightBlocker(readiness.data))
+    &&!readiness.stale&&!readiness.error&&!catalog.loading&&!catalog.error;
   async function perform(action:()=>Promise<void>){setBusy(true);setError("");setNotice("");try{await action();}catch{setError("操作未通过原生服务验证，请刷新配置与运行状态后核对；未将失败视为成功。");}finally{setBusy(false);}}
   const selectedHmm=hmm.find(h=>h.snapshot===config.hmm.snapshot_id);
   return <main className={styles.shell}>
@@ -52,7 +53,6 @@ export default function ConfigurePage(){
     <section className={styles.card}><h2>创建日常模拟账户</h2><div className={styles.form}>
       <label className={styles.field}>账户名称<input value={accountName} onChange={e=>setAccountName(e.target.value)} maxLength={100}/></label><label className={styles.field}>初始资金（元）<input type="number" min="1" step="0.01" value={capital} onChange={e=>setCapital(e.target.value)}/></label>
       <label className={styles.field}>生效交易日<input value={safeDate(effective)} readOnly/></label><label className={styles.field}>绑定规则版本<select value={versionId} onChange={e=>setVersionId(e.target.value)}><option value="">请选择已验证规则</option>{catalog.versions.filter(v=>v.profile_id===profileId&&v.validation_status==="VALIDATED").map(v=><option key={v.profile_version_id} value={v.profile_version_id}>{v.label}</option>)}</select></label>
-      <label className={styles.field}>均匀分时执行规则<select value={policyId} onChange={e=>setPolicyId(e.target.value)}><option value="">请选择执行规则</option>{catalog.policies.map((p,i)=><option key={p.policy_id} value={p.policy_id}>{policyLabel(p,i)}</option>)}</select></label>
-    </div><div className={styles.actions}><button className={styles.button} disabled={!ready||busy||!versionId||!policyId||!effective||Number(capital)<=0||human(accountName,"")!==accountName.trim()} onClick={()=>void perform(async()=>{await localSimApi.createAccount({account_name:accountName.trim(),package_id:catalog.packageId,initial_capital:capital,runtime_profile_version_id:versionId,execution_policy_version_id:policyId,effective_from:effective});await readiness.refresh();setNotice("账户已按原生合同创建，可返回工作台查看。该提示不代表已经完成交易或获得收益。");})}>创建模拟账户</button><Link href="/simulation/localsim/workbench">查看账户与资产</Link></div></section></div>
+    </div><p className={styles.muted}>执行规则由模拟盘统一绑定为 TWAP。</p><div className={styles.actions}><button className={styles.button} disabled={!ready||busy||!versionId||!effective||Number(capital)<=0||human(accountName,"")!==accountName.trim()} onClick={()=>void perform(async()=>{await localSimApi.createAccount({account_name:accountName.trim(),package_id:catalog.packageId,initial_capital:capital,runtime_profile_version_id:versionId,effective_from:effective});await readiness.refresh();setNotice("模拟账户已创建。");})}>创建模拟账户</button><Link href="/simulation/localsim/workbench">查看账户与资产</Link></div></section></div>
   </main>;
 }

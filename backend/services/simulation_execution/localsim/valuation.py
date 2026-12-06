@@ -22,8 +22,11 @@ from backend.services.simulation_execution.localsim.projection import (
     LOCAL_SIM_PROJECTION_MAX_ATTEMPTS,
     LocalSimProjectionCommitRequest,
     LocalSimProjector,
+    distribution_from_projection,
     local_sim_projection_error_is_retryable,
+    project_distribution_performance,
 )
+from backend.services.trading_core.corporate_actions import DISTRIBUTION_STATE_KEY
 from backend.services.trading_core.errors import BrokerConnectivityError, DataUnavailableError
 from backend.services.trading_core.models import AccountSnapshot, PositionLot, RunStatus
 
@@ -96,14 +99,14 @@ class LocalSimValuationCoordinator:
             "economic_hash",
             "tca_generation",
         }
-        if set(payload) != required_keys:
+        if set(payload) - {DISTRIBUTION_STATE_KEY} != required_keys:
             raise DataUnavailableError(
                 "LocalSim valuation-pending projection payload is not exact",
                 context={
                     "reason_code": "LOCALSIM_VALUATION_PROJECTION_SCHEMA_INVALID",
                     "run_id": run.run_id,
                     "missing_fields": sorted(required_keys - set(payload)),
-                    "unknown_fields": sorted(set(payload) - required_keys),
+                    "unknown_fields": sorted(set(payload) - required_keys - {DISTRIBUTION_STATE_KEY}),
                     "economic_commit_staged": True,
                 },
             )
@@ -125,6 +128,7 @@ class LocalSimValuationCoordinator:
                 },
             )
         try:
+            distribution = distribution_from_projection(payload)
             positions = {
                 item.symbol: item for item in (PositionLot.model_validate(raw) for raw in payload["positions"])
             }
@@ -333,7 +337,7 @@ class LocalSimValuationCoordinator:
             )
         try:
             marks, mark_records = self._position_marks(
-                positions=positions,
+                positions=distribution.mark_positions(positions) if distribution else positions,
                 context=context,
                 execution=execution,
                 snapshot_time=completion_snapshot_time,
@@ -394,11 +398,12 @@ class LocalSimValuationCoordinator:
             return pending, {}
 
         market_value = sum(int(position.quantity) * marks[position.symbol] for position in positions.values())
+        receivable_value = float(distribution.receivable_value(marks)) if distribution else 0.0
         account_snapshot = AccountSnapshot(
             portfolio_id=str(payload["portfolio_id"]),
             cash=cash,
             market_value=market_value,
-            nav=cash + market_value,
+            nav=cash + market_value + receivable_value,
             snapshot_time=completion_snapshot_time,
         )
         completed_persistence.update(
@@ -418,6 +423,7 @@ class LocalSimValuationCoordinator:
             positions=positions,
             marks=marks,
         ).to_dict()
+        project_distribution_performance(performance, state=distribution, marks=marks, account=account_snapshot)
         performance.update(
             {
                 "local_sim_generation": outbox.generation,
@@ -437,6 +443,12 @@ class LocalSimValuationCoordinator:
             "projection_payload_hash": outbox.projection_payload_hash,
             "valuation_completed_from_pending": True,
         }
+        if distribution is not None:
+            snapshot_metadata.update(
+                distribution_receivable_value=receivable_value,
+                distribution_cash_receivable=float(distribution.cash_receivable),
+                distribution_state_sha256=canonical_json_sha256(distribution.model_dump(mode="json")),
+            )
         completion_body = {
             "schema_version": "local_sim_valuation_completion_v1",
             "outbox_id": outbox.outbox_id,

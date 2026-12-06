@@ -1,13 +1,16 @@
 """Registration and historical readback for the exact verified R2719 source."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 import hashlib
+import json
+from pathlib import Path
 from typing import Any
 
-from backend.services.trading_core.errors import DataUnavailableError, PackageAssetInvalidError
+from backend.services.trading_core.errors import DataUnavailableError, InvalidStateTransitionError, PackageAssetInvalidError
 
+from .frozen_runtime_self_check import runtime_asset_admission_status, runtime_asset_closure_sha256
 from .manifest import freeze_manifest
 from .models import (
     AlphaCombinationPolicy,
@@ -23,14 +26,14 @@ from .models import (
 )
 from .package_asset import StrategyPackageAssetRecord, StrategyPackageAssetType
 from .package_asset_store import PackageAssetStore
-from .r2719_policy import R2719_COMBINATION
+from .r2719_policy import R2719_COMBINATION, R2719_ROLES as ROLES
 from .r2719_replay import DATASET_MANIFEST, PARENTS, RECORDERS, TAPE_NAMES, original_signal_day, read_account_day, validate_account_tapes
 from .runtime_variant import RuntimeVariantKind, build_runtime_variant, canonical_json_sha256
 from .validators import StrategyPackageValidator
 
 
-ROLES = ("main_lstm_2026", "last_buy_lstm_2024", "sell_gat_123", "sell_gat_314", "sell_gat_2718")
 RELEASE_SHA256 = "db312fff3648e819243e59b5cefe1be2f994b8009cbfdf6874f969244c3338fd"
+GRAPH_INDUSTRY_VOCABULARY_SHA256 = "4af4546227e659d1912743607503adf11b3f1a4dbf02a9529cb04ee985893bb7"
 
 
 @dataclass(frozen=True)
@@ -127,17 +130,66 @@ def prepare_release(bundle: Mapping[str, Any], *, store: PackageAssetStore) -> R
     StrategyPackageValidator().validate_manifest(manifest)
     for pointer in bundle["native_program"].values():
         store.verify(pointer["asset_ref"], sha256=pointer["sha256"], size_bytes=pointer["size_bytes"])
+    graph_vocab = Path(__file__).with_name("r2719_graph_industry_vocabulary.json")
+    data = json.loads(graph_vocab.read_bytes())
+    encoded = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    blob = store.put(encoded, kind="graph_industry_vocabulary", sha256=GRAPH_INDUSTRY_VOCABULARY_SHA256)
+    pointer = {"asset_ref": blob.uri, "sha256": blob.sha256, "size_bytes": blob.size_bytes}
+    manifest = freeze_manifest(manifest.model_copy(update={
+        "manifest_sha256": None,
+        "source_evidence": {
+            **manifest.source_evidence, "account_decision_input_assets": {"graph_industry_vocabulary": pointer},
+        },
+    }))
     profiles = {clock: account["original_profile"] for clock, account in clocks.items()}
     return R2719Release(manifest, _core_records(manifest, store), profiles)
 
 
-def register_release(release: R2719Release, repository, *, created_by: str):
-    record = repository.save_manifest_with_assets(release.manifest, list(release.assets))
+def register_release(
+    release: R2719Release,
+    repository,
+    *,
+    admit_assets: Callable[[StrategyPackageManifest], StrategyPackageManifest],
+    created_by: str,
+):
+    source = release.manifest.source
+    assets = list(release.assets)
+    record = repository.find_by_source_version(
+        source_type=source.source_type.value, source_id=source.source_id, loop_id=source.loop_id,
+        package_version=release.manifest.package_version,
+    )
+    if record is None:
+        admitted = admit_assets(release.manifest)
+        record = repository.save_manifest_with_assets(admitted, assets)
     manifest = record.current_manifest()
-    if manifest.source_evidence.get("r2719") != release.manifest.source_evidence["r2719"]:
+    input_assets = release.manifest.source_evidence["account_decision_input_assets"]
+    existing_input_assets = manifest.source_evidence.get("account_decision_input_assets")
+    if existing_input_assets is None:
+        manifest = freeze_manifest(manifest.model_copy(update={
+            "manifest_sha256": None,
+            "source_evidence": {**manifest.source_evidence, "account_decision_input_assets": input_assets},
+        }))
+    if (manifest.source_evidence.get("r2719") != release.manifest.source_evidence["r2719"]
+            or runtime_asset_closure_sha256(manifest) != runtime_asset_closure_sha256(release.manifest)):
         raise PackageAssetInvalidError("Existing package source differs from the verified R2719 bundle")
+    if not runtime_asset_admission_status(manifest)[0]:
+        # Releases registered before role-aware admission keep their package/source identity.
+        admitted = admit_assets(manifest)
+        try:
+            record = repository.backfill_frozen_manifest_assets(
+                manifest.package_id, frozen_manifest=admitted, assets=assets,
+                operator=created_by, expected_old_manifest_sha256=record.manifest_sha256,
+            )
+        except InvalidStateTransitionError as exc:
+            if exc.context.get("reason_code") != "strategy_package_asset_backfill_cas_mismatch":
+                raise
+            record = repository.get(manifest.package_id)
+            if record.manifest_sha256 != admitted.manifest_sha256:
+                raise
+        manifest = record.current_manifest()
     evidence = manifest.source_evidence["r2719"]
     evidence_pointers = dict(evidence["native_program"])
+    evidence_pointers.update(input_assets)
     for clock, account in evidence["accounts"].items():
         evidence_pointers[f"{clock}/validation"] = account["original_validation"]
         evidence_pointers.update({f"{clock}/{name}": pointer for name, pointer in account["tapes"].items()})

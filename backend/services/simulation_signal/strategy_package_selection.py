@@ -120,6 +120,7 @@ class StrategyPackageSelectionResult:
     phase1_trace_capture_receipt: Phase1TraceCaptureReceipt = field(default_factory=Phase1TraceCaptureReceipt.disabled)
     # Existing artifacts actually consumed by this execution; no reconstruction.
     score_artifacts_by_package: dict[str, Any] = field(default_factory=dict)
+    account_decision_signals: Any | None = None
 
 
 class DailySelectionSignalService:

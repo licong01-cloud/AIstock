@@ -22,6 +22,7 @@ export type LocalSimAccount = {
   manifest_sha256: string;
   admission_receipt_id: string;
   initial_capital: number;
+  account_config_json?: JsonObject;
   status: LocalSimAccountStatus;
   version: number;
   created_at: string;

@@ -24,6 +24,7 @@ from backend.services.simulation_execution.localsim.economic import (
     validate_local_sim_duplicate_account_truth,
 )
 from backend.services.simulation_data.daily_context import SimulationBrokerBackend, canonical_json_sha256
+from backend.services.trading_core.corporate_actions import DISTRIBUTION_STATE_KEY, DistributionState
 from backend.services.trading_core.errors import (
     DataUnavailableError,
     InvalidStateTransitionError,
@@ -34,6 +35,26 @@ from backend.services.trading_core.models import AccountSnapshot, PositionLot, R
 
 LOCAL_SIM_PROJECTION_RETRYABLE_PG_CODES = frozenset({"40001", "40P01", "55P03"})
 LOCAL_SIM_PROJECTION_MAX_ATTEMPTS = 3
+
+
+def distribution_from_projection(payload):
+    if DISTRIBUTION_STATE_KEY not in payload:
+        return None
+    state = DistributionState.model_validate(payload[DISTRIBUTION_STATE_KEY])
+    if (state.portfolio_id, state.trade_date.isoformat()) != (payload["portfolio_id"], payload["trade_date"]):
+        raise ValueError("distribution projection scope conflicts with account")
+    return state
+
+
+def project_distribution_performance(performance, *, state, marks, account):
+    if state is not None:
+        value = float(state.receivable_value(marks))
+        if not math.isclose(account.nav, account.cash + account.market_value + value, abs_tol=1e-7):
+            raise ValueError("account NAV conflicts with distribution receivables")
+        performance.update(
+            cash_receivable=float(state.cash_receivable), shares_receivable_value=value - float(state.cash_receivable),
+            total_equity=account.nav, nav=account.nav / float(performance["initial_capital"]),
+        )
 
 
 def local_sim_projection_error_is_retryable(exc: BaseException) -> bool:
@@ -507,6 +528,7 @@ class LocalSimProjector:
             if len(positions) != len(raw_positions) or len(mark_records) != len(raw_marks):
                 raise ValueError("LocalSim projection positions or marks are duplicated")
             account_snapshot = AccountSnapshot.model_validate(payload.get("account_snapshot"))
+            distribution = distribution_from_projection(payload)
             final_status = type(run.status)(str(payload.get("final_simulation_status")))
             final_paper_status = RunStatus(str(payload.get("final_paper_status")))
             projection_trade_date = date.fromisoformat(str(payload.get("trade_date")))
@@ -537,6 +559,7 @@ class LocalSimProjector:
             positions=positions,
             marks=marks,
         ).to_dict()
+        project_distribution_performance(performance, state=distribution, marks=marks, account=account_snapshot)
         performance.update(
             {
                 "local_sim_generation": outbox.generation,
@@ -761,14 +784,14 @@ class LocalSimProjector:
             "local_sim_persistence",
             "economic_hash",
         }
-        if set(payload) != required_keys:
+        if set(payload) - {DISTRIBUTION_STATE_KEY} != required_keys:
             raise DataUnavailableError(
                 "LocalSim first-bar wait projection payload is not exact",
                 context={
                     "reason_code": "LOCALSIM_WAITING_PROJECTION_SCHEMA_INVALID",
                     "run_id": run.run_id,
                     "missing_fields": sorted(required_keys - set(payload)),
-                    "unknown_fields": sorted(set(payload) - required_keys),
+                    "unknown_fields": sorted(set(payload) - required_keys - {DISTRIBUTION_STATE_KEY}),
                 },
             )
         if (
@@ -1329,9 +1352,11 @@ class LocalSimProjector:
         mark_items = [LocalSimMarketMarkV1.model_validate(raw) for raw in completion_body.get("marks") or []]
         marks = {item.symbol: item.price for item in mark_items}
         actual_mark_hashes = {item.symbol: item.mark_hash for item in mark_items}
+        distribution = distribution_from_projection(payload)
+        mark_scope = set(distribution.mark_positions(positions) if distribution else positions)
         if (
             len(marks) != len(mark_items)
-            or set(marks) != set(positions)
+            or set(marks) != mark_scope
             or completion_body.get("mark_hashes") != actual_mark_hashes
         ):
             raise ValueError("valuation completion marks are duplicated or incomplete")

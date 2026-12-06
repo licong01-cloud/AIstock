@@ -61,13 +61,6 @@ export const localSimApi = {
     return data.packages || [];
   },
 
-  async listExecutionPolicies(packageId: string): Promise<Array<{ policy_id: string; policy_name: string; algo_code: string }>> {
-    const data = await request<{ execution_policies: Array<{ policy_id: string; policy_name: string; algo_code: string }> }>(
-      `/strategy-packages/${encodeURIComponent(packageId)}/execution-policies`,
-    );
-    return data.execution_policies || [];
-  },
-
   async readiness(signal?: AbortSignal): Promise<LocalSimCutoverReadiness> {
     const data = await request<{ readiness: LocalSimCutoverReadiness }>(
       "/simulation-runtime/localsim/cutover-readiness",
@@ -121,7 +114,6 @@ export const localSimApi = {
     package_id: string;
     initial_capital: string;
     runtime_profile_version_id: string;
-    execution_policy_version_id: string;
     effective_from: string;
     effective_to?: string | null;
     created_reason?: string | null;
@@ -185,7 +177,7 @@ export const localSimApi = {
     package_id: string;
     initial_capital: string;
     runtime_profile_version_id: string;
-    execution_policy_version_id: string;
+    execution_policy_version_id?: string;
     effective_from: string;
     effective_to: string;
     start_trade_date: string;
@@ -195,6 +187,19 @@ export const localSimApi = {
   }): Promise<LocalSimControlResponse> {
     return request("/simulation-runtime/localsim/replays", post({
       schema_version: "localsim_replay_create_request_v1",
+      ...payload,
+    }));
+  },
+
+  async prepareReplay(payload: {
+    account_name: string;
+    package_id: string;
+    initial_capital: string;
+    start_trade_date: string;
+    end_trade_date: string;
+  }): Promise<LocalSimControlResponse> {
+    return request("/simulation-runtime/localsim/replays/prepare", post({
+      schema_version: "localsim_replay_prepare_request_v1",
       ...payload,
     }));
   },

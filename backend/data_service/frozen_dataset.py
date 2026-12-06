@@ -353,6 +353,43 @@ def extend_static_projection_binding(binding: dict[str, Any], *, root_override: 
     return {**body, "binding_hash": digest(body)}
 
 
+def extend_corporate_action_binding(
+    binding: dict[str, Any], *, root_override: str | Path | None = None, allow_unpublished: bool = False,
+) -> dict[str, Any]:
+    """Pin the share-distribution asset from the same official monthly registry."""
+    from backend.services.trading_core.corporate_action_source import ASSET_ID, SCHEMA as DISTRIBUTION_SCHEMA
+
+    body = deepcopy({key: value for key, value in binding.items() if key != "binding_hash"})
+    if body.get("schema_version") != SCHEMA or digest(body) != binding.get("binding_hash"):
+        raise FrozenDatasetError("frozen file binding digest mismatch")
+    root = Path(root_override or body["profile"]["controller_paths"]["candidate_root"]).resolve(strict=True)
+    components = body["profile"]["components"]
+    registry_sha = components.get("derived_asset_registry_sha256")
+    if not registry_sha:
+        if allow_unpublished:
+            return binding
+        raise FrozenDatasetError("monthly derived asset registry pin is absent", component=ASSET_ID)
+    registry_pin = content_pin(root, "derived/derived_asset_registry.json", expected=registry_sha)
+    registry = json.loads(inside(root, registry_pin["path"]).read_bytes())
+    if (registry.get("schema_version") != "aistock_dataset_derived_asset_registry_v1"
+            or registry.get("source_dataset_manifest_sha256") != components.get("dataset_manifest_sha256")):
+        raise FrozenDatasetError("monthly derived asset registry has a different identity", component=ASSET_ID)
+    rows = [item for item in registry["assets"] if item.get("asset_id") == ASSET_ID]
+    if not rows and allow_unpublished:
+        return binding
+    if len(rows) != 1 or rows[0].get("schema_version") != DISTRIBUTION_SCHEMA:
+        raise FrozenDatasetError("official corporate distribution asset is absent or ambiguous", component=ASSET_ID)
+    asset = rows[0]
+    relative = Path(asset["path"])
+    if relative.is_absolute() or ".." in relative.parts:
+        raise FrozenDatasetError("corporate distribution asset path escapes the registry", component=ASSET_ID)
+    pin = content_pin(root, (Path("derived") / relative).as_posix(), expected=asset["sha256"])
+    if pin["size"] != asset["size"] or body["files"].get(ASSET_ID, pin) != pin:
+        raise FrozenDatasetError("corporate distribution asset differs from its declaration", component=ASSET_ID)
+    body["files"][ASSET_ID] = pin
+    return {**body, "binding_hash": digest(body)}
+
+
 class FrozenDataset:
     """One consumer/run's file validation and bounded raw-read cache."""
 
@@ -456,7 +493,8 @@ class FrozenDataset:
                                    "file_sha256": self.binding["files"][name]["sha256"]})
         return frame
 
-    def static_factors(self, members: list[str] | None, start: date, end: date) -> pd.DataFrame:
+    def static_factors(self, members: list[str] | None, start: date, end: date,
+                       *, columns: list[str] | None = None) -> pd.DataFrame:
         """Read the exact frozen projection, including its original NA/schema."""
         if start < date.fromisoformat(self.factor_meta["start"]) or end > date.fromisoformat(self.factor_meta["end"]):
             raise FrozenDatasetError("static projection request exceeds frozen coverage")
@@ -464,7 +502,7 @@ class FrozenDataset:
         filters = [("datetime", ">=", pd.Timestamp(start)), ("datetime", "<=", pd.Timestamp(end))]
         if members is not None:
             filters.append(("instrument", "in", list(members)))
-        frame = pd.read_parquet(path, filters=filters)
+        frame = pd.read_parquet(path, filters=filters, columns=columns)
         if not isinstance(frame.index, pd.MultiIndex) or set(frame.index.names) != {"datetime", "instrument"}:
             raise FrozenDatasetError("invalid frozen static projection index")
         frame = frame.reorder_levels(["datetime", "instrument"]).sort_index()

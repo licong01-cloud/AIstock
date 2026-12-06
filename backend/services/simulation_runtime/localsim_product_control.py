@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from backend.services.simulation_data.trading_calendar import TradeCalendarProvider
+from backend.services.strategy_package.execution_policy import LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID
 from backend.services.trading_core.errors import DataUnavailableError, InvalidStateTransitionError, RuntimeConfigInvalidError
 from backend.data_service.frozen_dataset import FrozenDataset, FrozenDatasetError, freeze_dataset_binding
 from backend.services.advisory_historical_range.input_source_plan import SourcePlanError
@@ -28,7 +29,7 @@ from .localsim_runtime_profile import (
     LocalSimRuntimeProfileVersionV1,
 )
 from .models import SimulationReleaseBinding, StrategyRuntimeRelease, canonical_json_sha256
-from .successor_models import LocalSimReplayJobV1, SimulationAccountV1, SimulationLedgerScopeV1
+from .successor_models import LocalSimReplayJobV1, LocalSimReplayStatus, SimulationAccountV1, SimulationLedgerScopeV1
 from .successor_repository import LocalSimSuccessorRepositoryProtocol
 
 
@@ -43,7 +44,7 @@ class _LocalSimAccountInputsV1(BaseModel):
     package_id: str
     initial_capital: Decimal = Field(gt=0, max_digits=20, decimal_places=4)
     runtime_profile_version_id: str
-    execution_policy_version_id: str
+    execution_policy_version_id: str = LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID
     effective_from: date
     effective_to: date | None = None
     created_reason: str | None = None
@@ -87,7 +88,7 @@ class LocalSimSuccessorReleaseRequestV1(BaseModel):
     base_release_id: str
     base_binding_id: str
     runtime_profile_version_id: str
-    execution_policy_version_id: str
+    execution_policy_version_id: str = LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID
     effective_from: date
     created_reason: str | None = None
     requested_execution_policy_audit: dict[str, Any] | None = None
@@ -128,6 +129,28 @@ class LocalSimReplayCreateRequestV1(_LocalSimAccountInputsV1):
             raise ValueError("replay effective_to must equal end_trade_date")
         if self.historical_source_id == SOURCE_PLAN_ID and self.selection_input_source_mode is None:
             self.selection_input_source_mode = "FILE_THEN_DATABASE"
+        return self
+
+
+class LocalSimReplayPrepareRequestV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    schema_version: Literal["localsim_replay_prepare_request_v1"] = "localsim_replay_prepare_request_v1"
+    package_id: str = Field(min_length=1)
+    account_name: str = Field(min_length=1, max_length=100)
+    initial_capital: Decimal = Field(gt=0, max_digits=20, decimal_places=4)
+    start_trade_date: date
+    end_trade_date: date
+
+    @field_validator("initial_capital")
+    @classmethod
+    def _canonical_capital(cls, value: Decimal) -> Decimal:
+        return value.normalize()
+
+    @model_validator(mode="after")
+    def _ordered_dates(self) -> "LocalSimReplayPrepareRequestV1":
+        if self.start_trade_date > self.end_trade_date:
+            raise ValueError("start_trade_date must not follow end_trade_date")
         return self
 
 
@@ -271,6 +294,8 @@ class LocalSimHistoricalSourceAuthorityProtocol(Protocol):
 class LocalSimMutationReadinessProtocol(Protocol):
     def require_ready(self) -> None: ...
 
+    def require_independent_account_ready(self, *, operation: str) -> None: ...
+
     def require_replay_recovery_ready(self) -> None: ...
 
 
@@ -369,11 +394,10 @@ class LocalSimProductControlPlaneService:
     def create_account(
         self, request: LocalSimAccountCreateRequestV1, *, created_by: str
     ) -> LocalSimControlResponseV1:
-        self.readiness.require_ready()
+        self.readiness.require_independent_account_ready(operation="create_account")
         resolved = self.authority.resolve_product(
             package_id=request.package_id,
             runtime_profile_version_id=request.runtime_profile_version_id,
-            execution_policy_version_id=request.execution_policy_version_id,
         )
         account, scope, release, binding = self.control.create_account(
             **self._account_bundle_kwargs(request=request, resolved=resolved, created_by=created_by)
@@ -392,11 +416,10 @@ class LocalSimProductControlPlaneService:
         link_context: LocalSimSelectionLinkContextV1,
         created_by: str,
     ) -> tuple[LocalSimControlResponseV1, dict[str, Any]]:
-        self.readiness.require_ready()
+        self.readiness.require_independent_account_ready(operation="create_account_from_selection")
         resolved = self.authority.resolve_product(
             package_id=request.package_id,
             runtime_profile_version_id=request.runtime_profile_version_id,
-            execution_policy_version_id=request.execution_policy_version_id,
         )
         account, scope, release, binding = self.control.build_account_bundle(
             **self._account_bundle_kwargs(request=request, resolved=resolved, created_by=created_by)
@@ -442,7 +465,6 @@ class LocalSimProductControlPlaneService:
         resolved = self.authority.resolve_product(
             package_id=account.package_id,
             runtime_profile_version_id=request.runtime_profile_version_id,
-            execution_policy_version_id=request.execution_policy_version_id,
         )
         release, binding = self.control.create_successor_release(
             account_id=account_id,
@@ -459,7 +481,7 @@ class LocalSimProductControlPlaneService:
             tail_policy_sha256=resolved.tail_policy_sha256,
             release_validation_evidence=resolved.release_validation_evidence(),
             release_metadata={"localsim_runtime_profile_config": resolved.runtime_profile_version.config_json},
-            requested_execution_policy_audit=request.requested_execution_policy_audit,
+            requested_execution_policy_audit=self._requested_policy_audit(request),
             effective_from=request.effective_from,
             created_by=created_by,
             created_reason=request.created_reason,
@@ -469,7 +491,7 @@ class LocalSimProductControlPlaneService:
     def create_replay(
         self, request: LocalSimReplayCreateRequestV1, *, created_by: str
     ) -> LocalSimControlResponseV1:
-        self.readiness.require_ready()
+        self.readiness.require_independent_account_ready(operation="create_historical_replay")
         if request.selection_input_source_mode is not None:
             from .localsim_input_source_plan import request_identity
             try:
@@ -482,18 +504,54 @@ class LocalSimProductControlPlaneService:
                 raise DataUnavailableError(str(exc), context=context) from exc
         return self._create_replay(request, created_by=created_by)
 
-    def _create_planned_replay(self, request, *, created_by):
-        from .localsim_input_source_plan import frozen_source_plan, request_identity
-        previous = self.repository.find_replay_by_source_request(request_identity(request))
-        if previous is not None:
-            release = self.repository.get_release(previous.release_id)
-            frozen_source_plan(release, job=previous)
-            return LocalSimControlResponseV1(account=self.repository.get_account(previous.simulation_account_id),
-                ledger_scope=self.repository.get_ledger_scope(previous.simulation_account_id), release=release,
-                binding=self.repository.get_binding(previous.binding_id), replay=previous)
-        return self._create_replay(request, created_by=created_by)
+    def prepare_replay(
+        self, request: LocalSimReplayPrepareRequestV1, *, created_by: str
+    ) -> LocalSimControlResponseV1:
+        from .localsim_input_source_plan import request_identity
 
-    def _create_replay(self, request, *, created_by):
+        key = request_identity(request)
+        try:
+            with self.repository.source_plan_creation(key):
+                existing = self._read_planned_replay(key)
+                if existing is not None:
+                    return existing
+                self.readiness.require_independent_account_ready(operation="prepare_historical_replay")
+                resolved = self.authority.resolve_replay_preparation(package_id=request.package_id, created_by=created_by)
+                create_request = LocalSimReplayCreateRequestV1(
+                    package_id=request.package_id, account_name=request.account_name, initial_capital=request.initial_capital,
+                    runtime_profile_version_id=resolved.runtime_profile_version.profile_version_id,
+                    execution_policy_version_id=resolved.execution_policy.policy_id,
+                    effective_from=request.start_trade_date, effective_to=request.end_trade_date,
+                    start_trade_date=request.start_trade_date, end_trade_date=request.end_trade_date,
+                )
+                return self._create_replay(
+                    create_request, created_by=created_by, preparation_sha256=key, resolved=resolved,
+                )
+        except (SourcePlanError, FrozenDatasetError) as exc:
+            context = exc.receipt if isinstance(exc, SourcePlanError) else {**exc.context, "reason_code": exc.reason_code}
+            raise DataUnavailableError(str(exc), context=context) from exc
+
+    def _create_planned_replay(self, request, *, created_by):
+        from .localsim_input_source_plan import request_identity
+
+        existing = self._read_planned_replay(request_identity(request))
+        return existing if existing is not None else self._create_replay(request, created_by=created_by)
+
+    def _read_planned_replay(self, request_sha256):
+        from .localsim_input_source_plan import frozen_source_plan
+
+        previous = self.repository.find_replay_by_source_request(request_sha256)
+        if previous is None:
+            return None
+        release = self.repository.get_release(previous.release_id)
+        frozen_source_plan(release, job=previous)
+        return LocalSimControlResponseV1(
+            account=self.repository.get_account(previous.simulation_account_id),
+            ledger_scope=self.repository.get_ledger_scope(previous.simulation_account_id), release=release,
+            binding=self.repository.get_binding(previous.binding_id), replay=previous,
+        )
+
+    def _create_replay(self, request, *, created_by, preparation_sha256=None, resolved=None):
         from .localsim_input_source_plan import (
             PLAN_KEY, REQUEST_KEY, freeze_replay_plan, freeze_source_calendar, request_identity,
         )
@@ -505,11 +563,11 @@ class LocalSimProductControlPlaneService:
             start_trade_date=request.start_trade_date,
             end_trade_date=request.end_trade_date,
         )
-        resolved = self.authority.resolve_product(
-            package_id=request.package_id,
-            runtime_profile_version_id=request.runtime_profile_version_id,
-            execution_policy_version_id=request.execution_policy_version_id,
-        )
+        if resolved is None:
+            resolved = self.authority.resolve_product(
+                package_id=request.package_id,
+                runtime_profile_version_id=request.runtime_profile_version_id,
+            )
         kwargs = self._account_bundle_kwargs(request=request, resolved=resolved, created_by=created_by)
         profile = LocalSimRuntimeProfileConfigV1.model_validate(resolved.runtime_profile_version.config_json)
         if profile.canonical_pit_authority_profile is None:
@@ -520,10 +578,12 @@ class LocalSimProductControlPlaneService:
         kwargs["effective_to"] = request.end_trade_date
         if source.file_binding is not None:
             kwargs["release_metadata"][FILE_BINDING_KEY] = source.file_binding
+        if preparation_sha256 is not None:
+            kwargs["replay_preparation_sha256"] = preparation_sha256
         account, scope, release, binding = self.control.build_account_bundle(**kwargs)
         if planned:
             from dataclasses import replace
-            key = request_identity(request)
+            key = preparation_sha256 or request_identity(request)
             plan = freeze_replay_plan(mode=request.selection_input_source_mode, run_id="lsinput_" + key[:32],
                 manifest=self.authority.package_repository.get(request.package_id).current_manifest(),
                 runtime_config=release.release_config_json["metadata"]["selection_runtime_config"],
@@ -568,13 +628,37 @@ class LocalSimProductControlPlaneService:
     def transition_account(
         self, *, account_id: str, action: Literal["pause", "resume", "retire"], expected_version: int
     ) -> LocalSimControlResponseV1:
-        self.readiness.require_ready()
+        account = self.repository.get_account(account_id) if action == "resume" else None
+        preparation_sha256 = account.account_config_json.get("replay_preparation_sha256") if account else None
+        if preparation_sha256 is None:
+            self.readiness.require_ready()
+        else:
+            self.readiness.require_independent_account_ready(operation="resume_prepared_account")
+            if account.version == 1:
+                self._require_prepared_replay_start(account_id=account_id, preparation_sha256=preparation_sha256)
         handler = {
             "pause": self.control.pause_account,
             "resume": self.control.resume_account,
             "retire": self.control.retire_account,
         }[action]
         return LocalSimControlResponseV1(account=handler(account_id=account_id, expected_version=expected_version))
+
+    def _require_prepared_replay_start(self, *, account_id: str, preparation_sha256: str) -> None:
+        prepared = self._read_planned_replay(preparation_sha256)
+        if prepared is None or prepared.replay is None or prepared.replay.simulation_account_id != account_id:
+            raise InvalidStateTransitionError("Prepared replay receipt does not match this account",
+                                              context={"reason_code": "LOCALSIM_REPLAY_PREPARATION_MISMATCH"})
+        if prepared.replay.status is not LocalSimReplayStatus.CREATED:
+            raise InvalidStateTransitionError("Prepared replay no longer awaits start",
+                                              context={"reason_code": "LOCALSIM_REPLAY_NOT_AWAITING_START"})
+        release = prepared.release
+        resolved = self.authority.resolve_product(
+            package_id=release.package_id, runtime_profile_version_id=release.runtime_profile_version_id,
+            execution_policy_version_id=release.execution_policy_version_id,
+        )
+        if resolved.manifest_sha256 != release.manifest_sha256 or str(resolved.execution_policy.policy_sha256) != release.execution_policy_sha256:
+            raise InvalidStateTransitionError("Prepared replay policy identity changed",
+                                              context={"reason_code": "LOCALSIM_REPLAY_PREPARATION_MISMATCH"})
 
     def transition_accounts_bulk(
         self, request: LocalSimBulkLifecycleRequestV1
@@ -639,12 +723,19 @@ class LocalSimProductControlPlaneService:
             "tail_policy_sha256": resolved.tail_policy_sha256,
             "release_validation_evidence": resolved.release_validation_evidence(),
             "release_metadata": {"localsim_runtime_profile_config": resolved.runtime_profile_version.config_json},
-            "requested_execution_policy_audit": request.requested_execution_policy_audit,
+            "requested_execution_policy_audit": self._requested_policy_audit(request),
             "effective_from": request.effective_from,
             "effective_to": request.effective_to,
             "created_by": created_by,
             "created_reason": request.created_reason,
         }
+
+    @staticmethod
+    def _requested_policy_audit(request: Any) -> dict[str, Any] | None:
+        audit = dict(request.requested_execution_policy_audit or {})
+        if request.execution_policy_version_id != LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID:
+            audit["requested_policy_version_id"] = request.execution_policy_version_id
+        return audit or None
 
 
 def _unconfigured_historical_day_callback(job: LocalSimReplayJobV1, trade_date: date) -> None:

@@ -85,6 +85,7 @@ type MockState = {
   packagesStatus?: number;
   replayStatus?: number;
   schedulerStatus?: number;
+  preparedAccount?: typeof account & { account_config_json: { replay_preparation_sha256: string } };
   replays?: Array<typeof replay & { failure_code?: string; failure_context?: Record<string, unknown> }>;
 };
 
@@ -163,10 +164,20 @@ async function mockLocalSimApi(page: Page, requests: Array<{ method: string; pat
     }
     if (method === "GET" && path.startsWith("/simulation-runtime/localsim/replays/")) {
       if (state.replayStatus) return json(route, { detail: { code: "REPLAY_UNAVAILABLE", message: "回放记录暂不可用" } }, state.replayStatus);
-      return json(route, { ok: true, replay: state.replays?.[0] || replay });
+      return json(route, { ok: true, replay: state.replays?.[0] || replay, account: state.preparedAccount });
     }
     if (method === "POST" && path === "/simulation-runtime/localsim/replays") {
       return json(route, { ok: true, schema_version: "localsim_control_response_v1", account, replay });
+    }
+    if (method === "POST" && path === "/simulation-runtime/localsim/replays/prepare") {
+      state.preparedAccount = {
+        ...account, status: "PAUSED", account_config_json: { replay_preparation_sha256: "a".repeat(64) },
+      };
+      return json(route, { ok: true, schema_version: "localsim_control_response_v1", account: state.preparedAccount, replay });
+    }
+    if (method === "POST" && path === `/simulation-runtime/localsim/accounts/${account.account_id}/resume` && state.preparedAccount) {
+      state.preparedAccount = { ...state.preparedAccount, status: "ACTIVE", version: 2 };
+      return json(route, { ok: true, schema_version: "localsim_control_response_v1", account: state.preparedAccount });
     }
     return json(route, { detail: { code: "UNMOCKED", message: `${method} ${path}` } }, 404);
   });
@@ -185,20 +196,28 @@ test("LocalSIM UI uses only the successor control plane and never calls session 
     schema_version: "localsim_account_create_request_v1",
     package_id: account.package_id,
     runtime_profile_version_id: profileVersion.profile_version_id,
-    execution_policy_version_id: "execpol_ui_contract",
   });
-  expect(JSON.stringify(create?.body)).not.toMatch(/manifest_sha256|admission_receipt_id|release_id|binding_id|ledger_scope|policy_json/);
+  expect(JSON.stringify(create?.body)).not.toMatch(/manifest_sha256|admission_receipt_id|release_id|binding_id|ledger_scope|policy_json|execution_policy_version_id/);
+  expect(requests.some((item) => item.path.endsWith("/execution-policies"))).toBe(false);
 
   await page.goto("/simulation/localsim/replays?package_id=pkg_ui_contract");
   await expect(page.getByRole("heading", { name: "历史回放", exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "创建历史回放" })).toBeEnabled();
-  await page.getByRole("button", { name: "创建历史回放" }).click();
-  const replayCreate = requests.find((item) => item.method === "POST" && item.path.endsWith("/localsim/replays"));
+  await expect(page.getByRole("button", { name: "准备回放" })).toBeEnabled();
+  await page.getByRole("button", { name: "准备回放" }).click();
+  await expect(page.getByText("回放准备完成，等待启动。")).toBeVisible();
+  const replayCreate = requests.find((item) => item.method === "POST" && item.path.endsWith("/localsim/replays/prepare"));
   expect(replayCreate?.body).toMatchObject({
-    schema_version: "localsim_replay_create_request_v1",
+    schema_version: "localsim_replay_prepare_request_v1",
     end_trade_date: "2026-08-28",
   });
-  expect(JSON.stringify(replayCreate?.body)).not.toMatch(/historical_source_id|selection_input_source_mode|source_sha256|calendar_snapshot|day_engine|cursor|safe_boundary/);
+  expect(JSON.stringify(replayCreate?.body)).not.toMatch(/historical_source_id|selection_input_source_mode|source_sha256|calendar_snapshot|day_engine|cursor|safe_boundary|runtime_profile_version_id|execution_policy_version_id/);
+
+  await page.getByRole("button", { name: "查看本次回放" }).click();
+  await expect(page.getByText("已准备，待启动")).toBeVisible();
+  expect(requests.filter(item => item.method === "POST" && item.path.endsWith("/resume"))).toEqual([]);
+  await page.getByRole("button", { name: "开始回放" }).click();
+  await expect(page.getByRole("button", { name: "开始回放" })).toHaveCount(0);
+  expect(requests.filter(item => item.method === "POST" && item.path.endsWith("/resume"))).toHaveLength(1);
 
   const inventory = requests.map((item) => `${item.method} ${item.path}`);
   expect(inventory.join("\n")).not.toMatch(/\/paper-v2\/(portfolios|sessions|replay|auto-run|scheduler)/);
@@ -231,8 +250,9 @@ for (const path of ["/simulation/localsim/configure", "/simulation/localsim/repl
     await mockLocalSimApi(page, requests, state);
     await page.goto(path);
     await expect(page.getByText("切流条件 · 有 1 个交易日正在执行，切流暂时等待", { exact: true })).toBeVisible();
-    const create = page.getByRole("button", { name: path.endsWith("replays") ? "创建历史回放" : "创建模拟账户", exact: true });
-    await expect(create).toBeDisabled();
+    const isReplayPage = path.endsWith("replays");
+    const create = page.getByRole("button", { name: isReplayPage ? "准备回放" : "创建模拟账户", exact: true });
+    await expect(create).toBeEnabled();
     await page.getByLabel("账户名称", { exact: true }).fill("保持我的输入");
     await expect(page.getByText("in_flight_economic_run_count:1", { exact: false })).not.toBeVisible();
     state.readiness = { ...readiness };
