@@ -234,7 +234,7 @@ class LocalSimProductAuthority:
         native = manifest.source_evidence.get("r2719") or {}
         account = native.get("accounts", {}).get(clock)
         if not isinstance(account, Mapping):
-            self._fail("Account decision package is missing its verified default clock",
+            self._fail("Account decision package requires the verified pre-order dividend clock",
                        "LOCALSIM_REPLAY_DEFAULT_PROFILE_UNRESOLVED", package_id=manifest.package_id)
         original = account["original_profile"]
         audit_ref = account["tapes"][AUDIT]
