@@ -68,9 +68,11 @@ from backend.services.advisory_universe import (
     advisory_universe_catalog,
 )
 from backend.routers.advisory_workbench import router as workbench_router
+from backend.routers.advisory_account_decision import router as account_decision_router
 
 router = APIRouter(prefix="/advisory", tags=["advisory"])
 router.include_router(workbench_router)
+router.include_router(account_decision_router)
 LOGGER = logging.getLogger(__name__)
 
 

@@ -135,7 +135,7 @@ export function HistoricalRangeResearchView({ prefillProgramId }: Props) {
             <Play size={16} aria-hidden /> {model.mutating ? "正在持久化..." : "开始历史验证"}
           </button>
         </div>
-        <p className="ahr-context">只生成历史研究证据，不运行账户、订单、模拟盘或当前荐股。一个 batch 内的 Program 独立执行，失败不会覆盖其他 Program 的成功事实。</p>
+        <p className="ahr-context">只生成荐股历史证据，不发送当前荐股或产生真实成交。分角色策略使用本次回放独立的参考状态，默认空仓、参考资金 500 万元；各 Program 的历史结果独立保存。</p>
         <ErrorPanel error={model.error} />
         {model.loading ? <div className="ahr-state" data-testid="historical-range-loading">正在读取 Program、已准入策略包与任务...</div> : null}
         <div className="ahr-create-grid">
@@ -156,11 +156,14 @@ export function HistoricalRangeResearchView({ prefillProgramId }: Props) {
             {researchRows.map((row, index) => (
               <div className="ahr-research-row" key={row.id}>
                 <input className="pv2-input" aria-label={`研究配置 ${index + 1} 名称`} placeholder="研究配置名称" value={row.name} onChange={(event) => setResearchRows((current) => current.map((item) => item.id === row.id ? { ...item, name: event.target.value } : item))} />
-                <select className="pv2-select" aria-label={`研究配置 ${index + 1} 策略包`} value={row.packageId} onChange={(event) => setResearchRows((current) => current.map((item) => item.id === row.id ? { ...item, packageId: event.target.value } : item))}>
+                <select className="pv2-select" aria-label={`研究配置 ${index + 1} 策略包`} value={row.packageId} onChange={(event) => {
+                  const selected = model.options?.admitted_packages.find((pkg) => pkg.package_id === event.target.value);
+                  setResearchRows((current) => current.map((item) => item.id === row.id ? { ...item, packageId: event.target.value, targetCount: selected?.target_count_default ?? item.targetCount } : item));
+                }}>
                   <option value="">选择一个已准入包</option>
-                  {(model.options?.admitted_packages || []).map((pkg) => <option value={pkg.package_id} key={pkg.package_id}>{pkg.name} / {pkg.alpha_mode} / {pkg.component_count} legs</option>)}
+                  {(model.options?.admitted_packages || []).map((pkg) => <option value={pkg.package_id} key={pkg.package_id}>{pkg.name} / {pkg.decision_method ? `分角色决策 / ${pkg.component_count} 个角色` : `${pkg.alpha_mode} / ${pkg.component_count} legs`}</option>)}
                 </select>
-                <input className="pv2-input" aria-label={`研究配置 ${index + 1} 目标数量`} type="number" min={1} max={100} value={row.targetCount} onChange={(event) => setResearchRows((current) => current.map((item) => item.id === row.id ? { ...item, targetCount: Number(event.target.value) } : item))} />
+                <input className="pv2-input" aria-label={`研究配置 ${index + 1} 目标数量`} type="number" min={1} max={100} value={row.targetCount} readOnly={Boolean(model.options?.admitted_packages.find((pkg) => pkg.package_id === row.packageId)?.decision_method)} title="分角色策略沿用已验运行档案的目标数量" onChange={(event) => setResearchRows((current) => current.map((item) => item.id === row.id ? { ...item, targetCount: Number(event.target.value) } : item))} />
                 <button className="pv2-button-ghost" onClick={() => setResearchRows((current) => current.filter((item) => item.id !== row.id))} type="button">移除</button>
               </div>
             ))}

@@ -15,6 +15,7 @@ import psycopg2
 import psycopg2.extras
 from psycopg2.pool import ThreadedConnectionPool
 from pydantic import ValidationError
+from backend.services.trading_core.errors import PackageAssetInvalidError, StrategyPackageValidationError, UnsupportedFeatureError
 
 from backend.services.strategy_package.advisory_input_projection import (
     AdvisoryInputProjectionError,
@@ -158,6 +159,15 @@ def build_historical_range_candidate_producer(
         repo_root=repository_root, safe_artifact_roots=(task_runtime_root, package_asset_root),
         temporary_root=Path("X:/AIstock_temp/advisory_inference_bridge"),
     )
+    from backend.services.advisory_account_decision.service import AdvisoryAccountDecisionService
+    from backend.services.advisory_account_decision.repository import AdvisoryAccountSnapshotRepository
+    def account_worker():
+        from backend.services.strategy_package.account_decision_worker import AccountDecisionWorker
+        return AccountDecisionWorker(repo_root=repository_root,asset_store=LocalPackageAssetStore(root=package_asset_root),
+            temporary_root=Path("X:/AIstock_temp/ADVISORY/account-decision"))
+    account_decisions = AdvisoryAccountDecisionService(package_repository=package_repository,
+        snapshots=AdvisoryAccountSnapshotRepository(conn_factory=historical_read_only_connection_factory(conn_factory)),
+        worker_factory=account_worker)
     signal_preparation = build_historical_strategy_package_signal_preparation(
         package_reader=package_repository,
         package_asset_store=LocalPackageAssetStore(root=package_asset_root),
@@ -173,6 +183,7 @@ def build_historical_range_candidate_producer(
         source_verifier=PostgresHistoricalRangeSourceRevisionVerifier(conn_factory=conn_factory),
         artifact_store=HistoricalRangeArtifactStore(root=candidate_artifact_root),
         batch_inference_provider=batch_provider,
+        account_decision_service=account_decisions,
     )
 
 
@@ -571,6 +582,32 @@ _R5_SELECTION_CLOSURE = (
     "backend/services/strategy_package/selection_computation.py",
     "backend/services/strategy_package/selection_signal_preparation.py",
 )
+
+_ADVISORY_ACCOUNT_DECISION_CLOSURE = (
+    "backend/services/advisory_account_decision/contracts.py",
+    "backend/services/advisory_account_decision/repository.py",
+    "backend/services/advisory_account_decision/service.py",
+    "backend/services/advisory_account_decision/historical.py",
+    "backend/services/advisory_account_decision/transition.py",
+    "backend/services/advisory_account_decision/source_plan.py",
+    "backend/services/advisory_account_decision/historical_book.py",
+    "backend/services/advisory_account_decision/prediction_cache.py",
+    "backend/services/advisory_account_decision/replay_config.py",
+    "backend/services/strategy_package/account_decision_contract.py",
+    "backend/services/strategy_package/account_decision_worker.py",
+    "backend/services/strategy_package/account_decision_inference.py",
+    "backend/services/strategy_package/account_decision_features.py",
+    "backend/services/strategy_package/account_decision_sequences.py",
+    "backend/services/strategy_package/account_decision_model_probe.py",
+    "backend/services/strategy_package/r2719_graph_inputs.py",
+    "backend/services/strategy_package/r2719_account_decision.py",
+    "backend/services/strategy_package/r2719_policy.py",
+    "backend/services/trading_core/corporate_actions.py",
+    "backend/services/trading_core/corporate_action_source.py",
+    "backend/services/simulation_runtime/localsim_corporate_actions.py",
+)
+_R5_CODE_RELEASE_CLOSURE += _ADVISORY_ACCOUNT_DECISION_CLOSURE
+_R5_SELECTION_CLOSURE += _ADVISORY_ACCOUNT_DECISION_CLOSURE
 
 
 def build_historical_range_r5_application_service(
@@ -1017,6 +1054,8 @@ def _project_historical_range_options(conn_factory: Callable[[], Any]) -> dict[s
                            manifest_sha256, package_version, package_status
                     FROM strategy_pkg.package
                     WHERE package_status = ANY(%s)
+                       OR (package_status = 'DRAFT' AND
+                           manifest_json -> 'alpha_combination_policy' ->> 'method' = 'r2719_role_separated')
                     ORDER BY package_name, package_id
                     """,
                     (sorted(admitted_statuses),),
@@ -1027,8 +1066,18 @@ def _project_historical_range_options(conn_factory: Callable[[], Any]) -> dict[s
     for record in package_rows:
         if not _is_historical_range_package_ready(record):
             continue
+        role_option = {}
+        # Readiness already validated ordinary packages. Only the role option
+        # needs profile metadata; avoid parsing every weighted manifest again.
+        from backend.services.strategy_package.r2719_policy import R2719_COMBINATION
+        if (record["manifest_json"].get("alpha_combination_policy") or {}).get("method") == R2719_COMBINATION:
+            option_manifest = StrategyPackageManifest.model_validate(record["manifest_json"])
+            profile = option_manifest.source_evidence["r2719"]["accounts"]["PAY_DATE_BEFORE_ORDERS"]["original_profile"]
+            role_option = {"decision_method": option_manifest.alpha_combination_policy.method,
+                "target_count_default": profile["portfolio_policy"]["topk"]}
         packages.append(
             {
+                **role_option,
                 "package_id": str(record["package_id"]),
                 "name": str(record["package_name"]),
                 "alpha_mode": str(record["alpha_mode"]),
@@ -1057,17 +1106,27 @@ def _project_historical_range_options(conn_factory: Callable[[], Any]) -> dict[s
 def _is_historical_range_package_ready(record: dict[str, Any]) -> bool:
     try:
         manifest = StrategyPackageManifest.model_validate(record["manifest_json"])
+        from backend.services.strategy_package.account_decision_contract import uses_account_decision
+        if str(record.get("package_status")) == PackageStatus.DRAFT.value and not uses_account_decision(manifest):
+            return False
         if (
             manifest.package_id != str(record["package_id"])
             or manifest.package_version != str(record["package_version"])
             or manifest.manifest_sha256 != str(record["manifest_sha256"])
             or compute_manifest_sha256(manifest) != str(record["manifest_sha256"])
-            or set(manifest.alpha_combination_policy.weights)
-            != {component.alpha_id for component in manifest.alpha_components}
         ):
             return False
+        from backend.services.strategy_package.r2719_policy import R2719_COMBINATION
+        if manifest.alpha_combination_policy.method == R2719_COMBINATION:
+            from backend.services.strategy_package.account_decision_contract import account_decision_roles
+            from backend.services.strategy_package.frozen_runtime_self_check import require_runtime_asset_admission
+            account_decision_roles(manifest)
+            require_runtime_asset_admission(manifest)
+        elif set(manifest.alpha_combination_policy.weights) != {component.alpha_id for component in manifest.alpha_components}:
+            return False
         project_historical_range_inputs(manifest)
-    except (KeyError, ValidationError, AdvisoryInputProjectionError):
+    except (KeyError, ValidationError, AdvisoryInputProjectionError, PackageAssetInvalidError,
+            StrategyPackageValidationError, UnsupportedFeatureError):
         return False
     return True
 

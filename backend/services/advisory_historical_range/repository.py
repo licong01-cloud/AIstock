@@ -4260,6 +4260,17 @@ class PostgresHistoricalRangeRepository:
                     )
                 if attempt.attempt_no != int(day["attempt_no"]):
                     raise ValueError("successful day attempt_no differs from the active day attempt")
+                account_receipt = candidate_payload.raw_inference_receipt.get("advisory_account_decision_receipt")
+                if account_receipt is not None:
+                    from backend.services.advisory_account_decision.service import AdvisoryAccountDecisionService
+                    AdvisoryAccountDecisionService().verify_receipt(account_receipt,conn=conn)
+                    account_state = account_receipt.get("historical_account")
+                    if account_state is not None and (
+                        account_state["range_run_id"] != str(day["range_run_id"])
+                        or account_state["day_run_id"] != day_run_id
+                        or account_state["previous_day_receipt_sha256"] != day["previous_day_run_hash"]
+                    ):
+                        raise ValueError("Historical reference account differs from the locked native day/predecessor chain")
                 if list_version.range_run_id != str(day["range_run_id"]):
                     raise ValueError("list version belongs to a different range run")
                 if (

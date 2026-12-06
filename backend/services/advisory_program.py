@@ -2199,6 +2199,9 @@ class AdvisoryProgramService:
             target_trade_date=target_trade_date,
             selection_as_of_trade_date=decision_as_of_trade_date,
         )
+        # This receipt is an output of the native account adapter, never a
+        # caller-supplied selection override for a weighted strategy package.
+        config.pop("advisory_account_decision_receipt", None)
         if input_bindings is not None:
             if set(input_bindings) != set(bound_program.package_ids):
                 raise RuntimeConfigInvalidError("forward input bindings differ from active packages")
@@ -2220,6 +2223,10 @@ class AdvisoryProgramService:
             data_source=data_source,
             runtime_config=config,
         )
+        # Account decisions carry their exact snapshot/plan into the same
+        # forward publication transaction, rather than losing it in a view.
+        if "advisory_account_decision_receipt" in run.runtime_config:
+            config["advisory_account_decision_receipt"] = run.runtime_config["advisory_account_decision_receipt"]
         return bound_program, binding, run, config
 
     def evaluate_forward_settlement(
@@ -2230,6 +2237,7 @@ class AdvisoryProgramService:
         candidates: list[AdvisoryCandidate],
         market_by_symbol: Mapping[str, AdvisoryMarketMark],
         active_episodes: list[AdvisoryEpisode],
+        account_decision_receipt: dict[str, Any] | None = None,
     ) -> AdvisoryReviewResult:
         if any(mark.trade_date != target_trade_date for mark in market_by_symbol.values()):
             raise RuntimeConfigInvalidError("forward settlement market marks must match target_trade_date")
@@ -2246,6 +2254,7 @@ class AdvisoryProgramService:
                 target_trade_date=target_trade_date,
                 symbol=candidate.symbol,
             ),
+            account_decision_receipt=account_decision_receipt,
         )
 
     def active_episode_objects(self, program_id: str) -> list[AdvisoryEpisode]:
@@ -3249,6 +3258,7 @@ class AdvisoryProgramService:
         preview: bool,
         episode_identity_allocator: Callable[[AdvisoryTransitionCandidateV1], str] | None = None,
         execution_trade_date: date | None = None,
+        account_decision_receipt: dict[str, Any] | None = None,
     ) -> AdvisoryReviewResult:
         """Project current Advisory inputs through the shared lifecycle engine.
 
@@ -3327,7 +3337,14 @@ class AdvisoryProgramService:
             )
             for episode in active_episodes
         )
-        transition = AdvisoryListTransitionEngine().transition(
+        transition_builder = AdvisoryListTransitionEngine().transition
+        account_args = {}
+        if account_decision_receipt is not None:
+            from backend.services.advisory_account_decision.transition import account_plan_transition
+            transition_builder = account_plan_transition
+            account_args["receipt"] = account_decision_receipt
+        transition = transition_builder(
+            **account_args,
             policy=policy,
             decision_trade_date=trade_date,
             candidates=tuple(transition_candidates),
@@ -3519,6 +3536,26 @@ class AdvisoryProgramService:
             else:
                 raise RuntimeConfigInvalidError("shared transition returned an unsupported current action")
 
+        if account_decision_receipt is not None:
+            native_by_symbol = {item.symbol: item for item in transition.decisions}
+            account_evidence = {
+                "account_id": account_decision_receipt["snapshot"]["account_id"],
+                "snapshot_sha256": account_decision_receipt["snapshot"]["snapshot_sha256"],
+                "receipt_sha256": account_decision_receipt["receipt_sha256"],
+                "price_basis": "RECOMMENDATION_REFERENCE_NOT_ACCOUNT_COST",
+                "execution_evidence_level": "REFERENCE_HYPOTHETICAL_NOT_ACCOUNT_FILL",
+            }
+            decisions = [replace(item,
+                reason_code=native_by_symbol[item.symbol].reason_code,
+                rank=None if evidence_by_symbol[item.symbol].component_scores.get("rank_status") == "UNKNOWN_UNSCORED_ACCOUNT_HOLDING" else item.rank,
+                evidence_json={**item.evidence_json, "account_decision": account_evidence},
+                operation_advice_json={**item.operation_advice_json, "account_decision": account_evidence,
+                    "reason_code": native_by_symbol[item.symbol].reason_code,
+                    "account_orders": [order for order in account_decision_receipt["plan"]["orders"] if order["symbol"] == item.symbol],
+                    "human_label": "按已绑定账户的原始计划跟踪；价格及收益为荐股参考，非账户成交"})
+                for item in decisions]
+            snapshots = [replace(item, evidence_json={**item.evidence_json, "account_decision": account_evidence})
+                         for item in snapshots]
         latest = _latest_by_episode_id(snapshots)
         status_program = replace(program, last_review_status=review_status, latest_review_trade_date=trade_date)
         metrics = compute_program_metrics(status_program, latest, now=self._now_provider())
@@ -3587,6 +3624,15 @@ class AdvisoryProgramService:
         if selection_run_id:
             run = self.selection_service.get_run(selection_run_id)
         else:
+            package_reader = getattr(self.selection_service, "package_repository", None)
+            if len(program.package_ids) == 1 and package_reader is not None:
+                from backend.services.strategy_package.r2719_policy import R2719_COMBINATION
+                manifest = package_reader.get(program.package_ids[0]).current_manifest()
+                if manifest.alpha_combination_policy.method == R2719_COMBINATION:
+                    from backend.services.advisory_account_decision.selection import run_account_selection
+                    return run_account_selection(package_id=program.package_ids[0], program=program,
+                        trade_date=trade_date, data_source=data_source, config=runtime_config,
+                        selection_service=self.selection_service)
             mode = _selection_mode_for_package_mode(program.package_mode)
             config = self._review_runtime_config(program, runtime_config)
             if mode == SelectionMode.WEIGHTED_FUSION:

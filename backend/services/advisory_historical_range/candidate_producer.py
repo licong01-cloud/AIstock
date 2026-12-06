@@ -85,6 +85,7 @@ class HistoricalRangeCandidateProducer:
         artifact_store: HistoricalRangeArtifactStore,
         projector: HistoricalRangeCandidateProjector | None = None,
         batch_inference_provider: Any | None = None,
+        account_decision_service: Any | None = None,
     ) -> None:
         dependencies = (signal_preparation, computation, providers, source_verifier, artifact_store)
         if any(item is None for item in dependencies):
@@ -97,6 +98,24 @@ class HistoricalRangeCandidateProducer:
         self._artifact_store = artifact_store
         self._projector = projector or HistoricalRangeCandidateProjector()
         self._batch_inference_provider = batch_inference_provider
+        self._account_decision_service = account_decision_service
+        self._prepared_role_plans: set[str] = set()
+
+    def prepare_account_role_predictions(self, *, request_payload, program):
+        from backend.services.advisory_account_decision.prediction_cache import AdvisoryRolePredictionCache
+        plan = program.selection_input_source_plan
+        if plan["plan_hash"] in self._prepared_role_plans:
+            return
+        service = self._account_decision_service
+        if service is None:
+            raise RuntimeConfigInvalidError("Historical role predictions require their native account service")
+        manifest, _, _ = service.resolve(package_id=program.package_id,config=program.runtime_config,
+            target_count=program.program_config["target_count"])
+        cache = AdvisoryRolePredictionCache(root=self._artifact_store.root,service=service)
+        receipts = cache.prepare(manifest=manifest,plan=plan)
+        logging.getLogger(__name__).info("Advisory account role range prepared plan=%s blocks=%s seconds=%s",
+            plan["plan_hash"],len(receipts),sum(row["seconds"] for row in receipts))
+        self._prepared_role_plans.add(plan["plan_hash"])
 
     def produce_dates(self, *, request_payload, research_program_id: str,
                       decision_trade_dates: tuple[date, ...], current_trade_date: date,
@@ -137,6 +156,13 @@ class HistoricalRangeCandidateProducer:
         """Prepare candidates while the historical account/list writer stays outside the batch."""
         plan = self._source_plan(request_payload, research_program_id)
         if plan is None:
+            return None
+        program = next(p for p in request_payload.resolved_request.frozen_programs
+                       if p.research_program_id == research_program_id)
+        if getattr(program.admitted_package_projection,"account_decision_method",None) == "r2719_role_separated":
+            # Account decisions require the immediately preceding committed day.
+            # Only model scores can be prepared ahead of that ordered writer.
+            self.prepare_account_role_predictions(request_payload=request_payload, program=program)
             return None
         return self._produce_prediction_blocks(
             request_payload=request_payload, research_program_id=research_program_id,
@@ -199,7 +225,7 @@ class HistoricalRangeCandidateProducer:
         return plan
 
     def produce(self, *, request_payload, research_program_id: str, decision_trade_date: date,
-                request_artifact_ref=None, expected_candidate_ref=None) -> HistoricalRangeCandidateProductionResultV1:
+                request_artifact_ref=None, expected_candidate_ref=None, historical_context=None) -> HistoricalRangeCandidateProductionResultV1:
         plan = self._source_plan(request_payload, research_program_id)
         scope = (self._batch_inference_provider.batch_dates(
             trade_dates=(decision_trade_date,), run_id=plan["run_id"],
@@ -207,7 +233,7 @@ class HistoricalRangeCandidateProducer:
         with scope:
             return self._produce(request_payload=request_payload, research_program_id=research_program_id,
                 decision_trade_date=decision_trade_date, request_artifact_ref=request_artifact_ref,
-                expected_candidate_ref=expected_candidate_ref)
+                expected_candidate_ref=expected_candidate_ref, historical_context=historical_context)
 
     def revalidate_candidate(self, *, request_payload, research_program_id, decision_trade_date,
                              request_artifact_ref, candidate_ref):
@@ -223,6 +249,7 @@ class HistoricalRangeCandidateProducer:
         decision_trade_date: date,
         request_artifact_ref: HistoricalRangeArtifactRefV1 | None = None,
         expected_candidate_ref: HistoricalRangeArtifactRefV1 | None = None,
+        historical_context=None,
     ) -> HistoricalRangeCandidateProductionResultV1:
         resolved = request_payload.resolved_request
         program = next(
@@ -280,6 +307,30 @@ class HistoricalRangeCandidateProducer:
             source_refs=source_refs,
             artifact_store=self._artifact_store,
         )
+        if getattr(program.admitted_package_projection,"account_decision_method",None) == "r2719_role_separated":
+            if self._account_decision_service is None:
+                raise RuntimeConfigInvalidError("Historical role decisions have no native account service")
+            from backend.services.advisory_account_decision.historical import produce_role_candidate
+            prepared = None
+            if expected_candidate_ref is None and historical_context is not None:
+                from backend.services.advisory_account_decision.prediction_cache import AdvisoryRolePredictionCache
+                service = self._account_decision_service
+                manifest,_,_=service.resolve(package_id=program.package_id,config=runtime_config,
+                    target_count=program.program_config["target_count"])
+                prepared = AdvisoryRolePredictionCache(root=self._artifact_store.root,service=service).for_day(
+                    manifest=manifest,plan=plan,day=decision_trade_date)
+            result = produce_role_candidate(service=self._account_decision_service,artifact_store=self._artifact_store,
+                request_payload=request_payload,program=program,runtime_config=runtime_config,
+                decision_trade_date=decision_trade_date,range_run_id=range_run_id,day_run_id=day_run_id,
+                source_refs=source_refs,request_artifact_ref=request_artifact_ref,
+                prepared=prepared,historical_context=historical_context,
+                expected_candidate_ref=expected_candidate_ref)
+            final_refs = self._source_verifier.verify_program_day(catalog=request_payload.source_revision_catalog,
+                research_program_id=program.research_program_id,package_id=program.package_id,component_ids=component_ids,
+                decision_trade_date=decision_trade_date,source_roles=source_roles)
+            if final_refs != source_refs:
+                raise ArtifactGenerationFailedError("Historical role source refs changed during computation")
+            return result
         from .historical_predictions import capture_historical_scores, historical_scores, publish_prediction_day
 
         with capture_historical_scores(enabled=plan is not None):

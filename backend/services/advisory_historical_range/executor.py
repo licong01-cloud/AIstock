@@ -338,7 +338,12 @@ class HistoricalRangeDayExecutor:
             predecessor = self._repository.load_predecessor_state(day_run_id=claim.day_run_id)
             _validate_predecessor_against_claim(claim=claim, predecessor=predecessor)
             candidate_ref = self._repository.load_reusable_candidate_ref(day_run_id=claim.day_run_id)
-            if candidate_ref is None:
+            if candidate_ref is None and getattr(program.admitted_package_projection,"account_decision_method",None):
+                self._candidate_producer.prepare_account_role_predictions(request_payload=request_payload,program=program)
+                candidate_ref = self._candidate_producer.produce(request_payload=request_payload,
+                    research_program_id=claim.research_program_id,decision_trade_date=claim.decision_trade_date,
+                    request_artifact_ref=claim.request_ref,historical_context=predecessor).candidate_artifact_ref
+            elif candidate_ref is None:
                 candidate_ref = self._produce_prefetched_candidates(
                     request_payload=request_payload,
                     claim=claim,
@@ -368,7 +373,8 @@ class HistoricalRangeDayExecutor:
                 request_ref=claim.request_ref,
                 included_symbols={
                     item.symbol for item in candidate_payload.candidates if item.membership_status == "INCLUDED"
-                },
+                } | set(candidate_payload.raw_inference_receipt.get("advisory_account_decision_receipt",{})
+                        .get("snapshot",{}).get("holdings",{})),
                 previous_marks_by_symbol=previous_marks,
                 predecessor_day_receipt_ref=claim.previous_day_receipt_ref,
                 decision_cutoff=_decision_cutoff(claim.decision_trade_date),

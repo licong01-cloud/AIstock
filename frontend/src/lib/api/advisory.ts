@@ -817,6 +817,8 @@ export type HistoricalRangeOptions = {
     name: string;
     alpha_mode: "single_alpha" | "multi_alpha";
     component_count: number;
+    decision_method?: "r2719_role_separated";
+    target_count_default?: number;
     manifest_sha256: string;
     package_version: string;
   }>;
@@ -1078,6 +1080,8 @@ function requireHistoricalRangeOptions(value: unknown): HistoricalRangeOptions {
       || !Number.isInteger(item.component_count)
       || (item.alpha_mode === "single_alpha" && item.component_count !== 1)
       || (item.alpha_mode === "multi_alpha" && Number(item.component_count) < 2)
+      || (item.decision_method !== undefined && item.decision_method !== "r2719_role_separated")
+      || (item.target_count_default !== undefined && (!Number.isInteger(item.target_count_default) || Number(item.target_count_default) < 1))
       || !/^[0-9a-f]{64}$/.test(String(item.manifest_sha256)))) {
     throw historicalRangeContractError("options.identity");
   }

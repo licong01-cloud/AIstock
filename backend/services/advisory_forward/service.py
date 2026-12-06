@@ -592,11 +592,18 @@ class AdvisoryForwardService:
             )
             previous_items = self.program_service.repository.list_version_items(previous_list.list_version_id) if previous_list else []
             candidates = candidates_from_selection_run(selection_run)
-            candidates, runtime_config = self.program_service.apply_universe_admission(
-                candidates,
-                trade_date=target_date,
-                runtime_config=runtime_config,
-            )
+            account_receipt = runtime_config.get("advisory_account_decision_receipt")
+            if account_receipt is not None:
+                universe = runtime_config.get("universe_selection") or {}
+                if universe.get("mode", "stock_universe") != "stock_universe" or universe.get("pool_ids"):
+                    raise DataUnavailableError("Account role decisions require their complete native PIT pool",
+                        context={"reason_code":"ADVISORY_ACCOUNT_UNIVERSE_CONFLICT"})
+            else:
+                candidates, runtime_config = self.program_service.apply_universe_admission(
+                    candidates,
+                    trade_date=target_date,
+                    runtime_config=runtime_config,
+                )
             review_run_id = _stable_id(
                 "advrun",
                 program.program_id,
@@ -616,6 +623,7 @@ class AdvisoryForwardService:
                 previous_list=previous_list,
                 previous_items=previous_items,
                 universe_receipt=runtime_config.get("advisory_universe_receipt"),
+                account_decision_receipt=account_receipt,
             )
             review_run = AdvisoryReviewRun(
                 review_run_id=review_run_id,
@@ -672,6 +680,8 @@ class AdvisoryForwardService:
                 "items": [list_item_to_dict(item) for item in items],
                 "input_readiness": summaries(input_bindings),
             }
+            if account_receipt is not None:
+                publication_payload["advisory_account_decision_receipt"] = account_receipt
             committed = self.repository.commit_publication(
                 forward_run_id=str(persisted["forward_run_id"]),
                 expected_program_version=program.version,
@@ -1013,6 +1023,13 @@ class AdvisoryForwardService:
             candidates,
             publication_payload.get("items"),
         )
+        account_receipt = publication_payload.get("advisory_account_decision_receipt")
+        if account_receipt is not None:
+            observed = {item.symbol for item in candidates}
+            for symbol in set(account_receipt["snapshot"]["holdings"]) - observed:
+                candidates.append(AdvisoryCandidate(symbol=symbol,
+                    rank=max((item.rank for item in candidates),default=0)+1,
+                    component_scores={"rank_status":"UNKNOWN_UNSCORED_ACCOUNT_HOLDING"}))
         active_episodes = self.program_service.active_episode_objects(program_id)
         active_hash = _active_episode_state_hash(active_episodes)
         terminal = self._terminal_settlement(str(persisted["forward_run_id"]))
@@ -1034,6 +1051,7 @@ class AdvisoryForwardService:
             candidates=candidates,
             market_by_symbol=marks,
             active_episodes=active_episodes,
+            **({"account_decision_receipt":account_receipt} if account_receipt is not None else {}),
         )
         if result.review_status == "WAITING_DATA":
             waiting_symbols = sorted(
@@ -1206,7 +1224,15 @@ def _build_publication_list(
     previous_list: AdvisoryRecommendationListVersion | None,
     previous_items: list[AdvisoryRecommendationListItem],
     universe_receipt: Mapping[str, Any] | None = None,
+    account_decision_receipt: Mapping[str, Any] | None = None,
 ) -> tuple[AdvisoryRecommendationListVersion, list[AdvisoryRecommendationListItem]]:
+    if account_decision_receipt is not None:
+        from backend.services.advisory_account_decision.forward import build_forward_account_list
+        return build_forward_account_list(receipt=dict(account_decision_receipt),program=program,
+            binding_version_id=binding_version_id,review_run_id=review_run_id,target_trade_date=target_trade_date,
+            decision_as_of_trade_date=decision_as_of_trade_date,selection_run_id=selection_run_id,candidates=candidates,
+            active_episodes=active_episodes,previous_list=previous_list,previous_items=previous_items,
+            universe_receipt=universe_receipt)
     previous_by_symbol = {item.symbol: item for item in previous_items}
     active_by_symbol = {item.symbol: item for item in active_episodes}
     list_version_id = _stable_id(

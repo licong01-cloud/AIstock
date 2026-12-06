@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -113,6 +113,28 @@ class HistoricalRangeListTransitionAdapter:
                 marks=marks,
             )
         )
+        account_receipt = candidate_payload.raw_inference_receipt.get("advisory_account_decision_receipt")
+        if account_receipt is not None:
+            if (getattr(program.admitted_package_projection,"account_decision_method",None) != account_receipt["decision_method"]
+                    or account_receipt["package_id"] != program.package_id
+                    or account_receipt["manifest_sha256"] != program.manifest_sha256):
+                raise HistoricalRangeContractError("ADVISORY_ACCOUNT_LIST_METHOD_MISMATCH",
+                    "Account plan does not match the frozen program's native decision method")
+            scored_symbols = {item.symbol for item in candidate_payload.candidates if item.alpha_raw_score is not None}
+            candidates = [replace(item, score=None, evidence={**(item.evidence or {}),
+                "rank_status":"UNKNOWN_UNSCORED_ACCOUNT_HOLDING"})
+                if item.symbol not in scored_symbols and item.symbol in account_receipt["snapshot"]["holdings"]
+                else item for item in candidates]
+            known_symbols = {item.symbol for item in candidates}
+            for symbol in sorted(set(account_receipt["snapshot"]["holdings"]) - known_symbols):
+                mark = marks.get(symbol)
+                candidates.append(AdvisoryTransitionCandidateV1(symbol=symbol,
+                    rank=len(candidate_payload.candidates)+1,score=None,
+                    entry_mark=float(mark.normalized_reference_mark) if mark and mark.availability == "AVAILABLE" else None,
+                    exit_mark=float(mark.normalized_reference_mark) if mark and mark.availability != "DATA_UNAVAILABLE" else None,
+                    entry_mark_available=bool(mark and mark.availability == "AVAILABLE"),
+                    exit_mark_available=bool(mark and mark.availability != "DATA_UNAVAILABLE"),
+                    evidence={"rank_status":"UNKNOWN_UNSCORED_ACCOUNT_HOLDING"}))
         policy = _policy_from_program(program)
         previous_core = tuple(_core_episode(item) for item in previous_by_symbol.values())
         rank_port = AdvisoryTransitionRankObservationV1(
@@ -123,7 +145,15 @@ class HistoricalRangeListTransitionAdapter:
             },
         )
         try:
-            transition = self._engine.transition(
+            transition_builder = self._engine.transition
+            account_args = {}
+            account_receipt = candidate_payload.raw_inference_receipt.get("advisory_account_decision_receipt")
+            if account_receipt is not None:
+                from backend.services.advisory_account_decision.transition import account_plan_transition
+                transition_builder = account_plan_transition
+                account_args["receipt"] = account_receipt
+            transition = transition_builder(
+                **account_args,
                 policy=policy,
                 decision_trade_date=candidate_payload.decision_trade_date,
                 candidates=tuple(candidates),
@@ -313,6 +343,19 @@ class HistoricalRangeListTransitionAdapter:
                 is_range_end=is_range_end,
                 market_state_reason=candidate.reason_code,
             )
+            account_receipt = candidate_payload.raw_inference_receipt.get("advisory_account_decision_receipt")
+            guidance_document = guidance.model_dump(mode="json")
+            if account_receipt is not None:
+                guidance_document["account_decision"] = {
+                    "receipt_sha256":account_receipt["receipt_sha256"],
+                    "account_id":account_receipt["snapshot"]["account_id"],
+                    "snapshot_sha256":account_receipt["snapshot"]["snapshot_sha256"],
+                    "orders":[row for row in account_receipt["plan"]["orders"] if row["symbol"] == candidate.symbol],
+                    "execution_evidence_level":"RECOMMENDATION_ONLY_NOT_EXECUTED"}
+                guidance_document["account_decision"]["human_label"] = (
+                    "账户计划卖出；无荐股跟踪记录，历史收益未知"
+                    if decision.reason_code == "ACCOUNT_SELL_PLAN_UNTRACKED" else
+                    "按已绑定账户的原始买卖计划生成；尚未确认成交")
             episode_id = episode.episode_id if episode is not None else None
             item_id = derive_prefixed_id(
                 "ahrli",
@@ -324,11 +367,11 @@ class HistoricalRangeListTransitionAdapter:
                     list_version_id=list_version_id,
                     symbol=candidate.symbol,
                     action=action,
-                    rank=candidate.rank,
+                    rank=None if (candidate.evidence or {}).get("rank_status") == "UNKNOWN_UNSCORED_ACCOUNT_HOLDING" else candidate.rank,
                     score=Decimal(str(candidate.score)) if candidate.score is not None else None,
                     reason_codes=(decision.reason_code,),
                     episode_id=episode_id,
-                    rule_guidance_json=guidance.model_dump(mode="json"),
+                    rule_guidance_json=guidance_document,
                     intended_execution_trade_date=guidance.intended_execution_trade_date,
                     intended_execution_basis=guidance.intended_execution_basis,
                     execution_status=guidance.execution_status,

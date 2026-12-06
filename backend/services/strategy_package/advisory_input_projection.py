@@ -439,6 +439,16 @@ def project_historical_range_inputs(
 
 
 def _project_legs(manifest: StrategyPackageManifest) -> tuple[StrategyPackageAdvisoryInputLegV1, ...]:
+    from .account_decision_contract import uses_account_decision, account_decision_roles
+    if uses_account_decision(manifest):
+        return tuple(StrategyPackageAdvisoryInputLegV1(
+            alpha_component_id=role.component_id,
+            factor_order=role.factor_order,
+            factor_order_hash=canonical_json_sha256(list(role.factor_order)),
+            required_window=get_required_data_window(list(role.factor_order)),
+            alpha158_alias_set_hash=canonical_json_sha256(list(role.alpha158_aliases)),
+            dynamic_factor_ref_set_hash=canonical_json_sha256(list(role.factor_ids)),
+        ) for role in account_decision_roles(manifest))
     if manifest.alpha_mode is AlphaMode.SINGLE_ALPHA:
         return (_single_leg(manifest),)
     if manifest.alpha_mode is AlphaMode.MULTI_ALPHA:

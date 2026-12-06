@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 from types import SimpleNamespace
+import pytest
 
 from backend.services.advisory_forward.service import (
     ACTION_WATCH,
@@ -11,7 +12,8 @@ from backend.services.advisory_forward.service import (
 from backend.services.advisory_program import ACTION_HOLD, ACTION_WAITING, AdvisoryCandidate, AdvisoryProgram
 
 
-def test_formal_forward_entry_uses_real_selection_risk_and_evidence_with_d_coverage(monkeypatch):
+@pytest.mark.parametrize("untrusted_account_receipt", [None, {"decision_method":"r2719_role_separated","forged":True}])
+def test_formal_forward_entry_uses_real_selection_risk_and_evidence_with_d_coverage(monkeypatch, untrusted_account_receipt):
     from dataclasses import replace
     from backend.services.advisory_program import (
         AdvisoryProgramService, AdvisoryStrategyBindingVersion, InMemoryAdvisoryProgramRepository,
@@ -23,6 +25,8 @@ def test_formal_forward_entry_uses_real_selection_risk_and_evidence_with_d_cover
         _advisory_pit_clock_case, _seed_artifact,
     )
     case = _advisory_pit_clock_case()
+    if untrusted_account_receipt is not None:
+        case.config["advisory_account_decision_receipt"] = untrusted_account_receipt
     program = replace(_program("advp_pit_clock"), package_ids=[case.manifest.package_id],
         package_weights={case.manifest.package_id: 1.}, target_count=1)
     binding = AdvisoryStrategyBindingVersion(binding_version_id="advb-pit-clock", program_id=program.program_id,
@@ -55,6 +59,7 @@ def test_formal_forward_entry_uses_real_selection_risk_and_evidence_with_d_cover
     assert repository.run["target_trade_date"] == case.t
     assert case.reads == [case.d]
     assert case.resolver.calls == 2
+    assert "advisory_account_decision_receipt" not in repository.run.get("run_payload_json",{})
 
 
 def test_inference_failure_still_diagnoses_changed_inputs():

@@ -39,6 +39,17 @@ def _asset(asset, store):
 def _sequence_lengths(manifest, store):
     from backend.services.strategy_package.frozen_runtime_self_check import runtime_asset_admission_status
     from backend.services.strategy_package.models import AlphaMode
+    from backend.services.strategy_package.r2719_policy import R2719_COMBINATION
+    if manifest.alpha_combination_policy.method == R2719_COMBINATION:
+        from backend.services.strategy_package.account_decision_contract import account_decision_roles
+        from backend.services.strategy_package.frozen_runtime_self_check import require_runtime_asset_admission
+        require_runtime_asset_admission(manifest)
+        roles = account_decision_roles(manifest)
+        windows = manifest.source_evidence["runtime_asset_admission"]["self_check_summary"].get("account_decision_windows")
+        if (not isinstance(windows, dict) or set(windows) != {role.component_id for role in roles}
+                or any(type(value) is not int or value < 1 for value in windows.values())):
+            raise DependencyUnknown("admitted role model sequence windows are unavailable")
+        return tuple((role.model.model_id, windows[role.component_id]) for role in roles)
     models = manifest.model_asset if isinstance(manifest.model_asset, list) else [manifest.model_asset]
     if manifest.alpha_mode == AlphaMode.MULTI_ALPHA:
         # Every declared seed must be available; a primary seed never certifies

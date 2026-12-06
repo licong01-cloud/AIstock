@@ -1275,6 +1275,7 @@ def advisory_historical_range_backend(session: nox.Session) -> None:
     _run_pytest(
         session,
         "backend/tests/advisory_historical_range",
+        "backend/tests/advisory_account_decision",
         "backend/tests/test_inference_engine_historical_readonly.py",
         "backend/tests/test_inference_strict_scoring_alignment.py",
         *temp_args,

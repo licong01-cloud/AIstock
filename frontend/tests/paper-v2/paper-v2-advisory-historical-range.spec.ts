@@ -64,6 +64,7 @@ async function mockPage(page: Page, state: MockState = {}) {
       admitted_packages: [
         { package_id: "pkg_single", name: "Single Alpha", alpha_mode: "single_alpha", component_count: 1, manifest_sha256: "a".repeat(64), package_version: "v1" },
         { package_id: "pkg_native_parent", name: "Native Multi Alpha", alpha_mode: "multi_alpha", component_count: 3, manifest_sha256: "b".repeat(64), package_version: "v7" },
+        { package_id: "pkg_role_native", name: "R2719 Native Roles", alpha_mode: "multi_alpha", component_count: 5, manifest_sha256: "d".repeat(64), package_version: "v1", decision_method: "r2719_role_separated", target_count_default: 10 },
       ],
       outcome_catalog: { catalog_version: "v1", catalog_content_hash: "c".repeat(64), default_horizons: [1, 3, 5, 10, 20], long_trend_horizons: [20, 40, 60, 120, 180], allowed_maturity_statuses: ["COMPLETE", "CENSORED", "TERMINAL"] },
     }});
@@ -137,6 +138,20 @@ test("historical range view separates batch and failed operation state without l
   expect(browserFailures.consoleErrors).toEqual([]);
   expect(browserFailures.failedRequests).toEqual([]);
   await page.screenshot({ path: testInfo.outputPath("historical-range-1440x900.png"), fullPage: true });
+});
+
+test("role package creation uses its admitted target and discloses an independent reference state", async ({ page }) => {
+  await mockPage(page);
+  await page.goto("/paper-v2/advisory/manage?view=historical-range");
+  await page.getByRole("button", { name: "添加研究配置" }).click();
+  const names = page.getByLabel(/研究配置 \d+ 名称/);
+  const index = await names.count();
+  await names.last().fill("R2719 history");
+  await page.getByLabel(`研究配置 ${index} 策略包`).selectOption("pkg_role_native");
+  const target = page.getByLabel(`研究配置 ${index} 目标数量`);
+  await expect(target).toHaveValue("10");
+  await expect(target).toHaveAttribute("readonly", "");
+  await expect(page.getByText(/本次回放独立的参考状态/)).toBeVisible();
 });
 
 test("same-batch comparison shows identities, no-candidate support, and non-significance warning", async ({ page }) => {
