@@ -60,7 +60,7 @@ class LocalSimCutoverReadiness:
     def __init__(self, *, conn_factory: ReadinessConnFactory | None = None) -> None:
         self._conn_factory = conn_factory or get_conn
 
-    def read(self) -> LocalSimCutoverReadinessV1:
+    def read(self, *, simulation_account_id: str | None = None) -> LocalSimCutoverReadinessV1:
         with self._conn_factory() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -147,7 +147,14 @@ class LocalSimCutoverReadiness:
                     (list(_LEGACY_TERMINAL_SESSION_STATUSES),),
                 )
                 active_session_count = int(cur.fetchone()["count"])
-                cur.execute("SELECT count(*) AS count FROM paper_v2.portfolio WHERE auto_run_enabled IS TRUE")
+                cur.execute(
+                    """
+                    SELECT count(*) AS count
+                      FROM paper_v2.portfolio AS portfolio
+                     WHERE portfolio.broker_backend = 'local_sim'
+                       AND to_jsonb(portfolio)->>'auto_run_enabled' = 'true'
+                    """
+                )
                 auto_run_count = int(cur.fetchone()["count"])
                 cur.execute(
                     "SELECT count(*) AS count FROM paper_v2.portfolio "
@@ -155,14 +162,18 @@ class LocalSimCutoverReadiness:
                     "AND status NOT IN ('FAILED', 'COMPLETED', 'RETIRED')"
                 )
                 sentinel_count = int(cur.fetchone()["count"])
+                account_clause = " AND run.strategy_id = %s" if simulation_account_id is not None else ""
+                parameters = (list(LOCALSIM_IN_FLIGHT_ECONOMIC_RUN_STATUSES),)
+                if simulation_account_id is not None:
+                    parameters = (*parameters, simulation_account_id)
                 cur.execute(
                     """
                     SELECT count(*) AS count
                     FROM paper_v2.simulation_daily_run AS run
                     WHERE run.broker_backend = 'local_sim'
                       AND run.status = ANY(%s::text[])
-                    """,
-                    (list(LOCALSIM_IN_FLIGHT_ECONOMIC_RUN_STATUSES),),
+                    """ + account_clause,
+                    parameters,
                 )
                 in_flight_count = int(cur.fetchone()["count"])
 
@@ -210,12 +221,10 @@ class LocalSimCutoverReadiness:
             )
 
     def require_replay_recovery_ready(self) -> None:
-        """Keep global structural gates; the recovery transaction owns account activity checks.
+        self.require_independent_account_ready(operation="historical_replay_recovery")
 
-        Recovery restores one original historical job's scheduling eligibility. It
-        does not perform product cutover or live activation. Unrelated native
-        accounts may therefore keep executing, including market-blocked orders.
-        """
+    def require_independent_account_ready(self, *, operation: str) -> None:
+        """Require shared structure while independent account writers remain active."""
         readiness = self.read()
         global_activity_blocker = (
             f"in_flight_economic_run_count:{readiness.in_flight_economic_run_count}"
@@ -224,10 +233,10 @@ class LocalSimCutoverReadiness:
         blockers = tuple(reason for reason in readiness.blockers if reason != global_activity_blocker)
         if blockers:
             raise DataUnavailableError(
-                "LocalSIM replay recovery prerequisites are not ready",
+                "LocalSIM independent account prerequisites are not ready",
                 context={
                     "reason_code": "LOCALSIM_CUTOVER_NOT_READY",
-                    "operation": "historical_replay_recovery",
+                    "operation": operation,
                     "blockers": list(blockers),
                     "readiness": readiness.model_dump(mode="json"),
                 },

@@ -5,18 +5,23 @@ from __future__ import annotations
 import json
 import logging
 from datetime import date, datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
 import psycopg2.extras
 
 from backend.db.pg_pool import get_conn
-from backend.services.trading_core.errors import InvalidStateTransitionError, StrategyPackageValidationError
+from backend.services.trading_core.errors import (
+    InvalidStateTransitionError,
+    StrategyPackageValidationError,
+    UnsupportedFeatureError,
+)
 from backend.services.trading_core.execution_algo_retirement import (
     ExecutionAlgoRetiredError,
     require_execution_policy_active,
     require_strategy_manifest_execution_algos_active,
 )
 
+from .account_decision_contract import require_snapshot_selection_method
 from .candidate import (
     CandidateStrategyPackageService,
     CandidateStrategyPackageStatus,
@@ -210,6 +215,13 @@ class StrategyPackageService:
         admitted = attach_runtime_asset_admission(manifest, self_check)
         self.validator.validate_manifest(admitted)
         return admitted
+
+    def register_verified_r2719(self, release, *, created_by: str):
+        from .r2719_release import register_release
+
+        return register_release(
+            release, self.repository, admit_assets=self._attach_runtime_asset_admission, created_by=created_by,
+        )
 
     def save_manifest(self, manifest: StrategyPackageManifest) -> StrategyPackageRecord:
         require_strategy_manifest_execution_algos_active(
@@ -490,6 +502,7 @@ class StrategyPackageService:
             to_status == PackageStatus.PAPER_ENABLED and record.package_status == PackageStatus.BACKTEST_APPROVED
         ):
             self.asset_eligibility.require_eligible(record)
+            require_snapshot_selection_method(record.current_manifest())
         return self.repository.transition_status(
             package_id=package_id,
             to_status=to_status,
@@ -1142,6 +1155,7 @@ class StrategyPackageService:
         *,
         metric_key: str = "annual_return",
         governance_limit: int = LIVE_STRICT_GOVERNANCE_LIMIT,
+        consumer: Literal["paper_v2", "localsim"] = "paper_v2",
     ) -> dict[str, Any]:
         """Return the Paper v2 simulation admission summary for a package.
 
@@ -1163,15 +1177,21 @@ class StrategyPackageService:
                     warnings.append(warning)
 
         blockers = list(asset_eligibility.blockers)
-        try:
-            require_strategy_manifest_execution_algos_active(
-                record.current_manifest(),
-                operation="strategy_package_paper_simulation_admission",
-                context={"package_id": package_id},
-            )
-        except ExecutionAlgoRetiredError as exc:
-            if exc.error_code not in blockers:
-                blockers.append(exc.error_code)
+        manifest = record.current_manifest()
+        if consumer == "paper_v2":
+            try:
+                require_strategy_manifest_execution_algos_active(
+                    manifest,
+                    operation="strategy_package_paper_simulation_admission",
+                    context={"package_id": package_id},
+                )
+            except ExecutionAlgoRetiredError as exc:
+                if exc.error_code not in blockers:
+                    blockers.append(exc.error_code)
+            try:
+                require_snapshot_selection_method(manifest)
+            except UnsupportedFeatureError as exc:
+                blockers.append(str(exc.context["reason_code"]))
 
         return {
             "package_id": package_id,

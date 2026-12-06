@@ -19,8 +19,10 @@ from backend.services.trading_core.errors import (
     DataUnavailableError,
     InvalidStateTransitionError,
     StrategyPackageValidationError,
+    UnsupportedFeatureError,
 )
 
+from .account_decision_contract import account_decision_roles, require_snapshot_selection_method, uses_account_decision
 from .execution_policy import ValidatedExecutionPolicy
 from .manifest import classify_manifest_hash_drift, compute_manifest_sha256, freeze_manifest
 from .model_state import (
@@ -141,6 +143,20 @@ def _summary_multi_alpha_signal_gate(
     source_evidence: dict[str, Any],
     multi_alpha: Any,
 ) -> tuple[str | None, list[str]]:
+    if uses_account_decision(manifest):
+        try:
+            account_decision_roles(manifest)
+        except StrategyPackageValidationError as exc:
+            return str(exc.context["reason_code"]), []
+        from .frozen_runtime_self_check import runtime_asset_admission_status
+        admitted, _ = runtime_asset_admission_status(manifest)
+        if not admitted:
+            return "runtime_asset_admission", []
+        try:
+            require_snapshot_selection_method(manifest)
+        except UnsupportedFeatureError as exc:
+            return str(exc.context["reason_code"]), []
+        return None, []
     if not isinstance(multi_alpha, dict):
         return MULTI_ALPHA_SIGNAL_ADMISSION_NOT_VALIDATED, []
     signal_admission = multi_alpha.get("signal_admission")

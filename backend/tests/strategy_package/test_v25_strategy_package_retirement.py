@@ -14,6 +14,7 @@ from backend.services.trading_core.execution_algo_retirement import (
     ExecutionAlgoRetiredError,
 )
 from backend.tests.strategy_package.test_manifest_v1 import make_manifest
+from backend.tests.strategy_package.test_repository_service import _admitted_manifest
 
 
 class _NoDatabaseRepository:
@@ -76,6 +77,18 @@ def test_historical_v25_package_cannot_be_promoted_to_paper() -> None:
     with pytest.raises(ExecutionAlgoRetiredError):
         StrategyPackageService(repository=repository).enable_paper(manifest.package_id)
     assert repository.get(manifest.package_id).package_status == PackageStatus.BACKTEST_APPROVED
+
+
+def test_historical_algorithm_has_no_authority_over_localsim_platform_twap() -> None:
+    repository = InMemoryStrategyPackageRepository()
+    manifest = _admitted_manifest(make_manifest(algo_code="V25_TWO_STAGE"))
+    repository.save_manifest(manifest)
+    service = StrategyPackageService(repository=repository)
+
+    assert service.paper_simulation_admission(manifest.package_id, governance_limit=0)["paper_simulation_allowed"] is False
+    local = service.paper_simulation_admission(manifest.package_id, governance_limit=0, consumer="localsim")
+    assert local["blockers"] == [] and local["paper_simulation_allowed"] is True
+    assert repository.get(manifest.package_id).manifest_sha256 == manifest.manifest_sha256
 
 
 def test_non_execution_v25_labels_are_not_rejected() -> None:

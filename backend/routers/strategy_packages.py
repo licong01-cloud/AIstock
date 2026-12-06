@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 import json
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -28,7 +28,7 @@ from backend.services.strategy_package.package_asset import StrategyPackageAsset
 from backend.services.strategy_package.package_asset_store import LocalPackageAssetStore
 from backend.services.strategy_package.qe_source_resolver import QEExperimentSourceResolver
 from backend.services.strategy_package.r2719_parent_preview import ParentPreviewInput, preview_native_parent
-from backend.services.strategy_package.r2719_release import load_signed, prepare_release, read_original_clock, read_original_day, register_release
+from backend.services.strategy_package.r2719_release import load_signed, prepare_release, read_original_clock, read_original_day
 from backend.services.strategy_package.repository import StrategyPackageRecord
 from backend.services.strategy_package.runtime_config import build_default_runtime_config_bundle
 from backend.services.strategy_package.runtime_variant import RuntimeVariantKind, RuntimeVariantValidationStatus
@@ -398,7 +398,7 @@ def create_package_from_verified_r2719(req: CreateVerifiedR2719Request) -> dict[
             raise StrategyPackageValidationError("R2719 source bundle must be a JSON object")
         release = prepare_release(bundle, store=store)
         service = StrategyPackageService()
-        record, variants = register_release(release, service.repository, created_by=req.created_by)
+        record, variants = service.register_verified_r2719(release, created_by=req.created_by)
         return {"ok": True, "package_id": record.package_id, "source_id": release.manifest.source.source_id,
                 "manifest_sha256": record.manifest_sha256, "package_status": record.package_status.value,
                 "runtime_variant_ids": {clock: variant.variant_id for clock, variant in variants.items()}}
@@ -1086,6 +1086,7 @@ def get_strategy_package_paper_simulation_admission(
     package_id: str,
     metric_key: str = "annual_return",
     governance_limit: int = 500,
+    consumer: Literal["paper_v2", "localsim"] = "paper_v2",
 ) -> dict[str, Any]:
     """Return alpha-core admission for Paper v2 simulation.
 
@@ -1098,6 +1099,7 @@ def get_strategy_package_paper_simulation_admission(
             package_id,
             metric_key=metric_key,
             governance_limit=governance_limit,
+            consumer=consumer,
         )
         return {"ok": True, "package_id": package_id, "admission": admission}
     except TradingCoreError as exc:

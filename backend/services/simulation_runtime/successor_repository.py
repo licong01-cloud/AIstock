@@ -1145,6 +1145,15 @@ class LocalSimSuccessorRepository:
         values.extend([updated_at, replay_job_id, expected_version])
         with self._conn_factory() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                if update.get("status") == LocalSimReplayStatus.LIVE_ACTIVE:
+                    job = self._select_replay(cur, replay_job_id, for_update=True)
+                    if job.version != expected_version or job.status is not LocalSimReplayStatus.ACTIVATION_PENDING_SAFE_BOUNDARY:
+                        raise InvalidStateTransitionError(
+                            "LocalSIM prepared live successor is no longer at its activation boundary",
+                            context={"reason_code": "LOCALSIM_REPLAY_ACTIVATION_BOUNDARY_INVALID"},
+                        )
+                    account = self._select_account(cur, job.simulation_account_id, for_update=True)
+                    self._require_live_account_idle(cur, account)
                 cur.execute(
                     f"""
                     UPDATE paper_v2.localsim_replay_job_v1
@@ -1920,6 +1929,10 @@ class LocalSimSuccessorRepository:
                         )
                     persisted_account = self._select_account(cur, account.account_id, for_update=True)
                     self._require_same_identity(account, persisted_account, object_name="account")
+                    if current.simulation_account_id != persisted_account.account_id:
+                        raise InvalidStateTransitionError("LocalSIM replay and live account identities differ",
+                                                          context={"reason_code": "LOCALSIM_REPLAY_LIVE_ACCOUNT_IDENTITY_DRIFT"})
+                    self._require_live_account_idle(cur, persisted_account)
                     self._insert_release(cur, release)
                     self._insert_binding(cur, binding)
                     cur.execute(
@@ -1955,6 +1968,22 @@ class LocalSimSuccessorRepository:
                 "LocalSIM replay live activation conflicts with existing authority",
                 context={"reason_code": "LOCALSIM_REPLAY_LIVE_SUCCESSOR_CONFLICT"},
             ) from exc
+
+    @staticmethod
+    def _require_live_account_idle(cur: Any, account: SimulationAccountV1) -> None:
+        from .localsim_cutover_readiness import LOCALSIM_IN_FLIGHT_ECONOMIC_RUN_STATUSES
+
+        if account.status is not SimulationAccountStatus.ACTIVE:
+            raise InvalidStateTransitionError("LocalSIM live activation requires an active account",
+                                              context={"reason_code": "LOCALSIM_REPLAY_ACCOUNT_NOT_ACTIVE"})
+        cur.execute(
+            "SELECT run_id FROM paper_v2.simulation_daily_run WHERE broker_backend = 'local_sim' "
+            "AND strategy_id = %s AND status = ANY(%s::text[]) LIMIT 1",
+            (account.account_id, list(LOCALSIM_IN_FLIGHT_ECONOMIC_RUN_STATUSES)),
+        )
+        if cur.fetchone() is not None:
+            raise InvalidStateTransitionError("LocalSIM live activation found an in-flight run for this account",
+                                              context={"reason_code": "LOCALSIM_REPLAY_ECONOMIC_RUN_IN_FLIGHT"})
 
 
 class InMemoryLocalSimSuccessorRepository:

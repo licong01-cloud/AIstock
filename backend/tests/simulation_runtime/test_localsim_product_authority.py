@@ -28,6 +28,7 @@ class _PackageRepository:
             package_id="pkg_alpha",
             manifest_sha256=MANIFEST,
             package_status=PackageStatus.PAPER_ENABLED,
+            current_manifest=lambda: SimpleNamespace(source_evidence={}),
         )
         self.event = PackageStatusEvent(
             package_id="pkg_alpha",
@@ -67,9 +68,10 @@ class _PackageService:
     def __init__(self, repository: _PackageRepository) -> None:
         self.repository = repository
 
-    def paper_simulation_admission(self, package_id: str, *, governance_limit: int):
+    def paper_simulation_admission(self, package_id: str, *, governance_limit: int, consumer: str = "localsim"):
         assert package_id == "pkg_alpha"
         assert governance_limit == 0
+        assert consumer == "localsim"
         return {
             "package_id": package_id,
             "manifest_sha256": MANIFEST,
@@ -202,6 +204,12 @@ def _create_profile_version(profile_service: LocalSimRuntimeProfileService, conf
 def test_product_authority_resolves_durable_receipt_profile_twap_and_tail() -> None:
     package_repository, _, authority, profile_service = _services()
     profile, version = _create_profile_version(profile_service)
+    from backend.services.simulation_runtime.models import canonical_json_sha256
+
+    rollback = {"manifest_json": {"factor_set": [], "model_asset": {"model_id": "previous"}}}
+    package_repository.event = package_repository.event.model_copy(
+        update={"context": {"source": "test", "rollback_restore": rollback}},
+    )
 
     resolved = authority.resolve_product(
         package_id="pkg_alpha",
@@ -225,7 +233,33 @@ def test_product_authority_resolves_durable_receipt_profile_twap_and_tail() -> N
     assert resolved.tail_policy_version_id.startswith("lstail_")
     evidence = resolved.release_validation_evidence()
     assert evidence["admission_receipt"]["payload"] == resolved.admission_receipt_payload
+    assert evidence["admission_receipt"]["payload"]["status_event"]["context"] == {
+        "source": "test", "rollback_restore_sha256": canonical_json_sha256(rollback),
+    }
+    assert package_repository.event.context["rollback_restore"] == rollback
     assert evidence["runtime_profile"]["profile_version_id"] == version.profile_version_id
+
+
+def test_preparation_materializes_published_profile_and_binds_platform_twap(monkeypatch) -> None:
+    from backend.services.selection_center.canonical_pit_runtime import migrate_runtime_config_to_canonical_pointer
+    from backend.services.strategy_package.execution_policy import local_sim_twap_only_policy_snapshot
+
+    package_repository, profiles, authority, _ = _services()
+    config = migrate_runtime_config_to_canonical_pointer(
+        _request_config(fee_policy={"open_cost": 0.000095, "close_cost": 0.000595, "min_cost": 5})
+    )
+    package_repository.record.current_manifest = lambda: SimpleNamespace(
+        source_evidence={"localsim_default_profile": config},
+    )
+    monkeypatch.setattr(package_repository, "get_execution_policy", lambda *_: pytest.fail("looked up a per-package policy"))
+
+    first = authority.resolve_replay_preparation(package_id="pkg_alpha", created_by="test")
+    repeated = authority.resolve_replay_preparation(package_id="pkg_alpha", created_by="test")
+
+    assert first == repeated
+    assert len(profiles.list_profiles(package_id="pkg_alpha")) == 1
+    assert first.execution_policy.policy_json == local_sim_twap_only_policy_snapshot()["policy_json"]
+    assert first.release_validation_evidence()["execution_policy"]["validation_status"] == "RUNTIME_MODE_POLICY"
 
 
 def test_multi_alpha_admission_diagnostic_builds_release_evidence(monkeypatch) -> None:

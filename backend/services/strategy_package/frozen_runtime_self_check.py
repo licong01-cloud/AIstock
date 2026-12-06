@@ -19,6 +19,7 @@ from backend.services.trading_core.errors import (
     TradingCoreError,
 )
 
+from .account_decision_contract import account_decision_roles, uses_account_decision
 from .live_inference import QEExperimentRuntimeAssetResolver, win_to_wsl_path
 from .manifest import freeze_manifest
 from .models import AlphaMode, StrategyPackageManifest
@@ -28,6 +29,17 @@ ModelLoader = Callable[[Path], tuple[Any, str, Any, int]]
 
 RUNTIME_ASSET_ADMISSION_KEY = "runtime_asset_admission"
 RUNTIME_ASSET_ADMISSION_SCHEMA = "strategy_package_runtime_asset_admission_v1"
+
+
+def _stage_native_probe_asset(store: PackageAssetStore, asset: Any, target: Path) -> None:
+    payload = store.get(asset.asset_ref)
+    if len(payload) != asset.size_bytes or hashlib.sha256(payload).hexdigest() != asset.sha256:
+        raise PackageAssetInvalidError(
+            "Account decision model probe asset identity differs",
+            context={"reason_code": "account_decision_model_asset_mismatch", "asset_ref": asset.asset_ref},
+        )
+    with target.open("xb") as stream:
+        stream.write(payload)
 
 
 @dataclass(frozen=True)
@@ -135,6 +147,17 @@ def attach_runtime_asset_admission(
             ),
         },
     }
+    if uses_account_decision(manifest):
+        role_windows = {
+            role: entry.get("step_len") for role, entry in (result.leg_results or {}).items()
+        }
+        roles = {role.component_id for role in account_decision_roles(manifest)}
+        if set(role_windows) != roles or any(type(value) is not int or value < 1 for value in role_windows.values()):
+            raise StrategyPackageValidationError(
+                "Account decision asset admission requires every role's fitted sequence length",
+                context={"package_id": manifest.package_id},
+            )
+        receipt["self_check_summary"]["account_decision_windows"] = role_windows
     source_evidence[RUNTIME_ASSET_ADMISSION_KEY] = receipt
     return freeze_manifest(
         manifest.model_copy(
@@ -174,6 +197,12 @@ def runtime_asset_admission_status(manifest: StrategyPackageManifest) -> tuple[b
         failures.append("asset_closure_sha256")
     if receipt.get("model_code_contract") != expected_model_contract:
         failures.append("model_code_contract")
+    if uses_account_decision(manifest):
+        summary = receipt.get("self_check_summary")
+        windows = summary.get("account_decision_windows") if isinstance(summary, dict) else None
+        if (not isinstance(windows, dict) or set(windows) != {item.alpha_id for item in manifest.alpha_components}
+                or any(type(value) is not int or value < 1 for value in windows.values())):
+            failures.append("account_decision_windows")
     if failures:
         return False, {
             **context,
@@ -216,6 +245,14 @@ def runtime_asset_closure_sha256(manifest: StrategyPackageManifest) -> str:
         "models": _model_code_contract(manifest),
         "runtime_assets": manifest.runtime_assets.model_dump(mode="json") if manifest.runtime_assets is not None else None,
     }
+    if uses_account_decision(manifest):
+        native = manifest.source_evidence.get("r2719")
+        payload["account_decision"] = {
+            "policy": manifest.alpha_combination_policy.model_dump(mode="json"),
+            "components": [item.model_dump(mode="json") for item in manifest.alpha_components],
+            "role_metadata": native.get("roles") if isinstance(native, dict) else None,
+            "input_assets": manifest.source_evidence.get("account_decision_input_assets"),
+        }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -316,6 +353,35 @@ class WslFrozenRuntimeModelProbe:
         self.repo_root = Path(repo_root or Path(__file__).resolve().parents[3]).resolve()
         self.timeout_seconds = timeout_seconds
 
+    def probe_account_roles(self, root: Path, roles: list[dict[str, Any]]) -> dict[str, Any]:
+        spec_path = root / "roles.json"
+        spec_path.write_text(json.dumps(roles, ensure_ascii=False), encoding="utf-8")
+        output_path = root / "model_probe.json"
+        args = [
+            "-c", "from backend.services.strategy_package.account_decision_model_probe import probe_account_decision_models; "
+            "import json,sys; from pathlib import Path; root=Path(sys.argv[1]); "
+            "(root/'model_probe.json').write_text(json.dumps(probe_account_decision_models("
+            "root,json.loads((root/'roles.json').read_bytes()))), encoding='utf-8')",
+            win_to_wsl_path(str(root)),
+        ]
+        command = (
+            f"source {self.conda_sh} && conda activate {_shell_quote(self.conda_env)} && "
+            f"cd {_shell_quote(win_to_wsl_path(str(self.repo_root)))} && "
+            "CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1 python "
+            + " ".join(_shell_quote(arg) for arg in args)
+        )
+        completed = subprocess.run(
+            ["wsl", "-d", self.distro, "bash", "-lc", command], capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=self.timeout_seconds, check=False,
+        )
+        if completed.returncode != 0 or not output_path.is_file():
+            raise DataUnavailableError(
+                "Frozen account decision model probe failed",
+                context={"reason_code": "account_decision_model_probe_failed", "returncode": completed.returncode,
+                         "stderr_tail": completed.stderr[-2000:]},
+            )
+        return json.loads(output_path.read_text(encoding="utf-8"))
+
     def probe(self, model_params_path: Path) -> FrozenRuntimeModelProbeResult:
         with tempfile.TemporaryDirectory(prefix="sp_frozen_self_check_") as tmp:
             output_path = Path(tmp) / "model_probe.json"
@@ -409,6 +475,8 @@ class FrozenRuntimeSelfCheckService:
                 "frozen runtime self-check requires manifest_sha256",
                 context={"reason_code": "strategy_package_frozen_self_check_manifest_unfrozen", "package_id": manifest.package_id},
             )
+        if uses_account_decision(manifest):
+            return self._assert_account_roles_self_contained(manifest, manifest_sha=manifest_sha)
         if manifest.alpha_mode == AlphaMode.MULTI_ALPHA:
             return self._assert_multi_alpha_manifest_self_contained(manifest, manifest_sha=manifest_sha)
         try:
@@ -487,6 +555,59 @@ class FrozenRuntimeSelfCheckService:
             feature_count_delta=delta,
             model_params_path=str(prepared.model_params_path),
             model_probe_backend=probe.backend,
+        )
+
+    def _assert_account_roles_self_contained(
+        self, manifest: StrategyPackageManifest, *, manifest_sha: str,
+    ) -> FrozenRuntimeSelfCheckResult:
+        from .r2719_graph_inputs import read_graph_industry_vocabularies
+
+        roles = account_decision_roles(manifest)
+        store = self.runtime_asset_resolver.asset_store
+        read_graph_industry_vocabularies(manifest, store)
+        for factor in manifest.factor_set:
+            store.verify(factor.asset_ref, sha256=factor.sha256, size_bytes=factor.size_bytes)
+        with tempfile.TemporaryDirectory(prefix="account_decision_probe_") as temporary:
+            root = Path(temporary)
+            specs = []
+            for role in roles:
+                model = role.model
+                directory = root / role.component_id
+                directory.mkdir()
+                processor = model.preprocessor_asset
+                if processor is None:
+                    raise StrategyPackageValidationError(
+                        "Account decision role requires its packaged fitted processor",
+                        context={"package_id": manifest.package_id, "role": role.component_id},
+                    )
+                for name, asset in (("params.pkl", model), ("dataset", processor)):
+                    _stage_native_probe_asset(store, asset, directory / name)
+                for asset in model.model_code_assets:
+                    name = asset.relative_path
+                    if name not in {"model.py", "r2195_gat_source.py", "qe_custom_loaders.py"}:
+                        raise StrategyPackageValidationError(
+                            "Account decision model code is outside the supported model closure",
+                            context={"package_id": manifest.package_id, "role": role.component_id, "path": name},
+                        )
+                    _stage_native_probe_asset(store, asset, directory / name)
+                specs.append({"role": role.component_id, "kind": model.model_type, "shape": role.model_shape,
+                              "feature_order": list(role.factor_order)})
+            results = self.wsl_model_probe.probe_account_roles(root, specs)
+        if set(results) != {role.component_id for role in roles} or any(
+            results[role.component_id].get("model_expected_features") != len(role.factor_order) for role in roles
+        ):
+            raise StrategyPackageValidationError(
+                "Account decision model probe does not cover the bound roles",
+                context={"package_id": manifest.package_id},
+            )
+        count = sum(len(role.factor_order) for role in roles)
+        return FrozenRuntimeSelfCheckResult(
+            package_id=manifest.package_id, manifest_sha256=manifest_sha, origin="package_asset",
+            model_kind="account_decision", model_expected_features=count,
+            dynamic_factor_count=sum(len(role.factor_ids) for role in roles),
+            alpha158_alias_count=sum(len(role.alpha158_aliases) for role in roles),
+            factor_order_count=count, feature_count_delta=0, model_params_path="", model_probe_backend="wsl",
+            leg_results=results,
         )
 
     def _assert_multi_alpha_manifest_self_contained(

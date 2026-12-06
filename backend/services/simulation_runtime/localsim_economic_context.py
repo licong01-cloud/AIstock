@@ -18,9 +18,12 @@ from backend.services.simulation_execution.localsim.models import (
 )
 from backend.services.trading_core.errors import DataUnavailableError
 from backend.services.trading_core.models import AccountSnapshot, PositionLot
+from backend.services.trading_core.corporate_actions import DISTRIBUTION_STATE_KEY, DistributionState
 
 
-def pending_economic_context(*, runtime_repository, paper_repository, strategy_id, portfolio_id, trade_date):
+def pending_economic_context(
+    *, runtime_repository, paper_repository, strategy_id, portfolio_id, trade_date, include_projected=False,
+):
     run = runtime_repository.get_latest_local_sim_economic_run(
         strategy_id=strategy_id, portfolio_id=portfolio_id, before_or_on=trade_date)
     if run is None:
@@ -34,7 +37,7 @@ def pending_economic_context(*, runtime_repository, paper_repository, strategy_i
                 or run.strategy_id != strategy_id or run.trade_date > trade_date
                 or outbox.projection_payload.get("portfolio_id") != portfolio_id):
             raise ValueError("account generation scope conflicts")
-        if outbox.status == LocalSimProjectionOutboxStatus.PROJECTED:
+        if outbox.status == LocalSimProjectionOutboxStatus.PROJECTED and not include_projected:
             return None
         payload = outbox.projection_payload
         schemas = {
@@ -64,6 +67,14 @@ def pending_economic_context(*, runtime_repository, paper_repository, strategy_i
                 or (valuation_pending and (payload.get("projection_kind") != "VALUATION_PENDING"
                     or facts.get("fact_kind") != "ECONOMIC_FACTS_WITH_VALUATION_PENDING"))):
             raise ValueError("committed generation identity conflicts")
+        distribution = None
+        if include_projected:
+            distribution = DistributionState.model_validate(payload[DISTRIBUTION_STATE_KEY])
+            if ((distribution.portfolio_id, distribution.trade_date) != (portfolio_id, run.trade_date)
+                    or facts.get("distribution_state_sha256") != canonical_json_sha256(
+                        distribution.model_dump(mode="json"),
+                    )):
+                raise ValueError("committed distribution scope or identity conflicts")
         lots = [PositionLot.model_validate(item) for item in payload["positions"]]
         positions = {lot.symbol: lot for lot in lots}
         hashes = {s: canonical_json_sha256(local_sim_fact_payload(p, fact_type="position"))
@@ -97,6 +108,10 @@ def pending_economic_context(*, runtime_repository, paper_repository, strategy_i
         raise DataUnavailableError("LocalSIM committed account generation cannot be verified",
             context={"reason_code": "LOCALSIM_ACCOUNT_GENERATION_UNVERIFIED", "run_id": run.run_id,
                      "portfolio_id": portfolio_id}) from exc
-    return positions, cash, {"source": "verified_valuation_pending_economic_generation", "run_id": run.run_id,
+    evidence = {"source": ("verified_account_economic_generation" if include_projected
+                           else "verified_valuation_pending_economic_generation"), "run_id": run.run_id,
         "outbox_id": outbox.outbox_id, "generation": outbox.generation, "economic_hash": outbox.economic_hash,
         "economic_recomputation_performed": False, "new_economic_commits": 0}
+    if include_projected:
+        return positions, cash, evidence, distribution
+    return positions, cash, evidence

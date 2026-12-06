@@ -8,7 +8,7 @@ generation.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import logging
 from datetime import UTC, date, datetime, time
 from typing import Any, Iterable
@@ -19,6 +19,8 @@ from backend.services.qmt_strategy_ledger.order_service import QmtManagedOrderSe
 from backend.services.selection_center.models import SignalSnapshot, TargetPosition
 from backend.services.simulation_data.contracts import MinuteDataSource
 from backend.services.strategy_package.models import StrategyPackageManifest
+from backend.services.strategy_package.account_decision_contract import uses_account_decision
+from backend.services.strategy_package.r2719_account_decision import AccountDecisionPlan
 from backend.services.trading_core.errors import (
     BrokerUnavailableError,
     InvalidStateTransitionError,
@@ -177,6 +179,7 @@ class SimulationPlanBuildResult:
     target_positions: tuple[TargetPosition, ...]
     rebalance: RebalanceIntentResult
     execution_plan: ExecutionPlan
+    account_decision_plan: AccountDecisionPlan | None = None
 
 
 @dataclass(frozen=True)
@@ -302,9 +305,15 @@ class SimulationLifecycleOrchestrator:
         target_total_equity: float | None = None,
         target_equity_context: dict[str, Any] | None = None,
         created_by: str | None = None,
+        account_decision_plan: AccountDecisionPlan | None = None,
+        account_inputs_sha256: str | None = None,
     ) -> SimulationPlanBuildResult:
         self._validate_release_binding(runtime_release=runtime_release, binding=binding)
         self._validate_trade_date(selection_evidence=selection_evidence, signal_snapshot=signal_snapshot)
+        uses_roles = manifest is not None and uses_account_decision(manifest)
+        if uses_roles != (account_decision_plan is not None) or (uses_roles and (
+                binding.broker_backend != SimulationBrokerBackend.LOCAL_SIM or not account_inputs_sha256)):
+            raise RuntimeConfigInvalidError("LocalSIM requires the account decision and its bound account inputs")
         self.repository.save_daily_selection_evidence(selection_evidence)
         run = self._create_or_load_run(
             runtime_release=runtime_release,
@@ -318,27 +327,24 @@ class SimulationLifecycleOrchestrator:
             selection_evidence=selection_evidence,
             payload_patch={"last_stage": "TARGET_GENERATING"},
         )
-        targets = self.target_service.build_target_positions(
-            selection_evidence=selection_evidence,
-            signal_snapshot=signal_snapshot,
-            runtime_release=runtime_release,
-            binding=binding,
-            total_equity=target_total_equity if target_total_equity is not None else binding.capital_allocation,
-            top_k=top_k,
-            manifest=manifest,
-            current_positions=current_positions or {},
-            current_prices=current_prices or {},
-        )
-        rebalance = self.rebalance_service.build_order_intents(
-            package_id=runtime_release.package_id,
-            portfolio_id=str(portfolio_id or binding.strategy_id),
-            strategy_id=binding.strategy_id,
-            trade_date=selection_evidence.target_trade_date,
-            current_positions=current_positions or {},
-            target_positions=targets,
-            current_prices=current_prices or {},
-            pre_trade_tradability=pre_trade_tradability,
-        )
+        rebalance_scope = dict(package_id=runtime_release.package_id, portfolio_id=str(portfolio_id or binding.strategy_id),
+                               strategy_id=binding.strategy_id, trade_date=selection_evidence.target_trade_date,
+                               current_positions=current_positions or {})
+        if account_decision_plan is None:
+            targets = self.target_service.build_target_positions(
+                selection_evidence=selection_evidence, signal_snapshot=signal_snapshot, runtime_release=runtime_release,
+                binding=binding, total_equity=target_total_equity if target_total_equity is not None else binding.capital_allocation,
+                top_k=top_k, manifest=manifest, current_positions=current_positions or {}, current_prices=current_prices or {},
+            )
+            rebalance = self.rebalance_service.build_order_intents(
+                **rebalance_scope, target_positions=targets, current_prices=current_prices or {},
+                pre_trade_tradability=pre_trade_tradability,
+            )
+        else:
+            targets = []
+            rebalance = self.rebalance_service.compile_account_orders(
+                **rebalance_scope, plan=account_decision_plan, pre_trade_tradability=pre_trade_tradability or {},
+            )
         self.repository.update_simulation_daily_run(
             run.run_id,
             status=SimulationDailyRunStatus.PLANNING_EXECUTION,
@@ -353,6 +359,9 @@ class SimulationLifecycleOrchestrator:
                     target_equity_context=target_equity_context,
                 ),
                 "last_stage": "PLANNING_EXECUTION",
+                **({"native_account_decision": {"inputs_sha256": account_inputs_sha256,
+                                                "plan": asdict(account_decision_plan)}}
+                   if account_decision_plan is not None else {}),
             },
         )
         plan = self.plan_compiler.compile_plan(
@@ -389,6 +398,7 @@ class SimulationLifecycleOrchestrator:
             target_positions=tuple(targets),
             rebalance=rebalance,
             execution_plan=persisted_plan,
+            account_decision_plan=account_decision_plan,
         )
 
     def _capture_tca_decision_sidecar(

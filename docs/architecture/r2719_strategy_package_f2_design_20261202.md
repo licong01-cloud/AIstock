@@ -24,7 +24,17 @@ R2884、R2886 选择已有 R2719 双钟账户作为制包来源。R2719 在主�
 1. 来源须绑定两个 native recorder、772 manifest、原代码、模型、处理器、特征定义及原始成交账。对象按 SHA256 和长度读验。正式来源保留 QE 来源身份及实际的冻结结果身份。
 2. seed2026 给主排序。seed2024 仅比较最后一个符合原约束的自然新买席 A 与原排名前十内首个符合条件的候补 B。门槛为 `score(B) > score(A)`，预算和权重沿用 A，分数缺失走原分支。账户必须提供持仓、可用现金、前收盘原股报价及最小申报数量。
 3. 卖席只考虑可全卖、有报价并非强退的持仓。在原自愿卖席里取主分最高的 A，在其余原卖候选取最低的 B，原规则处理同分。三颗同日图模型的 `全图分－自环分` 均有 A 严格大于 B 时才可替换。五日行业同行金额广度可比且 A 小于 B 时否决。保留原未知处理和完整退出候选集。
-4. `POST /api/v1/strategy-packages/from-verified-r2719` 读取已封存的来源，登记包与两份运行版本。`GET /api/v1/strategy-packages/{package_id}/r2719/original-account/{trade_date}?clock=…` 回读 196 个主表日及 10-30 单日的原件，附费用、净值、实际成交、买卖席和决策前状态。`POST /api/v1/strategy-packages/{package_id}/r2719/runtime-variants/{variant_id}/parent-decision-preview` 接收原生决策准备完成的一次卖席或买席输入，保留输入 SHA、账户及规则版本。该接口的返回状态是 `PARENT_RULE_PREVIEW`。
+4. `POST /api/v1/strategy-packages/from-verified-r2719` 读取已封存的来源，登记包与两份运行版本。`GET /api/v1/strategy-packages/{package_id}/r2719/original-account/{trade_date}?clock=…` 回读 196 个主表日及 10-30 单日的原件，附费用、净值、实际成交、买卖席和决策前状态。`POST /api/v1/strategy-packages/{package_id}/r2719/runtime-variants/{variant_id}/parent-decision-preview` 接收单次卖席、买席或完整 `day_plan` 的决策前输入，保留输入 SHA、账户及规则版本。该接口返回 `PARENT_RULE_PREVIEW`。
+
+## 一键准备模拟盘
+
+策略包选择、账户名称、初始资金和回放区间经单次请求提交。服务从已验资产回执和当前包身份解析默认配置，绑定平台 TWAP，并锁定文件与数据库分界。在同一笔事务中登记账户、独立账本、版本绑定和原始回放任务。用请求内容身份避免重复创建。准备结果含账户、版本、来源计划和任务回执，账户从已暂停状态创建，由用户另行启动。
+
+保留结构、来源身份、账户隔离、交易输入和真实账本检查。独立新账户的准备和恢复可与其他账户的在途经济事务并行。旧系统迁移与实时接续的安全边界保留。分角色策略在其原生账户消费入口完成专属准入，通用选股入口保留原有能力检查。
+
+本轮新增写入范围限于 LocalSIM 准备与清算的后端入口、账户和回放服务、运行配置与持久化、受影响的前端回放页面和接口类型、对应测试与本设计。准备入口使用已有账户暂停语义和原子回放登记。
+
+本轮交付范围为 R2719 模拟盘的原生推理、TWAP、清算和一键准备。清算证据随既有经济事务保存。准备阶段优先绑定同一版本已发布的公司行动组件。当前版本没有组件时，一键准备以冻结证券目录为范围，在一个只读快照中封存文件截止日以内的公司行动条款，按 SHA256 写入现有资产存储，再把清单、目录及条款身份写入回放输入计划。冻结段执行读取已绑定的文件和条款，数据库尾段读取当日记录，已确认权益跨段沿用原记录身份。新任务跟随生效数据集，原任务重试沿用已提交的输入计划。
 
 ## Design Acceptance Index
 
@@ -33,6 +43,13 @@ R2884、R2886 选择已有 R2719 双钟账户作为制包来源。R2719 在主�
 - F-003 在两个原运行版本中登记到账、仓位和执行参数，原生规划器可以按原时序调用两段账户规则。
 - F-004 正式入口可供逐日核对，保留原拟买、拟卖、成交、费用和净值。
 - F-005 在既有 DEV 上用正式入口核对幂等性、来源和运行版本，给出生产部署及启用状态。
+- F-006 LocalSIM 运行时独立准备两颗 LSTM 的分数、三颗 GAT 的全图和自环分，以及五日行业广度，以当日输入和模型身份封存。
+- F-007 LocalSIM 基于自己的账户状态依次生成原始卖席、图调整后的卖席和末买调整后的买席，随后由现有 TWAP 执行与入账。
+- F-008 在相同资金与起点下验收 R2719，可从历史回放追至最新完整交易日，随后延续该账户进入日常模拟。
+- F-009 策略包按决策方式校验资产。分角色策略复用一次性资产回执，权重合成策略保留原有验收。
+- F-011 一次请求自动解析已验配置、平台 TWAP 和文件切换，原子创建暂停账户与回放。同请求准确读回，独立账户不受其他账户在途活动阻塞。
+- F-012 回放页提供一键准备和明确待启动状态，失败返回缺失的数据或配置，授权后由原调度执行。
+- F-013 LocalSIM 使用原生分角色资产准入，从原管理配置生成默认运行档案，并为新账户和回放统一绑定平台 TWAP。历史转实时校验目标账户写入和盘前边界。
 
 ## 实施方案
 
@@ -51,6 +68,39 @@ R2884、R2886 选择已有 R2719 双钟账户作为制包来源。R2719 在主�
 | F-003 | `r2719_policy`、`r2719_parent_preview` 与原两份运行版本 | backend/tests/strategy_package/test_r2719_policy.py 和 artifact:tmp/handoff/qe-r2719-package-20261202/dev-final-v3.json | passed | |
 | F-004 | `read_original_day` 与原账 API | artifact:tmp/handoff/qe-r2719-package-20261202/dev-final-v3.json | passed | |
 | F-005 | StrategyPackage 正常登记和 DEV 库读回 | artifact:tmp/handoff/qe-r2719-package-20261202/dev-api-v3.json | passed | |
+| F-006 | `account_decision_inference`、`account_decision_worker`、`r2719_graph_inputs`、`freeze_file_source` | artifact:X:/AIstock_temp/LOCALSIM/r2719-formal-candidate-20261205/formal-file-role-worker-acceptance.json、formal-role-boundary-acceptance.json、formal-database-graph-acceptance.json | passed | |
+| F-007 | `r2719_account_decision`、`localsim_account_decision`、`corporate_actions`、LocalSIM 经济提交和 TWAP | backend/tests/simulation_runtime/test_localsim_replay_close_valuation.py、artifact:X:/AIstock_temp/LOCALSIM/r2719-formal-candidate-20261205/corporate-actions-four-session-scheduler-verified.json、corporate-actions-shared-source-parity.json | passed | |
+| F-008 | 现有 LocalSIM 历史回放、数据来源计划与实时接续 | artifact:X:/AIstock_temp/LOCALSIM/r2719-production-ready-20261206/active-native-four-session-with-exact-retry.json、dev-live-file-r2719-one-click-prepare.json；backend/tests/simulation_runtime/test_localsim_replay_lifecycle_owner.py | passed | |
+| F-009 | `account_decision_contract`、`frozen_runtime_self_check`、`r2719_release` 和 `asset_eligibility` | backend/tests/strategy_package/test_account_decision_contract.py 与 artifact:tmp/handoff/r2719-localsim-20261205/dev-automatic-asset-admission-readback.json | passed | |
+| F-011 | `LocalSimProductControlPlaneService.prepare_replay`、`LocalSimProductAuthority.resolve_replay_preparation` | backend/tests/simulation_runtime/test_localsim_input_source_plan.py、backend/tests/simulation_runtime/test_localsim_product_authority.py、artifact:X:/AIstock_temp/LOCALSIM/r2719-production-ready-20261206/dev-live-file-r2719-one-click-prepare.json | passed | |
+| F-012 | `POST /simulation-runtime/localsim/replays/prepare` 与 LocalSIM 回放页 | frontend/tests/paper-v2/localsim-unified-control-plane.spec.ts | passed | |
+| F-013 | StrategyPackage 按消费入口准入、`resolve_replay_preparation`、LocalSIM 开户和实时接续 | artifact:X:/AIstock_temp/LOCALSIM/r2719-formal-candidate-20261205/dev-r2719-automatic-config-twap-20261206.json、backend/tests/simulation_runtime/test_localsim_replay_lifecycle_owner.py、frontend/tests/paper-v2/localsim-unified-control-plane.spec.ts | passed | |
+
+## LocalSIM 回放与启用
+
+使用独立账户，计划初始现金 500 万元、空仓，首个执行日为 2026-01-05。该日信号截点为 2025-12-31 收盘。末买调整沿原策略按信号日期启用。首日参考运行沿用原 R2719 代码和原始数据身份，生成 10 笔母单并完成收盘对账。将这 10 笔母单交给隔离的 LocalSIM TWAP，读取 `qe_hmm_full_v2_20261130` 的分钟线，均已成交。正式验收仍需由 LocalSIM 自行准备信号、生成母单和连续入账。
+
+历史回放沿用 LocalSIM 按生效数据集划分文件与数据库段的来源计划。分数、图输入和广度均绑定同一个信号日、模型与数据版本。QE 冻结分数仅可作为同源验收证据或在身份匹配时作为可重建缓存。生效数据集变更和数据库日期须能独立重建输入。原 QE 双钟账户、模型、研究账本和已有模拟账户保持原身份。
+
+三颗 GAT 的训练字典按权重 SHA256 绑定。2026 年 10 月发布版的已封存行业代码表用于把训练时的数字代码转换为申万二级行业代码。后续月版和数据库提供同一规范代码，由模型字典投影到原嵌入编号。行业确实缺失时使用训练保留编号，明确来源的未知代码返回数据错误。两颗 LSTM 在已验证处理器与窗口身份相同时共用一次 Qlib 序列准备，分别应用各自权重并保留独立分数。
+
+在正式日内决策入口读取当日 LocalSIM 经结算的现金、可卖数量、持仓、交易资格和原股报价。以原策略生成基准卖席，应用已封存的图模型与行业广度规则，再按卖出调整后的账户预算生成买席并应用末买规则。保存输入、基准和最终计划身份，按现行 TWAP 处理成交和可重试的日终入账。缺少必需数据时沿用当前回放失败和重试机制，不能把上游缺失视作模型规则定义的缺分或无备选。
+
+原事件风控通过执行日的 PIT 资格禁止买入或强制退出。LocalSIM 从同一来源计划读取执行日会员范围，将成员摘要写入输入回执；信号用前一交易日的截点，执行资格采用目标交易日。现行冻结文件及数据库均已直接读回，见 `X:/AIstock_temp/LOCALSIM/r2719-formal-candidate-20261205/execution-day-pit-acceptance.json`。
+
+原 `PAY_DATE_BEFORE_ORDERS` 账户记录了 11 次现金分红及 1 次送股。2026-01-08 的 `601208.SH` 到账 3,440 元进入当日可用现金，2026-06-01 的 `300976.SZ` 增加 5,600 股。现行 11 月冻结清单缺少公司行动组件，原全池分配条款仅覆盖至 2026-10-30。11 月只读源清点生成了 187 条可审核的候选条款。进一步核对 2026-01-05 至 2026-11-30 的 4,702 条原始记录，按冻结发行版内已校验 SHA256 的证券目录排除目录外 62 条记录，合并 89 条等价修订，得到 4,551 条候选事件。其中 8 条公司行动的后续日期跨过 11 月 30 日，切换数据库时须保留冻结期已形成的权益身份。候选封存见 `X:/AIstock_temp/LOCALSIM/r2719-formal-candidate-20261205/corporate-action-20260105-20261130-active-catalog-receipt.json`。正式文件输入需经数据发布绑定发行版与覆盖范围。新账户按登记日实持股数确认应收、到账和送股。公司行动与普通成交各有可追溯事实，精确重试复用既有结果。新账户的持仓和资金来自自身的清算事实，原 QE 账本用于验收对照。
+
+验收覆盖空仓首日、带持仓且产生卖席调整的一日、文件与数据库交界及精确重试。对同日同源的输入分别核对信号截点、角色分数、卖买席顺序、预算、可卖数量和成交回执。短样本通过后，在独立正式账户按交易日检查连续入账，追至同一完整交易日再与现役账户横向比较。DEV 使用现有数据库和小样本，不导入大批生产数据。发布使用现有生产版本加载和用户重启流程。
+
+清算随经济代写入散列绑定的权益和投影。在除权日，预算从当日原股除权参考价估值，盘前到账计入现金，尚未到账的部分计入应收。登记日即使没有母单也执行日终确认。隔离四日样本使用同截止日、同证券目录的市场文件和候选清算组件，确认 `601208.SH` 登记 17,500 股及 1 月 8 日到账 1,750 元，逐日复试新增推理、成交和经济提交均为零。股票例和未到账权益跨文件至数据库的转移分别用封存条款与针对性测试核对。
+
+LocalSIM 从输入计划读回固定的清算资产，并按登记日索引。11 月当前 active manifest `d1b5497ea966518f89639bf21196f412142e6c836e581d3d83368ca960e60ad3` 的注册表仅含 HMM 系数组件。一键准备为这个版本封存补充资产，清算的内容身份独立有效，活动数据集继续沿用原发布身份。
+
+使用同一正式数据集及清算资产，DEV 正式入口自动登记了从 2026-01-05 至 2026-12-04 的 223 个交易日、500 万元暂停账户。12 月 1 日执行切换数据库，使用 11 月 30 日冻结截点生成信号，12 月 2 日起预测使用数据库尾段。重复请求原样读回，DEV 操作全部回滚。同一发行版的隔离账户 1 月 5 日至 8 日连续入账，78 笔成交，四次精确重试未增加选股、成交或经济提交。实时接续使用既有盘前安全边界测试。生产账户的登记、启动和实际实时接续分别保留运行态回执。
+
+分角色策略按已登记方法识别，包 ID 和假设一份组合权重不参与分流。一次性资产自检校验五个角色的代码、权重、处理器和特征契约，回执绑定角色配置与实际拟合窗口。荐股历史输入保留角色顺序与各自的窗口。资产资格和正式消费仍分别核对，因为账户无关的选股入口无法产出分角色买卖计划。模拟盘和荐股在接通同一账户决策服务后，分别核对自身账户来源和业务输出。
+
+LocalSIM 准入只检查自己使用的资产契约。已验分角色包的默认档案从源账户的盘前到账时钟、持仓规则和费率生成，校验原审计的内容身份。平台为新建账户和回放绑定同一 TWAP，旧请求的执行策略字段留作审计。历史回放转实时确认同一账户的写入状态，并在注册实时绑定的事务内再次核对目标账户与在途经济记录。
 
 ## 发布与回滚
 

@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, time, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -195,6 +196,130 @@ def test_no_rebalance_day_revalues_existing_holdings_without_trade_or_fee(monkey
     assert snapshot.snapshot_time.time() == time(15)
     assert snapshot.market_value == pytest.approx(1000 * 10.8)
     assert snapshot.cash == 100_000
+
+
+@pytest.mark.parametrize("clock", ["PAY_DATE_BEFORE_ORDERS", "PAY_DATE_AFTER_CLOSE"])
+def test_distribution_record_payment_and_close_retry_are_bound_to_original_generation(monkeypatch, clock):
+    from backend.services.simulation_runtime.localsim_economic_context import pending_economic_context
+    from backend.services.trading_core.corporate_actions import (
+        DISTRIBUTION_STATE_KEY, DistributionTerms, advance_distributions,
+    )
+
+    day = historical_day(monkeypatch, no_orders=True, retain_positions=True)
+    portfolio_id = day.context.portfolio_id
+    source = "a" * 64
+    record_day = native.TRADE_DATE
+    pay_day = record_day + timedelta(days=1)
+    positions = day.context.local_broker.query_positions()
+    symbol = next(iter(positions))
+    terms = DistributionTerms(
+        symbol=symbol, known_at=record_day - timedelta(days=1), record_date=record_day,
+        ex_date=pay_day, cash_pay_date=pay_day, stock_list_date=pay_day,
+        cash_yuan_per_record_share="0.12", stock_per_record_share="0.4",
+        source_rows_sha256=source, terms_sha256="b" * 64,
+    )
+    opened = advance_distributions(
+        portfolio_id=portfolio_id, trade_date=record_day, phase="OPEN", clock=clock,
+        state=None, positions=positions, record_terms=(), record_source_sha256=source,
+    )
+    day.context = replace(day.context, distribution_state=opened.state)
+    day.scheduler.context_provider = native.StaticSimulationRunContextProvider(
+        by_binding_id={day.binding.binding_id: day.context},
+    )
+    reads = []
+
+    def load_record_distributions(**kwargs):
+        assert kwargs["trade_date"] == record_day
+        assert set(kwargs["held_symbols"]) == {symbol}
+        reads.append(kwargs["trade_date"])
+        return (terms,), source
+
+    monkeypatch.setattr(
+        "backend.services.trading_core.corporate_action_source.load_record_distributions", load_record_distributions,
+    )
+    original_save = day.paper.save_daily_snapshot
+    failed = []
+
+    def fail_projection_once(**kwargs):
+        if not failed:
+            failed.append(True)
+            raise native.psycopg2.OperationalError("injected distribution close projection failure")
+        return original_save(**kwargs)
+
+    monkeypatch.setattr(day.paper, "save_daily_snapshot", fail_projection_once)
+    with pytest.raises(DataUnavailableError):
+        day.executor(day.job, record_day)
+    run = current_run(day)
+    generation = run.run_payload_json["local_sim_economic_generation"]
+    day.executor(day.job, record_day)
+    day.executor(day.job, record_day)
+    run = current_run(day)
+    state_payload = run.run_payload_json["local_sim_projection_outbox_v1"]["projection_payload"][DISTRIBUTION_STATE_KEY]
+    assert state_payload["phase"] == "CLOSE"
+    assert run.run_payload_json["local_sim_economic_generation"] == generation
+    assert not day.paper.list_fills_for_run(run.run_id)
+    assert reads == [record_day]
+    assert len(day.scheduler.selection_service.calls) == 1
+    positions, cash, _, closed = pending_economic_context(
+        runtime_repository=day.repo, paper_repository=day.paper, strategy_id=run.strategy_id,
+        portfolio_id=portfolio_id, trade_date=pay_day, include_projected=True,
+    )
+    assert cash == 100_000
+    assert [fact.operation for fact in closed.facts] == ["RECORD"]
+    paid = advance_distributions(
+        portfolio_id=portfolio_id, trade_date=pay_day, phase="OPEN", clock=clock,
+        state=closed, positions=positions, record_terms=(), record_source_sha256=source,
+    )
+    before_orders = clock == "PAY_DATE_BEFORE_ORDERS"
+    assert paid.positions[symbol].quantity == 1400
+    assert paid.positions[symbol].available_quantity == 1400
+    assert paid.cash_delta == (Decimal("120") if before_orders else 0)
+    assert paid.state.cash_receivable == (0 if before_orders else Decimal("120"))
+    after = advance_distributions(
+        portfolio_id=portfolio_id, trade_date=pay_day, phase="CLOSE", clock=clock,
+        state=paid.state, positions=paid.positions, record_terms=(), record_source_sha256="c" * 64,
+    )
+    assert paid.cash_delta + after.cash_delta == Decimal("120")
+    assert after.state.cash_receivable == 0
+    assert sum(fact.operation == "CASH" for fact in after.state.facts) == 1
+
+
+def test_frozen_distribution_claim_crosses_database_boundary_after_position_is_sold():
+    from datetime import date
+
+    from backend.services.trading_core.corporate_actions import DistributionTerms, advance_distributions
+
+    record_day, ex_day, posting_day = date(2026, 11, 30), date(2026, 12, 1), date(2026, 12, 2)
+    portfolio, symbol = "raw_holding_test", "300976.SZ"
+    frozen_sha, database_sha = "a" * 64, "b" * 64
+    term = DistributionTerms(
+        symbol=symbol, record_date=record_day, ex_date=ex_day, known_at=date(2026, 11, 19),
+        cash_pay_date=posting_day, stock_list_date=posting_day, cash_yuan_per_record_share="0.12345",
+        stock_per_record_share="0.4", source_rows_sha256="c" * 64, terms_sha256="d" * 64,
+    )
+    position = native.PositionLot(
+        portfolio_id=portfolio, symbol=symbol, quantity=1500, available_quantity=1500, avg_cost=8,
+        trade_date=date(2026, 11, 27),
+    )
+
+    def advance(day, phase, state, positions, source, terms=()):
+        return advance_distributions(
+            portfolio_id=portfolio, trade_date=day, phase=phase, clock="PAY_DATE_BEFORE_ORDERS",
+            state=state, positions=positions, record_terms=terms, record_source_sha256=source,
+        )
+
+    started = advance(record_day, "OPEN", None, {symbol: position}, frozen_sha)
+    record = advance(record_day, "CLOSE", started.state, started.positions, frozen_sha, (term,))
+    recognized = advance(ex_day, "OPEN", record.state, record.positions, frozen_sha)
+    assert recognized.state.receivable_value({symbol: 5.50}) == Decimal("3485.17")
+    ex_closed = advance(ex_day, "CLOSE", recognized.state, {}, database_sha)
+    assert ex_closed.positions == {}
+    assert set(ex_closed.state.mark_positions({})) == {symbol}
+    posted = advance(posting_day, "OPEN", ex_closed.state, {}, database_sha)
+    assert posted.cash_delta == Decimal("185.17")
+    assert posted.positions[symbol].quantity == posted.positions[symbol].available_quantity == 600
+    assert posted.state.receivable_value({}) == 0
+    assert [fact.source_rows_sha256 for fact in posted.state.facts] == [term.source_rows_sha256] * 2
 
 
 def test_close_projection_failure_replays_same_committed_generation(monkeypatch):

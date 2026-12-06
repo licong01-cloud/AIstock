@@ -5155,6 +5155,61 @@ def test_scheduler_passes_release_selection_runtime_config_to_selection_service(
     assert fake_selection.calls[0]["runtime_config"] == release_selection_config
 
 
+def test_scheduler_freezes_native_account_orders_and_reuses_them_on_exact_retry():
+    from backend.services.strategy_package.r2719_account_decision import build_account_decision
+    from backend.services.strategy_package.r2719_policy import R2719_COMBINATION, EntryQuote
+
+    release, binding, _, repo = _release_and_bindings(qmt_only=False)
+    paper = InMemoryPaperTradingV2Repository()
+    context = _local_sim_context_with_real_broker(portfolio_id="portfolio_shared", release=release, paper_repository=paper)
+    base = _score_weighted_manifest(release)
+    manifest = base.model_copy(update={"alpha_combination_policy": base.alpha_combination_policy.model_copy(
+        update={"method": R2719_COMBINATION},
+    )})
+    context = replace(context, manifest=manifest, account_decision_receivables_cny=0.0)
+    original = FakeSelectionService(release, candidates=_candidate_rows()[:1])
+
+    class SelectRoles:
+        def __getattr__(self, key):
+            return getattr(original, key)
+
+        def run_selection(self, **kwargs):
+            return replace(original.run_selection(**kwargs), account_decision_signals={"score": 1.0})
+
+    calls = []
+
+    def account_orders(**kwargs):
+        calls.append(kwargs["context"].cash)
+        plan = build_account_decision(
+            signal_date=date(2025, 12, 31), scores={"000001.SZ": 1.0}, ranking=("000001.SZ",),
+            last_buy_scores={}, holdings={}, spendable_cash_cny=kwargs["context"].cash, receivable_value_cny=0,
+            buy_quotes={"000001.SZ": EntryQuote(10.0, 100)}, forced_exits=set(), sell_blocked=set(),
+            graph_pair=lambda _pair: pytest.fail("opening plan requested a graph"),
+            params={"topk": 1, "max_n_drop": 1, "score_clip_quantile": 0, "min_weight": 0, "max_weight": 1,
+                    "weight_method": "equal", "max_position_ratio": 0.09, "max_single_order_value": 1_000_000},
+        )
+        return plan, "a" * 64
+
+    scheduler = SimulationLifecycleScheduler(
+        repository=repo, selection_service=SelectRoles(),
+        context_provider=CountingContextProvider(by_binding_id={binding.binding_id: context}),
+    )
+    scheduler._localsim_account_decision_service = SimpleNamespace(build_account_plan=account_orders)
+    args = dict(trade_date=TRADE_DATE, data_source="DB_HISTORICAL", broker_backend=SimulationBrokerBackend.LOCAL_SIM, submit=True)
+    result = scheduler.run_once(**args).results[0]
+    assert result.status == "SUBMITTED"
+    assert result.run.run_payload_json["native_account_decision"]["inputs_sha256"] == "a" * 64
+    plan_id = result.execution_plan.plan_id
+    assert [item.order_quantity for item in result.execution_plan.intents] == [900]
+    before = len(paper.cash_entries[result.run.run_id])
+    assert before > 0
+    reused = scheduler.run_once(**args)
+    assert reused.reused_count == 1
+    assert reused.results[0].execution_plan.plan_id == plan_id
+    assert calls == [100_000]
+    assert len(original.calls) == 1 and len(paper.cash_entries[result.run.run_id]) == before
+
+
 def test_scheduler_reuses_existing_plans_on_restart_without_reselection_or_resubmit() -> None:
     release, local_binding, _, repo = _release_and_bindings(qmt_only=False)
     assert local_binding is not None

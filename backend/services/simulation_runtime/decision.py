@@ -27,6 +27,7 @@ from backend.services.strategy_package.execution_policy import (
     validate_frozen_execution_policy_snapshot,
 )
 from backend.services.strategy_package.models import StrategyPackageManifest
+from backend.services.strategy_package.r2719_account_decision import AccountDecisionPlan
 from backend.services.strategy_package.runtime import TargetPositionEngine
 from backend.services.trading_core.errors import (
     ArtifactGenerationFailedError,
@@ -382,6 +383,46 @@ class RebalanceIntentService:
 
     def __init__(self, *, trading_rule_service: TradingRuleService | None = None) -> None:
         self.trading_rule_service = trading_rule_service or TradingRuleService()
+
+    def compile_account_orders(
+        self, *, plan: AccountDecisionPlan, package_id: str, portfolio_id: str, strategy_id: str,
+        trade_date: date, current_positions: dict[str, PositionLot],
+        pre_trade_tradability: dict[str, dict[str, Any]],
+    ) -> RebalanceIntentResult:
+        """Keep the account decision's requested shares, then apply shared trading rules."""
+        intents, decisions = [], []
+        if len({row.symbol for row in plan.orders}) != len(plan.orders):
+            raise RuntimeConfigInvalidError("Native account decision repeats a stock in the daily parent orders")
+        for row in plan.orders:
+            side = OrderSide(row.side)
+            holding = current_positions.get(row.symbol)
+            current_quantity = int(holding.quantity) if holding is not None else 0
+            available = int(holding.available_quantity) if holding is not None else 0
+            decision = self.trading_rule_service.decide_order_quantity(
+                symbol=row.symbol, side=side, requested_quantity=row.shares,
+                tplus1_available_quantity=available if side is OrderSide.SELL else None,
+                tradability_status=pre_trade_tradability.get(row.symbol),
+            )
+            decisions.append(decision)
+            if decision.legal_quantity <= 0 or decision.decision == "REJECT":
+                continue
+            delta = row.shares if side is OrderSide.BUY else -row.shares
+            metadata = {
+                "strategy_id": strategy_id, "reference_price": row.reference_price_cny,
+                "reference_price_source": "NATIVE_ACCOUNT_DECISION", "requested_quantity": row.shares,
+                "current_quantity": current_quantity, "target_quantity": max(0, current_quantity + delta),
+                "delta_quantity": delta, "current_available_quantity": available if holding is not None else None,
+                "target_weight": row.weight, "native_budget_cny": row.budget_cny, "original_symbol": row.original_symbol,
+                "rebalance_reason": f"NATIVE_ACCOUNT_{row.side}", "trading_rule_decision_id": decision.decision_id,
+                "trading_rule_decision_hash": decision.decision_hash, "trading_rule_reason_code": decision.reason_code,
+            }
+            identity = canonical_json_sha256([package_id, portfolio_id, trade_date.isoformat(), row.symbol,
+                                               side.value, decision.legal_quantity, metadata])
+            intents.append(OrderIntent(intent_id=f"intent_{identity[:16]}", package_id=package_id,
+                                       portfolio_id=portfolio_id, symbol=row.symbol, side=side,
+                                       quantity=decision.legal_quantity, target_trade_date=trade_date,
+                                       metadata=metadata))
+        return RebalanceIntentResult(order_intents=intents, trading_rule_decisions=decisions)
 
     def build_order_intents(
         self,

@@ -9,6 +9,7 @@ from typing import Any
 from backend.services.simulation_execution.broker import BrokerBackendId
 from backend.services.trading_core.errors import PackageAssetInvalidError, StrategyPackageValidationError
 
+from .account_decision_contract import account_decision_roles, uses_account_decision
 from .frozen_runtime_self_check import runtime_asset_admission_status
 from .manifest import compute_manifest_sha256
 from .models import PackageStatus, SelectionScoreArtifactStatus
@@ -420,6 +421,15 @@ def _multi_alpha_signal_admission_checks(
 ) -> list[StrategyPackageAssetEligibilityCheck]:
     if _status_value(getattr(manifest, "alpha_mode", None)) != "multi_alpha":
         return []
+    if uses_account_decision(manifest):
+        try:
+            account_decision_roles(manifest)
+        except StrategyPackageValidationError as exc:
+            return [_check("account_decision_roles", "FAIL", "hard", exc.message, exc.context)]
+        return [_check(
+            "account_decision_roles", "PASS", "hard", "Account decision roles and input order match the package",
+            {"package_id": manifest.package_id},
+        )]
     evidence = getattr(manifest, "source_evidence", {}) or {}
     multi_alpha = evidence.get("multi_alpha") if isinstance(evidence, dict) else None
     paper_admission = multi_alpha.get("paper_admission") if isinstance(multi_alpha, dict) else None

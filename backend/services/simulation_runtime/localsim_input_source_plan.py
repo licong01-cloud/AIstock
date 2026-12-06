@@ -66,20 +66,35 @@ def freeze_replay_plan(*, mode, run_id, manifest, runtime_config, calendar, trad
     from backend.services.strategy_package.advisory_input_projection import (
         get_strategy_package_inference_required_window, project_historical_range_inputs,
     )
-    if sequence_reader is None:
+    from backend.services.strategy_package.account_decision_contract import account_decision_roles, uses_account_decision
+
+    account_decision = uses_account_decision(manifest)
+    if account_decision:
+        factor_orders = {role.component_id: role.factor_order for role in account_decision_roles(manifest)}
+    else:
+        projection = project_historical_range_inputs(manifest)
+        factor_orders = {leg.alpha_component_id: leg.factor_order for leg in projection.legs}
+    if sequence_reader is not None:
+        lengths = sequence_reader(manifest)
+    elif account_decision:
+        from backend.services.strategy_package.frozen_runtime_self_check import (
+            RUNTIME_ASSET_ADMISSION_KEY, require_runtime_asset_admission,
+        )
+
+        require_runtime_asset_admission(manifest)
+        lengths = manifest.source_evidence[RUNTIME_ASSET_ADMISSION_KEY]["self_check_summary"]["account_decision_windows"]
+    else:
         from backend.services.advisory_historical_range.inference_window import FrozenSequenceLengthReader
         from backend.services.strategy_package.package_asset_store import LocalPackageAssetStore
-        sequence_reader = FrozenSequenceLengthReader(
+        lengths = FrozenSequenceLengthReader(
             asset_store=LocalPackageAssetStore(), repository_root=Path(__file__).resolve().parents[3],
-            temporary_root=Path("X:/AIstock_temp/LOCALSIM/source-plan-metadata"))
-    projection = project_historical_range_inputs(manifest)
-    lengths = sequence_reader(manifest)
-    if set(lengths) != {leg.alpha_component_id for leg in projection.legs}:
+            temporary_root=Path("X:/AIstock_temp/LOCALSIM/source-plan-metadata"))(manifest)
+    if set(lengths) != set(factor_orders):
         raise sources.SourcePlanError("LOCALSIM_SOURCE_MODEL_WINDOW_IDENTITY_MISMATCH", owner="LocalSIM")
     if any(type(value) is not int or value < 1 for value in lengths.values()):
         raise sources.SourcePlanError("LOCALSIM_SOURCE_MODEL_WINDOW_INVALID", owner="LocalSIM")
-    window = max(get_strategy_package_inference_required_window(leg.factor_order)
-                 + lengths[leg.alpha_component_id] - 1 + 5 for leg in projection.legs)
+    window = max(get_strategy_package_inference_required_window(order) + lengths[role] - 1 + 5
+                 for role, order in factor_orders.items())
     dates = sorted(set(calendar))
     rows = []
     for day in trading_days:
@@ -88,6 +103,20 @@ def freeze_replay_plan(*, mode, run_id, manifest, runtime_config, calendar, trad
         index = dates.index(day)
         rows.append({"decision_date": str(day), "target_trade_date": str(day),
                      "data_cutoff": str(dates[index - 1]), "history_start": str(dates[index - window])})
+    if not rows:
+        raise sources.SourcePlanError("LOCALSIM_SOURCE_REPLAY_EMPTY", owner="LocalSIM")
+    if account_decision and mode != "DATABASE_ONLY":
+        from backend.data_service.frozen_dataset import extend_static_projection_binding, freeze_dataset_binding
+
+        from .localsim_corporate_actions import bind_corporate_actions
+
+        binding = file_source["binding"] if file_source else freeze_dataset_binding()
+        if "static_factors" not in binding["files"]:
+            binding = extend_static_projection_binding(binding)
+        binding = bind_corporate_actions(binding, start=date.fromisoformat(rows[0]["target_trade_date"]), run_id=run_id)
+        file_source = sources.freeze_file_source(
+            binding=binding, consumer_scope="LOCALSIM", run_id=run_id,
+        )
     plan = sources.build_source_plan(mode=mode, consumer_scope="LOCALSIM", run_id=run_id,
         days=rows, trading_calendar=[str(v) for v in dates], native_policy=native_policy(runtime_config),
         file_source=file_source, qe_native_panels=qe_native_panels,

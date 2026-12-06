@@ -100,6 +100,52 @@ def test_scope_policy_tamper_cross_consumer_and_input_holes_are_errors(tmp_path)
         _plan("FILE_THEN_DATABASE", snapshot, consumer="LOCALSIM", run="own")
 
 
+def test_missing_published_distributions_are_sealed_at_prepare_and_reused_on_replay(tmp_path, monkeypatch):
+    import json
+
+    from backend.data_service.frozen_dataset import freeze_dataset_binding
+    from backend.services.simulation_runtime import localsim_corporate_actions as clearing
+    from backend.services.trading_core.corporate_action_source import SUPPLEMENT_KEY, load_record_distributions
+    from backend.tests.data_service.test_frozen_dataset import DAYS, SYMBOL, make_monthly_dataset
+
+    root = tmp_path / "release"
+    profile_path = make_monthly_dataset(root)
+    profile = json.loads(profile_path.read_bytes())
+    profile["components"]["dataset_manifest_sha256"] = "a" * 64
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    monkeypatch.setenv("AISTOCK_PACKAGE_ASSET_STORE_ROOT", str(tmp_path / "cas"))
+    reads = []
+
+    def capture(start, end, symbols):
+        reads.append((start, end))
+        assert SYMBOL in symbols
+        return [{
+            "ts_code": SYMBOL, "end_date": "2025-12-31", "base_date": "2025-12-31",
+            "record_date": str(DAYS[1]), "ex_date": str(DAYS[2]), "imp_ann_date": str(DAYS[0]),
+            "cash_div": "0.15", "cash_div_tax": "0.15", "pay_date": str(DAYS[2]), "div_listdate": None,
+            "stk_div": None, "stk_bo_rate": None, "stk_co_rate": None,
+        }]
+
+    monkeypatch.setattr(clearing, "read_distribution_rows", capture)
+    base = freeze_dataset_binding(profile_path)
+    frozen = clearing.bind_corporate_actions(base, start=DAYS[1], run_id="prepared")
+    manifest_path = root / "qe_dataset_manifest.json"
+    assert clearing.bind_corporate_actions(frozen, start=DAYS[1], run_id="prepared") == frozen
+    assert manifest_path.is_file() and SUPPLEMENT_KEY not in base
+    assert reads == [(DAYS[1], DAYS[-1])]
+
+    snapshot = sources.freeze_file_source(binding=frozen, consumer_scope="LOCALSIM", run_id="prepared")
+    plan = _plan("FILE_THEN_DATABASE", snapshot, consumer="LOCALSIM", run="prepared")
+    with inputs.localsim_plan_inputs(plan, trade_date=DAYS[1]):
+        terms, pin = load_record_distributions(
+            trade_date=DAYS[1], held_symbols=[SYMBOL], dataset=current_file_dataset(required=True),
+        )
+        assert len(terms) == 1
+        assert terms[0].cash_pay_date == DAYS[2]
+        assert pin == frozen[SUPPLEMENT_KEY]["sha256"]
+    assert reads == [(DAYS[1], DAYS[-1])]
+
+
 def _planned_service(monkeypatch):
     service, repository, _ = _service()
     request = _replay_request().model_copy(update={"historical_source_id": inputs.SOURCE_PLAN_ID,
@@ -170,6 +216,74 @@ def test_file_to_database_creation_accepts_complete_plan_at_native_release_bound
     assert repository.get_release(first.release.release_id) == first.release
     monkeypatch.setattr(inputs, "freeze_replay_plan", lambda **_: pytest.fail("retry rebuilt file plan"))
     assert service.create_replay(request, created_by="source-contract") == first
+
+
+def _configure_prepared_source(service, tmp_path, monkeypatch):
+    from backend.services.simulation_runtime.localsim_product_control import LocalSimHistoricalSourceResolutionV1
+
+    days = tuple(date.fromisoformat(value) for value in CALENDAR[1:])
+    def resolve(*, historical_source_id, start_trade_date, end_trade_date):
+        trading_days = tuple(day for day in days if start_trade_date <= day <= end_trade_date)
+        return LocalSimHistoricalSourceResolutionV1(
+            historical_source_id, "c" * 64, trading_days, date(2026, 8, 31), end_trade_date,
+        )
+    service.historical_source_authority.resolve = resolve
+    def freeze(**kwargs):
+        lease = kwargs["runtime_config"]["canonical_pit_authority"]
+        monkeypatch.setattr(sources, "freeze_runtime_pit_identity", lambda: {"mode": "canonical_v2_rolling_runtime", **lease})
+        policy = inputs.native_policy(kwargs["runtime_config"])
+        file_source = _snapshot(tmp_path / kwargs["run_id"], policy=policy)
+        return sources.build_source_plan(
+            mode=kwargs["mode"], consumer_scope="LOCALSIM", run_id=kwargs["run_id"],
+            days=[{"decision_date": str(day), "data_cutoff": CALENDAR[CALENDAR.index(str(day)) - 1],
+                   "target_trade_date": str(day), "history_start": CALENDAR[0]} for day in kwargs["trading_days"]],
+            trading_calendar=CALENDAR, native_policy=policy, file_source=file_source,
+        )
+    monkeypatch.setattr(inputs, "freeze_replay_plan", freeze)
+    return days
+
+
+def test_prepare_is_idempotent_keeps_ledger_isolated_and_waits_for_explicit_start(tmp_path, monkeypatch):
+    from backend.services.simulation_runtime.localsim_product_control import LocalSimReplayPrepareRequestV1
+    from backend.services.simulation_runtime.localsim_replay import LocalSimHistoricalDayRunner, LocalSimReplayCoordinator
+    from backend.services.simulation_runtime.successor_models import SimulationAccountStatus
+    from backend.services.trading_core.errors import InvalidStateTransitionError
+
+    service, repository, _ = _planned_service(monkeypatch)
+    resolved = service.authority.resolve_product(
+        package_id="pkg_alpha", runtime_profile_version_id="lsrpv_001",
+    )
+    service.authority.resolve_replay_preparation = lambda **_: resolved
+    service.readiness.require_ready = lambda: pytest.fail("independent account used migration readiness")
+    operations = []
+    service.readiness.require_independent_account_ready = lambda *, operation: operations.append(operation)
+    days = _configure_prepared_source(service, tmp_path, monkeypatch)
+    request = LocalSimReplayPrepareRequestV1(
+        package_id="pkg_alpha", account_name="Prepared account", initial_capital="5000000.00",
+        start_trade_date=days[0], end_trade_date=days[-1],
+    )
+    result = service.prepare_replay(request, created_by="test")
+    repeated = service.prepare_replay(LocalSimReplayPrepareRequestV1.model_validate({
+        **request.model_dump(), "initial_capital": "5000000",
+    }), created_by="test")
+    assert result == repeated and operations == ["prepare_historical_replay"]
+    account, replay = result.account, result.replay
+    assert account.status is SimulationAccountStatus.PAUSED and replay.completed_trade_date is None
+    assert [row["source"] for row in inputs.frozen_source_plan(result.release, job=replay)["routes"]] == [
+        "DATASET_FILES", "DATASET_FILES", "DATABASE",
+    ]
+    runner = LocalSimHistoricalDayRunner(replay.historical_source_id, replay.historical_source_sha256,
+                                        lambda *_: pytest.fail("executed before start"))
+    coordinator = LocalSimReplayCoordinator(repository=repository, historical_day_runner=runner)
+    with pytest.raises(InvalidStateTransitionError, match="requires an active account"):
+        coordinator.run_next_batch(
+            replay_job_id=replay.replay_job_id, expected_version=replay.version,
+            trading_days=days, current_trading_date=date(2026, 8, 31), max_days=1,
+        )
+    other = service.prepare_replay(request.model_copy(update={"start_trade_date": days[1]}), created_by="test")
+    assert other.account.account_id != account.account_id and other.ledger_scope.ledger_scope_id != result.ledger_scope.ledger_scope_id
+    resumed = service.transition_account(account_id=account.account_id, action="resume", expected_version=account.version)
+    assert resumed.account.status is SimulationAccountStatus.ACTIVE and operations[-1] == "resume_prepared_account"
 
 
 def test_frozen_restore_does_not_call_live_source_or_extend_plan(monkeypatch):
@@ -539,7 +653,7 @@ def test_local_clocks_reject_other_consumers_legal_but_wrong_date_policy(tmp_pat
         inputs.validate_local_clocks(plan)
 
 
-def test_existing_dev_source_plan_registration_readback_retry_and_insert_rollback(monkeypatch):
+def test_existing_dev_source_plan_registration_readback_retry_and_insert_rollback(monkeypatch, tmp_path):
     import os
     if os.getenv("AISTOCK_DEV_DB_E2E") != "1":
         pytest.skip("existing DEV integration is an explicit gate")
@@ -572,8 +686,7 @@ def test_existing_dev_source_plan_registration_readback_retry_and_insert_rollbac
                 cur.execute(f"RELEASE SAVEPOINT {savepoint}")
     try:
         service, _, request = _planned_service(monkeypatch)
-        original_resolved = service.authority.resolve_product(package_id="pkg_alpha", runtime_profile_version_id="lsrpv_001",
-                                                             execution_policy_version_id="execpol_twap")
+        original_resolved = service.authority.resolve_product(package_id="pkg_alpha", runtime_profile_version_id="lsrpv_001")
         profiles = LocalSimRuntimeProfileService(repository=LocalSimRuntimeProfileRepository(conn_factory=factory),
             authority=_RuntimeProfileAuthority(), clock=lambda: datetime(2026, 8, 31, tzinfo=UTC))
         profile = profiles.create_profile(package_id=package, manifest_sha256=manifest, profile_name=marker, created_by=marker)
@@ -612,6 +725,44 @@ def test_existing_dev_source_plan_registration_readback_retry_and_insert_rollbac
         with conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM paper_v2.simulation_account_v1 WHERE account_name = %s", (bad_request.account_name,))
             assert cur.fetchone()[0] == 0
+        from backend.services.simulation_runtime.localsim_product_control import LocalSimReplayPrepareRequestV1
+        from backend.services.simulation_runtime.successor_models import SimulationAccountStatus
+        from backend.services.strategy_package.execution_policy import local_sim_twap_only_policy_snapshot
+
+        service.repository = service.control.repository = repository
+        policy = local_sim_twap_only_policy_snapshot()
+        resolved.execution_policy = SimpleNamespace(
+            policy_id=policy["policy_version_id"], policy_sha256=policy["policy_sha256"], policy_json=policy["policy_json"],
+        )
+        service.authority.resolve_replay_preparation = lambda **_: resolved
+        service.readiness.require_independent_account_ready = lambda **_: None
+        days = _configure_prepared_source(service, tmp_path, monkeypatch)
+        prepare = LocalSimReplayPrepareRequestV1(
+            account_name=marker, package_id=package, initial_capital=request.initial_capital,
+            start_trade_date=days[0], end_trade_date=days[-1],
+        )
+        prepared = service.prepare_replay(prepare, created_by=marker)
+        assert prepared.account.account_id != first.account.account_id
+        assert repository.get_account(prepared.account.account_id).status is SimulationAccountStatus.PAUSED
+        assert repository.get_release(prepared.release.release_id).execution_policy_version_id == policy["policy_version_id"]
+        assert service.prepare_replay(prepare, created_by=marker) == prepared
+        from backend.services.simulation_runtime.models import SimulationDailyRun
+        from backend.services.simulation_runtime.repository import SimulationRuntimeRepository
+        from backend.services.trading_core.errors import InvalidStateTransitionError
+
+        prepared_account = service.transition_account(
+            account_id=prepared.account.account_id, action="resume", expected_version=prepared.account.version,
+        ).account
+        SimulationRuntimeRepository(conn_factory=factory).save_simulation_daily_run(SimulationDailyRun(
+            run_id=marker + "_in_flight", trade_date=days[0], strategy_id=prepared_account.account_id,
+            broker_backend="local_sim", package_id=package, manifest_sha256=manifest,
+            release_id=prepared.release.release_id, release_hash=prepared.release.release_hash,
+            binding_id=prepared.binding.binding_id, binding_hash=prepared.binding.binding_hash,
+        ))
+        with conn.cursor() as cur:
+            repository._require_live_account_idle(cur, first.account)
+            with pytest.raises(InvalidStateTransitionError, match="in-flight run for this account"):
+                repository._require_live_account_idle(cur, prepared_account)
     finally:
         conn.rollback()
         conn.close()

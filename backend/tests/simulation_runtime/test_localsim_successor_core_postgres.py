@@ -749,6 +749,7 @@ def test_successor_schema_and_repository_are_idempotent_atomic_and_readable_on_d
 
         paused = service.pause_account(account_id=account_id, expected_version=account.version)
         assert paused.version == 2
+        assert service.resume_account(account_id=account_id, expected_version=paused.version).status is SimulationAccountStatus.ACTIVE
 
         days = [date(2026, 8, 27), date(2026, 8, 28)]
         coordinator = LocalSimReplayCoordinator(

@@ -219,7 +219,7 @@ class LocalSimHistoricalReplayDayExecutor:
 
 
 class LocalSimReplaySafeBoundaryAuthorityProtocol(Protocol):
-    def evaluate(self, *, as_of_time: datetime) -> LocalSimSafeBoundaryDecisionV1: ...
+    def evaluate(self, *, job: LocalSimReplayJobV1, as_of_time: datetime) -> LocalSimSafeBoundaryDecisionV1: ...
 
 
 class LocalSimReplaySafeBoundaryAuthority:
@@ -236,7 +236,7 @@ class LocalSimReplaySafeBoundaryAuthority:
         self.lifecycle_scheduler = lifecycle_scheduler
         self.trading_calendar_service = trading_calendar_service
 
-    def evaluate(self, *, as_of_time: datetime) -> LocalSimSafeBoundaryDecisionV1:
+    def evaluate(self, *, job: LocalSimReplayJobV1, as_of_time: datetime) -> LocalSimSafeBoundaryDecisionV1:
         local_time = _aware_china_time(as_of_time)
         current_date = local_time.date()
         status = dict(self.trading_calendar_service.status(as_of_date=current_date))
@@ -259,22 +259,38 @@ class LocalSimReplaySafeBoundaryAuthority:
         else:
             activation_trade_date = self.trading_calendar_service.next_trading_day(current_date)
 
-        readiness = self.readiness.read()
+        readiness = self.readiness.read(simulation_account_id=job.simulation_account_id)
         scheduler_status = dict(self.lifecycle_scheduler.status())
         watchdog = scheduler_status.get("binding_watchdog")
-        binding_tick_count = int(watchdog.get("in_flight_count") or 0) if isinstance(watchdog, dict) else 0
-        writer_claim_available = bool(readiness.ready and binding_tick_count == 0)
+        in_flight = watchdog.get("in_flight") if isinstance(watchdog, dict) else None
+        if not isinstance(in_flight, list) or any(
+            not isinstance(item, dict) or not item.get("binding_id") or not item.get("strategy_id")
+            for item in in_flight
+        ):
+            raise DataUnavailableError("LocalSIM replay writer status is invalid",
+                                       context={"reason_code": "LOCALSIM_REPLAY_WRITER_STATUS_INVALID"})
+        binding_ids = {identity for identity in (job.binding_id, job.live_binding_id) if identity}
+        binding_busy = any(
+            item["binding_id"] in binding_ids
+            or (item["strategy_id"] == job.simulation_account_id and item.get("broker_backend") == "local_sim")
+            for item in in_flight
+        )
+        account_busy = readiness.in_flight_economic_run_count != 0
+        structural_ready = all(
+            blocker == f"in_flight_economic_run_count:{readiness.in_flight_economic_run_count}"
+            for blocker in readiness.blockers
+        )
+        writer_claim_available = structural_ready and not binding_busy and not account_busy
         eligible = bool(
             market_phase == "PRE_OPEN"
             and activation_trade_date == current_date
-            and readiness.in_flight_economic_run_count == 0
             and writer_claim_available
         )
-        if not readiness.ready:
+        if not structural_ready:
             reason_code = "LOCALSIM_REPLAY_CUTOVER_NOT_READY"
-        elif binding_tick_count:
+        elif binding_busy:
             reason_code = "LOCALSIM_REPLAY_WRITER_BUSY"
-        elif readiness.in_flight_economic_run_count:
+        elif account_busy:
             reason_code = "LOCALSIM_REPLAY_ECONOMIC_RUN_IN_FLIGHT"
         elif market_phase != "PRE_OPEN":
             reason_code = "LOCALSIM_REPLAY_WAITING_FOR_PREOPEN_BOUNDARY"
@@ -470,7 +486,7 @@ class LocalSimReplayLifecycleOwner:
                 expected_version=current.version,
             )
         if current.status is LocalSimReplayStatus.READY_FOR_LIVE:
-            decision = self.safe_boundary_authority.evaluate(as_of_time=as_of_time)
+            decision = self.safe_boundary_authority.evaluate(job=current, as_of_time=as_of_time)
             if not decision.eligible:
                 return current
             if decision.activation_trade_date != source.current_trading_date:
@@ -500,7 +516,7 @@ class LocalSimReplayLifecycleOwner:
                     "LocalSIM prepared live successor cannot activate with an unfilled historical gap",
                     context={"reason_code": "LOCALSIM_REPLAY_LIVE_ACTIVATION_HISTORY_GAP"},
                 )
-            decision = self.safe_boundary_authority.evaluate(as_of_time=as_of_time)
+            decision = self.safe_boundary_authority.evaluate(job=current, as_of_time=as_of_time)
             if decision.eligible and current.activation_trade_date == decision.activation_trade_date:
                 current = self._coordinator_for_job(current).activate_live(
                     replay_job_id=current.replay_job_id,

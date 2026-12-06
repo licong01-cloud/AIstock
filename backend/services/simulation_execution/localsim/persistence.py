@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
@@ -34,8 +35,45 @@ from backend.services.simulation_execution.localsim.projection import (
     local_sim_projection_paper_error,
 )
 from backend.services.simulation_execution.localsim.valuation import LocalSimValuationCoordinator
+from backend.services.trading_core.corporate_actions import (
+    DISTRIBUTION_STATE_KEY,
+    DistributionState,
+    advance_distributions,
+)
 from backend.services.trading_core.errors import BrokerConnectivityError, DataUnavailableError
 from backend.services.trading_core.models import AccountSnapshot, PositionLot, RunStatus
+
+
+def _bind_distributions(economic_facts, projection_payload, state: DistributionState | None):
+    if state is not None:
+        payload = state.model_dump(mode="json")
+        economic_facts["distribution_state_sha256"] = canonical_json_sha256(payload)
+        projection_payload[DISTRIBUTION_STATE_KEY] = payload
+        projection_payload["economic_hash"] = canonical_json_sha256(economic_facts)
+
+
+def _close_distributions(state, *, cash, positions, market_data_source):
+    from backend.services.simulation_runtime.localsim_file_inputs import current_file_dataset
+    from backend.services.trading_core.corporate_action_source import load_record_distributions
+
+    if state.phase == "CLOSE":
+        return state, cash, positions
+    try:
+        dataset = current_file_dataset(required=market_data_source == MinuteDataSource.DATASET_FILES.value)
+        terms, source_sha = load_record_distributions(
+            trade_date=state.trade_date, held_symbols=positions, dataset=dataset,
+        )
+        closed = advance_distributions(
+            portfolio_id=state.portfolio_id, trade_date=state.trade_date, phase="CLOSE",
+            clock=state.clock, state=state, positions=positions, record_terms=terms, record_source_sha256=source_sha,
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        raise DataUnavailableError(
+            "LocalSIM cannot close the corporate distribution account for this session",
+            context={"reason_code": "LOCALSIM_CORPORATE_ACTION_SOURCE_OR_TERMS_UNVERIFIED",
+                     "trade_date": str(state.trade_date), "detail": str(exc)},
+        ) from exc
+    return closed.state, float(Decimal(str(cash)) + closed.cash_delta), closed.positions
 
 
 def local_sim_hashed_fact_map(
@@ -673,6 +711,7 @@ class LocalSimPersistenceCoordinator:
                 "local_sim_persistence": persistence,
                 "economic_hash": economic_hash,
             }
+            _bind_distributions(economic_facts, projection_payload, getattr(context, "distribution_state", None))
             expected_versions = {
                 state.state_id: (
                     (current_states[state.state_id].sequence, current_states[state.state_id].state_hash)
@@ -973,6 +1012,9 @@ class LocalSimPersistenceCoordinator:
                 "economic_hash": economic_hash,
             },
         }
+        _bind_distributions(economic_facts, projection_payload, getattr(context, "distribution_state", None))
+        economic_hash = projection_payload["economic_hash"]
+        projection_payload["tca_generation"]["economic_hash"] = economic_hash
         payload_patch: dict[str, Any] = {
             "local_sim_persistence": pending_persistence,
             "local_sim_valuation_pending_v1": {
@@ -1302,6 +1344,11 @@ class LocalSimPersistenceCoordinator:
             if valuation_refresh:
                 snapshot_time = valuation_as_of_time or context.local_broker.scheduler_as_of_time
             cash = float(getattr(account, "cash")) if account is not None else self._cash_after(cash_entries, context)
+            distribution_state = getattr(context, "distribution_state", None)
+            if distribution_state is not None and valuation_refresh:
+                distribution_state, cash, positions = _close_distributions(
+                    distribution_state, cash=cash, positions=positions, market_data_source=context.market_data_source,
+                )
             historical_residual = (
                 self._historical_residual_payload(run=run, orders=orders) if not execution_states else None
             )
@@ -1331,7 +1378,7 @@ class LocalSimPersistenceCoordinator:
                 )
             try:
                 marks, mark_records = self._position_marks(
-                    positions=positions,
+                    positions=distribution_state.mark_positions(positions) if distribution_state else positions,
                     context=context,
                     execution=execution,
                     snapshot_time=snapshot_time,
@@ -1375,11 +1422,12 @@ class LocalSimPersistenceCoordinator:
                         context={"reason_code": "LOCALSIM_CLOSE_MARKS_MISSING", "run_id": run.run_id},
                     )
             market_value = sum(int(position.quantity) * marks[position.symbol] for position in positions.values())
+            receivable_value = float(distribution_state.receivable_value(marks)) if distribution_state else 0.0
             account_snapshot = AccountSnapshot(
                 portfolio_id=str(context.portfolio_id or execution.execution_plan.portfolio_id),
                 cash=cash,
                 market_value=market_value,
-                nav=cash + market_value,
+                nav=cash + market_value + receivable_value,
                 snapshot_time=snapshot_time,
             )
 
@@ -1505,6 +1553,14 @@ class LocalSimPersistenceCoordinator:
                 final_persistence_payload=final_persistence_payload,
                 economic_hash=economic_hash,
             )
+            _bind_distributions(economic_facts, projection_payload, distribution_state)
+            if distribution_state is not None:
+                projection_payload["tca_generation"]["economic_hash"] = projection_payload["economic_hash"]
+                projection_payload["snapshot_metadata"].update(
+                    distribution_receivable_value=receivable_value,
+                    distribution_cash_receivable=float(distribution_state.cash_receivable),
+                    distribution_state_sha256=economic_facts["distribution_state_sha256"],
+                )
             expected_versions = {
                 state.state_id: (
                     (current_states[state.state_id].sequence, current_states[state.state_id].state_hash)

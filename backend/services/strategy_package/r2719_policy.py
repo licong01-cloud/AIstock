@@ -7,6 +7,7 @@ import math
 
 
 R2719_COMBINATION = "r2719_role_separated"
+R2719_ROLES = ("main_lstm_2026", "last_buy_lstm_2024", "sell_gat_123", "sell_gat_314", "sell_gat_2718")
 R2719_BUY_START = date(2026, 1, 5)
 
 

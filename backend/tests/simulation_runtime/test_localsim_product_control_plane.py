@@ -26,7 +26,9 @@ from backend.services.simulation_runtime.localsim_runtime_profile_repository imp
 from backend.services.simulation_runtime.successor_repository import InMemoryLocalSimSuccessorRepository
 from backend.services.simulation_runtime.successor_models import SimulationLedgerScopeV1
 from backend.services.simulation_runtime.models import canonical_json_sha256
-from backend.services.strategy_package.execution_policy import ValidatedExecutionPolicy
+from backend.services.strategy_package.execution_policy import (
+    LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID, ValidatedExecutionPolicy, local_sim_twap_only_policy_snapshot,
+)
 from backend.services.trading_core.errors import DataUnavailableError, InvalidStateTransitionError
 
 
@@ -72,28 +74,26 @@ class _Readiness:
     def require_replay_recovery_ready(self) -> None:
         self.require_ready()
 
+    def require_independent_account_ready(self, *, operation: str) -> None:
+        self.require_ready()
+
 
 class _Authority:
     def __init__(self, *, canonical: bool = True) -> None:
         self.canonical = canonical
+        policy = local_sim_twap_only_policy_snapshot()
         self.policy = ValidatedExecutionPolicy(
-            policy_id="execpol_twap",
+            policy_id=policy["policy_version_id"],
             package_id="pkg_alpha",
             manifest_sha256=MANIFEST,
             policy_name="TWAP",
-            policy_json={
-                "execution_level": "minute",
-                "bar_freq": "1m",
-                "algo_code": "TWAP",
-                "algo_config": {},
-                "fallback_algo_code": None,
-                "fallback_policy": {"on_algo_error": "fail"},
-            },
+            policy_json=policy["policy_json"],
             source_backtest_id="bt_001",
             source_backtest_status="SUCCEEDED",
         )
 
-    def resolve_product(self, *, package_id: str, runtime_profile_version_id: str, execution_policy_version_id: str):
+    def resolve_product(self, *, package_id: str, runtime_profile_version_id: str,
+                        execution_policy_version_id: str = LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID):
         assert package_id == "pkg_alpha"
         assert runtime_profile_version_id == "lsrpv_001"
         assert execution_policy_version_id == self.policy.policy_id
@@ -242,7 +242,7 @@ def test_account_product_resolves_all_authority_and_freezes_evidence() -> None:
     assert result.account is not None and result.account.manifest_sha256 == MANIFEST
     assert result.ledger_scope is not None and result.ledger_scope.native_account_id == result.account.account_id
     assert result.release is not None
-    assert result.release.execution_policy_version_id == "execpol_twap"
+    assert result.release.execution_policy_version_id == LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID
     assert result.release.validation_evidence["admission_receipt"]["receipt_id"] == "lsadm_001"
     assert result.release.release_config_json["metadata"]["requested_execution_policy_audit"][
         "consulted_for_execution"
