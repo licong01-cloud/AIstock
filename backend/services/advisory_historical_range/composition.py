@@ -1066,10 +1066,12 @@ def _project_historical_range_options(conn_factory: Callable[[], Any]) -> dict[s
     for record in package_rows:
         if not _is_historical_range_package_ready(record):
             continue
-        from backend.services.strategy_package.account_decision_contract import uses_account_decision
-        option_manifest = StrategyPackageManifest.model_validate(record["manifest_json"])
         role_option = {}
-        if uses_account_decision(option_manifest):
+        # Readiness already validated ordinary packages. Only the role option
+        # needs profile metadata; avoid parsing every weighted manifest again.
+        from backend.services.strategy_package.r2719_policy import R2719_COMBINATION
+        if (record["manifest_json"].get("alpha_combination_policy") or {}).get("method") == R2719_COMBINATION:
+            option_manifest = StrategyPackageManifest.model_validate(record["manifest_json"])
             profile = option_manifest.source_evidence["r2719"]["accounts"]["PAY_DATE_BEFORE_ORDERS"]["original_profile"]
             role_option = {"decision_method": option_manifest.alpha_combination_policy.method,
                 "target_count_default": profile["portfolio_policy"]["topk"]}
