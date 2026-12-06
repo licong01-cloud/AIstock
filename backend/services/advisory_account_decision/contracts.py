@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError, field_validator, model_validator
 
-from backend.services.strategy_package.runtime_variant import canonical_json_sha256
+from backend.services.advisory_historical_range.canonical import canonical_json_sha256
 from backend.services.trading_core.errors import DataUnavailableError, RuntimeConfigInvalidError
 
 HASH = r"^[0-9a-f]{64}$"

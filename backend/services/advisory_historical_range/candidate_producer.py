@@ -99,7 +99,23 @@ class HistoricalRangeCandidateProducer:
         self._projector = projector or HistoricalRangeCandidateProjector()
         self._batch_inference_provider = batch_inference_provider
         self._account_decision_service = account_decision_service
-        self._role_predictions: dict[tuple[str, date], Any] = {}
+        self._prepared_role_plans: set[str] = set()
+
+    def prepare_account_role_predictions(self, *, request_payload, program):
+        from backend.services.advisory_account_decision.prediction_cache import AdvisoryRolePredictionCache
+        plan = program.selection_input_source_plan
+        if plan["plan_hash"] in self._prepared_role_plans:
+            return
+        service = self._account_decision_service
+        if service is None:
+            raise RuntimeConfigInvalidError("Historical role predictions require their native account service")
+        manifest, _, _ = service.resolve(package_id=program.package_id,config=program.runtime_config,
+            target_count=program.program_config["target_count"])
+        cache = AdvisoryRolePredictionCache(root=self._artifact_store.root,service=service)
+        receipts = cache.prepare(manifest=manifest,plan=plan)
+        logging.getLogger(__name__).info("Advisory account role range prepared plan=%s blocks=%s seconds=%s",
+            plan["plan_hash"],len(receipts),sum(row["seconds"] for row in receipts))
+        self._prepared_role_plans.add(plan["plan_hash"])
 
     def produce_dates(self, *, request_payload, research_program_id: str,
                       decision_trade_dates: tuple[date, ...], current_trade_date: date,
@@ -144,48 +160,15 @@ class HistoricalRangeCandidateProducer:
         program = next(p for p in request_payload.resolved_request.frozen_programs
                        if p.research_program_id == research_program_id)
         if getattr(program.admitted_package_projection,"account_decision_method",None) == "r2719_role_separated":
-            return self._prepare_role_range(request_payload=request_payload,program=program,plan=plan,
-                missing_dates=missing_dates,block_size=block_size,request_artifact_ref=request_artifact_ref)
+            # Account decisions require the immediately preceding committed day.
+            # Only model scores can be prepared ahead of that ordered writer.
+            self.prepare_account_role_predictions(request_payload=request_payload, program=program)
+            return None
         return self._produce_prediction_blocks(
             request_payload=request_payload, research_program_id=research_program_id,
             missing_dates=missing_dates, block_size=block_size,
             request_artifact_ref=request_artifact_ref, plan=plan,
         )
-
-    def _prepare_role_range(self, *, request_payload, program, plan, missing_dates, block_size, request_artifact_ref):
-        from .input_source_plan import prediction_date_blocks, resolve_prediction_source
-        from datetime import date as day_type
-        service = self._account_decision_service
-        if service is None:
-            raise RuntimeConfigInvalidError("Historical account decisions require their native account service")
-        manifest,_,binding = service.resolve(package_id=program.package_id,config=program.runtime_config,
-            target_count=program.program_config["target_count"])
-        remaining = set(missing_dates)
-        full = request_payload.resolved_request.date_plan.ordered_trade_dates
-        if not remaining <= set(full):
-            raise ValueError("Account role preparation dates exceed the frozen request")
-        def clock(day):
-            row = next(row for row in plan["days"] if row["decision_date"] == str(day))
-            return SelectionSignalDayV1(*(day_type.fromisoformat(row[key]) for key in
-                ["decision_date","data_cutoff","target_trade_date"]))
-        for block in prediction_date_blocks(full,block_size=block_size,source_plan=plan,native_file_block_size=32):
-            wanted = [day for day in block if day in remaining]
-            if not wanted:
-                continue
-            # A database cutoff owns one read-only input transaction. Frozen
-            # file clocks can share the normal range preparation.
-            chunks = [(day,) for day in wanted] if resolve_prediction_source(plan,clock(wanted[0]))["source"] == "DATABASE" else [tuple(wanted)]
-            for chunk in chunks:
-                clocks = tuple(clock(day) for day in chunk)
-                for value in clocks:
-                    service.snapshots.load(binding=binding,clocks=value)
-                scores = service.prepare(manifest=manifest,source_plan=plan,clocks=clocks)
-                for value in clocks:
-                    self._role_predictions[(program.research_program_id,value.decision_date)] = scores
-                for value in clocks:
-                    result = self.produce(request_payload=request_payload,research_program_id=program.research_program_id,
-                        decision_trade_date=value.decision_date,request_artifact_ref=request_artifact_ref)
-                    yield value.decision_date,result.candidate_artifact_ref
 
     def _produce_prediction_blocks(
         self, *, request_payload, research_program_id: str, missing_dates: tuple[date, ...],
@@ -242,7 +225,7 @@ class HistoricalRangeCandidateProducer:
         return plan
 
     def produce(self, *, request_payload, research_program_id: str, decision_trade_date: date,
-                request_artifact_ref=None, expected_candidate_ref=None) -> HistoricalRangeCandidateProductionResultV1:
+                request_artifact_ref=None, expected_candidate_ref=None, historical_context=None) -> HistoricalRangeCandidateProductionResultV1:
         plan = self._source_plan(request_payload, research_program_id)
         scope = (self._batch_inference_provider.batch_dates(
             trade_dates=(decision_trade_date,), run_id=plan["run_id"],
@@ -250,7 +233,7 @@ class HistoricalRangeCandidateProducer:
         with scope:
             return self._produce(request_payload=request_payload, research_program_id=research_program_id,
                 decision_trade_date=decision_trade_date, request_artifact_ref=request_artifact_ref,
-                expected_candidate_ref=expected_candidate_ref)
+                expected_candidate_ref=expected_candidate_ref, historical_context=historical_context)
 
     def revalidate_candidate(self, *, request_payload, research_program_id, decision_trade_date,
                              request_artifact_ref, candidate_ref):
@@ -266,6 +249,7 @@ class HistoricalRangeCandidateProducer:
         decision_trade_date: date,
         request_artifact_ref: HistoricalRangeArtifactRefV1 | None = None,
         expected_candidate_ref: HistoricalRangeArtifactRefV1 | None = None,
+        historical_context=None,
     ) -> HistoricalRangeCandidateProductionResultV1:
         resolved = request_payload.resolved_request
         program = next(
@@ -327,11 +311,19 @@ class HistoricalRangeCandidateProducer:
             if self._account_decision_service is None:
                 raise RuntimeConfigInvalidError("Historical role decisions have no native account service")
             from backend.services.advisory_account_decision.historical import produce_role_candidate
+            prepared = None
+            if expected_candidate_ref is None and historical_context is not None:
+                from backend.services.advisory_account_decision.prediction_cache import AdvisoryRolePredictionCache
+                service = self._account_decision_service
+                manifest,_,_=service.resolve(package_id=program.package_id,config=runtime_config,
+                    target_count=program.program_config["target_count"])
+                prepared = AdvisoryRolePredictionCache(root=self._artifact_store.root,service=service).for_day(
+                    manifest=manifest,plan=plan,day=decision_trade_date)
             result = produce_role_candidate(service=self._account_decision_service,artifact_store=self._artifact_store,
                 request_payload=request_payload,program=program,runtime_config=runtime_config,
                 decision_trade_date=decision_trade_date,range_run_id=range_run_id,day_run_id=day_run_id,
                 source_refs=source_refs,request_artifact_ref=request_artifact_ref,
-                prepared=self._role_predictions.pop((research_program_id,decision_trade_date),None),
+                prepared=prepared,historical_context=historical_context,
                 expected_candidate_ref=expected_candidate_ref)
             final_refs = self._source_verifier.verify_program_day(catalog=request_payload.source_revision_catalog,
                 research_program_id=program.research_program_id,package_id=program.package_id,component_ids=component_ids,

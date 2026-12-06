@@ -94,6 +94,15 @@ def freeze_program_input_sources(*, request, date_plan, frozen_programs):
     trading_calendar = [str(day) for day in date_plan.ordered_trade_dates]
     if mode == "FILE_THEN_DATABASE":
         trading_calendar = _prediction_calendar(snapshot, trading_calendar)
+    if snapshot is not None and any(getattr(p.admitted_package_projection,"account_decision_method",None) for p in frozen_programs):
+        from backend.data_service.frozen_dataset import extend_static_projection_binding
+        from backend.services.simulation_runtime.localsim_corporate_actions import bind_corporate_actions
+        from backend.services.advisory_historical_range.input_source_plan import freeze_file_source
+        binding = extend_static_projection_binding(snapshot["binding"])
+        binding = bind_corporate_actions(binding, start=date_plan.ordered_trade_dates[0],
+            run_id="advisory-creation-" + request.user_request_semantic_hash, consumer_scope="ADVISORY")
+        snapshot = freeze_file_source(binding=binding, consumer_scope="ADVISORY",
+            run_id="advisory-creation-" + request.user_request_semantic_hash)
     programs = []
     runtime_pit_identity = None
     for program in frozen_programs:

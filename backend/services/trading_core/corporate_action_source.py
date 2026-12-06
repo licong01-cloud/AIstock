@@ -175,7 +175,7 @@ def frozen_distribution_index(dataset: FrozenDataset):
     manifest = dataset.binding["profile"]["components"]["dataset_manifest_sha256"]
     if pin is None:
         ref = dataset.binding.get(SUPPLEMENT_KEY)
-        if ref is None or dataset.consumer_scope != "LOCALSIM":
+        if ref is None or dataset.consumer_scope not in {"LOCALSIM", "ADVISORY"}:
             raise FrozenDatasetError("frozen corporate distribution component missing", component=ASSET_ID)
         from backend.services.strategy_package.package_asset_store import LocalPackageAssetStore
 

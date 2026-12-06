@@ -50,6 +50,15 @@ class FrozenSequenceLengthReader:
         self.timeout_seconds = timeout_seconds
 
     def __call__(self, manifest: StrategyPackageManifest) -> dict[str, int]:
+        from backend.services.strategy_package.account_decision_contract import uses_account_decision, account_decision_roles
+        if uses_account_decision(manifest):
+            from backend.services.strategy_package.frozen_runtime_self_check import require_runtime_asset_admission
+            require_runtime_asset_admission(manifest)
+            roles = account_decision_roles(manifest)
+            windows = manifest.source_evidence["runtime_asset_admission"]["self_check_summary"]["account_decision_windows"]
+            if set(windows) != {role.component_id for role in roles} or any(type(n) is not int or n < 1 for n in windows.values()):
+                raise RuntimeConfigInvalidError("admitted account role windows are not complete")
+            return dict(windows)
         if manifest.alpha_mode is AlphaMode.MULTI_ALPHA:
             from backend.services.strategy_package.multi_alpha_live import (
                 _multi_alpha_evidence, _parent_leg_runtime_slices, _seed_leg_slices,

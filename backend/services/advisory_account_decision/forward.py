@@ -1,6 +1,6 @@
 """Publish account plans as recommendations, keeping fills and account ledgers separate."""
 
-from backend.services.strategy_package.runtime_variant import canonical_json_sha256
+from backend.services.advisory_historical_range.canonical import canonical_json_sha256
 from backend.services.trading_core.errors import DataUnavailableError
 from .contracts import AdvisoryAccountSnapshot
 from .transition import planned_symbols

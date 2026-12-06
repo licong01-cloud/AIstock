@@ -84,3 +84,41 @@ def test_account_policy_never_silently_ignores_a_different_configured_overlay(co
 
 def test_native_profile_uses_original_target_and_does_not_require_an_extra_opt_in():
     AdvisoryAccountDecisionService._require_native_profile({}, 20)
+
+
+def test_historical_snapshot_and_receipt_remain_verifiable_after_real_cas_normalization():
+    from backend.services.advisory_historical_range.canonical import canonicalize, canonical_json_sha256
+    from backend.tests.advisory_account_decision.test_contracts import account_binding, snapshot_data
+    from backend.services.advisory_account_decision.contracts import AdvisoryAccountSnapshot
+
+    state = {
+        "account_id": "dev-advisory-account",
+        "range_run_id": "own-range",
+        "day_run_id": "own-day",
+        "source_plan_sha256": "5" * 64,
+        "decision_date": "2026-12-01",
+        "cash_cny": "1000.0000000000006",
+        "positions": {},
+        "last_marks": {"600000.SH": 10.0},
+    }
+    raw = {
+        **snapshot_data(),
+        "source_snapshot_id": "own-day",
+        "spendable_cash_cny": 1000.0000000000006,
+        "source_ledger_sha256": canonical_json_sha256(state),
+    }
+    snapshot = AdvisoryAccountSnapshot.model_validate(raw)
+    receipt = {
+        "binding": account_binding().model_dump(mode="json"),
+        "clocks": CLOCK.to_dict(),
+        "snapshot": snapshot.model_dump(mode="json"),
+        "source_plan_sha256": "5" * 64,
+        "historical_account": state,
+        "plan": {"sizing_equity_cny": 1000.0000000000006},
+    }
+    receipt["receipt_sha256"] = canonical_json_sha256(receipt)
+    stored = canonicalize(receipt)
+    assert stored["plan"]["sizing_equity_cny"] != receipt["plan"]["sizing_equity_cny"]
+    service = AdvisoryAccountDecisionService(package_repository=object(), snapshots=object())
+    loaded = service.verify_receipt(stored)
+    assert loaded.snapshot_sha256 == snapshot.snapshot_sha256

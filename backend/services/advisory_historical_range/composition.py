@@ -590,6 +590,21 @@ _ADVISORY_ACCOUNT_DECISION_CLOSURE = (
     "backend/services/advisory_account_decision/historical.py",
     "backend/services/advisory_account_decision/transition.py",
     "backend/services/advisory_account_decision/source_plan.py",
+    "backend/services/advisory_account_decision/historical_book.py",
+    "backend/services/advisory_account_decision/prediction_cache.py",
+    "backend/services/advisory_account_decision/replay_config.py",
+    "backend/services/strategy_package/account_decision_contract.py",
+    "backend/services/strategy_package/account_decision_worker.py",
+    "backend/services/strategy_package/account_decision_inference.py",
+    "backend/services/strategy_package/account_decision_features.py",
+    "backend/services/strategy_package/account_decision_sequences.py",
+    "backend/services/strategy_package/account_decision_model_probe.py",
+    "backend/services/strategy_package/r2719_graph_inputs.py",
+    "backend/services/strategy_package/r2719_account_decision.py",
+    "backend/services/strategy_package/r2719_policy.py",
+    "backend/services/trading_core/corporate_actions.py",
+    "backend/services/trading_core/corporate_action_source.py",
+    "backend/services/simulation_runtime/localsim_corporate_actions.py",
 )
 _R5_CODE_RELEASE_CLOSURE += _ADVISORY_ACCOUNT_DECISION_CLOSURE
 _R5_SELECTION_CLOSURE += _ADVISORY_ACCOUNT_DECISION_CLOSURE
@@ -1039,6 +1054,8 @@ def _project_historical_range_options(conn_factory: Callable[[], Any]) -> dict[s
                            manifest_sha256, package_version, package_status
                     FROM strategy_pkg.package
                     WHERE package_status = ANY(%s)
+                       OR (package_status = 'DRAFT' AND
+                           manifest_json -> 'alpha_combination_policy' ->> 'method' = 'r2719_role_separated')
                     ORDER BY package_name, package_id
                     """,
                     (sorted(admitted_statuses),),
@@ -1049,8 +1066,16 @@ def _project_historical_range_options(conn_factory: Callable[[], Any]) -> dict[s
     for record in package_rows:
         if not _is_historical_range_package_ready(record):
             continue
+        from backend.services.strategy_package.account_decision_contract import uses_account_decision
+        option_manifest = StrategyPackageManifest.model_validate(record["manifest_json"])
+        role_option = {}
+        if uses_account_decision(option_manifest):
+            profile = option_manifest.source_evidence["r2719"]["accounts"]["PAY_DATE_BEFORE_ORDERS"]["original_profile"]
+            role_option = {"decision_method": option_manifest.alpha_combination_policy.method,
+                "target_count_default": profile["portfolio_policy"]["topk"]}
         packages.append(
             {
+                **role_option,
                 "package_id": str(record["package_id"]),
                 "name": str(record["package_name"]),
                 "alpha_mode": str(record["alpha_mode"]),
@@ -1079,6 +1104,9 @@ def _project_historical_range_options(conn_factory: Callable[[], Any]) -> dict[s
 def _is_historical_range_package_ready(record: dict[str, Any]) -> bool:
     try:
         manifest = StrategyPackageManifest.model_validate(record["manifest_json"])
+        from backend.services.strategy_package.account_decision_contract import uses_account_decision
+        if str(record.get("package_status")) == PackageStatus.DRAFT.value and not uses_account_decision(manifest):
+            return False
         if (
             manifest.package_id != str(record["package_id"])
             or manifest.package_version != str(record["package_version"])

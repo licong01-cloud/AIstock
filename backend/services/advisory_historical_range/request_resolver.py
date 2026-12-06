@@ -80,7 +80,12 @@ class HistoricalRangeAdmittedPackageResolver:
         historical = project_historical_range_inputs(manifest)
         component_by_id = {item.alpha_id: item for item in manifest.alpha_components}
         weights = dict(manifest.alpha_combination_policy.weights)
-        if set(weights) != set(component_by_id):
+        from backend.services.strategy_package.account_decision_contract import uses_account_decision
+        account_method = manifest.alpha_combination_policy.method if uses_account_decision(manifest) else None
+        if account_method is not None:
+            from backend.services.strategy_package.frozen_runtime_self_check import require_runtime_asset_admission
+            require_runtime_asset_admission(manifest)
+        elif set(weights) != set(component_by_id):
             raise RuntimeConfigInvalidError(
                 "admitted StrategyPackage weights do not exactly cover its components",
                 context={"package_id": normalized},
@@ -98,7 +103,7 @@ class HistoricalRangeAdmittedPackageResolver:
         components = tuple(
             HistoricalRangeAdmittedComponentV1(
                 component_id=leg.alpha_component_id,
-                weight=Decimal(str(weights[leg.alpha_component_id])),
+                weight=None if account_method is not None else Decimal(str(weights[leg.alpha_component_id])),
                 factor_order=leg.factor_order,
                 required_window=get_strategy_package_inference_required_window(leg.factor_order) + sequence_lengths[leg.alpha_component_id] - 1,
                 buffer_trading_days=5,
@@ -133,6 +138,7 @@ class HistoricalRangeAdmittedPackageResolver:
             for leg in historical.legs
         )
         admitted = HistoricalRangeAdmittedPackageProjectionV1(
+            account_decision_method=account_method,
             package_id=manifest.package_id,
             package_version=manifest.package_version,
             manifest_sha256=str(manifest.manifest_sha256),
@@ -184,6 +190,7 @@ class HistoricalRangeProgramResolver:
                 list_semantics_version=list_semantics_version,
                 list_semantics_hash=list_semantics_hash,
                 resolved_packages=resolved_packages,
+                replay_identity_seed=request.client_idempotency_key,
             )
             for spec in request.program_specs
         )
@@ -216,6 +223,7 @@ class HistoricalRangeProgramResolver:
         list_semantics_version: str,
         list_semantics_hash: str,
         resolved_packages: dict[str, HistoricalRangeResolvedPackageV1],
+        replay_identity_seed: str,
     ) -> HistoricalRangeFrozenProgramV1:
         if isinstance(spec, ExistingProgramSpecV1):
             program, binding = self._existing_program(spec)
@@ -265,6 +273,12 @@ class HistoricalRangeProgramResolver:
         manifest = resolved_package.manifest
         from backend.services.strategy_package.r2719_policy import R2719_COMBINATION
         if manifest.alpha_combination_policy.method == R2719_COMBINATION:
+            if isinstance(spec, ResearchProgramSpecV1):
+                from backend.services.advisory_account_decision.replay_config import freeze_replay_account_config
+                runtime_config = freeze_replay_account_config(manifest=manifest, config=runtime_config,
+                    repository=self._package_resolver._package_reader, identity=[replay_identity_seed,research_program_id],
+                    target_count=spec.target_count)
+                program_config = {**program_config, "runtime_config": runtime_config}
             from backend.services.advisory_account_decision.contracts import require_account_binding
             account = require_account_binding(runtime_config)
             if (account.package_id,account.manifest_sha256) != (manifest.package_id,manifest.manifest_sha256):

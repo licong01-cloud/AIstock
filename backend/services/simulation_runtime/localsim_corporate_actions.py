@@ -27,7 +27,7 @@ _A_SHARE = re.compile(r"(?:6\d{5}\.SH|[03]\d{5}\.SZ|[489]\d{5}\.BJ)")
 
 
 def bind_corporate_actions(
-    binding: dict, *, start: date, run_id: str,
+    binding: dict, *, start: date, run_id: str, consumer_scope: str = "LOCALSIM",
 ) -> dict:
     """Prefer the published component. Prepare a sealed sidecar for older releases."""
     profile = binding["profile"]
@@ -36,7 +36,7 @@ def bind_corporate_actions(
         return binding
 
     bound = extend_corporate_action_binding(binding, allow_unpublished=True)
-    with closing(FrozenDataset(bound, consumer_scope="LOCALSIM", run_id=run_id)) as dataset:
+    with closing(FrozenDataset(bound, consumer_scope=consumer_scope, run_id=run_id)) as dataset:
         if ASSET_ID in bound["files"] or SUPPLEMENT_KEY in bound:
             (first, last, _, _), _ = frozen_distribution_index(dataset)
             if first <= start and cutoff <= last:

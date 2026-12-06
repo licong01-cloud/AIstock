@@ -9,7 +9,7 @@ from backend.services.advisory_list_transition import (
     AdvisoryTransitionDecisionV1,
     AdvisoryTransitionEpisodeV1,
 )
-from backend.services.strategy_package.runtime_variant import canonical_json_sha256
+from backend.services.advisory_historical_range.canonical import canonical_json_sha256
 
 
 def planned_symbols(receipt):

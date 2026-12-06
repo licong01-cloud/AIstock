@@ -553,7 +553,7 @@ class HistoricalRangeResearchBatchRequestV1(_StrictContract):
 
 class HistoricalRangeAdmittedComponentV1(_StrictContract):
     component_id: str = Field(min_length=1, max_length=160)
-    weight: Decimal = Field(gt=0, le=1)
+    weight: Decimal | None = Field(default=None, gt=0, le=1)
     factor_order: tuple[str, ...] = Field(min_length=1)
     required_window: int = Field(ge=1)
     buffer_trading_days: int = Field(ge=0)
@@ -587,12 +587,15 @@ class HistoricalRangeAdmittedPackageProjectionV1(_StrictContract):
     alpha_mode: HistoricalRangeAlphaMode
     components: tuple[HistoricalRangeAdmittedComponentV1, ...] = Field(min_length=1)
     canonical_pit_binding: StrategyPackageCanonicalPitBindingV2 | None = None
+    account_decision_method: Literal["r2719_role_separated"] | None = None
 
     @model_serializer(mode="wrap")
     def _serialize_legacy_compatibly(self, serializer: Any) -> dict[str, Any]:
         payload = serializer(self)
         if self.canonical_pit_binding is None:
             payload.pop("canonical_pit_binding", None)
+        if self.account_decision_method is None:
+            payload.pop("account_decision_method", None)
         return payload
 
     @field_validator("package_id", "package_version")
@@ -614,7 +617,10 @@ class HistoricalRangeAdmittedPackageProjectionV1(_StrictContract):
             raise ValueError("single_alpha projection requires exactly one component")
         if self.alpha_mode is HistoricalRangeAlphaMode.MULTI_ALPHA and len(ordered) < 2:
             raise ValueError("multi_alpha projection requires at least two components")
-        if sum((item.weight for item in ordered), start=Decimal("0")) != Decimal("1"):
+        if self.account_decision_method is not None:
+            if self.alpha_mode is not HistoricalRangeAlphaMode.MULTI_ALPHA or any(item.weight is not None for item in ordered):
+                raise ValueError("account decision roles cannot carry fusion weights")
+        elif any(item.weight is None for item in ordered) or sum((item.weight for item in ordered), start=Decimal("0")) != Decimal("1"):
             raise ValueError("admitted component weights must sum exactly to 1")
         object.__setattr__(self, "components", ordered)
         return self

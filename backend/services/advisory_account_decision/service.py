@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.services.strategy_package.runtime_variant import canonical_json_sha256, derive_locked_core_hash
+from backend.services.advisory_historical_range.canonical import canonical_json_sha256 as receipt_sha256
 from backend.services.trading_core.errors import DataUnavailableError, RuntimeConfigInvalidError
 from .contracts import AccountDecisionBinding, AdvisoryAccountSnapshot, require_account_binding
 from .repository import AdvisoryAccountSnapshotRepository
@@ -168,6 +169,8 @@ class AdvisoryAccountDecisionService:
         clocks,
         prepared=None,
         target_count: int | None = None,
+        historical_snapshot: AdvisoryAccountSnapshot | None = None,
+        historical_state: dict | None = None,
     ) -> AdvisoryAccountDecision:
         from backend.services.strategy_package.r2719_account_decision import (
             AccountDecisionHolding,
@@ -176,9 +179,22 @@ class AdvisoryAccountDecisionService:
         from backend.services.strategy_package.r2719_policy import EntryQuote, GraphPair
 
         manifest, variant, binding = self.resolve(package_id=package_id, config=config, target_count=target_count)
-        snapshot = self.snapshots.load(binding=binding, clocks=clocks)
+        snapshot = (
+            historical_snapshot
+            if historical_snapshot is not None
+            else self.snapshots.load(binding=binding, clocks=clocks)
+        )
+        if (historical_snapshot is None) != (historical_state is None):
+            raise RuntimeConfigInvalidError(
+                "Historical Advisory snapshot and immutable reference state must be supplied together"
+            )
         # Revalidate even when a caller injected a typed but subsequently mutated mapping.
-        snapshot = AdvisoryAccountSnapshot.model_validate(snapshot.model_dump(mode="json"))
+        # The persisted representation sorts mappings. Normalize before the
+        # shared core as well: floating cash/mark summation must not depend on
+        # whether this snapshot came from memory or a restored day receipt.
+        from backend.services.advisory_historical_range.canonical import canonicalize
+
+        snapshot = AdvisoryAccountSnapshot.model_validate(canonicalize(snapshot.model_dump(mode="json")))
         snapshot.require_binding(binding, clocks)
         result = (
             prepared
@@ -305,6 +321,8 @@ class AdvisoryAccountDecisionService:
             "plan": asdict(native),
             "execution_evidence_level": "RECOMMENDATION_ONLY_NOT_EXECUTED",
         }
+        if historical_state is not None:
+            receipt["historical_account"] = historical_state
         from backend.services.strategy_package import r2719_account_decision, r2719_policy
         from hashlib import sha256
 
@@ -312,13 +330,13 @@ class AdvisoryAccountDecisionService:
             module.__name__: sha256(Path(module.__file__).read_bytes()).hexdigest()
             for module in [r2719_account_decision, r2719_policy]
         }
-        receipt["receipt_sha256"] = canonical_json_sha256(receipt)
+        receipt["receipt_sha256"] = receipt_sha256(receipt)
         return AdvisoryAccountDecision(snapshot, native, dict(main), dict(last_buy), receipt)
 
     def verify_receipt(self, receipt: dict, *, conn=None):
         from backend.services.advisory_historical_range.selection_signal_kernel import SelectionSignalDayV1
 
-        digest = canonical_json_sha256({k: v for k, v in receipt.items() if k != "receipt_sha256"})
+        digest = receipt_sha256({k: v for k, v in receipt.items() if k != "receipt_sha256"})
         if digest != receipt["receipt_sha256"]:
             raise DataUnavailableError(
                 "Advisory account decision receipt changed", context={"reason_code": "ADVISORY_ACCOUNT_RECEIPT_CORRUPT"}
@@ -327,6 +345,21 @@ class AdvisoryAccountDecisionService:
         clocks = SelectionSignalDayV1(
             *(date.fromisoformat(receipt["clocks"][k]) for k in ["decision_date", "data_cutoff", "target_trade_date"])
         )
+        if "historical_account" in receipt:
+            state = receipt["historical_account"]
+            current = AdvisoryAccountSnapshot.model_validate(receipt["snapshot"])
+            current.require_binding(binding, clocks)
+            if (
+                current.source_kind != "VIRTUAL_PORTFOLIO"
+                or current.owner_scope != "ADVISORY"
+                or state["account_id"] != binding.account_id
+                or state["source_plan_sha256"] != receipt["source_plan_sha256"]
+                or state["decision_date"] != str(clocks.decision_date)
+                or state["day_run_id"] != current.source_snapshot_id
+                or receipt_sha256(state) != current.source_ledger_sha256
+            ):
+                raise DataUnavailableError("Sealed historical Advisory reference account identity differs")
+            return current
         current = self.snapshots.load(binding=binding, clocks=clocks, conn=conn)
         if current.snapshot_sha256 != receipt["snapshot"]["snapshot_sha256"]:
             raise DataUnavailableError(

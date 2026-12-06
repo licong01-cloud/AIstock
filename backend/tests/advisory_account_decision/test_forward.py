@@ -20,7 +20,7 @@ def test_existing_account_sell_has_no_fabricated_reference_entry_or_return():
         "clocks": {"data_cutoff": "2026-12-01", "target_trade_date": "2026-12-02"},
         "plan": {"orders": [{"symbol": "600000.SH", "side": "SELL", "shares": 100}]},
     }
-    from backend.services.strategy_package.runtime_variant import canonical_json_sha256
+    from backend.services.advisory_historical_range.canonical import canonical_json_sha256
 
     receipt["receipt_sha256"] = canonical_json_sha256(receipt)
     program = SimpleNamespace(

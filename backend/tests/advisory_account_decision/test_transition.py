@@ -10,7 +10,7 @@ from backend.services.advisory_list_transition import (
     AdvisoryTransitionEpisodeV1,
     AdvisoryTransitionPolicyV1,
 )
-from backend.services.strategy_package.runtime_variant import canonical_json_sha256
+from backend.services.advisory_historical_range.canonical import canonical_json_sha256
 
 
 def policy():

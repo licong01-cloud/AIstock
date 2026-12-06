@@ -36,6 +36,7 @@ def produce_role_candidate(
     request_artifact_ref,
     prepared=None,
     expected_candidate_ref=None,
+    historical_context=None,
 ):
     resolved = request_payload.resolved_request
     plan = program.selection_input_source_plan
@@ -68,7 +69,27 @@ def produce_role_candidate(
         ):
             raise DataUnavailableError("Restored Advisory role candidate differs from its frozen request")
         return _result(payload, expected_candidate_ref)
+    historical_args = {}
+    if historical_context is not None:
+        from .historical_book import build_historical_snapshot
+
+        manifest, _, binding = service.resolve(
+            package_id=program.package_id, config=runtime_config, target_count=target_count
+        )
+        snapshot, state = build_historical_snapshot(
+            program=program,
+            manifest=manifest,
+            binding=binding,
+            clocks=clocks,
+            prepared=prepared,
+            predecessor=historical_context,
+            artifact_store=artifact_store,
+            range_run_id=range_run_id,
+            day_run_id=day_run_id,
+        )
+        historical_args = {"historical_snapshot": snapshot, "historical_state": state}
     decision = service.decide(
+        **historical_args,
         package_id=program.package_id,
         config=runtime_config,
         source_plan=plan,
