@@ -73,7 +73,7 @@ R2884、R2886 选择已有 R2719 双钟账户作为制包来源。R2719 在主�
 | F-007 | `r2719_account_decision`、`localsim_account_decision`、`corporate_actions`、LocalSIM 经济提交和 TWAP | backend/tests/simulation_runtime/test_localsim_replay_close_valuation.py、artifact:X:/AIstock_temp/LOCALSIM/r2719-formal-candidate-20261205/corporate-actions-four-session-scheduler-verified.json、corporate-actions-shared-source-parity.json | passed | |
 | F-008 | 现有 LocalSIM 历史回放、数据来源计划与实时接续 | artifact:X:/AIstock_temp/LOCALSIM/r2719-production-ready-20261206/active-native-four-session-with-exact-retry.json、dev-live-file-r2719-one-click-prepare.json；backend/tests/simulation_runtime/test_localsim_replay_lifecycle_owner.py | passed | |
 | F-009 | `account_decision_contract`、`frozen_runtime_self_check`、`r2719_release` 和 `asset_eligibility` | backend/tests/strategy_package/test_account_decision_contract.py 与 artifact:tmp/handoff/r2719-localsim-20261205/dev-automatic-asset-admission-readback.json | passed | |
-| F-010 | `advisory_account_decision`、荐股正常入口与历史原生状态链、历史创建页面 | backend/tests/advisory_account_decision/test_historical_book.py；frontend/tests/paper-v2/paper-v2-advisory-historical-range.spec.ts；artifact:X:/AIstock_temp/ADVISORY/r2719-acceptance-20261207/native-dev-05/native-readback-and-exact-retry.json；artifact:X:/AIstock_temp/ADVISORY/r2719-acceptance-20261207/boundary-dev-02/independent-rollback-readback.json | passed | approved_by_user: 2026-12-07 仅执行 R2719 荐股历史回放；自动日频荐股与实时快照生产部署不在本次启用范围。 |
+| F-010 | `advisory_account_decision`、荐股正常入口与历史原生状态链、历史创建页面；共享角色原生观察域 | backend/tests/strategy_package/test_account_decision_batch_cohort.py；frontend/tests/paper-v2/paper-v2-advisory-historical-range.spec.ts；artifact:X:/AIstock_temp/ADVISORY/BUG-2306/cohort-real-02/real-cohort-acceptance.json；artifact:X:/AIstock_temp/ADVISORY/BUG-2306/native-dev-01/native-readback-and-exact-retry.json | passed | approved_by_user: 2026-12-07 仅执行 R2719 荐股历史回放；自动日频荐股与实时快照生产部署不在本次启用范围。 |
 | F-011 | `LocalSimProductControlPlaneService.prepare_replay`、`LocalSimProductAuthority.resolve_replay_preparation` | backend/tests/simulation_runtime/test_localsim_input_source_plan.py、backend/tests/simulation_runtime/test_localsim_product_authority.py、artifact:X:/AIstock_temp/LOCALSIM/r2719-production-ready-20261206/dev-live-file-r2719-one-click-prepare.json | passed | |
 | F-012 | `POST /simulation-runtime/localsim/replays/prepare` 与 LocalSIM 回放页 | frontend/tests/paper-v2/localsim-unified-control-plane.spec.ts | passed | |
 | F-013 | StrategyPackage 按消费入口准入、`resolve_replay_preparation`、LocalSIM 开户和实时接续 | artifact:X:/AIstock_temp/LOCALSIM/r2719-formal-candidate-20261205/dev-r2719-automatic-config-twap-20261206.json、backend/tests/simulation_runtime/test_localsim_replay_lifecycle_owner.py、frontend/tests/paper-v2/localsim-unified-control-plane.spec.ts | passed | |
@@ -144,6 +144,14 @@ LocalSIM 准入只检查自己使用的资产契约。已验分角色包的默�
 - 本地直接回归合计 134 个不同用例通过，包含既有权重包解析、依赖投影、正常历史执行器与输入路由、原有正式发布主入口。首轮有一条测试仍使用旧哈希构造非法小数股数，修正测试输入的哈希契约后单独通过；未放松非法数量或哈希校验。新增状态、缓存恢复/篡改拒绝、独立初始资金与外部账户拒绝用例也通过。前端 Top10 原生选项测试交给同一 PR 的正式 CI；本地没有前端依赖，不伪报浏览器通过。
 - 当前 Agent 分别完成正确性和完整性复核，修正了普通加权准入误拒绝、静态因子和公司行动发行版绑定、未声明 open bin、CAS 数值与持仓顺序稳定性、T+1 目标时序和提前生成未来账户名单等问题。角色包只批量准备评分，名单必须经顺序提交的前驱恢复；未知价格、应收、评分和输入漂移仍明确拒绝或披露 UNKNOWN，不以零填补。正式回放只针对本包，提交时再核对日历、发布提交、数据版本和原有批次，保存独立运行回执。生产新实时快照 DDL、后端重启和日频荐股启用未在本轮自动执行。
 - PR #7548 首轮 CI 的共享模拟盘、Paper v2、数据调度、建模及前端检查均通过，荐股历史回归发现普通包选项发生重复 manifest 解析。已将额外档案解析限定于角色包，原有 501 包无截断回归单独通过；该修订只影响选项展示，不改变已验的模型推理、账户状态或名单事务。正式交付继续绑定修订后 HEAD 的完整 CI，不复用旧 HEAD 的总绿灯。
+
+BUG-2306 补充真实批量边界验收：
+
+- PR #7548 合入 `63b2a9c6ad4e1ea574be113b7a86e852d913ec81` 后，正常服务创建 223 日 R2719 批次 `ahrb_8931b8631c1174d330af9d2eaecbab19`，首日名单和生产 API 读回成功。补充对比 4 日与 32 日批次发现相同日期的主分差异约 1e-4，虽首日 Top10 一致，仍不满足评分不随未来请求日期变化的合同。经正常取消入口终止本次批次，保留 8 日已提交记录与原始证据；不得把它标作全年回放验收通过。
+- 根因为共享角色构建器在计算冻结横截面因子前，以请求日期的 PIT 成员并集裁剪原始观察域。后续日期加入的既有交易证券改变了较早日期的标准化或排名。冻结 QE 的既定语义是先在已发布 H5 原始观察域计算，再由原生 loader 按日期应用 PIT。修复直接复用现有有界 `FrozenDataset.h5` 的全观察域读取，保留最终 PIT 筛选、冻结权重、因子代码、处理器和窗口；数据库单截止日路线不变，不调整 cutoff 或单日输入租约。
+- 真实冻结模型分别运行 1、4、32 个交易日，对重叠日期逐股对比两颗 LSTM。1/32 最大绝对误差为零，4/32 最大为 `1.4901161193847656e-08`，两模型逐日 Top20 完全一致；文件与数据库的三路 GAT 及数据库 LSTM 真实回归通过。执行前预算、输入计划、实际模型输出和生产者摘要均在 `artifact:X:/AIstock_temp/ADVISORY/BUG-2306/cohort-real-02/real-cohort-acceptance.json` 同目录封存，零训练、零生产 DML。
+- 修复后再用正式荐股服务在现有 DEV 验证 1 月 5—8 日的连续状态、名单事务、原生决策同源哈希和精确重试；新增推理/写入为零，事务整体回滚且独立连接确认零本次批次行。回执 `artifact:X:/AIstock_temp/ADVISORY/BUG-2306/native-dev-01/native-readback-and-exact-retry.json` 与 `independent-rollback-readback.json`。纯源修复另经 5 个直接回归、L0、Ruff 和范围检查；交付使用当前 HEAD 的 CI。
+- 后续仅用修复后的发布提交和独立 v2 身份重提 R2719 原范围，原取消批次及其他策略包保持不变。源码、实际回放 worker 与长期后端进程的加载状态分别记录；后端仍由用户重启，修复不自动启用日频荐股或操作 LocalSIM/QE 账本。
 
 
 ## 发布与回滚

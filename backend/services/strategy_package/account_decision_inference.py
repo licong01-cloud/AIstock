@@ -203,8 +203,16 @@ def prepare_role_frames(
         if latest_route["source"] == "DATASET_FILES":
             file = session.file_dataset
             members = {day: file.members(day) for day in dates}
-            scope = sorted(set().union(*members.values()))
-            price = file.h5("daily_pv", scope, history_start, last, list(PRICE_FIELDS))
+            # Frozen QE factors are computed on the published observation
+            # domain before the model loader applies its dated PIT pool.
+            # A union of requested PIT dates changes earlier cross-sectional
+            # ranks when a later date admits another already-priced stock.
+            # H5 is a pointwise frozen projection: a block may load its declared
+            # union warmup without borrowing another day's model-view lease.
+            price = file.h5("daily_pv", None, history_start, last, list(PRICE_FIELDS))
+            if price.empty:
+                raise DataUnavailableError("Account decision has an empty frozen observation domain")
+            scope = sorted(set(price.index.get_level_values("instrument")))
             static = file.static_factors(scope, history_start, last)
             if graph_day is not None:
                 breadth = frozen_industry_breadth(file, graph_day)
