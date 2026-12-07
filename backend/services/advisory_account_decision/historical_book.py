@@ -117,6 +117,11 @@ class HistoricalReferenceMarket:
             for symbol in symbols
         }
 
+    def distributions(self, symbols):
+        return load_record_distributions(
+            trade_date=self.clocks.decision_date, held_symbols=symbols, dataset=self.dataset
+        )
+
 
 def build_historical_signal_snapshot(*, program, binding, clocks, prepared, predecessor, day_run_id,
                                      market_factory=HistoricalReferenceMarket):
@@ -131,12 +136,6 @@ def build_historical_signal_snapshot(*, program, binding, clocks, prepared, pred
         rows = reader.rows(symbols)
     return snapshot_from_state(binding=binding, clocks=clocks, episodes=episodes, market=rows,
                                source_id=day_run_id)
-
-    def distributions(self, symbols):
-        return load_record_distributions(
-            trade_date=self.clocks.decision_date, held_symbols=symbols, dataset=self.dataset
-        )
-
 
 def build_historical_snapshot(
     *,
