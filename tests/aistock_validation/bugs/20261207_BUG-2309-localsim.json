@@ -35,18 +35,30 @@
   ],
   "expected": "单次数据库查询交付历史曲线输入，逐日聚集后只处理相应日期的事实。同一页面快照及同时相同请求复用，数据变化后按新版本读取。验证旧结果一致、缺证据仍显式未知。",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/simulation_runtime/localsim_workbench.py",
+      "backend/services/simulation_runtime/successor_repository.py",
+      "backend/tests/simulation_runtime/test_localsim_successor_core_postgres.py",
+      "backend/tests/simulation_runtime/test_localsim_workbench.py",
+      "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
+      "frontend/src/app/simulation/localsim/replays/page.tsx",
+      "frontend/src/lib/simulation/localsim/api.ts",
+      "frontend/tests/paper-v2/localsim-trading-workbench.spec.ts",
+      "tests/aistock_validation/bugs/20261207_BUG-2309-localsim.json"
+    ],
     "added_files": [],
     "changed_files": [
       "backend/services/simulation_runtime/localsim_workbench.py",
+      "backend/services/simulation_runtime/successor_repository.py",
+      "backend/tests/simulation_runtime/test_localsim_successor_core_postgres.py",
       "backend/tests/simulation_runtime/test_localsim_workbench.py",
-      "frontend/src/lib/simulation/localsim/api.ts",
       "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
       "frontend/src/app/simulation/localsim/replays/page.tsx",
+      "frontend/src/lib/simulation/localsim/api.ts",
       "frontend/tests/paper-v2/localsim-trading-workbench.spec.ts",
-      "backend/services/simulation_runtime/successor_repository.py",
-      "backend/tests/simulation_runtime/test_localsim_successor_core_postgres.py"
+      "tests/aistock_validation/bugs/20261207_BUG-2309-localsim.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/simulation_runtime/localsim_workbench.py",
@@ -199,11 +211,15 @@
       "A fresh candidate process opened the real R2719 curve and read 223 points across two pages. One bulk fact query total, no repeat fact read on the pinned second page and summary. No database writes. Browser regression checks account restoration, tab reuse and lightweight replay account reads."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
-    "inference_basis": "planned_scope",
+    "inference_basis": "actual_changed_files",
     "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
