@@ -27,12 +27,16 @@
       "actor": "Codex",
       "note": "correctness/completeness and four design-compliance checks passed; no placeholder or silent fallback, no policy/permission change",
       "timestamp": "2026-12-07T07:43:10.898492+00:00"
+    },
+    {
+      "action": "release_temporary_source_hold",
+      "actor": "Codex",
+      "timestamp": "2026-12-07T16:40:46.224932+00:00",
+      "note": "The native R2719 batch is PARTIAL at 220 days with no active execution. On 2026-12-08 the user authorized diagnosis/repair of its input-version blocker, requiring source delivery and a user-owned restart. Merge the already validated legacy-only repair in the same restart cycle; preserve all 220 committed lists and do not resume until the repaired source is loaded."
     }
   ],
   "evidence_uris": [],
-  "execution_restrictions": [
-    "no_merge"
-  ],
+  "execution_restrictions": [],
   "expected": "Legacy v2 reference snapshots retain the real distribution reader; v3 signal snapshots stay unchanged.",
   "file_scope_contract": {
     "actual_changed_files": [
@@ -104,9 +108,7 @@
   "last_seen_at": "2026-12-07T07:35:10.121537Z",
   "module": "advisory.historical_range",
   "non_goals": [
-    "No production DDL/DML, model calls, replay restart/resubmit, notifications or service control.",
-    "Prepare isolated source PR; keep the active R2719 v3 frozen runtime root at 72dae539 unchanged while it executes.",
-    "Merge/root sync is deferred while batch ahrb_a1e553780f51a7ef7c143204a0a31520 is active: its immutable code closure includes historical_book.py; do not change that running root."
+    "No production DDL/DML, model calls, replay restart/resubmit, notifications or service control."
   ],
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
