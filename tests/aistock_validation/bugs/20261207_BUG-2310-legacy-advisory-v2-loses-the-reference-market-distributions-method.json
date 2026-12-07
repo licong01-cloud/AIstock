@@ -7,7 +7,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2310",
-  "closed_at": null,
+  "closed_at": "2026-12-07T17:49:12.163903Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -31,8 +31,8 @@
     {
       "action": "release_temporary_source_hold",
       "actor": "Codex",
-      "timestamp": "2026-12-07T16:40:46.224932+00:00",
-      "note": "The native R2719 batch is PARTIAL at 220 days with no active execution. On 2026-12-08 the user authorized diagnosis/repair of its input-version blocker, requiring source delivery and a user-owned restart. Merge the already validated legacy-only repair in the same restart cycle; preserve all 220 committed lists and do not resume until the repaired source is loaded."
+      "note": "The native R2719 batch is PARTIAL at 220 days with no active execution. On 2026-12-08 the user authorized diagnosis/repair of its input-version blocker, requiring source delivery and a user-owned restart. Merge the already validated legacy-only repair in the same restart cycle; preserve all 220 committed lists and do not resume until the repaired source is loaded.",
+      "timestamp": "2026-12-07T16:40:46.224932+00:00"
     }
   ],
   "evidence_uris": [],
@@ -101,8 +101,8 @@
   },
   "first_seen_at": "2026-12-07T07:35:10.121537Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "a68da1744358611521cc9c894d686abc7986acf9",
+  "fixed_at": "2026-12-07T16:51:13Z",
   "github_issue_number": 7559,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7559",
   "last_seen_at": "2026-12-07T07:35:10.121537Z",
@@ -110,6 +110,7 @@
   "non_goals": [
     "No production DDL/DML, model calls, replay restart/resubmit, notifications or service control."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7560",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -133,9 +134,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_worktrees/BUG-2310-close-sync-20261207/tmp/issue_workflow/BUG-2310/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2310",
+      "business_smoke_semantic": {
+        "contract_id": "object_liveness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "c594789ce35850ed8ca366064f1630e63f981411e6078695c4c55ebf332ae93e",
+      "contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+      "expected_identity": "a68da1744358611521cc9c894d686abc7986acf9",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-07T17:48:02.216325Z",
+      "mode": "read_only",
+      "observed_identity": "69564cc0c09cbf9a04e5761a098a0dad01f06a28",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "7ac1a41fc8577c57ddaa4724a2f86353aa7d3404ee6cba10be822f2c7be76a7d",
+      "receipt_sha256": "b180d556bdd9ecdf9cc2a80ade6b5671e233cf2acdf5a2b48906d48dc5f7371d",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "d4cd478caf2aecea129c0e744cf4d66dc49f2897a059cfc8da72fbbaeea2a993",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -145,7 +169,28 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2310",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "1bd1735e70ec1eb5",
+    "recorded_at": "2026-12-07T16:52:07.394523Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "dc07a554752db4d6bb6738179088f647d6e0cb63",
+    "source_merge_commit": "a68da1744358611521cc9c894d686abc7986acf9",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7560",
+    "validation_evidence": [
+      "gh pr checks 7560 at dc07a554752db4d6bb6738179088f647d6e0cb63 -> passed"
+    ],
+    "validation_evidence_digest": "096f9fff0354800ad3cc1afc2ed961d22599bc240ee1b4efb0b7d0e06a626205"
+  },
+  "status": "verified",
   "suspected_modules": [
     "advisory.historical_range"
   ],
@@ -154,6 +199,11 @@
     "fingerprint": "0dfb1f8373b76897f5e2f0c5",
     "source_event_id": "FE-20261207-0dfb1f8373b7"
   },
+  "validation_evidence": [
+    "gh pr checks 7560 at dc07a554752db4d6bb6738179088f647d6e0cb63 -> passed",
+    "post-restart-verify BUG-2310 backend-main 69564cc0 -> passed",
+    "post-restart-verify BUG-2310 backend-main source a68da174 runtime 69564cc0 -> passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
