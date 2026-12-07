@@ -34,6 +34,7 @@ export default function DailyList({ summary, refresh, onStock, onDate, versionId
         targetDate={summary.target_date} listVersionId={summary.selected.list_version_id} />
     )}
     {counts && <>
+      <p className={styles.explanation}>新版信号名单：停牌股单独跟踪，不占推荐名额；达到持有复核周期时仍按信号判断，不因日数自动退出。暂停后复牌须重新入选，退出建议与参考成交、收益确认分别记录。历史版本保留其发布时规则。</p>
       <div className={styles.dailyGrid}><section className={styles.panel}><header className={styles.panelHeader}><h2>{scopeLabel}推荐名单</h2><Badge value="IN_SCOPE">范围内 · {counts.in_scope} 只</Badge></header>
         <div className={styles.toolbar}><div className={styles.filters}>{[["", "全部"], ["NEW", "新加入"], ["CONTINUING", "继续推荐"], ["UNKNOWN", "变化待核验"]].map(([key, label]) => <button key={key} aria-pressed={change === key} className={change === key ? styles.selected : ""} onClick={() => setChange(key)}>{label}</button>)}</div><input aria-label="搜索当日股票" placeholder="搜索股票" value={query} onChange={e => setQuery(e.target.value)} /></div>
         <Rows key={result.url} items={result.data!.items} total={result.data!.total_count} complete={result.complete} loading={result.loading} onStock={onStock} emptyMessage="当前筛选下没有推荐股票。" />
@@ -43,7 +44,7 @@ export default function DailyList({ summary, refresh, onStock, onDate, versionId
       </aside></div>
       {counts.comparison_known ? <OtherGroup versionId={versionId} summary={summary} refresh={refresh} group="REMOVED" title={`${scopeLabel === "当日" ? "今日" : scopeLabel}移出 · 已不在所选日荐股范围`} onStock={onStock} /> : <div className={styles.notice}>前序名单身份不足，尚不能确认新加入、继续推荐和移出集合。</div>}
       {(counts.outside_exit || 0) > 0 && <details className={styles.panel}><summary>退出建议 · {counts.outside_exit} 只 · 结算另外核对</summary><OtherGroup versionId={versionId} summary={summary} refresh={refresh} group="OUTSIDE_EXIT" title="已产生退出建议" onStock={onStock} /></details>}
-      <details className={styles.panel}><summary>范围外仍待复评 · {counts.outside_pending} 只</summary><OtherGroup versionId={versionId} summary={summary} refresh={refresh} group="OUTSIDE_PENDING" title="范围外待复评" onStock={onStock} /></details>
+      <details className={styles.panel}><summary>停牌与范围外跟踪 · {counts.outside_pending} 只 · 不占推荐名额</summary><OtherGroup versionId={versionId} summary={summary} refresh={refresh} group="OUTSIDE_PENDING" title="暂停推荐与待复评" onStock={onStock} /></details>
       <details className={styles.panel}><summary>观察候选 · {counts.observation} 只 · 未计入当日推荐</summary><OtherGroup versionId={versionId} summary={summary} refresh={refresh} group="OBSERVATION" title="观察候选" onStock={onStock} /></details>
       {counts.unknown > 0 && <OtherGroup versionId={versionId} summary={summary} refresh={refresh} group="UNKNOWN" title="成员身份待核验" onStock={onStock} />}
     </>}

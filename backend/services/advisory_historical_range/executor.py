@@ -63,7 +63,7 @@ from backend.services.advisory_historical_range.models import (
 )
 from backend.services.advisory_historical_range.semantics import (
     HistoricalRangeListSemanticsV2,
-    canonical_list_semantics_v2,
+    list_semantics_for_version,
 )
 from backend.services.trading_core.errors import (
     DataUnavailableError,
@@ -969,7 +969,7 @@ class HistoricalRangeDayExecutor:
             )
         request_envelope = self._artifact_store.load(batch.request_ref)
         request_payload = HistoricalRangeResolvedRequestArtifactPayloadV1.model_validate(request_envelope.payload)
-        semantics = canonical_list_semantics_v2()
+        semantics = list_semantics_for_version(request_payload.resolved_request.list_semantics_version)
         if (
             request_payload.resolved_request.list_semantics_version != semantics.schema_version
             or request_payload.resolved_request.list_semantics_hash != semantics.semantics_hash

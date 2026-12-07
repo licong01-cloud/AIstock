@@ -17,6 +17,9 @@ GROUPS = {'IN_SCOPE': '在荐', 'OUTSIDE_PENDING': '待复核', 'OUTSIDE_EXIT': 
           'OBSERVATION': '观察', 'UNKNOWN': '待核验'}
 CHANGES = {'NEW': '新入选', 'CONTINUING': '持续推荐', 'REMOVED': '已移出', 'UNKNOWN': '待核验'}
 REASONS = {
+    'RECOMMENDATION_PAUSED': '暂停推荐，停牌单独跟踪，不占推荐名额',
+    'RECOMMENDATION_EXIT_PENDING': '已给出退出建议，停牌期间暂不可执行',
+    'TIME_REVIEW_DUE': '达到复核周期，继续推荐，不因日数自动退出',
     'OPEN_NOT_YET_AVAILABLE': '开盘基准尚未形成', 'CONTINUITY_UNKNOWN': '推荐连续性待核验',
     'NOT_RECOMMENDED': '不属于本次连续推荐', 'BASE_OPEN_MISSING': '缺少首次生效日开盘价',
     'BASE_SUSPENDED': '首次生效日停牌', 'END_OPEN_MISSING': '缺少移出生效日开盘价',
@@ -120,7 +123,9 @@ class DetailSnapshotBuilder:
                 def recommendation_field(key, *, numeric=False):
                     value = number(rec.get(key)) if numeric else rec.get(key)
                     return '不适用（非本次连续推荐）' if value is None and not_applicable else value
-                reasons = [item.get('membership_reason'), rec.get('reason_code'), quote.get('reason_code')]
+                reasons = [item.get('membership_reason'),
+                           item.get('reason_code') if item.get('reason_code') in REASONS else None,
+                           rec.get('reason_code'), quote.get('reason_code')]
                 if not quote:
                     reasons.append('QUOTE_SYMBOL_INVALID')
                 if number(quote.get('today_return_bps')) is None:
@@ -128,7 +133,9 @@ class DetailSnapshotBuilder:
                 rows.append([cell(v) for v in [
                     str(target), source['program_name'], GROUPS.get(item.get('membership'), '待核验'),
                     item.get('rank'), item['symbol'], item.get('stock_name'),
-                    CHANGES.get(item.get('change'), '待核验'), recommendation_field('consecutive_days', numeric=True),
+                    ({'RECOMMENDATION_PAUSED': '暂停推荐 · 停牌跟踪',
+                      'RECOMMENDATION_EXIT_PENDING': '退出建议 · 暂不可执行'}.get(item.get('reason_code'))
+                     or CHANGES.get(item.get('change'), '待核验')), recommendation_field('consecutive_days', numeric=True),
                     recommendation_field('start_date'), recommendation_field('base_price', numeric=True), number(quote.get('price')),
                     '不适用（非本次连续推荐）' if not_applicable else percent(rec.get('return_bps')),
                     percent(quote.get('today_return_bps')),

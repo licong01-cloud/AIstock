@@ -117,6 +117,21 @@ class HistoricalReferenceMarket:
             for symbol in symbols
         }
 
+
+def build_historical_signal_snapshot(*, program, binding, clocks, prepared, predecessor, day_run_id,
+                                     market_factory=HistoricalReferenceMarket):
+    from backend.services.advisory_historical_range.list_transition import _core_episode
+    from .signal import snapshot_from_state
+
+    episodes = tuple(_core_episode(row) for row in predecessor.active_episodes)
+    scores = prepared["days"][str(clocks.decision_date)]["main_lstm_2026"]
+    top = sorted(scores, key=lambda s: (-scores[s], s))[:max(50, program.program_config["target_count"])]
+    symbols = set(top) | {e.symbol for e in episodes}
+    with market_factory(plan=program.selection_input_source_plan, clocks=clocks) as reader:
+        rows = reader.rows(symbols)
+    return snapshot_from_state(binding=binding, clocks=clocks, episodes=episodes, market=rows,
+                               source_id=day_run_id)
+
     def distributions(self, symbols):
         return load_record_distributions(
             trade_date=self.clocks.decision_date, held_symbols=symbols, dataset=self.dataset

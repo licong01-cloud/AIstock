@@ -31,6 +31,8 @@ REVIEW_REASON_WAITING_PRICE = "WAITING_PRICE"
 REVIEW_REASON_NOT_IN_CURRENT_TOPK = "NOT_IN_CURRENT_TOPK"
 REVIEW_REASON_VALID_EMPTY = "ADVISORY_HR_VALID_EMPTY_NO_RANK_SIGNAL"
 REVIEW_REASON_ENTRY_MARK_NOT_AVAILABLE = "ADVISORY_HR_ENTRY_MARK_NOT_AVAILABLE"
+LEGACY_RECOMMENDATION_POLICY = "advisory_recommendation_legacy_v1"
+SIGNAL_RECOMMENDATION_POLICY = "advisory_recommendation_signal_v1"
 
 
 class AdvisoryListTransitionError(ValueError):
@@ -53,6 +55,7 @@ class AdvisoryTransitionPolicyV1:
     trailing_stop_bps: int
     time_stop_days: int
     take_profit_mode: str = "trailing"
+    recommendation_policy_version: str = LEGACY_RECOMMENDATION_POLICY
 
     def __post_init__(self) -> None:
         values = {
@@ -74,6 +77,8 @@ class AdvisoryTransitionPolicyV1:
             raise AdvisoryListTransitionError("daily_replacement_budget must be positive")
         if self.take_profit_mode not in {"fixed", "trailing"}:
             raise AdvisoryListTransitionError("take_profit_mode must be fixed or trailing")
+        if self.recommendation_policy_version not in {LEGACY_RECOMMENDATION_POLICY, SIGNAL_RECOMMENDATION_POLICY}:
+            raise AdvisoryListTransitionError("recommendation policy version is unsupported")
 
 
 @dataclass(frozen=True)
@@ -108,7 +113,7 @@ class AdvisoryTransitionEpisodeV1:
     symbol: str
     entry_signal_date: date
     effective_entry_date: date
-    entry_price: float
+    entry_price: float | None
     entry_rank: int
     entry_score: float | None = None
     current_rank: int | None = None
@@ -126,7 +131,8 @@ class AdvisoryTransitionEpisodeV1:
     def __post_init__(self) -> None:
         if not str(self.episode_id or "").strip() or not str(self.symbol or "").strip():
             raise AdvisoryListTransitionError("episode identity is required")
-        _positive_optional(self.entry_price, field_name="episode entry price", required=True)
+        _positive_optional(self.entry_price, field_name="episode entry price",
+                           required=not bool((self.evidence or {}).get("entry_anchor_unknown")))
         if self.holding_trading_days < 0 or self.weak_rank_confirm_days < 0:
             raise AdvisoryListTransitionError("episode counters cannot be negative")
         for name, value in (
@@ -203,7 +209,19 @@ class AdvisoryListTransitionEngine:
         defer_stop_before_effective_entry: bool,
         historical_mode: bool,
         entry_mark_unavailable_action: str = ACTION_WATCH,
+        _fill_all_vacancies: bool = False,
+        _eligible_entry_symbols: frozenset[str] | None = None,
     ) -> AdvisoryListTransitionResultV1:
+        if policy.recommendation_policy_version == SIGNAL_RECOMMENDATION_POLICY:
+            from backend.services.advisory_signal_policy import signal_transition
+
+            return signal_transition(
+                engine=self, policy=policy, decision_trade_date=decision_trade_date,
+                candidates=candidates, active_episodes=active_episodes, rank_observation=rank_observation,
+                episode_identity_allocator=episode_identity_allocator, effective_entry_date=effective_entry_date,
+                effective_exit_date=effective_exit_date, defer_stop_before_effective_entry=defer_stop_before_effective_entry,
+                historical_mode=historical_mode, entry_mark_unavailable_action=entry_mark_unavailable_action,
+            )
         candidate_by_symbol = _unique_candidates(candidates)
         active_by_symbol = _unique_episodes(active_episodes)
         if rank_observation.status == "DATA_UNAVAILABLE":
@@ -356,13 +374,14 @@ class AdvisoryListTransitionEngine:
         active_symbols = {item.symbol for item in snapshots}
         exited_symbols = {item.symbol for item in exited}
         slots = max(policy.target_count - len(active_symbols), 0)
-        entry_limit = slots if not active_episodes else min(slots, policy.daily_replacement_budget)
+        entry_limit = slots if not active_episodes or _fill_all_vacancies else min(slots, policy.daily_replacement_budget)
         entered = 0
         watch: list[AdvisoryTransitionCandidateV1] = []
         for candidate in sorted(candidate_by_symbol.values(), key=lambda row: (row.rank, row.symbol)):
             if candidate.symbol in active_symbols or candidate.symbol in exited_symbols:
                 continue
-            if candidate.rank > policy.rank_enter_threshold:
+            if (candidate.symbol not in _eligible_entry_symbols if _eligible_entry_symbols is not None
+                    else candidate.rank > policy.rank_enter_threshold):
                 watch.append(candidate)
                 continue
             if entered >= entry_limit:
@@ -472,15 +491,15 @@ class AdvisoryListTransitionEngine:
         price = candidate.exit_mark
         if price is None:
             return replace(episode, current_rank=candidate.rank, current_score=candidate.score)
-        return_bps = (price / episode.entry_price - 1.0) * 10000.0
+        return_bps = (price / episode.entry_price - 1.0) * 10000.0 if episode.entry_price is not None else None
         return replace(
             episode,
             current_rank=candidate.rank,
             current_score=candidate.score,
             holding_trading_days=episode.holding_trading_days + 1,
             return_bps=return_bps,
-            max_runup_bps=max(_coalesce(episode.max_runup_bps, return_bps), return_bps),
-            max_drawdown_bps=min(_coalesce(episode.max_drawdown_bps, return_bps), return_bps),
+            max_runup_bps=max(_coalesce(episode.max_runup_bps, return_bps), return_bps) if return_bps is not None else None,
+            max_drawdown_bps=min(_coalesce(episode.max_drawdown_bps, return_bps), return_bps) if return_bps is not None else None,
             still_active_mark_price=price,
             weak_rank_confirm_days=(
                 episode.weak_rank_confirm_days + 1
@@ -489,7 +508,7 @@ class AdvisoryListTransitionEngine:
                 if increment_weak is None
                 else 0
             ),
-            evidence=candidate.evidence,
+            evidence={**(episode.evidence or {}), **(candidate.evidence or {})},
         )
 
 
@@ -514,6 +533,8 @@ def _exit_reason(
     policy: AdvisoryTransitionPolicyV1,
 ) -> str | None:
     if episode.return_bps is None:
+        if (episode.evidence or {}).get("entry_anchor_unknown") and candidate.score is not None:
+            return EXIT_ALPHA_RANK_DROP if candidate.rank > policy.rank_exit_threshold else None
         return None
     if policy.stop_loss_bps > 0 and episode.return_bps <= -policy.stop_loss_bps:
         return EXIT_STOP_LOSS

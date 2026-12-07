@@ -4,6 +4,9 @@ import { read } from "@/lib/api/advisoryWorkbench";
 import styles from "./workbench.module.css";
 
 export const labels: Record<string, string> = {
+  RECOMMENDATION_PAUSED: "暂停推荐 · 停牌跟踪", RECOMMENDATION_EXIT_PENDING: "退出建议 · 待复牌执行",
+  TIME_REVIEW_DUE: "到期复核 · 继续推荐", RESUMED_EXIT_SIGNAL: "复牌复核 · 退出建议",
+  RESUMED_NOT_SELECTED: "复牌后未重新入选", PAUSED: "暂停推荐",
   OUTSIDE_LIST: "不在所选日名单", ALPHA_RANK_DROP_EXIT: "排名下降退出", NOT_IN_CURRENT_TOPK: "未在当前候选范围",
   REPLACEMENT_BUDGET_LIMIT: "已达本次调整上限", NONE: "继续跟踪", ENTER_RANK: "达到进入排名",
   ENABLED: "已启用", PAUSED: "已暂停", DRAFT: "草稿", ARCHIVED: "已归档", ACTIVE: "跟踪中", EXITED: "已退出",

@@ -13,6 +13,11 @@ from backend.services.advisory_historical_range.canonical import canonical_json_
 
 
 def planned_symbols(receipt):
+    if receipt.get("recommendation_policy_version") == "advisory_recommendation_signal_v1":
+        selected = receipt["plan"]["selected_symbols"]
+        if len(selected) != len(set(selected)):
+            raise AdvisoryListTransitionError("Recommendation plan contains duplicate symbols")
+        return set(selected)
     shares = {s: h["physical_shares"] for s, h in receipt["snapshot"]["holdings"].items()}
     for order in receipt["plan"]["orders"]:
         if order["side"] not in {"BUY", "SELL"} or type(order["shares"]) is not int or order["shares"] <= 0:
@@ -34,10 +39,22 @@ def account_plan_transition(
     episode_identity_allocator,
     effective_entry_date,
     entry_mark_unavailable_action=None,
+    rank_observation=None,
     **_,
 ):
     if canonical_json_sha256({k: v for k, v in receipt.items() if k != "receipt_sha256"}) != receipt["receipt_sha256"]:
         raise AdvisoryListTransitionError("Account decision receipt hash mismatch")
+    from backend.services.advisory_list_transition import SIGNAL_RECOMMENDATION_POLICY
+    if policy.recommendation_policy_version == SIGNAL_RECOMMENDATION_POLICY:
+        if receipt.get("recommendation_policy_version") != SIGNAL_RECOMMENDATION_POLICY:
+            raise AdvisoryListTransitionError("Signal lists require a versioned recommendation-state role receipt")
+        from backend.services.advisory_signal_policy import signal_transition
+        return signal_transition(
+            native_builder=lambda **kwargs: account_plan_transition(receipt=receipt, **kwargs), policy=policy,
+            decision_trade_date=decision_trade_date, candidates=candidates, active_episodes=active_episodes,
+            rank_observation=rank_observation, episode_identity_allocator=episode_identity_allocator,
+            effective_entry_date=effective_entry_date, entry_mark_unavailable_action=entry_mark_unavailable_action,
+        )
     desired = planned_symbols(receipt)
     if len(desired) > policy.target_count:
         raise AdvisoryListTransitionError("Account plan exceeds the recommendation target contract")

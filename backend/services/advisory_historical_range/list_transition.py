@@ -96,9 +96,13 @@ class HistoricalRangeListTransitionAdapter:
 
         marks = {item.symbol: item for item in decision_mark_set.marks}
         previous_by_symbol = _previous_by_symbol(previous_episodes)
+        signal_policy = program.list_semantics_version == "advisory_historical_range_list_semantics_v3"
+        observed_previous = {s: e for s, e in previous_by_symbol.items()
+            if not signal_policy or not ((e.mark_json.get("signal_tracking") or {}).get("state") in {"PAUSED", "EXIT_PENDING"}
+                or marks.get(s) and marks[s].mark_quality == "SUSPENDED_CARRY_FORWARD")}
         rank_observation = self._rank_observation(
             candidate_payload=candidate_payload,
-            previous_by_symbol=previous_by_symbol,
+            previous_by_symbol=observed_previous,
             marks=marks,
             rank_exit_threshold=_policy_from_program(program).rank_exit_threshold,
         )
@@ -135,6 +139,21 @@ class HistoricalRangeListTransitionAdapter:
                     entry_mark_available=bool(mark and mark.availability == "AVAILABLE"),
                     exit_mark_available=bool(mark and mark.availability != "DATA_UNAVAILABLE"),
                     evidence={"rank_status":"UNKNOWN_UNSCORED_ACCOUNT_HOLDING"}))
+        if program.list_semantics_version == "advisory_historical_range_list_semantics_v3":
+            present = {c.symbol for c in candidates}
+            facts = {f.symbol: f for f in candidate_payload.candidates}
+            for symbol in set(previous_by_symbol) - present:
+                mark, fact = marks.get(symbol), facts.get(symbol)
+                candidates.append(AdvisoryTransitionCandidateV1(symbol=symbol,
+                    rank=fact.alpha_raw_rank if fact and fact.alpha_raw_rank is not None else len(facts) + 1,
+                    score=float(fact.alpha_raw_score) if fact and fact.alpha_raw_score is not None else None,
+                    entry_mark=float(mark.normalized_reference_mark) if mark and mark.availability == "AVAILABLE" else None,
+                    exit_mark=float(mark.normalized_reference_mark) if mark and mark.availability == "AVAILABLE" else None,
+                    entry_mark_available=bool(mark and mark.availability == "AVAILABLE"),
+                    exit_mark_available=bool(mark and mark.availability == "AVAILABLE")))
+            candidates = [replace(c, evidence={**(c.evidence or {}),
+                "suspended": bool(marks.get(c.symbol) and marks[c.symbol].mark_quality == "SUSPENDED_CARRY_FORWARD")})
+                for c in candidates]
         policy = _policy_from_program(program)
         previous_core = tuple(_core_episode(item) for item in previous_by_symbol.values())
         rank_port = AdvisoryTransitionRankObservationV1(
@@ -344,6 +363,17 @@ class HistoricalRangeListTransitionAdapter:
                 market_state_reason=candidate.reason_code,
             )
             account_receipt = candidate_payload.raw_inference_receipt.get("advisory_account_decision_receipt")
+            if program.list_semantics_version == "advisory_historical_range_list_semantics_v3":
+                from .models import HistoricalRangeSignalGuidanceV3
+                values = guidance.model_dump(mode="python", exclude={"schema_version"})
+                followup = (episode.evidence or {}).get("advisory_signal_tracking") if episode else None
+                membership_only = bool(followup and followup.get("state") in {"PAUSED", "EXIT_PENDING"})
+                if membership_only:
+                    values.update(intended_execution_trade_date=None, intended_execution_basis=None,
+                                  requested_execution_basis=None, range_end_reason=None, execution_status="NOT_APPLICABLE")
+                guidance = HistoricalRangeSignalGuidanceV3(**values, membership_only=membership_only,
+                    time_review=(episode.evidence or {}).get("time_review") if episode else None,
+                    signal_tracking=followup)
             guidance_document = guidance.model_dump(mode="json")
             if account_receipt is not None:
                 guidance_document["account_decision"] = {
@@ -381,7 +411,7 @@ class HistoricalRangeListTransitionAdapter:
                 previous = previous_by_symbol.get(candidate.symbol)
                 entry_sequence = (
                     previous.entry_sequence
-                    if previous is not None
+                    if previous is not None and previous.episode_id == episode.episode_id
                     else int(entry_sequences_by_symbol.get(candidate.symbol, 0)) + 1
                 )
                 mark = _episode_mark(
@@ -390,6 +420,9 @@ class HistoricalRangeListTransitionAdapter:
                     observation=observation_by_symbol.get(candidate.symbol),
                     decision_cutoff=decision_cutoff,
                 )
+                signal_tracking = (episode.evidence or {}).get("advisory_signal_tracking")
+                tracked = bool(signal_tracking and signal_tracking.get("state") in {"PAUSED", "EXIT_PENDING"})
+                ended = action is HistoricalRangeListAction.EXIT or tracked
                 episodes.append(
                     HistoricalRangeEpisodeSnapshotFactV1(
                         episode_snapshot_id=derive_prefixed_id(
@@ -407,9 +440,10 @@ class HistoricalRangeListTransitionAdapter:
                         decision_trade_date=candidate_payload.decision_trade_date,
                         entry_sequence=entry_sequence,
                         enter_decision_trade_date=episode.entry_signal_date,
-                        exit_decision_trade_date=candidate_payload.decision_trade_date if action is HistoricalRangeListAction.EXIT else None,
-                        recommendation_state=("EXITED" if action is HistoricalRangeListAction.EXIT else "ACTIVE_AT_RANGE_END" if is_range_end else "ACTIVE"),
-                        action=action.value,
+                        exit_decision_trade_date=(date.fromisoformat(signal_tracking["paused_since"]) if tracked
+                                                  else candidate_payload.decision_trade_date if ended else None),
+                        recommendation_state=("EXITED" if ended else "ACTIVE_AT_RANGE_END" if is_range_end else "ACTIVE"),
+                        action="EXIT" if tracked else action.value,
                         execution_status=guidance.execution_status,
                         price_quality=mark.mark_quality,
                         weak_rank_confirmation_count=episode.weak_rank_confirm_days,
@@ -421,7 +455,8 @@ class HistoricalRangeListTransitionAdapter:
         hold_count = sum(item.action is HistoricalRangeListAction.HOLD for item in items)
         exit_count = sum(item.action is HistoricalRangeListAction.EXIT for item in items)
         watch_count = sum(item.action is HistoricalRangeListAction.WATCH for item in items)
-        previous_active = set(previous_by_symbol)
+        previous_active = {s for s, e in previous_by_symbol.items()
+                           if e.recommendation_state in {"ACTIVE", "ACTIVE_AT_RANGE_END"}}
         active_symbols = {item.symbol for item in items if item.action in {HistoricalRangeListAction.ENTER, HistoricalRangeListAction.HOLD}}
         summary = HistoricalRangeListSummaryV2(
             candidate_outcome=candidate_payload.candidate_outcome,
@@ -500,6 +535,9 @@ def _policy_from_program(program: HistoricalRangeFrozenProgramV1) -> AdvisoryTra
         trailing_stop_bps=int(raw["trailing_stop_bps"]),
         time_stop_days=int(raw["time_stop_days"]),
         take_profit_mode=str(raw.get("take_profit_mode") or "trailing"),
+        recommendation_policy_version=("advisory_recommendation_signal_v1"
+            if program.list_semantics_version == "advisory_historical_range_list_semantics_v3"
+            else "advisory_recommendation_legacy_v1"),
     )
 
 
@@ -577,8 +615,10 @@ def _active_synthetic_candidates(
 
 
 def _previous_by_symbol(rows: Sequence[HistoricalRangeEpisodeSnapshotFactV1]) -> dict[str, HistoricalRangeEpisodeSnapshotFactV1]:
-    active = {item.symbol: item for item in rows if item.recommendation_state == "ACTIVE"}
-    if len(active) != sum(item.recommendation_state == "ACTIVE" for item in rows):
+    def carried(item):
+        return item.recommendation_state == "ACTIVE" or (item.mark_json.get("signal_tracking") or {}).get("state") in {"PAUSED", "EXIT_PENDING"}
+    active = {item.symbol: item for item in rows if carried(item)}
+    if len(active) != sum(carried(item) for item in rows):
         raise HistoricalRangeContractError("ADVISORY_HR_PREDECESSOR_DUPLICATE", "predecessor active episode symbols are not unique")
     return active
 
@@ -603,7 +643,8 @@ def _core_episode(snapshot: HistoricalRangeEpisodeSnapshotFactV1) -> AdvisoryTra
         max_drawdown_bps=float(mark.drawdown_bps) if mark.drawdown_bps is not None else None,
         still_active_mark_price=float(mark.current_normalized_mark) if mark.current_normalized_mark is not None else None,
         weak_rank_confirm_days=mark.weak_rank_confirmation_count,
-        evidence={"previous_snapshot": snapshot.model_dump(mode="json")},
+        evidence={"previous_snapshot": snapshot.model_dump(mode="json"),
+                  **({"advisory_signal_tracking": mark.signal_tracking} if mark.signal_tracking is not None else {})},
     )
 
 
@@ -687,4 +728,5 @@ def _episode_mark(
         tradability_status=current_mark.tradability_status,
         mark_quality=current_mark.mark_quality,
         source_evidence_hash=current_mark.source_evidence_hash,
+        signal_tracking=(episode.evidence or {}).get("advisory_signal_tracking"),
     )

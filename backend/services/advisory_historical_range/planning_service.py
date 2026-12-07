@@ -37,7 +37,7 @@ from .repository import (
 )
 from .request_resolver import HistoricalRangeProgramResolver
 from .requirement_planner import HistoricalRangeSourceRequirementPlanner
-from .semantics import HistoricalRangeListSemanticsV2, canonical_list_semantics_v2
+from .semantics import HistoricalRangeListSemanticsV2, current_list_semantics
 
 
 PLANNING_PRODUCER_CONTRACT_VERSION = "phase1r_r2b"
@@ -162,7 +162,7 @@ class HistoricalRangePlanningService:
             self._list_semantics_version = list_semantics_version
             self._list_semantics_hash = list_semantics_hash
         elif list_semantics_version is None and list_semantics_hash is None:
-            canonical_semantics = canonical_list_semantics_v2()
+            canonical_semantics = current_list_semantics()
             self._list_semantics_version = canonical_semantics.schema_version
             self._list_semantics_hash = canonical_semantics.semantics_hash
         else:

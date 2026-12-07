@@ -538,6 +538,9 @@ _R5_MUTATION_ENV_KEYS = (
 )
 
 _R5_CODE_RELEASE_CLOSURE = (
+    "backend/services/advisory_signal_policy.py",
+    "backend/services/advisory_account_decision/signal.py",
+    "backend/services/advisory_list_transition.py",
     "backend/services/advisory_historical_range/planning_service.py",
     "backend/services/advisory_historical_range/requirement_planner.py",
     "backend/services/advisory_historical_range/request_resolver.py",

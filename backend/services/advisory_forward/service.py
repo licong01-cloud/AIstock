@@ -164,7 +164,8 @@ class AdvisoryForwardService:
         for program in programs:
             if not _scheduled(program):
                 continue
-            if program.program_id in blocked_program_ids:
+            if (program.program_id in blocked_program_ids
+                    and program.recommendation_policy_version != "advisory_recommendation_signal_v1"):
                 results.append(
                     {
                         "program_id": program.program_id,
@@ -592,6 +593,15 @@ class AdvisoryForwardService:
             )
             previous_items = self.program_service.repository.list_version_items(previous_list.list_version_id) if previous_list else []
             candidates = candidates_from_selection_run(selection_run)
+            signal_market = None
+            if program.recommendation_policy_version == "advisory_recommendation_signal_v1":
+                from backend.services.advisory_signal_policy import previous_signal_episodes
+                signal_previous = previous_signal_episodes(previous_list, previous_items, active_episodes)
+                signal_market = self.program_service.load_forward_market_marks(
+                    symbols=sorted({c.symbol for c in candidates} | {e.symbol for e in signal_previous}),
+                    target_trade_date=decision_date, signal_policy=True)
+                if not signal_market:
+                    raise DataUnavailableError("recommendation close/suspension inputs are unavailable")
             account_receipt = runtime_config.get("advisory_account_decision_receipt")
             if account_receipt is not None:
                 universe = runtime_config.get("universe_selection") or {}
@@ -624,6 +634,7 @@ class AdvisoryForwardService:
                 previous_items=previous_items,
                 universe_receipt=runtime_config.get("advisory_universe_receipt"),
                 account_decision_receipt=account_receipt,
+                signal_market=signal_market,
             )
             review_run = AdvisoryReviewRun(
                 review_run_id=review_run_id,
@@ -1225,7 +1236,18 @@ def _build_publication_list(
     previous_items: list[AdvisoryRecommendationListItem],
     universe_receipt: Mapping[str, Any] | None = None,
     account_decision_receipt: Mapping[str, Any] | None = None,
+    signal_market: Mapping[str, Any] | None = None,
 ) -> tuple[AdvisoryRecommendationListVersion, list[AdvisoryRecommendationListItem]]:
+    if program.recommendation_policy_version == "advisory_recommendation_signal_v1":
+        if signal_market is None:
+            raise DataUnavailableError("signal publication requires a frozen batch of decision-day market facts")
+        from backend.services.advisory_signal_policy import build_signal_publication
+        return build_signal_publication(program=program, binding_version_id=binding_version_id,
+            review_run_id=review_run_id, target_trade_date=target_trade_date,
+            decision_as_of_trade_date=decision_as_of_trade_date, selection_run_id=selection_run_id,
+            candidates=candidates, active_episodes=active_episodes, previous_list=previous_list,
+            previous_items=previous_items, signal_market=signal_market, universe_receipt=universe_receipt,
+            account_decision_receipt=account_decision_receipt)
     if account_decision_receipt is not None:
         from backend.services.advisory_account_decision.forward import build_forward_account_list
         return build_forward_account_list(receipt=dict(account_decision_receipt),program=program,
@@ -1502,4 +1524,5 @@ def _frozen_program(current: AdvisoryProgram, payload: Any) -> AdvisoryProgram:
         entry_price_basis=str(payload["entry_price_basis"]),
         exit_price_basis=str(payload["exit_price_basis"]),
         review_schedule=dict(payload["review_schedule"]),
+        recommendation_policy_version=str(payload.get("recommendation_policy_version") or "advisory_recommendation_legacy_v1"),
     )

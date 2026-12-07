@@ -22,18 +22,31 @@ def run_account_selection(
     service = decision_service or AdvisoryAccountDecisionService(
         package_repository=selection_service.package_repository
     )
+    signal_policy = config.get("advisory_recommendation_policy_version") == "advisory_recommendation_signal_v1"
+    if signal_policy:
+        from .signal import ensure_live_signal_binding
+        config = ensure_live_signal_binding(manifest=service.packages.get(package_id).current_manifest(),
+            config=config, repository=service.packages, program_id=program.program_id, target_count=program.target_count)
     manifest, _, binding = service.resolve(package_id=package_id, config=config, target_count=program.target_count)
     dates = config["advisory_date_context"]
     cutoff = date.fromisoformat(dates["selection_as_of_trade_date"])
     clocks = SelectionSignalDayV1(cutoff, cutoff, trade_date)
-    snapshot = service.snapshots.load(binding=binding, clocks=clocks)
+    if signal_policy:
+        from .signal import live_predecessor, live_snapshot
+        strategy_binding_id = config["advisory_strategy_binding_version_id"]
+        reader, previous, episodes = live_predecessor(program, clocks.target_trade_date, strategy_binding_id)
+        snapshot_identity = canonical_json_sha256([previous.list_version_id if previous else None,
+                                                   program.recommendation_policy_version, strategy_binding_id])
+    else:
+        snapshot = service.snapshots.load(binding=binding, clocks=clocks)
+        snapshot_identity = snapshot.snapshot_sha256
     source_plan = live_source_plan(manifest=manifest, clocks=clocks, config=config)
     run_id = (
         "sel_adva_"
         + canonical_json_sha256(
             {
                 "program": program.program_id,
-                "snapshot": snapshot.snapshot_sha256,
+                "snapshot": snapshot_identity,
                 "binding": require_account_binding(config).model_dump(mode="json"),
                 "source": source_plan["plan_hash"],
             }
@@ -55,12 +68,19 @@ def run_account_selection(
             )
         service.verify_receipt(run.runtime_config[DECISION_KEY])
         return run
-    decision = service.decide(
-        package_id=package_id, config=config, source_plan=source_plan, clocks=clocks, target_count=program.target_count
-    )
+    extra = {}
+    if signal_policy:
+        prepared = service.prepare(manifest=manifest, source_plan=source_plan, clocks=(clocks,))
+        snapshot = live_snapshot(reader=reader, program=program, binding=binding, clocks=clocks,
+                                 previous=previous, episodes=episodes, prepared=prepared,
+                                 strategy_binding_version_id=strategy_binding_id)
+        extra = {"prepared": prepared, "recommendation_snapshot": snapshot}
+    decision = service.decide(package_id=package_id, config=config, source_plan=source_plan, clocks=clocks,
+                              target_count=program.target_count, **extra)
     ranking = sorted(decision.main_scores, key=lambda s: (-decision.main_scores[s], s))
     ranks = {symbol: i for i, symbol in enumerate(ranking, 1)}
-    scope = set(decision.plan.ranked_top) | (set(snapshot.holdings) & set(ranking))
+    scope = (set(decision.plan.candidate_pool) if signal_policy else
+             set(decision.plan.ranked_top) | (set(snapshot.holdings) & set(ranking)))
     rows = [
         SelectionCandidate(
             symbol=s,

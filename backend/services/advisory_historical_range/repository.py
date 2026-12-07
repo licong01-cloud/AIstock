@@ -2535,6 +2535,7 @@ class PostgresHistoricalRangeRepository:
             item
             for item in readback.receipt.episode_snapshots
             if item.recommendation_state in {"ACTIVE", "ACTIVE_AT_RANGE_END"}
+            or (item.mark_json.get("signal_tracking") or {}).get("state") in {"PAUSED", "EXIT_PENDING"}
         )
         return HistoricalRangePredecessorStateV1(
             day_run_id=day_run_id,
