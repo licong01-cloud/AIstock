@@ -37,7 +37,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2308",
-  "closed_at": null,
+  "closed_at": "2026-12-07T05:57:09.267684Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -380,8 +380,8 @@
   },
   "first_seen_at": "2026-12-07T03:00:53.669610Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "66d555eda80defb635864e16ea8c31d856522eaf",
+  "fixed_at": "2026-12-07T05:03:33Z",
   "github_issue_number": 7553,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7553",
   "last_seen_at": "2026-12-07T03:00:53.669610Z",
@@ -390,6 +390,7 @@
     "No training, paid inference, service control, production DDL/DML, notifications, new production replay or rewriting sealed prior lists.",
     "No LocalSIM/QE source or ledger edits. Legacy frozen contracts remain independently executable."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7556",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -415,9 +416,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "X:/AIstock_temp/ADVISORY/BUG-2308/post-restart-verification-20261207.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2308",
+      "business_smoke_semantic": {
+        "contract_id": "object_liveness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "c594789ce35850ed8ca366064f1630e63f981411e6078695c4c55ebf332ae93e",
+      "contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+      "expected_identity": "66d555eda80defb635864e16ea8c31d856522eaf",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-07T05:56:00.835720Z",
+      "mode": "read_only",
+      "observed_identity": "66d555eda80defb635864e16ea8c31d856522eaf",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "c785ce4b4a00e82e2963322d0d7737494d24294f18b3696b1935df1bf352c14c",
+      "receipt_sha256": "0499b6da5b3cdf4dade75f9b5814c9a20c281599e6f023150394a5942f15395f",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "6aac58d7005599c834e6bd42bcd522181fed9f2875b94e44a2eae462e366c259",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -427,7 +451,28 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2308",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "7937a49fc8c907ac",
+    "recorded_at": "2026-12-07T05:04:18.337897Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "b1da19012c39b3f850f8df59057ac83ce770ba41",
+    "source_merge_commit": "66d555eda80defb635864e16ea8c31d856522eaf",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7556",
+    "validation_evidence": [
+      "gh pr checks 7556 -> passed"
+    ],
+    "validation_evidence_digest": "5635f5d437a39289bb9d3808fe2babc9f618b80e6603810eed664796c8257c7c"
+  },
+  "status": "verified",
   "suspected_modules": [
     "advisory.historical_range"
   ],
@@ -436,6 +481,10 @@
     "fingerprint": "0194afad8c2d35154c72ab0d",
     "source_event_id": "FE-20261207-0194afad8c2d"
   },
+  "validation_evidence": [
+    "gh pr checks 7556 -> passed",
+    "post-restart-verify --bug-id BUG-2308 --target backend-main --expected-identity 66d555eda80defb635864e16ea8c31d856522eaf -> passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
