@@ -8,7 +8,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2306",
-  "closed_at": null,
+  "closed_at": "2026-12-07T01:58:20.645350Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -153,10 +153,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
-    "post_restart_receipt_ref": null,
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "tmp/issue_workflow/BUG-2306/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2306",
+      "business_smoke_semantic": {
+        "contract_id": "object_liveness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "c594789ce35850ed8ca366064f1630e63f981411e6078695c4c55ebf332ae93e",
+      "contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+      "expected_identity": "0eac771f6cce48c2a98e284075d5544a25c53365",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-07T01:57:27.431411Z",
+      "mode": "read_only",
+      "observed_identity": "0eac771f6cce48c2a98e284075d5544a25c53365",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "3ab83031e20e868f49ec59e74e88523e71706440c08c596f2760dff0229b1458",
+      "receipt_sha256": "4f0a3c91fc35c58175b7d4db5dc4a325afa8257462debddfd42661ab694314a8",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "57d84588289380cdbf62a213e97dcfe908bd639261a79e94ec07818f0400358e",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -187,7 +209,7 @@
     ],
     "validation_evidence_digest": "17771ddb19230550c77398858268f2f048d29c8062b948cbcb187bbdaa99408b"
   },
-  "status": "fixed_source_pending_user_restart",
+  "status": "verified",
   "suspected_modules": [
     "strategy_package"
   ],
