@@ -188,11 +188,24 @@ class AdvisoryNotificationService:
         results = []
         for _ in range(4):
             claim_time = self.now_provider().astimezone(CN)
-            row = self.repository.claim(claim_time, channels,
-                webhook_route=route) if completion_only else self.repository.claim(claim_time, channels)
+            claim_channels = channels
+            if completion_only:
+                from .notification_scope import ready
+                if not ready(claim_time):
+                    claim_channels = [ch for ch in channels if ch != 'webhook']
+            row = self.repository.claim(claim_time, claim_channels,
+                webhook_route=route) if completion_only else self.repository.claim(claim_time, claim_channels)
             if row is None:
                 break
             try:
+                if row['channel'] == 'webhook' and completion_only:
+                    from .notification_scope import scope, delivery_allowed, ready
+                    if not delivery_allowed(row['payload'], scope()):
+                        from .notification_details import DetailDeliveryError
+                        raise DetailDeliveryError('FEISHU_NOTIFICATION_SCOPE_CHANGED')
+                    if not ready(claim_time):
+                        from .notification_details import DetailDeliveryError
+                        raise DetailDeliveryError('FEISHU_FIRST_SEND_NOT_DUE')
                 if row['channel'] == 'webhook' and row['payload'].get('delivery_route') == FEISHU_DETAIL_ROUTE:
                     from .notification_presentation import mobile_card
                     accepted = self.transport.detail_delivery().deliver(
@@ -224,10 +237,19 @@ class AdvisoryNotificationService:
         return result
 
     def _queue_completion(self, now, day, target, rows, details, route):
+        from .notification_scope import scope, select, ready
+        selected = scope()
+        rows = select(rows, selected)
+        if not ready(now):
+            return 0, {'status': 'WAITING_FIRST_SEND_TIME'}
         completed = completion_events_for_day(now, target, rows, decision_date=day)
         if not completed:
             return 0, None
         event = completed[0]
+        if selected is not None:
+            event['event_key'] = hashlib.sha256(json.dumps(
+                [event['event_key'], selected], sort_keys=True).encode()).hexdigest()
+            event['payload']['notification_scope'] = selected
         if not details:
             return self.repository.enqueue(event, 'webhook', now), {
                 'status': 'EVENT_READY', 'event_key': event['event_key'],
@@ -236,7 +258,9 @@ class AdvisoryNotificationService:
         # Keep the original daily key across both Feishu modes and across midnight.
         # An existing event's frozen payload is never rebuilt or rewritten.
         event['payload']['delivery_route'] = route
-        if self.repository.detail_event_exists(event['event_key'], day):
+        exists = self.repository.detail_event_exists(event['event_key'], day, scope=selected) if selected is not None else (
+            self.repository.detail_event_exists(event['event_key'], day))
+        if exists:
             return 0, {'status': 'EVENT_ALREADY_RECORDED', 'event_key': event['event_key']}
         try:
             builder = self.detail_builder or DetailSnapshotBuilder()
