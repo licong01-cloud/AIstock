@@ -26,7 +26,8 @@
   ],
   "evidence_uris": [
     "http://127.0.0.1:8001/api/v1/simulation-runtime/localsim/replays/lsreplay_210ebd7e13ffd2c8",
-    "http://127.0.0.1:8001/api/v1/simulation-runtime/runs/simrun_e621f96068ea2ea6"
+    "http://127.0.0.1:8001/api/v1/simulation-runtime/runs/simrun_e621f96068ea2ea6",
+    "X:/AIstock_temp/LOCALSIM/BUG-2307/frozen-june16-candidate-mark-acceptance.json"
   ],
   "expected": "取价和收盘校验使用同一冻结停牌凭据。全天停牌可用已验前收，正常股票仍校验真实收盘分钟价，复用原交易和账本，仅补完收盘并安全前进。",
   "file_scope_contract": {
@@ -128,8 +129,15 @@
   "risk_area": "regression",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/simulation-runtime/runs/simrun_e621f96068ea2ea6/terminal-evidence",
+    "database_readback_ref": "not_required",
+    "fresh_process_evidence": [
+      "X:/AIstock_temp/LOCALSIM/BUG-2307/frozen-june16-candidate-mark-acceptance.json SHA256 af8eeda6e8bfc26666a929bd3ee44fcee44ab1c7af973a6436790bbe91bfc74f. A fresh process verified the 15:00 marks for the original R2719 holdings using the pinned production file source. Confirmed 300665.SZ at the original 9.80 frozen previous close and 13 other holdings at genuine minute closes. No execution or database writes.",
+      "The directed replay regression reproduced LOCALSIM_MARK_PROVENANCE_CONFLICT on the base source. The repaired source closes a restored broker from the existing committed generation, preserves the original orders, fills and cash, and leaves the generation unchanged on exact retry."
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "planned_scope",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
     "provisional": true,
