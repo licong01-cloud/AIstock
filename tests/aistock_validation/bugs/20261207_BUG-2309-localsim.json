@@ -9,7 +9,8 @@
     "frontend/tests/paper-v2/localsim-trading-workbench.spec.ts",
     "tests/aistock_validation/bugs/20261207_BUG-2309-localsim.json",
     "backend/services/simulation_runtime/successor_repository.py",
-    "backend/tests/simulation_runtime/test_localsim_successor_core_postgres.py"
+    "backend/tests/simulation_runtime/test_localsim_successor_core_postgres.py",
+    "backend/tests/simulation_runtime/test_strategy_package_selection_service.py"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2309",
@@ -20,7 +21,7 @@
     "Keep BUG JSON and GitHub Issue synchronized."
   ],
   "created_at": "2026-12-07T07:28:13.080728Z",
-  "description": "总览每次刷新读取全量明细并逐日复扫，回放页也请求该重型接口，账户区间收益和同一快照详情重复读账号和重算。 Required DEV gate had a stale assertion left behind by the existing resume operation. Verify the persisted ACTIVE CAS version after resume and add real native/legacy account-scope readback to the same small fixtures.",
+  "description": "总览每次刷新读取全量明细并逐日复扫，回放页也请求该重型接口，账户区间收益和同一快照详情重复读账号和重算。 Verify the ACTIVE CAS readback after resume and native/legacy account scope using the existing DEV fixtures. Main at 72dae539 reproduced six simulation_core_l2 failures because two shared-selection fixtures omit the required recommendation policy version. Update those simulation test fixtures to match the existing production contract.",
   "events": [
     {
       "action": "promote_candidate_to_bug",
@@ -40,6 +41,7 @@
       "backend/services/simulation_runtime/successor_repository.py",
       "backend/tests/simulation_runtime/test_localsim_successor_core_postgres.py",
       "backend/tests/simulation_runtime/test_localsim_workbench.py",
+      "backend/tests/simulation_runtime/test_strategy_package_selection_service.py",
       "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
       "frontend/src/app/simulation/localsim/replays/page.tsx",
       "frontend/src/lib/simulation/localsim/api.ts",
@@ -52,6 +54,7 @@
       "backend/services/simulation_runtime/successor_repository.py",
       "backend/tests/simulation_runtime/test_localsim_successor_core_postgres.py",
       "backend/tests/simulation_runtime/test_localsim_workbench.py",
+      "backend/tests/simulation_runtime/test_strategy_package_selection_service.py",
       "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
       "frontend/src/app/simulation/localsim/replays/page.tsx",
       "frontend/src/lib/simulation/localsim/api.ts",

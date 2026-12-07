@@ -242,8 +242,11 @@ def _advisory_pit_clock_case():
             self.calls += 1
             return self.binding
     resolver = Resolver()
-    program = SimpleNamespace(package_mode="single_package", package_ids=[manifest.package_id],
-                              target_count=1, review_policy={"rank_exit_threshold": 1})
+    program = SimpleNamespace(
+        package_mode="single_package", package_ids=[manifest.package_id],
+        target_count=1, review_policy={"rank_exit_threshold": 1},
+        recommendation_policy_version="advisory_recommendation_legacy_v1",
+    )
     config = _runtime_config(top_k=1)
     config["runtime_profile"]["risk_policy"] = {"enabled": True, "providers": ["st_pit"]}
     config["selection_artifact_config"] = {"auto_generate": False}
@@ -795,6 +798,7 @@ def test_advisory_and_simulation_share_package_and_global_pit():
     program = SimpleNamespace(
         package_mode="single_package", package_ids=[manifest.package_id],
         target_count=1, review_policy={"rank_exit_threshold": 1},
+        recommendation_policy_version="advisory_recommendation_legacy_v1",
     )
     trade_date = date(2024, 1, 2)
     config = _runtime_config(top_k=1)
