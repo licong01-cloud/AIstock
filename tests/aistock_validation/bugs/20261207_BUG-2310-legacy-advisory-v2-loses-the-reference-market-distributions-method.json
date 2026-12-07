@@ -21,6 +21,12 @@
       "actor": "issue_flow",
       "note": "Promoted from IC-20261207-0dfb1f8373b7",
       "timestamp": "2026-12-07T07:35:10.121537Z"
+    },
+    {
+      "action": "final_revision_review",
+      "actor": "Codex",
+      "timestamp": "2026-12-07T07:43:10.898492+00:00",
+      "note": "correctness/completeness and four design-compliance checks passed; no placeholder or silent fallback, no policy/permission change"
     }
   ],
   "evidence_uris": [],
@@ -89,7 +95,9 @@
   "last_seen_at": "2026-12-07T07:35:10.121537Z",
   "module": "advisory.historical_range",
   "non_goals": [
-    "Do not start, stop, or restart any user backend without explicit per-target approval."
+    "No production DDL/DML, model calls, replay restart/resubmit, notifications or service control.",
+    "Prepare isolated source PR; keep the active R2719 v3 frozen runtime root at 72dae539 unchanged while it executes.",
+    "Merge/root sync is deferred while batch ahrb_a1e553780f51a7ef7c143204a0a31520 is active: its immutable code closure includes historical_book.py; do not change that running root."
   ],
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
@@ -103,7 +111,9 @@
   "risk_area": "regression",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
+    "fresh_process_evidence": [
+      "X:\\AIstock_temp\\ADVISORY\\BUG-2310\\fresh-process-contract.json"
+    ],
     "inference_basis": "planned_scope",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
@@ -113,7 +123,10 @@
     "target_id": "backend-main",
     "target_ids": [
       "backend-main"
-    ]
+    ],
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options"
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
@@ -233,5 +246,8 @@
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-45%"
     }
-  }
+  },
+  "execution_restrictions": [
+    "no_merge"
+  ]
 }

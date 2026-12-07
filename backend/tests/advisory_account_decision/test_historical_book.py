@@ -73,6 +73,47 @@ def test_first_advisory_book_is_empty_with_explicit_cash_and_clearing_without_ot
     assert state["previous_day_receipt_sha256"] is None and not state["reference_orders"]
 
 
+@pytest.mark.parametrize("tampered", [False, True])
+def test_legacy_snapshot_uses_native_pinned_distribution_reader(tmp_path, tampered):
+    import hashlib
+    import json
+
+    from backend.services.advisory_account_decision.historical_book import HistoricalReferenceMarket
+    from backend.services.trading_core.corporate_action_source import ASSET_ID, build_distribution_asset
+
+    manifest = "7" * 64
+    asset = build_distribution_asset(manifest_sha256=manifest, start=date(2026, 1, 5),
+                                     end=date(2026, 1, 6), rows=[])
+    content = json.dumps(asset).encode()
+    path = tmp_path / "distributions.json"
+    path.write_bytes(content.replace(manifest.encode(), b"8" * 64) if tampered else content)
+    dataset = SimpleNamespace(root=tmp_path, consumer_scope="ADVISORY", binding={
+        "files": {ASSET_ID: {"path": path.name, "size": len(content),
+                              "sha256": hashlib.sha256(content).hexdigest()}},
+        "profile": {"components": {"dataset_manifest_sha256": manifest}},
+    })
+
+    class NativeDistributionMarket(HistoricalReferenceMarket):
+        # Only prices/session construction are supplied locally. The legacy
+        # snapshot must call the real inherited method and pinned file reader.
+        rows = Market.rows
+
+        def __enter__(self):
+            self.dataset = dataset
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    if tampered:
+        with pytest.raises(ValueError, match="distribution component bytes differ"):
+            first_snapshot(NativeDistributionMarket)
+    else:
+        snapshot, state = first_snapshot(NativeDistributionMarket)
+        assert snapshot.spendable_cash_cny == 5000000
+        assert not snapshot.holdings and not state["reference_orders"]
+
+
 def test_missing_raw_mark_is_not_backfilled_with_an_unknown_price():
     class Missing(Market):
         def rows(self, symbols):
