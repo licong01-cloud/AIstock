@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { LocalSimApiError, localSimApi } from "@/lib/simulation/localsim/api";
+import { LocalSimApiError, localSimApi, readLocalSimAccounts } from "@/lib/simulation/localsim/api";
 import type { LocalSimAccount } from "@/lib/simulation/localsim/types";
 import { packageLabel, useControlCatalog } from "@/lib/simulation/localsim/control-catalog";
 import { onlyInFlightBlocker } from "@/lib/simulation/localsim/presentation";
@@ -13,17 +13,6 @@ import { LocalSimReplayStatus } from "../components/replay-status";
 import styles from "../localsim.module.css";
 
 const readReplays=async(signal:AbortSignal)=>{let page=await localSimApi.listReplays(undefined,signal);const items=[...page.items];while(page.next_cursor){if(items.length>10000)throw Error(READ_ERROR);page=await localSimApi.listReplays(page.next_cursor,signal);items.push(...page.items);}return {...page,items};};
-async function readAccounts(signal:AbortSignal) {
-  let page=await localSimApi.listAccounts({signal,limit:200});
-  const accounts=[...page.items],cursors=new Set<string>();
-  while(page.next_cursor){
-    if(cursors.has(page.next_cursor))throw Error(READ_ERROR);
-    cursors.add(page.next_cursor);
-    page=await localSimApi.listAccounts({cursor:page.next_cursor,signal,limit:200});
-    accounts.push(...page.items);
-  }
-  return accounts;
-}
 const dateIso=(d:Date)=>d.toLocaleDateString("en-CA",{timeZone:"Asia/Shanghai"});
 export default function ReplaysPage(){
   const router=useRouter(),catalog=useControlCatalog({loadConfiguration:false}),readiness=useLocalSimReadback(localSimApi.readiness),scheduler=useLocalSimReadback(localSimApi.schedulerVerification),replays=useLocalSimReadback(readReplays);
@@ -31,7 +20,7 @@ export default function ReplaysPage(){
   const [name,setName]=useState("历史回放模拟账户"),[capital,setCapital]=useState("5000000"),[start,setStart]=useState(""),[end,setEnd]=useState("");
   const [error,setError]=useState(""),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
   useEffect(()=>{let valid=true;const controller=new AbortController(),last=new Date();last.setDate(last.getDate()-1);const first=new Date();first.setMonth(first.getMonth()-6);
-    void readAccounts(controller.signal).then(a=>{
+    void readLocalSimAccounts(controller.signal).then(a=>{
       if(valid)setAccounts(current=>[...current,...a.filter(row=>!current.some(item=>item.account_id===row.account_id))]);
     }).catch(()=>{if(valid)setError(READ_ERROR);});
     Promise.all([localSimApi.tradingCalendarStatus(dateIso(first)),localSimApi.tradingCalendarStatus(dateIso(last))]).then(([s,e])=>{if(valid){setStart(s.latest_completed_trading_day||"");setEnd(e.latest_completed_trading_day||"");}}).catch(()=>{if(valid)setError(READ_ERROR);});return()=>{valid=false;controller.abort();};},[]);

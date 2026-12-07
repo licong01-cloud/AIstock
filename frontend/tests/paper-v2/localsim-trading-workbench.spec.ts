@@ -108,6 +108,10 @@ test("overview shows separate strategy assets and profit and preserves original 
   expect((await page.locator("aside.sidebar").boundingBox())!.width).toBeCloseTo(260,0);
   expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(391);
   await page.screenshot({path:info.outputPath("overview-narrow.png"),fullPage:true});
+  await page.setViewportSize({width:1440,height:1000});
+  await page.getByRole("button",{name:"详情",exact:true}).first().click();
+  await expect(page.getByLabel("切换策略账户").locator("option")).toHaveCount(2);
+  expect(state.seen.filter(row=>row.path===base+"/accounts")).toHaveLength(0);
   expect(state.seen.filter(r=>r.method!=="GET")).toEqual([]);
 });
 
@@ -143,6 +147,8 @@ test("account header keeps lifecycle profit separate from period filters and oth
   await expect(header.getByRole("group",{name:"累计估值盈亏",exact:true})).toContainText("+200.00");
   await expect(header.getByRole("group",{name:"总资产",exact:true})).toContainText("20,200.00");
   await noOpaque(page);await page.screenshot({path:info.outputPath("account-independent-metrics.png"),fullPage:true});
+  expect(state.seen.filter(row=>row.path===base+"/accounts")).toHaveLength(1);
+  expect(state.seen.filter(row=>row.path===base+"/workbench/overview")).toHaveLength(0);
   expect(state.seen.filter(r=>r.method!=="GET")).toEqual([]);
 });
 
@@ -175,7 +181,8 @@ test("switching account cancels slow reads and rejects another account's respons
   await expect(page.getByRole("button",{name:"乙方证券 上海市场",exact:false})).toBeVisible();
   release();await expect(page.getByRole("heading",{name:accountName(b),exact:true})).toBeVisible();
   await expect(page.getByRole("button",{name:"测试证券 上海市场",exact:false})).toHaveCount(0);
-  state.wrongIdentity=true;await page.getByRole("button",{name:"刷新",exact:true}).click();await expect(page.getByRole("alert")).toBeVisible();
+  state.wrongIdentity=true;await page.getByRole("button",{name:"刷新",exact:true}).click();
+  await expect(page.getByRole("alert").filter({hasText:"本次读取失败"})).toBeVisible();
   await noOpaque(page);
 });
 

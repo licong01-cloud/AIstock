@@ -270,3 +270,18 @@ export const localSimApi = {
     return data.performance;
   },
 };
+
+export async function readLocalSimAccounts(signal: AbortSignal): Promise<LocalSimAccount[]> {
+  let page = await localSimApi.listAccounts({ signal, limit: 200 });
+  const accounts = [...page.items];
+  const cursors = new Set<string>();
+  while (page.next_cursor) {
+    if (cursors.has(page.next_cursor)) {
+      throw new LocalSimApiError("账户列表分页异常，请重新读取", 200, "LOCALSIM_ACCOUNTS_INVALID");
+    }
+    cursors.add(page.next_cursor);
+    page = await localSimApi.listAccounts({ cursor: page.next_cursor, signal, limit: 200 });
+    accounts.push(...page.items);
+  }
+  return accounts;
+}
