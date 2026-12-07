@@ -380,8 +380,8 @@
   },
   "first_seen_at": "2026-12-07T03:00:53.669610Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "66d555eda80defb635864e16ea8c31d856522eaf",
+  "fixed_at": "2026-12-07T05:03:33Z",
   "github_issue_number": 7553,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7553",
   "last_seen_at": "2026-12-07T03:00:53.669610Z",
@@ -390,6 +390,7 @@
     "No training, paid inference, service control, production DDL/DML, notifications, new production replay or rewriting sealed prior lists.",
     "No LocalSIM/QE source or ledger edits. Legacy frozen contracts remain independently executable."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7556",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -416,6 +417,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -427,7 +429,28 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2308",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "7937a49fc8c907ac",
+    "recorded_at": "2026-12-07T05:04:18.337897Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "b1da19012c39b3f850f8df59057ac83ce770ba41",
+    "source_merge_commit": "66d555eda80defb635864e16ea8c31d856522eaf",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7556",
+    "validation_evidence": [
+      "gh pr checks 7556 -> passed"
+    ],
+    "validation_evidence_digest": "5635f5d437a39289bb9d3808fe2babc9f618b80e6603810eed664796c8257c7c"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "advisory.historical_range"
   ],
@@ -436,6 +459,9 @@
     "fingerprint": "0194afad8c2d35154c72ab0d",
     "source_event_id": "FE-20261207-0194afad8c2d"
   },
+  "validation_evidence": [
+    "gh pr checks 7556 -> passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
