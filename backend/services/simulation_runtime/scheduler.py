@@ -13224,12 +13224,20 @@ class SimulationLifecycleScheduler:
         previous_mark_records = (
             SimulationLifecycleScheduler._previous_local_sim_mark_records(execution.run) if positions else {}
         )
+        mark_tradability = context.pre_trade_tradability
+        resolve_tradability = getattr(context.local_broker, "resolve_position_mark_tradability", None)
+        if positions and callable(resolve_tradability):
+            mark_tradability = resolve_tradability(
+                symbols=tuple(positions),
+                trade_date=execution.run.trade_date,
+                pre_trade_tradability=mark_tradability,
+            )
         raw_records = (
             loader(
                 symbols=tuple(positions),
                 trade_date=execution.run.trade_date,
                 as_of_time=snapshot_time,
-                pre_trade_tradability=context.pre_trade_tradability,
+                pre_trade_tradability=mark_tradability,
                 previous_marks=previous_mark_records,
             )
             if positions
@@ -13307,7 +13315,7 @@ class SimulationLifecycleScheduler:
                         "snapshot_time": snapshot_time.isoformat(),
                     },
                 )
-            tradability = context.pre_trade_tradability.get(symbol)
+            tradability = mark_tradability.get(symbol)
             suspended = pre_trade_tradability_is_suspended(tradability, symbol=symbol)
             if suspended and isinstance(tradability, Mapping) and any(
                 key in tradability
