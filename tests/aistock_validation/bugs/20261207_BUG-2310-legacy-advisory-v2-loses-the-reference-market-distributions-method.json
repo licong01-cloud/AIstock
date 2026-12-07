@@ -25,19 +25,28 @@
     {
       "action": "final_revision_review",
       "actor": "Codex",
-      "timestamp": "2026-12-07T07:43:10.898492+00:00",
-      "note": "correctness/completeness and four design-compliance checks passed; no placeholder or silent fallback, no policy/permission change"
+      "note": "correctness/completeness and four design-compliance checks passed; no placeholder or silent fallback, no policy/permission change",
+      "timestamp": "2026-12-07T07:43:10.898492+00:00"
     }
   ],
   "evidence_uris": [],
+  "execution_restrictions": [
+    "no_merge"
+  ],
   "expected": "Legacy v2 reference snapshots retain the real distribution reader; v3 signal snapshots stay unchanged.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/advisory_account_decision/historical_book.py",
+      "backend/tests/advisory_account_decision/test_historical_book.py",
+      "tests/aistock_validation/bugs/20261207_BUG-2310-legacy-advisory-v2-loses-the-reference-market-distributions-method.json"
+    ],
     "added_files": [],
     "changed_files": [
       "backend/services/advisory_account_decision/historical_book.py",
-      "backend/tests/advisory_account_decision/test_historical_book.py"
+      "backend/tests/advisory_account_decision/test_historical_book.py",
+      "tests/aistock_validation/bugs/20261207_BUG-2310-legacy-advisory-v2-loses-the-reference-market-distributions-method.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/advisory_account_decision/historical_book.py",
@@ -111,22 +120,26 @@
   "risk_area": "regression",
   "runtime_contract": {
     "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
     "fresh_process_evidence": [
       "X:\\AIstock_temp\\ADVISORY\\BUG-2310\\fresh-process-contract.json"
     ],
-    "inference_basis": "planned_scope",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
     "target_ids": [
       "backend-main"
-    ],
-    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
-    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
-    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options"
+    ]
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
@@ -246,8 +259,5 @@
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-45%"
     }
-  },
-  "execution_restrictions": [
-    "no_merge"
-  ]
+  }
 }
