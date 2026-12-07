@@ -7,7 +7,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2312",
-  "closed_at": null,
+  "closed_at": "2026-12-07T17:53:23.916065Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -141,10 +141,32 @@
     "planned_target_ids": [
       "worker-scheduler"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
-    "post_restart_receipt_ref": null,
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock_worktrees/BUG-2312-close-sync-20261207/tmp/issue_workflow/BUG-2312/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2312",
+      "business_smoke_semantic": {
+        "contract_id": "object_liveness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "c594789ce35850ed8ca366064f1630e63f981411e6078695c4c55ebf332ae93e",
+      "contract_digest": "ed8517285cbaa67575a3c9cc588240d7e74d870aa5ce19f33fea1099769c3762",
+      "expected_identity": "69564cc0c09cbf9a04e5761a098a0dad01f06a28",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-07T17:39:29.209951Z",
+      "mode": "read_only",
+      "observed_identity": "69564cc0c09cbf9a04e5761a098a0dad01f06a28",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "7ac1a41fc8577c57ddaa4724a2f86353aa7d3404ee6cba10be822f2c7be76a7d",
+      "receipt_sha256": "23930594b5b0c70f32b0a953b2d2491ede116734410999431dbaebaad6b0505f",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "6047eba6d49b658b43bd4749b3cf81dee017d4436800f97395610829d7e782ff",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "worker-scheduler"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "worker-scheduler",
@@ -176,7 +198,7 @@
     ],
     "validation_evidence_digest": "2d03b446644f8792f564144c5952e0b10eda32e98a8484655975b01902642ec4"
   },
-  "status": "fixed_source_pending_user_restart",
+  "status": "verified",
   "suspected_modules": [
     "strategy_package"
   ],
@@ -187,7 +209,8 @@
   },
   "validation_evidence": [
     "validation-receipt: id=e081c314f6fe7d16 commit=36aeab4e43bab4f04f4d60cd572a64d1a1896d02 kind=nox plan=l0 status=passed command=`nox -s l0 -- backend/services/strategy_package/account_decision_worker.py backend/tests/strategy_package/test_account_decision_worker_identity.py` result=`passed`",
-    "validation-receipt: id=910548260842c672 commit=36aeab4e43bab4f04f4d60cd572a64d1a1896d02 kind=pytest plan=direct status=passed command=`pytest backend/tests/strategy_package/test_account_decision_worker_identity.py -q --no-header --tb=short` result=`passed`"
+    "validation-receipt: id=910548260842c672 commit=36aeab4e43bab4f04f4d60cd572a64d1a1896d02 kind=pytest plan=direct status=passed command=`pytest backend/tests/strategy_package/test_account_decision_worker_identity.py -q --no-header --tb=short` result=`passed`",
+    "post-restart-verify BUG-2312 worker-scheduler source 69564cc0 runtime 69564cc0 -> passed"
   ],
   "verification_budget": {
     "budget": "standard",
