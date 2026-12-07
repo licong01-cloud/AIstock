@@ -132,7 +132,7 @@
       "X:\\AIstock_temp\\ADVISORY\\BUG-2312\\fresh-process-contract.json",
       "X:\\AIstock_temp\\ADVISORY\\BUG-2311\\real-database-acceptance-01.json"
     ],
-    "health_ref": "http://127.0.0.1:8001/health",
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "actual_changed_files",
     "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
