@@ -9,11 +9,13 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from backend.services.simulation_execution.localsim.suspension import NATIVE_PRE_CLOSE_KEY
 from backend.services.simulation_runtime.localsim_replay_runtime import LocalSimHistoricalReplayDayExecutor
 from backend.services.simulation_runtime.successor_models import LocalSimReplayStatus
-from backend.tests.simulation_runtime import test_lifecycle_scheduler as native
-from backend.tests.paper_trading_v2.test_repository_position_authority import database_position_reader
 from backend.services.trading_core.errors import DataUnavailableError
+from backend.tests.paper_trading_v2.test_repository_position_authority import database_position_reader
+from backend.tests.simulation_execution.test_localsim_runtime import _halt_reference
+from backend.tests.simulation_runtime import test_lifecycle_scheduler as native
 
 
 class ClosingHistoricalProvider(native.FakeLocalSimMarketDataProvider):
@@ -132,6 +134,76 @@ def test_missing_closing_bar_keeps_original_execution_then_recovers_without_dupl
     assert day.paper.snapshots[run.run_id].snapshot_time.time() == time(15)
     assert economic_facts(day, run.run_id) == before
     assert len(day.scheduler.selection_service.calls) == 1
+
+
+def test_close_retry_uses_frozen_halt_for_holding_outside_order_plan(monkeypatch):
+    day = historical_day(monkeypatch, include_close=False, retain_positions=True)
+    symbol = next(iter(day.context.current_positions))
+    day.context = replace(day.context, top_k=2)
+    day.scheduler.context_provider = native.StaticSimulationRunContextProvider(
+        by_binding_id={day.binding.binding_id: day.context},
+    )
+    ref = _halt_reference(symbol, native.TRADE_DATE)
+    for key in ("reference_close", "reference_source", "reference_price_availability", "evidence_sha256"):
+        del ref[key]
+    ref.update(schema_version=NATIVE_PRE_CLOSE_KEY, pre_close=9.8, up_limit=11.76,
+               down_limit=7.84, price_source="market.stk_limit.pre_close")
+    ref["evidence_sha256"] = native.canonical_json_sha256(ref)
+    suspended = {"suspend_status": {"is_suspended": True}, NATIVE_PRE_CLOSE_KEY: ref}
+    day.context.pre_trade_tradability[symbol] = suspended
+    with pytest.raises(DataUnavailableError, match="closing (marks|minute)"):
+        day.executor(day.job, native.TRADE_DATE)
+    run = current_run(day)
+    plan = day.repo.get_execution_plan(run.execution_plan_id)
+    assert plan.intents and all(intent.symbol != symbol for intent in plan.intents)
+    before = economic_facts(day, run.run_id)
+    generation = run.run_payload_json["local_sim_economic_generation"]
+    assert day.paper.snapshots[run.run_id].snapshot_time.time() < time(15)
+
+    loaded_symbols = []
+
+    def load_statuses(*, symbols, trade_date, valuation_symbols):
+        assert trade_date == native.TRADE_DATE
+        assert symbols == valuation_symbols
+        loaded_symbols.extend(symbols)
+        return {item: suspended if item == symbol else {"suspend_status": {"is_suspended": False}}
+                for item in symbols}
+
+    day.context = native._local_sim_context_with_real_broker(
+        portfolio_id=day.context.portfolio_id,
+        release=day.release,
+        paper_repository=day.paper,
+        positions={lot.symbol: lot for lot in day.paper.positions[run.run_id]},
+        cash=before["cash_balance"],
+        market_data_provider=day.provider,
+    )
+    day.scheduler.context_provider = native.StaticSimulationRunContextProvider(
+        by_binding_id={day.binding.binding_id: day.context},
+    )
+    monkeypatch.setattr(day.context.local_broker, "_historical_suspension_provider",
+                        SimpleNamespace(load_statuses=load_statuses))
+    original_load = day.provider.load_symbol_input
+
+    def load_trading_minutes(**kwargs):
+        assert kwargs["symbol"] != symbol, "a halted holding must not load minute bars for valuation"
+        return original_load(**kwargs)
+
+    monkeypatch.setattr(day.provider, "load_symbol_input", load_trading_minutes)
+    day.provider.include_close = True
+    day.executor(day.job, native.TRADE_DATE)
+    closed = current_run(day)
+    assert closed.run_id == run.run_id
+    assert closed.run_payload_json["local_sim_economic_generation"] == generation + 1
+    assert day.paper.snapshots[run.run_id].snapshot_time.time() == time(15)
+    marks = closed.run_payload_json["local_sim_projection_outbox_v1"]["projection_payload"]["marks"]
+    mark = next(record for record in marks if record["symbol"] == symbol)
+    assert (mark["price"], mark["provenance"], mark["suspension_reference"]) == (9.8, "SUSPENDED_PREV_CLOSE", ref)
+    assert loaded_symbols.count(symbol) == 1
+    assert economic_facts(day, run.run_id) == before
+    day.executor(day.job, native.TRADE_DATE)
+    assert current_run(day).run_payload_json["local_sim_economic_generation"] == generation + 1
+    assert loaded_symbols.count(symbol) == 1
+    assert economic_facts(day, run.run_id) == before
 
 
 @pytest.mark.parametrize("drift", [None, "cash", "quantity", "available_quantity", "avg_cost", "trade_date"])

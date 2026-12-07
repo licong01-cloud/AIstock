@@ -1510,6 +1510,28 @@ class LocalSimBackend(BrokerBackend):
                 ),
             }
 
+    def resolve_position_mark_tradability(
+        self,
+        *,
+        symbols: Iterable[str],
+        trade_date: date,
+        pre_trade_tradability: Mapping[str, Mapping[str, Any]],
+    ) -> Mapping[str, Mapping[str, Any]]:
+        """Resolve frozen facts for holdings omitted from the order plan."""
+        if (
+            self._historical_terminalization_plan_id is not None
+            or self._data_source not in {MinuteDataSource.DB_HISTORICAL, MinuteDataSource.DATASET_FILES}
+            or self._historical_suspension_provider is None
+        ):
+            return pre_trade_tradability
+        missing = [symbol for symbol in symbols if symbol not in pre_trade_tradability]
+        if not missing:
+            return pre_trade_tradability
+        resolved = self._historical_suspension_provider.load_statuses(
+            symbols=missing, trade_date=trade_date, valuation_symbols=missing,
+        )
+        return {**resolved, **pre_trade_tradability}
+
     def load_authoritative_position_marks(
         self,
         *,
@@ -1574,13 +1596,9 @@ class LocalSimBackend(BrokerBackend):
                 trade_date=trade_date,
                 as_of_time=as_of_time,
             )
-        statuses = dict(pre_trade_tradability)
-        if self._data_source in {MinuteDataSource.DB_HISTORICAL, MinuteDataSource.DATASET_FILES} and self._historical_suspension_provider is not None:
-            missing = [symbol for symbol in normalized_symbols if symbol not in statuses]
-            if missing:
-                statuses.update(self._historical_suspension_provider.load_statuses(
-                    symbols=missing, trade_date=trade_date, valuation_symbols=missing,
-                ))
+        statuses = self.resolve_position_mark_tradability(
+            symbols=normalized_symbols, trade_date=trade_date, pre_trade_tradability=pre_trade_tradability,
+        )
         if isinstance(self._market_data_provider, SimulationMinuteMarketDataProvider):
             self._market_data_provider.prepare_historical_valuation(
                 trade_date=trade_date, source=self._data_source,
