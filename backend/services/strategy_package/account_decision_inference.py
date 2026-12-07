@@ -21,6 +21,7 @@ from backend.services.advisory_historical_range.selection_signal_kernel import S
 from backend.services.trading_core.errors import DataUnavailableError
 
 from .account_decision_contract import account_decision_roles
+from .account_decision_input_identity import KEY as DATABASE_INPUT_IDENTITY, build_database_input_identity
 from .account_decision_features import assemble_account_role_panel, build_account_dynamic_panel
 from .account_decision_model_probe import load_account_role
 from .account_decision_sequences import prepare_account_sequences, predict_account_lstm_roles
@@ -199,7 +200,7 @@ def prepare_role_frames(
                                            run_id=plan["run_id"], max_bytes=DB_CACHE_LIMIT, root_override=root_override)
     try:
         alpha, breadth = None, None
-        database_revision = market_hash = static_hash = None
+        database_revision = market_hash = static_hash = database_identity = None
         if latest_route["source"] == "DATASET_FILES":
             file = session.file_dataset
             members = {day: file.members(day) for day in dates}
@@ -229,6 +230,11 @@ def prepare_role_frames(
                     "prices": market_hash, "static": static_hash,
                     "universe": [members[day] for day in dates],
                 })
+                database_identity = build_database_input_identity(
+                    capture=capture,
+                    routes_sha256=sources.digest([sources.resolve_prediction_source(plan, value) for value in clocks]),
+                    market_sha256=market_hash, static_sha256=static_hash, members=members,
+                )
                 if graph_day is not None:
                     with get_conn() as conn:
                         code_map = load_sw_l2_code_map(conn)
@@ -258,6 +264,7 @@ def prepare_role_frames(
             "source_routes_sha256": sources.digest([sources.resolve_prediction_source(plan, value) for value in clocks]),
             "market_sha256": market_hash or frame_identity(price), "static_sha256": static_hash or frame_identity(static),
             "database_revision": database_revision,
+            **({DATABASE_INPUT_IDENTITY: database_identity} if database_identity is not None else {}),
             "source_members": {str(day): members[day] for day in {value.data_cutoff for value in clocks}},
             "phase": "graph" if graph_day is not None else "lstm",
         }, breadth)

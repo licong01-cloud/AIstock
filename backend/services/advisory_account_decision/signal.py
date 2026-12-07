@@ -131,11 +131,10 @@ def decide_signal(service, *, manifest, variant, binding, snapshot, source_plan,
         observed = service.worker.run_roles(manifest=manifest, plan=source_plan, clocks=(clocks,), graph_pair=pair)
         service._verify_input_receipt(observed, source_plan, (clocks,), phase="graph")
         before, after = result["receipt"], observed["receipt"]
-        if (observed.get("pair") != list(pair) or before["source"] != after["source"]
-                or before["source"] == "DATABASE" and (
-                    before.get("database_revision") is None
-                    or before["database_revision"] != after.get("database_revision"))):
-            raise DataUnavailableError("Advisory graph comparison changed pair or source revision")
+        if observed.get("pair") != list(pair):
+            raise DataUnavailableError("Advisory graph comparison changed its requested pair")
+        from backend.services.strategy_package.account_decision_input_identity import verify_role_input_identity
+        verify_role_input_identity(before, after)
         graph_receipt = {"request_sha256": observed["request_sha256"], "pair": list(pair),
                          "input_receipt": {k: v for k, v in after.items() if k != "source_members"},
                          "graph": observed["graph"]}
