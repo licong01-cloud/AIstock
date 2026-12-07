@@ -40,7 +40,7 @@ class AdvisoryNotificationRepository:
             target = cur.fetchone()['target']
             if target is None:
                 raise ValueError("ADVISORY_NOTIFICATION_TARGET_UNKNOWN")
-            cur.execute("""SELECT p.program_id,p.program_name,f.binding_version_id,
+            cur.execute("""SELECT p.program_id,p.program_name,p.package_ids,f.binding_version_id,
                 f.list_version_id,f.target_trade_date,f.publication_status,f.published_at,
                 f.settlement_status,f.last_reason_code
                 FROM app.advisory_program p LEFT JOIN app.advisory_forward_run f
@@ -75,13 +75,15 @@ class AdvisoryNotificationRepository:
                  Json(event['payload']), now, event['expires_at']))
             return cur.rowcount == 1
 
-    def detail_event_exists(self, event_key, day):
+    def detail_event_exists(self, event_key, day, *, scope=None):
         """Avoid re-reading lists/quotes every tick or a second notice after switching."""
         with self.cursor() as cur:
             cur.execute("""SELECT 1 FROM app.advisory_notification_delivery
                 WHERE channel='webhook' AND (event_key=%s OR
-                    (decision_date=%s AND status='SENT' AND payload->>'delivery_route'=%s)) LIMIT 1""",
-                (event_key, day, FEISHU_COMPLETION_ROUTE))
+                    (decision_date=%s AND status='SENT' AND payload->>'delivery_route'=%s
+                     AND (%s::jsonb IS NULL OR payload->'notification_scope'=%s::jsonb))) LIMIT 1""",
+                (event_key, day, FEISHU_COMPLETION_ROUTE,
+                 Json(scope) if scope is not None else None, Json(scope) if scope is not None else None))
             return cur.fetchone() is not None
 
     def checkpoint_detail(self, row, state, now):
@@ -135,7 +137,7 @@ class AdvisoryNotificationRepository:
 
     def finish(self, row, *, accepted, now, error_code=None):
         retry_at = now + timedelta(seconds=min(1800, 60 * 2**(row['attempts']-1)))
-        status = 'SENT' if accepted else (
+        status = 'EXPIRED' if error_code == 'FEISHU_NOTIFICATION_SCOPE_CHANGED' else 'SENT' if accepted else (
             'FAILED' if row['attempts'] >= 6 or retry_at >= row['expires_at'] else 'PENDING'
         )
         with self.cursor() as cur:
