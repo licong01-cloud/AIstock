@@ -8,7 +8,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2307",
-  "closed_at": null,
+  "closed_at": "2026-12-07T03:48:57.427034Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -114,8 +114,8 @@
   },
   "first_seen_at": "2026-12-07T02:56:50.131409Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "59fc18487dae146e7ebe64c87c7e442cfd9ecacb",
+  "fixed_at": "2026-12-07T03:38:04Z",
   "github_issue_number": 7552,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7552",
   "last_seen_at": "2026-12-07T02:56:50.131409Z",
@@ -123,6 +123,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7554",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -149,9 +150,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "tmp/issue_workflow/BUG-2307/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2307",
+      "business_smoke_semantic": {
+        "contract_id": "run_terminal_evidence",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "c594789ce35850ed8ca366064f1630e63f981411e6078695c4c55ebf332ae93e",
+      "contract_digest": "f2852cf7abaf5ce0e659576de272216306e99baeee2b076a83e3cdb173db3e43",
+      "expected_identity": "59fc18487dae146e7ebe64c87c7e442cfd9ecacb",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-07T03:45:23.909390Z",
+      "mode": "read_only",
+      "observed_identity": "59fc18487dae146e7ebe64c87c7e442cfd9ecacb",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "73283ca305cdd96039baef541711722dc795aa6178028f3cf18a95a11c3f2976",
+      "receipt_sha256": "9dec2a5bf8942c7a9ae62a485f6d8b83a1e83753efd8002e76a0ff613462b398",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "3d846a200e44d1775ba06b4f49cf01ace5694a1ab8764ed052ffa2ec9236db3d",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -161,7 +185,31 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2307",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "55dd84710dadc183",
+    "recorded_at": "2026-12-07T03:39:00.802727Z",
+    "runtime_contract_digest": "f2852cf7abaf5ce0e659576de272216306e99baeee2b076a83e3cdb173db3e43",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "0021db6af949ec73a3b75641eda85805ccdce5c9",
+    "source_merge_commit": "59fc18487dae146e7ebe64c87c7e442cfd9ecacb",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7554",
+    "validation_evidence": [
+      "nox -s l0 -> passed",
+      "pytest backend/tests/simulation_runtime/test_localsim_replay_close_valuation.py backend/tests/simulation_runtime/test_lifecycle_scheduler.py -k 'close_valuation or suspension_mark or provenance or historical_suspension or historical_residual' -q -> 30 passed",
+      "rtk ruff check backend/services/simulation_execution/localsim/runtime.py backend/services/simulation_runtime/scheduler.py backend/tests/simulation_runtime/test_localsim_replay_close_valuation.py -> passed",
+      "git diff --check -> passed"
+    ],
+    "validation_evidence_digest": "1be1578fb46edd2027fc3ff79a1b5d3f4b01afa9ec02e5ef447a6205ea242149"
+  },
+  "status": "verified",
   "suspected_modules": [
     "simulation_runtime"
   ],
@@ -170,6 +218,12 @@
     "fingerprint": "63fd748b9ad33d00c5e0a1f6",
     "source_event_id": "FE-20261207-63fd748b9ad3"
   },
+  "validation_evidence": [
+    "nox -s l0 -> passed",
+    "pytest backend/tests/simulation_runtime/test_localsim_replay_close_valuation.py backend/tests/simulation_runtime/test_lifecycle_scheduler.py -k 'close_valuation or suspension_mark or provenance or historical_suspension or historical_residual' -q -> 30 passed",
+    "rtk ruff check backend/services/simulation_execution/localsim/runtime.py backend/services/simulation_runtime/scheduler.py backend/tests/simulation_runtime/test_localsim_replay_close_valuation.py -> passed",
+    "git diff --check -> passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
