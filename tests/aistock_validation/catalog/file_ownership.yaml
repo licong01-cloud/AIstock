@@ -527,6 +527,7 @@ rules:
       - backend/tests/advisory_phase1/test_release_schema_import_boundary.py
       - backend/tests/advisory_phase1/test_retrospective_selector.py
       - backend/services/advisory_list_transition.py
+      - backend/services/advisory_signal_policy.py
       - backend/services/advisory_program.py
       - backend/tests/test_advisory_program_transition_parity.py
       - backend/inference_engine.py

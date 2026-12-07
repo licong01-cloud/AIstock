@@ -20,6 +20,10 @@ def identity(value: Any) -> str:
 
 def membership(row: dict) -> str:
     action, reason = row.get("action"), row.get("reason_code")
+    if reason == "RECOMMENDATION_EXIT_PENDING":
+        return "OUTSIDE_EXIT"
+    if reason == "RECOMMENDATION_PAUSED":
+        return "OUTSIDE_PENDING"
     if action in {"ENTER", "HOLD"} and row.get("item_state") == "ACTIVE":
         return "IN_SCOPE"
     if action == "WATCH" and reason == "PENDING_TARGET_OPEN_ENTRY":
@@ -56,6 +60,10 @@ def daily_projection(items, previous, *, prior_known: bool, streaks=None):
         if row.get("action") == "HOLD":
             progress = "TRACKING"
         if row.get("action") == "EXIT":
+            progress = "PENDING_EXIT"
+        if row.get("reason_code") == "RECOMMENDATION_PAUSED":
+            progress = "RECOMMENDATION_PAUSED"
+        elif row.get("reason_code") == "RECOMMENDATION_EXIT_PENDING":
             progress = "PENDING_EXIT"
         if group == "OBSERVATION":
             progress = "OBSERVATION"

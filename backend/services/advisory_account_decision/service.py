@@ -171,6 +171,7 @@ class AdvisoryAccountDecisionService:
         target_count: int | None = None,
         historical_snapshot: AdvisoryAccountSnapshot | None = None,
         historical_state: dict | None = None,
+        recommendation_snapshot=None,
     ) -> AdvisoryAccountDecision:
         from backend.services.strategy_package.r2719_account_decision import (
             AccountDecisionHolding,
@@ -179,6 +180,13 @@ class AdvisoryAccountDecisionService:
         from backend.services.strategy_package.r2719_policy import EntryQuote, GraphPair
 
         manifest, variant, binding = self.resolve(package_id=package_id, config=config, target_count=target_count)
+        if config.get("advisory_recommendation_policy_version") == "advisory_recommendation_signal_v1":
+            if recommendation_snapshot is None:
+                raise DataUnavailableError("Advisory role recommendations require their own frozen membership state")
+            from .signal import decide_signal
+            return decide_signal(self, manifest=manifest, variant=variant, binding=binding,
+                                 snapshot=recommendation_snapshot, source_plan=source_plan,
+                                 clocks=clocks, prepared=prepared)
         snapshot = (
             historical_snapshot
             if historical_snapshot is not None
@@ -345,6 +353,20 @@ class AdvisoryAccountDecisionService:
         clocks = SelectionSignalDayV1(
             *(date.fromisoformat(receipt["clocks"][k]) for k in ["decision_date", "data_cutoff", "target_trade_date"])
         )
+        if receipt.get("recommendation_policy_version") == "advisory_recommendation_signal_v1":
+            from .signal import verify_signal_snapshot
+            snapshot = verify_signal_snapshot(receipt, binding, clocks)
+            if conn is not None and snapshot.program_id:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT list_version_id FROM app.advisory_recommendation_list_version "
+                                "WHERE program_id=%s AND version_status='PUBLISHED' AND trade_date<%s "
+                                "AND binding_version_id=%s "
+                                "ORDER BY trade_date DESC,created_at DESC LIMIT 1",
+                                (snapshot.program_id, snapshot.target_trade_date, snapshot.strategy_binding_version_id))
+                    row = cur.fetchone()
+                if (row[0] if row else None) != snapshot.previous_list_version_id:
+                    raise DataUnavailableError("Advisory recommendation predecessor changed before publication")
+            return snapshot
         if "historical_account" in receipt:
             state = receipt["historical_account"]
             current = AdvisoryAccountSnapshot.model_validate(receipt["snapshot"])

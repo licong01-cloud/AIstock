@@ -76,7 +76,13 @@ def produce_role_candidate(
         manifest, _, binding = service.resolve(
             package_id=program.package_id, config=runtime_config, target_count=target_count
         )
-        snapshot, state = build_historical_snapshot(
+        if program.list_semantics_version == "advisory_historical_range_list_semantics_v3":
+            from .historical_book import build_historical_signal_snapshot
+            historical_args = {"recommendation_snapshot": build_historical_signal_snapshot(
+                program=program, binding=binding, clocks=clocks, prepared=prepared,
+                predecessor=historical_context, day_run_id=day_run_id)}
+        else:
+            snapshot, state = build_historical_snapshot(
             program=program,
             manifest=manifest,
             binding=binding,
@@ -87,7 +93,7 @@ def produce_role_candidate(
             range_run_id=range_run_id,
             day_run_id=day_run_id,
         )
-        historical_args = {"historical_snapshot": snapshot, "historical_state": state}
+            historical_args = {"historical_snapshot": snapshot, "historical_state": state}
     decision = service.decide(
         **historical_args,
         package_id=program.package_id,
@@ -101,7 +107,9 @@ def produce_role_candidate(
     main = decision.main_scores
     order = sorted(main, key=lambda s: (-main[s], s))
     ranks = {s: i for i, s in enumerate(order, 1)}
-    count, included = len(main), len(selected & main.keys())
+    signal_policy = decision.receipt.get("recommendation_policy_version") == "advisory_recommendation_signal_v1"
+    exposed = set(decision.receipt["plan"]["candidate_pool"]) if signal_policy else selected
+    count, included = len(main), len(exposed & main.keys())
     trace = {}
     for stage, status, outputs in [
         ("alpha_raw", "COMPLETE", count),
@@ -143,11 +151,11 @@ def produce_role_candidate(
                 candidate_id=derive_prefixed_id("ahc", {"day_run_id": day_run_id, "symbol": symbol}),
                 day_run_id=day_run_id,
                 symbol=symbol,
-                membership_status="INCLUDED" if symbol in selected else "EXCLUDED",
+                membership_status="INCLUDED" if symbol in exposed else "EXCLUDED",
                 alpha_raw_rank=ranks[symbol],
                 alpha_raw_score=score,
-                selection_effective_rank=ranks[symbol] if symbol in selected else None,
-                selection_effective_score=score if symbol in selected else None,
+                selection_effective_rank=ranks[symbol] if symbol in exposed else None,
+                selection_effective_score=score if symbol in exposed else None,
                 component_lineage_json=lineage,
                 component_lineage_hash=canonical_json_sha256(lineage),
             )

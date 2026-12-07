@@ -1939,7 +1939,10 @@ class HistoricalRangePredecessorStateV1(_StrictContract):
             raise ValueError("predecessor list state requires a DAY_RECEIPT ref")
         if any(item.list_version_id != self.list_version.list_version_id for item in self.active_episodes):
             raise ValueError("predecessor active episode belongs to a different list version")
-        if any(item.recommendation_state not in {"ACTIVE", "ACTIVE_AT_RANGE_END"} for item in self.active_episodes):
+        if any(item.recommendation_state not in {"ACTIVE", "ACTIVE_AT_RANGE_END"}
+               and not (item.recommendation_state == "EXITED"
+                        and (item.mark_json.get("signal_tracking") or {}).get("state") in {"PAUSED", "EXIT_PENDING"})
+               for item in self.active_episodes):
             raise ValueError("predecessor state can expose only active episode snapshots")
         return self
 
@@ -2646,6 +2649,23 @@ class HistoricalRangeRuleGuidanceV2(_StrictContract):
         return self
 
 
+class HistoricalRangeSignalGuidanceV3(HistoricalRangeRuleGuidanceV2):
+    schema_version: Literal["advisory_historical_range_signal_guidance_v3"] = "advisory_historical_range_signal_guidance_v3"
+    recommendation_policy_version: Literal["advisory_recommendation_signal_v1"] = "advisory_recommendation_signal_v1"
+    membership_only: bool = False
+    time_review: dict[str, Any] | None = None
+    signal_tracking: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _guidance_contract(self):
+        if self.membership_only:
+            if (self.execution_status != "NOT_APPLICABLE" or self.intended_execution_trade_date is not None
+                    or self.intended_execution_basis is not None or self.range_end_reason is not None):
+                raise ValueError("membership-only follow-up cannot claim an execution date or price basis")
+            return self
+        return super()._guidance_contract()
+
+
 class HistoricalRangeEpisodeMarkV2(_StrictContract):
     schema_version: Literal[EPISODE_MARK_SCHEMA_VERSION_V2] = EPISODE_MARK_SCHEMA_VERSION_V2
     recommendation_anchor: Decimal = Field(gt=0)
@@ -2663,6 +2683,14 @@ class HistoricalRangeEpisodeMarkV2(_StrictContract):
     tradability_status: str = Field(min_length=1, max_length=120)
     mark_quality: Literal["T_CLOSE", "SUSPENDED_CARRY_FORWARD", "TERMINAL_CARRY_FORWARD", "UNAVAILABLE"]
     source_evidence_hash: str = Field(min_length=64, max_length=64)
+    signal_tracking: dict[str, Any] | None = None
+
+    @model_serializer(mode="wrap")
+    def _legacy_mark_bytes(self, handler):
+        payload = handler(self)
+        if self.signal_tracking is None:
+            payload.pop("signal_tracking", None)
+        return payload
 
     @field_validator("decision_cutoff")
     @classmethod

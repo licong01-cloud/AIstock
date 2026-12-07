@@ -284,6 +284,11 @@ class HistoricalRangeProgramResolver:
             if (account.package_id,account.manifest_sha256) != (manifest.package_id,manifest.manifest_sha256):
                 raise RuntimeConfigInvalidError("Historical Advisory account binding differs from its package")
         projection = resolved_package.admitted_projection
+        if list_semantics_version == "advisory_historical_range_list_semantics_v3":
+            runtime_config = {k: v for k, v in runtime_config.items() if k != "advisory_historical_account"}
+            runtime_config = {**runtime_config, "advisory_recommendation_policy_version": "advisory_recommendation_signal_v1"}
+            program_config = {**program_config, "runtime_config": runtime_config,
+                              "recommendation_policy_version": "advisory_recommendation_signal_v1"}
         return HistoricalRangeFrozenProgramV1(
             research_program_id=research_program_id,
             source_program_id=source_program_id,

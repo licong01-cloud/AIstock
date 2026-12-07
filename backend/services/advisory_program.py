@@ -238,6 +238,7 @@ class AdvisoryProgram:
     latest_review_trade_date: date | None = None
     created_at: datetime = field(default_factory=_utcnow)
     updated_at: datetime = field(default_factory=_utcnow)
+    recommendation_policy_version: str = "advisory_recommendation_legacy_v1"
 
 
 @dataclass(frozen=True)
@@ -849,7 +850,7 @@ class InMemoryAdvisoryProgramRepository:
         )
 
     def active_episodes(self, program_id: str) -> list[AdvisoryEpisode]:
-        return [row for row in self.all_latest_episodes(program_id) if row.status == EPISODE_STATUS_ACTIVE]
+        return _recommendation_tracking_episodes(self.all_latest_episodes(program_id))
 
     def all_latest_episodes(self, program_id: str) -> list[AdvisoryEpisode]:
         latest: dict[str, AdvisoryEpisode] = {}
@@ -1349,7 +1350,7 @@ class AdvisoryProgramPGRepository:
         return [_list_item_from_row(row) for row in rows]
 
     def active_episodes(self, program_id: str) -> list[AdvisoryEpisode]:
-        return [row for row in self.all_latest_episodes(program_id) if row.status == EPISODE_STATUS_ACTIVE]
+        return _recommendation_tracking_episodes(self.all_latest_episodes(program_id))
 
     def all_latest_episodes(self, program_id: str) -> list[AdvisoryEpisode]:
         with self._conn_factory() as conn:
@@ -1613,6 +1614,7 @@ class AdvisoryProgramService:
         now = self._now_provider()
         program = AdvisoryProgram(
             program_id=f"advp_{uuid4().hex}",
+            recommendation_policy_version="advisory_recommendation_signal_v1",
             status=clean_status,
             created_by=created_by,
             enabled_since=now if clean_status == PROGRAM_STATUS_ENABLED else None,
@@ -2265,6 +2267,7 @@ class AdvisoryProgramService:
         *,
         symbols: list[str],
         target_trade_date: date,
+        signal_policy: bool = False,
     ) -> dict[str, AdvisoryMarketMark]:
         conn_factory = getattr(self.repository, "_conn_factory", None)
         if conn_factory is None:
@@ -2280,23 +2283,35 @@ class AdvisoryProgramService:
                 cur.execute(
                     """
                     SELECT
-                        TRIM(k.ts_code) AS symbol,
+                        TRIM(s.symbol) AS symbol,
                         k.open_li,
                         k.close_li,
                         EXISTS (
                             SELECT 1
                             FROM market.suspend_d sd
-                            WHERE sd.trade_date = k.trade_date
-                              AND TRIM(sd.ts_code) = TRIM(k.ts_code)
+                            WHERE sd.trade_date = %s
+                              AND TRIM(sd.ts_code) = TRIM(s.symbol)
                               AND COALESCE(TRIM(sd.suspend_type), 'S') = 'S'
                         ) AS suspended
-                    FROM market.kline_daily_raw k
-                    WHERE k.trade_date = %s
-                      AND TRIM(k.ts_code) = ANY(%s)
+                    FROM unnest(%s::text[]) AS s(symbol)
+                    LEFT JOIN market.kline_daily_raw k ON k.trade_date = %s AND TRIM(k.ts_code) = TRIM(s.symbol)
                     """,
-                    (target_trade_date, normalized),
+                    (target_trade_date, normalized, target_trade_date),
                 )
                 rows = cur.fetchall()
+                if signal_policy:
+                    from backend.services.selection_center.suspension_provider import project_selection_suspension_days
+                    cur.execute("SELECT ts_code,trade_date,suspend_type,suspend_timing FROM market.suspend_d "
+                                "WHERE trade_date=%s AND ts_code=ANY(%s) AND suspend_type='S'",
+                                (target_trade_date, normalized))
+                    events = [dict(r) for r in cur.fetchall()]
+                    projected, _ = project_selection_suspension_days(events, symbols=normalized,
+                        required_dates=[target_trade_date], usage="D_EFFECTIVE_MARKET_STATE")
+                    if any(r["state"] == "UNRESOLVED" for r in projected):
+                        raise DataUnavailableError("recommendation suspension authority is unresolved")
+                    by_symbol = {r["ts_code"]: r["state"] == "FULL_DAY_SUSPENDED" for r in projected}
+                    for row in rows:
+                        row["suspended"] = by_symbol[str(row["symbol"]).strip().upper()]
         marks: dict[str, AdvisoryMarketMark] = {}
         for row in rows:
             symbol = str(row["symbol"]).strip().upper()
@@ -3285,7 +3300,8 @@ class AdvisoryProgramService:
                 stock_name=evidence.stock_name,
                 source_run_id=evidence.source_run_id,
                 reason_code=_candidate_reason_code(evidence),
-                evidence=_candidate_evidence(evidence, program),
+                evidence={**_candidate_evidence(evidence, program),
+                          "suspended": bool(market_by_symbol.get(evidence.symbol) and market_by_symbol[evidence.symbol].suspended)},
             )
 
         transition_candidates.extend(candidate_port(item) for item in candidates)
@@ -3313,6 +3329,7 @@ class AdvisoryProgramService:
             trailing_stop_bps=int(program.review_policy["trailing_stop_bps"]),
             time_stop_days=int(program.review_policy["time_stop_days"]),
             take_profit_mode=str(program.review_policy.get("take_profit_mode") or "trailing"),
+            recommendation_policy_version=program.recommendation_policy_version,
         )
         core_episodes = tuple(
             AdvisoryTransitionEpisodeV1(
@@ -3393,12 +3410,23 @@ class AdvisoryProgramService:
                 max_drawdown_bps=generic.max_drawdown_bps,
                 still_active_mark_price=generic.still_active_mark_price,
                 weak_rank_confirm_days=generic.weak_rank_confirm_days,
-                evidence_json=_candidate_evidence(evidence, program),
+                evidence_json={**_candidate_evidence(evidence, program), **(generic.evidence or {})},
                 updated_at=_utcnow(),
             )
 
         for decision in transition.decisions:
             if decision.action == TRANSITION_ACTION_WATCH:
+                from backend.services.advisory_signal_policy import is_tracking
+                if decision.episode is not None and is_tracking(decision.episode):
+                    base = previous_by_episode[decision.episode.episode_id]
+                    paused = replace(base, status=EPISODE_STATUS_EXITED, return_bps=None, is_win=None,
+                        win_rate_inclusion_status=WIN_EXCLUDED, still_active_mark_price=None,
+                        weak_rank_confirm_days=decision.episode.weak_rank_confirm_days,
+                        evidence_json={**base.evidence_json, **(decision.episode.evidence or {})},
+                        price_quality_status=decision.reason_code, updated_at=_utcnow())
+                    snapshots.append(paused)
+                    decisions.append(self._decision(program, trade_date, paused.symbol, TRANSITION_ACTION_WATCH,
+                        decision.reason_code, REVIEW_STATUS_SUCCEEDED, paused, evidence_by_symbol[paused.symbol]))
                 # The current wrapper intentionally does not persist WATCH;
                 # Phase 1R projects it as a separate historical list item.
                 continue
@@ -3490,6 +3518,18 @@ class AdvisoryProgramService:
                     )
                 )
             elif decision.action == TRANSITION_ACTION_EXIT:
+                from backend.services.advisory_signal_policy import is_tracking
+                if is_tracking(decision.episode):
+                    paused = replace(mapped, status=EPISODE_STATUS_EXITED, return_bps=None, is_win=None,
+                        exit_signal_date=trade_date, effective_exit_date=execution_trade_date,
+                        exit_reason=decision.reason_code, exit_price=None, exit_price_basis=program.exit_price_basis,
+                        win_rate_inclusion_status=WIN_EXCLUDED, still_active_mark_price=None,
+                        evidence_json={**mapped.evidence_json, **(decision.episode.evidence or {})},
+                        price_quality_status=decision.reason_code)
+                    snapshots.append(paused)
+                    decisions.append(self._decision(program, trade_date, paused.symbol, ACTION_EXIT,
+                        decision.reason_code, REVIEW_STATUS_SUCCEEDED, paused, evidence))
+                    continue
                 if decision.exit_price is None:
                     raise RuntimeConfigInvalidError("shared transition EXIT lacks a price")
                 exited = _episode_exited(
@@ -3621,6 +3661,8 @@ class AdvisoryProgramService:
         runtime_config: dict[str, Any],
         advisory_archive_context: dict[str, Any] | None = None,
     ) -> SelectionRun:
+        runtime_config = {**runtime_config,
+            "advisory_recommendation_policy_version": program.recommendation_policy_version}
         if selection_run_id:
             run = self.selection_service.get_run(selection_run_id)
         else:
@@ -3630,6 +3672,12 @@ class AdvisoryProgramService:
                 manifest = package_reader.get(program.package_ids[0]).current_manifest()
                 if manifest.alpha_combination_policy.method == R2719_COMBINATION:
                     from backend.services.advisory_account_decision.selection import run_account_selection
+                    if program.recommendation_policy_version == "advisory_recommendation_signal_v1":
+                        active_binding = self.repository.get_active_binding_version(program.program_id)
+                        if active_binding is None:
+                            raise RuntimeConfigInvalidError("Advisory role recommendations require an active program binding")
+                        runtime_config = {**runtime_config,
+                            "advisory_strategy_binding_version_id": active_binding.binding_version_id}
                     return run_account_selection(package_id=program.package_ids[0], program=program,
                         trade_date=trade_date, data_source=data_source, config=runtime_config,
                         selection_service=self.selection_service)
@@ -3721,6 +3769,7 @@ class AdvisoryProgramService:
     @staticmethod
     def _review_runtime_config(program: AdvisoryProgram, runtime_config: Mapping[str, Any] | None) -> dict[str, Any]:
         config = deepcopy(dict(runtime_config or {}))
+        config["advisory_recommendation_policy_version"] = program.recommendation_policy_version
         display_top_n = int(config.get("display_top_n") or config.get("top_k") or program.target_count)
         requested_top_k = int(config.get("top_k") or display_top_n)
         top_k = max(requested_top_k, int(program.review_policy["rank_exit_threshold"]), program.target_count)
@@ -4984,6 +5033,7 @@ def _program_from_row(row: Mapping[str, Any]) -> AdvisoryProgram:
             latest_review_trade_date=_parse_date(payload.get("latest_review_trade_date")),
             created_at=_parse_datetime(payload.get("created_at")) or _utcnow(),
             updated_at=_parse_datetime(payload.get("updated_at")) or _utcnow(),
+            recommendation_policy_version=payload.get("recommendation_policy_version", "advisory_recommendation_signal_v1"),
         )
     return AdvisoryProgram(
         program_id=str(row["program_id"]),
@@ -5008,6 +5058,7 @@ def _program_from_row(row: Mapping[str, Any]) -> AdvisoryProgram:
         latest_review_trade_date=row.get("latest_review_trade_date"),
         created_at=row.get("created_at") or _utcnow(),
         updated_at=row.get("updated_at") or _utcnow(),
+        recommendation_policy_version="advisory_recommendation_signal_v1",
     )
 
 
@@ -5289,3 +5340,13 @@ def _sort_none_last(value: Any) -> Any:
     if value is None:
         return (1, "")
     return (0, str(value))
+
+
+def _recommendation_tracking_episodes(rows):
+    latest = {}
+    for row in rows:
+        old = latest.get(row.symbol)
+        if old is None or (row.signal_date, row.updated_at) > (old.signal_date, old.updated_at):
+            latest[row.symbol] = row
+    return [row for row in latest.values() if row.status == EPISODE_STATUS_ACTIVE
+            or (row.evidence_json.get("advisory_signal_tracking") or {}).get("state") in {"PAUSED", "EXIT_PENDING"}]
