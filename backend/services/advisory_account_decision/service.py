@@ -159,6 +159,9 @@ class AdvisoryAccountDecisionService:
                 "Advisory role inputs differ from the sealed source routes",
                 context={"reason_code": "ADVISORY_ACCOUNT_ROLE_SOURCE_MISMATCH"},
             )
+        from backend.services.strategy_package.account_decision_input_identity import KEY, verify_role_input_identity
+        if KEY in receipt:
+            verify_role_input_identity(receipt, receipt)
 
     def decide(
         self,
@@ -267,18 +270,14 @@ class AdvisoryAccountDecisionService:
                     context={"reason_code": "ADVISORY_ACCOUNT_GRAPH_PAIR_CHANGED"},
                 )
             before, after = result["receipt"], graph_result["receipt"]
-            if (
-                before["source"] != after["source"]
-                or before["source"] == "DATABASE"
-                and (
-                    before.get("database_revision") is None
-                    or before["database_revision"] != after.get("database_revision")
-                )
-            ):
+            from backend.services.strategy_package.account_decision_input_identity import verify_role_input_identity
+            try:
+                verify_role_input_identity(before, after)
+            except DataUnavailableError as exc:
                 raise DataUnavailableError(
                     "Advisory role models observed different input revisions",
                     context={"reason_code": "ADVISORY_ACCOUNT_ROLE_SOURCE_CHANGED"},
-                )
+                ) from exc
             graph_receipt = {
                 "request_sha256": graph_result["request_sha256"],
                 "pair": list(pair),

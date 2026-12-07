@@ -599,6 +599,7 @@ _ADVISORY_ACCOUNT_DECISION_CLOSURE = (
     "backend/services/strategy_package/account_decision_contract.py",
     "backend/services/strategy_package/account_decision_worker.py",
     "backend/services/strategy_package/account_decision_inference.py",
+    "backend/services/strategy_package/account_decision_input_identity.py",
     "backend/services/strategy_package/account_decision_features.py",
     "backend/services/strategy_package/account_decision_sequences.py",
     "backend/services/strategy_package/account_decision_model_probe.py",

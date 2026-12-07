@@ -8,7 +8,12 @@
     "backend/tests/advisory_account_decision/test_service_contracts.py",
     "backend/tests/advisory_account_decision/test_signal_decision.py",
     "backend/tests/advisory_account_decision/test_historical_artifact.py",
-    "tests/aistock_validation/bugs/20261207_BUG-2311-r2719-database-role-phases-disagree-on-captured-input-revision.json"
+    "tests/aistock_validation/bugs/20261207_BUG-2311-r2719-database-role-phases-disagree-on-captured-input-revision.json",
+    "backend/services/strategy_package/account_decision_input_identity.py",
+    "backend/services/advisory_historical_range/candidate_producer.py",
+    "backend/services/advisory_historical_range/composition.py",
+    "backend/tests/strategy_package/test_account_decision_input_identity.py",
+    "backend/tests/advisory_historical_range/test_role_input_recovery.py"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2311",
@@ -26,22 +31,46 @@
       "actor": "issue_flow",
       "note": "Promoted from IC-20261207-e15967a748f1",
       "timestamp": "2026-12-07T15:57:55.365528Z"
+    },
+    {
+      "action": "final_revision_review",
+      "actor": "Codex",
+      "timestamp": "2026-12-07T16:37:47.483120+00:00",
+      "note": "Full historical PIT window, consumed price/static/routes, partition versions/status/scope/rule remain required. Audit report IDs/metadata are not data versions. Legacy/mixed/unknown proof mismatch cannot be promoted. Both Advisory role paths consume the same proof helper; worker signature and frozen source closure include it; resume preparation is bounded to uncommitted dates; no changes to source admission, model or 220 committed lists. No partial/placeholder delivery, silent fallback/fake success, unapproved selection-policy change, manual or RBAC gate. Actual backend activation/recovery remains pending user-owned restart."
+    },
+    {
+      "timestamp": "2026-12-07T16:51:15.148868+00:00",
+      "action": "split_runtime_target",
+      "actor": "Codex",
+      "note": "Shared worker producer-signature closure update is split into its own worker_scheduler BUG as required by the runtime target catalog. Deliver both source fixes before the user-owned restart and native recovery. The real-data acceptance used the combined source; scores and inputs are unchanged by the split. No backend/worker restart performed."
     }
   ],
-  "evidence_uris": [],
+  "evidence_uris": [
+    "X:\\AIstock_temp\\ADVISORY\\BUG-2311\\real-database-acceptance-01.json",
+    "X:\\AIstock_temp\\ADVISORY\\BUG-2311\\real-database-score-parity.json",
+    "X:\\AIstock_temp\\ADVISORY\\BUG-2311\\committed-220-prefix-before-repair.json",
+    "X:\\AIstock_temp\\ADVISORY\\BUG-2311\\final-source-review.json"
+  ],
   "expected": "Role phases accept only proven identical dated inputs; actual PIT, price, static or partition changes fail closed; existing committed replay results remain immutable.",
   "file_scope_contract": {
-    "added_files": [],
+    "added_files": [
+      "backend/services/strategy_package/account_decision_input_identity.py",
+      "backend/tests/advisory_historical_range/test_role_input_recovery.py",
+      "backend/tests/strategy_package/test_account_decision_input_identity.py"
+    ],
     "changed_files": [
       "backend/services/advisory_account_decision/service.py",
       "backend/services/advisory_account_decision/signal.py",
-      "backend/services/advisory_account_decision/prediction_cache.py",
+      "backend/services/advisory_historical_range/candidate_producer.py",
+      "backend/services/advisory_historical_range/composition.py",
       "backend/services/strategy_package/account_decision_inference.py",
-      "backend/tests/advisory_account_decision/test_service_contracts.py",
       "backend/tests/advisory_account_decision/test_signal_decision.py",
-      "backend/tests/advisory_account_decision/test_historical_artifact.py"
+      "tests/aistock_validation/bugs/20261207_BUG-2311-r2719-database-role-phases-disagree-on-captured-input-revision.json",
+      "backend/services/strategy_package/account_decision_input_identity.py",
+      "backend/tests/advisory_historical_range/test_role_input_recovery.py",
+      "backend/tests/strategy_package/test_account_decision_input_identity.py"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "actual_worktree_diff",
     "ownership": {
       "changed_files": [
         "backend/services/advisory_account_decision/service.py",
@@ -170,7 +199,9 @@
   "last_seen_at": "2026-12-07T15:57:55.365528Z",
   "module": "advisory.historical_range",
   "non_goals": [
-    "Do not start, stop, or restart any user backend without explicit per-target approval."
+    "No training, service control, paid models, model activation, production DDL or direct SQL DML.",
+    "Do not rewrite sealed requests, input receipts or the 220 committed historical days. Recovery prepares only uncommitted dates through native API.",
+    "Do not weaken legacy mismatched/unknown input guards or change LocalSIM ledgers."
   ],
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
@@ -185,7 +216,10 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
+    "fresh_process_evidence": [
+      "X:\\AIstock_temp\\ADVISORY\\BUG-2311\\real-database-acceptance-01.json",
+      "X:\\AIstock_temp\\ADVISORY\\BUG-2311\\final-source-review.json"
+    ],
     "inference_basis": "planned_scope",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
@@ -195,7 +229,10 @@
     "target_id": "backend-main",
     "target_ids": [
       "backend-main"
-    ]
+    ],
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options"
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
