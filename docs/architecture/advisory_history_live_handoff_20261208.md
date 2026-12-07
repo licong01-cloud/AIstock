@@ -10,6 +10,8 @@
 
 明确写入文件：本设计、`backend/services/advisory_historical_range/live_handoff.py`、`backend/tests/advisory_historical_range/test_live_handoff.py`，以及本轮新增飞书要求涉及的 `backend/services/advisory_forward/notifications.py`、`notification_repository.py`、`notification_scope.py` 和 `backend/tests/advisory_model_first/test_advisory_notification_scope.py`。
 
+上线前复核扩展：`backend/services/advisory_workbench/recommendations.py`、`backend/services/advisory_workbench/repository.py`、`backend/services/advisory_workbench/history.py`、`backend/tests/advisory_historical_range/test_handoff_reference.py`。这一补充只处理接续基线的展示及参考价口径，保留其他策略原路径。基线仍标注历史来源；仅有经过哈希校验的历史前缀，才允许衔接其下一份正式名单的入退变更。
+
 ## Non-goals
 
 不训练、不调用付费模型、不变更或激活模型、不修改 LocalSIM/QE、不恢复流水线、不启停服务、不新建数据库、不迁移数据库结构、不测试发送飞书。历史基线不记为真实成交或前瞻模型业绩。
@@ -40,6 +42,7 @@
 - F-006：DEV 小样本真实事务回滚、源码/CI/生产读回分别留存。
 - F-007：飞书事件和表格仅包含配置的 R2719 包；其他策略仍在 AIstock 运行，其他通知通道不变。旧范围的未发送事件终止，不生成表格。
 - F-008：首次发送不得早于北京时间 2026-12-08 08:30；之后沿用既有日常节奏。范围和首次发送时间属于通知偏好，不是独立数据集配置。
+- F-009：接续后的页面／飞书连续天数包含已验证历史前缀；历史累计涨跌使用同一复权基准，缺失因子保持 UNKNOWN。复权锚点转换为原始价基准后，两种口径的收益比必须相等，不改变原始排序或选择信号。
 
 ## Implementation Plan
 
@@ -63,6 +66,7 @@
 | F-006 | existing DEV @5433; native repositories | artifact: X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/dev-validation-03.json | PASS source | none |
 | F-007 | notification_scope / queue and delivery guard | backend/tests/advisory_model_first/test_advisory_notification_scope.py ; artifact: X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/notification-dev-validation-02.json | PASS source | none |
 | F-008 | ready / existing notification scheduler | backend/tests/advisory_model_first/test_advisory_notification_scope.py ; artifact: X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/notification-dev-validation-02.json | PASS source | none |
+| F-009 | live_handoff historical prefix / workbench segments, value_segment, history linkage | backend/tests/advisory_historical_range/test_handoff_reference.py ; artifact: X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/dev-validation-05.json | PASS source | none |
 
 ## Rollout / Rollback
 
@@ -77,3 +81,5 @@
 训练=0、付费=0、生产 DDL=noop、依赖=noop。生产小事务仅由本轮明确授权覆盖的 R2719 任务/基线与后续正式名单组成；DEV、源码合入、实际执行和读回分开记录。
 
 上述矩阵为源码及 DEV 准入；生产任务创建、最新日频名单、通知配置生效及 08:30 送达均须另记实际回执，合入不代表这些运行结果已经完成。证据根：`X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208`。
+
+????????????????????????????????????????????????????????????????????????????????????????????????????????????????????? UNKNOWN??????????????????????TDX ?????????????

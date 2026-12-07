@@ -28,13 +28,15 @@ def case(monkeypatch):
     binding = _binding_from_program(program, effective_from_trade_date=date(2026, 12, 7))
     episodes = [AdvisoryTransitionEpisodeV1(episode_id='old-' + symbol, symbol=symbol,
         entry_signal_date=date(2026, 9, 1), effective_entry_date=date(2026, 9, 1),
-        entry_price=10.5, entry_rank=1, current_rank=rank, current_score=score,
+        entry_price=21, entry_rank=1, current_rank=rank, current_score=score,
         holding_trading_days=days, weak_rank_confirm_days=1, return_bps=None,
         evidence={'advisory_signal_tracking': {'state': state, 'consecutive_days': days}})
         for symbol, rank, score, days, state in [('A', 1, 0.75, 31, 'ACTIVE'),
             ('B', 23, None, 44, 'PAUSED'), ('C', None, None, 28, 'EXIT_PENDING')]]
     snapshots = [NS(core=e, symbol=e.symbol, recommendation_state='ACTIVE',
-        mark_json={'signal_tracking': e.evidence['advisory_signal_tracking']}) for e in episodes]
+        enter_decision_trade_date=e.entry_signal_date,
+        mark_json={'signal_tracking': e.evidence['advisory_signal_tracking'],
+            'current_adjustment_factor': '2', 'recommendation_anchor': '21'}) for e in episodes]
     items = [NS(symbol=e.symbol, rank=e.current_rank,
         score=Decimal(str(e.current_score)) if e.current_score is not None else None,
         action=Action.HOLD if e.symbol == 'A' else Action.WATCH,
@@ -43,7 +45,8 @@ def case(monkeypatch):
         episode_snapshots=snapshots, items=items,
         list_version=NS(target_count=10, active_count=1, list_version_id='old-list', list_content_hash='a' * 64))
     readback = NS(receipt=receipt, decision_trade_date=date(2026, 12, 4),
-        receipt_ref=NS(model_dump=lambda **_: {'semantic_content_hash': 'b' * 64}))
+        receipt_ref=NS(semantic_content_hash='b' * 64,
+            model_dump=lambda **_: {'semantic_content_hash': 'b' * 64}))
     frozen = NS(selection_input_source_plan={'days': [{'decision_date': '2026-12-04'}]},
         program_config={'recommendation_policy_version': SIGNAL_RECOMMENDATION_POLICY},
         package_id='pkg', manifest_sha256='c' * 64, frozen_program_hash='d' * 64)
@@ -56,9 +59,9 @@ def test_native_live_reader_restores_all_historical_states_and_counters(case):
     version, items, review, payload = handoff.publication(readback, frozen, program, binding)
     restored = previous_signal_episodes(version, items, [])
     assert [(e.symbol, e.entry_signal_date, e.holding_trading_days, e.current_rank, e.current_score,
-        e.entry_price, e.return_bps, e.evidence) for e in restored] == [
+        e.entry_price, e.return_bps, e.evidence['advisory_signal_tracking']) for e in restored] == [
         (e.symbol, e.entry_signal_date, e.holding_trading_days, e.current_rank, e.current_score,
-         e.entry_price, e.return_bps, e.evidence) for e in original]
+         e.entry_price / 2, e.return_bps, e.evidence['advisory_signal_tracking']) for e in original]
     assert version.active_count == 1 and version.waiting_count == 2
     assert version.trade_date == date(2026, 12, 7)
     assert payload['decision_as_of_trade_date'] == '2026-12-04'

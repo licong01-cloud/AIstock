@@ -8,6 +8,15 @@ from .projection import WorkbenchError, daily_projection, identity
 from .quotes import CN
 
 
+def linked_signal_sources(previous, current):
+    if previous['source'] == current['source']:
+        return True
+    from backend.services.advisory_historical_range.canonical import canonical_json_sha256
+    prefixes = previous.get('historical_prefixes')
+    return bool(current['source'] == 'FORWARD' and isinstance(prefixes, dict) and prefixes
+                and previous.get('historical_prefixes_sha256') == canonical_json_sha256(prefixes))
+
+
 class HistoryService:
     def __init__(self, repository=None, clock=None):
         self.repository = repository or ComparisonRepository()
@@ -47,7 +56,7 @@ class HistoryService:
             prior_known = False
             if not version.get('previous_list_version_id'):
                 prior_known = not repo.has_prior(version)
-            if previous and previous['binding_version_id'] == version['binding_version_id'] and previous['source'] == version['source']:
+            if previous and previous['binding_version_id'] == version['binding_version_id'] and linked_signal_sources(previous, version):
                 first, last = date.fromisoformat(str(previous['trade_date'])), date.fromisoformat(str(version['trade_date']))
                 facts = {str(r['cal_date']): r['is_trading'] for r in repo.calendar(first, last)}
                 d = first + timedelta(days=1)
