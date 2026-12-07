@@ -3,14 +3,15 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { localSimApi, request } from "@/lib/simulation/localsim/api";
+import { LocalSimApiError, localSimApi, readLocalSimAccounts, request } from "@/lib/simulation/localsim/api";
+import type { LocalSimAccount } from "@/lib/simulation/localsim/types";
 import { accountPath, amount, profitAmount, base, chinaTime, Filters, human, Overview, query, READ_ERROR, readView, readAllView, Result, Row, safeDate, Summary, Tab, TAB_NAMES, rememberAccount, selectionKey } from "@/lib/simulation/localsim/workbench";
 import { useLocalSimReadback } from "@/lib/simulation/localsim/use-readback";
 import styles from "./trading-workbench.module.css";
 import { DualModeStudyList } from "./dual-mode-comparison";
 
 type Selection = { accountId: string; tab: Tab; filters: Filters };
-type Bundle = { accountId: string; filters: string; summary: Result; income: Result; views: Partial<Record<Tab, Result>> };
+type Bundle = { accountId: string; filters: string; refresh: number; summary: Result; income: Result; views: Partial<Record<Tab, Result>> };
 type Column = [keyof Row, string, "money" | "count" | "date" | "time" | "text"];
 const positions: Column[] = [["name","股票","text"],["quantity","持仓","count"],["available","可卖","count"],["frozen","冻结","count"],["cost","成本价","money"],["price","估值价","money"],["value","持仓市值","money"],["unrealized","浮动盈亏","money"],["return_pct","浮盈比例","money"],["pnl","估值日净贡献","money"],["weight","账户占比","money"]];
 const trades: Column[] = [["time","成交时间","time"],["name","股票","text"],["side","方向","text"],["price","成交价","money"],["quantity","数量","count"],["amount","成交金额","money"],["commission","佣金分项","money"],["tax","税费分项","money"],["fees","实际费用合计","money"],["description","费用说明","text"]];
@@ -59,6 +60,10 @@ function Curve({ result, points }: { result?:Result; points?:Row[] }) {
 
 export default function TradingWorkbench() {
   const [selection,setSelection]=useState<Selection>(empty),[overview,setOverview]=useState<Overview|null>(null),[bundle,setBundle]=useState<Bundle|null>(null);
+  const [accountChoices, setAccountChoices] = useState<LocalSimAccount[] | null>(null);
+  const [accountChoicesError, setAccountChoicesError] = useState(false);
+  const [accountChoicesRetry, setAccountChoicesRetry] = useState(0);
+  const [restored,setRestored]=useState(false);
   const [error,setError]=useState(""),[busy,setBusy]=useState(false),[refresh,setRefresh]=useState(0),[search,setSearch]=useState(""),[stage,setStage]=useState("");
   const [entryError,setEntryError]=useState(false),[failedAt,setFailedAt]=useState<string|null>(null);
   const [drawer,setDrawer]=useState<Row|null>(null),[drawerData,setDrawerData]=useState<Result|null>(null),[drawerError,setDrawerError]=useState("");
@@ -68,7 +73,6 @@ export default function TradingWorkbench() {
   const [accountSort,setAccountSort]=useState("newest"),[orderDetail,setOrderDetail]=useState<Row|null>(null),[orderParts,setOrderParts]=useState<Result[]>([]),[orderError,setOrderError]=useState("");
   const selectionRef=useRef(selection),bundleRef=useRef(bundle),pageRequest=useRef<AbortController|null>(null);
   const loading=useRef(false);
-  const overviewRef=useRef<Overview|null>(null),overviewReadAt=useRef(0);
   selectionRef.current=selection;bundleRef.current=bundle;
   const dialog=useRef<HTMLDivElement>(null), returnFocus=useRef<HTMLElement|null>(null);
   const change=useCallback((next:Selection, replace=false)=>{
@@ -79,49 +83,76 @@ export default function TradingWorkbench() {
   },[]);
   useEffect(()=>{
     const restore=()=>{try{const v=history.state?.localsim || JSON.parse(sessionStorage.getItem(storageKey)||"null");if(v&&typeof v.accountId==="string"&&v.tab in TAB_NAMES&&v.filters&&typeof v.filters==="object")setSelection(v);else setSelection(empty);}catch{sessionStorage.removeItem(storageKey);setSelection(empty);}};
-    const logout=()=>{[storageKey,"localsim-replay-selection","localsim-configure-selection"].forEach(key=>sessionStorage.removeItem(key));setSelection(empty);setBundle(null);setOverview(null);overviewRef.current=null;overviewReadAt.current=0;history.replaceState({...history.state,localsim:empty},"","/simulation/localsim/workbench");};
+    const logout=()=>{[storageKey,"localsim-replay-selection","localsim-configure-selection"].forEach(key=>sessionStorage.removeItem(key));setSelection(empty);setBundle(null);setOverview(null);setAccountChoices(null);setAccountChoicesError(false);history.replaceState({...history.state,localsim:empty},"","/simulation/localsim/workbench");};
     if(sessionStorage.getItem("localsim-entry-error")){setEntryError(true);sessionStorage.removeItem("localsim-entry-error");}
-    restore();window.addEventListener("popstate",restore);window.addEventListener("logout",logout);
+    restore();setRestored(true);window.addEventListener("popstate",restore);window.addEventListener("logout",logout);
     return()=>{window.removeEventListener("popstate",restore);window.removeEventListener("logout",logout);};
   },[]);
   useEffect(()=>{document.title="模拟盘交易工作台";},[]);
+  const needsAccountChoices = restored && Boolean(selection.accountId) && !overview && accountChoices === null;
+  useEffect(() => {
+    if (!needsAccountChoices) return;
+    const controller = new AbortController();
+    void readLocalSimAccounts(controller.signal).then(accounts => {
+      if (!controller.signal.aborted) setAccountChoices(accounts);
+    }).catch(() => {
+      if (!controller.signal.aborted) setAccountChoicesError(true);
+    });
+    return () => controller.abort();
+  }, [needsAccountChoices, accountChoicesRetry]);
   useEffect(()=>{
     const timer=setInterval(()=>{const current=bundleRef.current?.views[selectionRef.current.tab];if(!document.hidden&&!loading.current&&(!current||current.items.length<=50))setRefresh(v=>v+1);},selection.accountId?10000:5000);
     const visible=()=>{if(!document.hidden)setRefresh(v=>v+1);};document.addEventListener("visibilitychange",visible);
     return()=>{clearInterval(timer);document.removeEventListener("visibilitychange",visible);};
   },[selection.accountId]);
   useEffect(()=>{
+    if(!restored)return;
     const controller=new AbortController();
     const timeout=setTimeout(()=>{controller.abort();loading.current=false;setBusy(false);setReady(null);setFailedAt(new Date().toISOString());setError(READ_ERROR);},30000);
     async function load(){
       loading.current=true;
       setBusy(true);
       try{
-        const reuse=selection.accountId&&overviewRef.current&&Date.now()-overviewReadAt.current<60000;
-        const list=reuse?overviewRef.current!:await request<Overview>(`${base}/workbench/overview`,{signal:controller.signal});
-        if(controller.signal.aborted)return;
-        if(!Array.isArray(list.items)||!list.complete)throw Error();
-        setOverview(list);
-        overviewRef.current=list;if(!reuse)overviewReadAt.current=Date.now();
         const id=selection.accountId;
-        if(id&&!list.items.some(a=>a.key===id)){setBundle(null);change(empty,true);setError("原选账户已不可用，请重新选择。");return;}
-        if(id){
-          const summary=await readView(id,"summary",{},controller.signal);
+        let displayedAt: string;
+        if(!id){
+          const list=await request<Overview>(`${base}/workbench/overview`,{signal:controller.signal});
+          if(controller.signal.aborted)return;
+          if(!Array.isArray(list.items)||!list.complete)throw Error();
+          setOverview(list);
+          displayedAt=list.generated_at;
+        }else{
+          const prior=bundleRef.current;
+          const pinned=prior?.accountId===id&&prior.refresh===refresh?prior:null;
+          const summary=pinned?.summary??await readView(id,"summary",{},controller.signal);
           const version=summary.snapshot_set, common={snapshot_set:version};
-          const income=await readAllView(id,"pnl",common,controller.signal);
+          const filters=JSON.stringify(selection.filters);
+          const fullIncome=pinned?Promise.resolve(pinned.income):readAllView(id,"pnl",common,controller.signal);
           const keys=selection.tab==="monitor"?["positions","trades","orders","events"]:[selection.tab];
-          const responses=await Promise.all(keys.map(k=>readView(id,k,{...selection.filters,...common,page_size:50},controller.signal)));
+          const [income,responses]=await Promise.all([fullIncome,Promise.all(keys.map(key=>{
+            const saved=pinned?.filters===filters?pinned.views[key as Tab]:undefined;
+            if(saved)return Promise.resolve(saved);
+            if(key==="pnl"&&Object.values(selection.filters).every(value=>value===undefined||value===null||value===""))return fullIncome;
+            return readView(id,key,{...selection.filters,...common,page_size:50},controller.signal);
+          }))]);
           if(controller.signal.aborted)return;
           if(responses.some(r=>r.snapshot_set!==version)||income.snapshot_set!==version)throw Error();
-          setBundle({accountId:id,filters:JSON.stringify(selection.filters),summary,income,views:Object.fromEntries(keys.map((k,i)=>[k,responses[i]]))});
+          displayedAt=summary.generated_at;
+          setBundle({accountId:id,filters,refresh,summary,income,views:{
+            ...(pinned?.filters===filters?pinned.views:{}),...Object.fromEntries(keys.map((k,i)=>[k,responses[i]])),
+          }});
         }
-        if(!controller.signal.aborted){setError("");setReadAt(new Date().toISOString());}
-      }catch{if(!controller.signal.aborted){setFailedAt(new Date().toISOString());setError(READ_ERROR);}}finally{clearTimeout(timeout);if(!controller.signal.aborted){loading.current=false;setBusy(false);}}
+        if(!controller.signal.aborted){setError("");setReadAt(displayedAt);}
+      }catch(error){if(!controller.signal.aborted){
+        if(selection.accountId&&error instanceof LocalSimApiError&&error.context?.reason_code==="LOCALSIM_ACCOUNT_NOT_FOUND"){
+          setBundle(null);change(empty,true);setEntryError(true);
+        }else{setFailedAt(new Date().toISOString());setError(READ_ERROR);}
+      }}finally{clearTimeout(timeout);if(!controller.signal.aborted){loading.current=false;setBusy(false);}}
     }
     void load();
     void localSimApi.readiness(controller.signal).then(r=>{if(!controller.signal.aborted)setReady({ready:r.ready,time:r.checked_at,count:r.in_flight_economic_run_count});}).catch(()=>{if(!controller.signal.aborted)setReady(null);});
     return()=>{clearTimeout(timeout);controller.abort();};
-  },[selection,refresh,change]);
+  },[selection,refresh,change,restored]);
   useEffect(()=>{
     if(!drawer||!selection.accountId)return;
     returnFocus.current=document.activeElement as HTMLElement;dialog.current?.focus();
@@ -138,6 +169,17 @@ export default function TradingWorkbench() {
   const active=bundle?.accountId===selection.accountId?bundle:null;
   const overviewName=overview?.items.find(a=>a.key===selection.accountId)?.summary.name;
   const summary=active?.summary.summary;
+  const accountOptions = overview?.items.map(({ key, summary }) => ({ id: key, label: `${human(summary.name)} · ${human(summary.strategy)}` }))
+    ?? accountChoices?.map(account => ({ id: account.account_id, label: human(account.account_name, "模拟账户") }))
+    ?? [];
+  const activeAccountNamed = accountOptions.some(option => option.id === selection.accountId);
+  function refreshPage() {
+    if (accountChoicesError && needsAccountChoices) {
+      setAccountChoicesError(false);
+      setAccountChoicesRetry(value => value + 1);
+    }
+    setRefresh(value => value + 1);
+  }
   const selected=selection.tab==="monitor"||active?.filters!==JSON.stringify(selection.filters)?undefined:active?.views[selection.tab];
   const financial=selected&&selection.tab==="pnl"?selected.summary:active?.income.summary;
   const filter=(values:Filters)=>change({...selection,filters:{...selection.filters,...values}},true);
@@ -172,7 +214,7 @@ export default function TradingWorkbench() {
   const blocked=overview?.items.filter(a=>(a.summary.stage.includes("受阻")||a.summary.valuation_state==="PENDING")).length;
   const drawerStock=drawerPnl?.items.find(r=>r.security===drawer?.security);
   return <div className={styles.shell}>
-    <header className={styles.heading}><div><h1>{selection.accountId?human(overviewName||summary?.name,"模拟账户详情"):"模拟盘总览"}</h1><p>以账户为中心查看持仓、交易与收益 · 金额单位：人民币元</p></div><div className={styles.actions}><span className={styles.muted}>页面最近读取：{chinaTime(readAt)}</span><button onClick={()=>{overviewReadAt.current=0;setRefresh(v=>v+1);}} disabled={busy}>{busy?"读取中…":"刷新"}</button><Link href="/simulation/localsim/configure">创建与配置</Link></div></header>
+    <header className={styles.heading}><div><h1>{selection.accountId?human(overviewName||summary?.name,"模拟账户详情"):"模拟盘总览"}</h1><p>以账户为中心查看持仓、交易与收益 · 金额单位：人民币元</p></div><div className={styles.actions}><span className={styles.muted}>页面最近读取：{chinaTime(readAt)}</span><button onClick={refreshPage} disabled={busy}>{busy?"读取中…":"刷新"}</button><Link href="/simulation/localsim/configure">创建与配置</Link></div></header>
     {(error||entryError)&&<div role="alert" className={styles.notice}>{error||"原账户入口未通过核验，请从总览重新选择。"}<small>下方如有数据，为最后一次成功读取的内容。{error&&failedAt?`失败时间 ${chinaTime(failedAt)}`:""}</small></div>}
     {!selection.accountId?<>
       <DualModeStudyList/>
@@ -195,7 +237,15 @@ export default function TradingWorkbench() {
       <section className={styles.panel}><div className={styles.panelhead}><h2>我的策略账户</h2><div className={styles.actions}><input aria-label="搜索策略账户" placeholder="搜索策略或账户名称" value={search} onChange={e=>setSearch(e.target.value)}/><select aria-label="运行阶段筛选" value={stage} onChange={e=>setStage(e.target.value)}><option value="">全部阶段</option>{Array.from(new Set(overview?.items.map(a=>a.summary.stage))).map(s=><option key={s} value={s}>{human(s,"状态待核验")}</option>)}</select><select aria-label="资产截止时间排序" value={accountSort} onChange={e=>setAccountSort(e.target.value)}><option value="newest">资产时点从近到远</option><option value="oldest">资产时点从远到近</option></select></div></div>
       <div className={styles.tablewrap}><table className={styles.accounttable}><thead><tr><th>策略 / 账户</th><th>运行阶段</th><th>资产截止时间</th><th>总资产 / 持仓资产 / 现金</th><th>累计估值盈亏 / 收益率</th><th>估值日盈亏 / 今日盈亏</th><th>持仓数 / 仓位</th><th>完成 / 下一交易日</th><th>下一事项</th><th/></tr></thead><tbody>{accounts.map(a=><tr key={a.key} tabIndex={0} aria-label={`查看 ${human(a.summary.name)} 的账户详情`} onClick={e=>{if(!(e.target as HTMLElement).closest("button"))change({accountId:a.key,tab:"positions",filters:{}});}} onKeyDown={e=>{if(e.key==="Enter"&&e.target===e.currentTarget)change({accountId:a.key,tab:"positions",filters:{}});}}><td><button className={styles.link} onClick={()=>change({accountId:a.key,tab:"positions",filters:{}})}>{human(a.summary.strategy)}<small>{human(a.summary.name)}</small></button><small>初始资金 {amount(a.summary.initial_capital)}</small><small>创建于 {safeDate(a.summary.created_at.slice(0,10))}</small></td><td><span className={styles.badge}>{human(a.summary.stage,"阶段待核验")}</span></td><td>{chinaTime(a.summary.economic_as_of)}</td><td className={styles.numeric}>{amount(a.summary.nav)}<small>持仓 {amount(a.summary.value)}</small><small>现金 {amount(a.summary.cash)}</small></td><td className={styles.numeric}><span className={gain(a.summary.cumulative_pnl)}>{a.summary.cumulative_pnl==null?"累计盈亏无法计算":profitAmount(a.summary.cumulative_pnl)}</span><small>{a.summary.cumulative_pnl==null?human(a.summary.cumulative_note,"期初、成交与持仓尚未对齐"):a.summary.cumulative_return_pct==null?"收益率依据不足":amount(a.summary.cumulative_return_pct)+"%"}</small></td><td className={styles.numeric}><span className={gain(a.summary.valuation_day_pnl)}>{a.summary.valuation_day_pnl==null?"估值日盈亏无法计算":profitAmount(a.summary.valuation_day_pnl)}</span><small>估值日 {safeDate(a.summary.valuation_day)}</small>{a.summary.valuation_day_pnl==null&&<small>{human(a.summary.valuation_day_note,"缺少有效估值边界")}</small>}<small>今日 {a.summary.today_pnl==null?"尚无有效日盈亏":profitAmount(a.summary.today_pnl)}</small>{a.summary.today_pnl==null&&<small>{human(a.summary.today_note,"今天尚无权威估值")}</small>}</td><td className={styles.numeric}>{amount(a.summary.position_count,0)}<small>{a.summary.position_ratio==null?"仓位待核验":amount(a.summary.position_ratio)+"%"}</small></td><td>{safeDate(a.summary.completed_date)}<small>下一日 {safeDate(a.summary.next_date)}</small></td><td>{human(a.summary.issue,"请进入账户核验")}</td><td><button onClick={()=>change({accountId:a.key,tab:"positions",filters:{}})}>详情</button></td></tr>)}</tbody></table></div>{!accounts.length&&<p className={styles.empty}>{overview?"此筛选下没有账户":"正在读取账户列表…"}</p>}</section>
     </>:<>
-      <div className={styles.accountbar}><button onClick={()=>change(empty)}>返回总览</button><select aria-label="切换策略账户" value={selection.accountId} onChange={e=>{setSecurityName("");change({accountId:e.target.value,tab:"positions",filters:{}});}}>{overview?.items.map(a=><option key={a.key} value={a.key}>{human(a.summary.name)} · {human(a.summary.strategy)}</option>)}</select><span className={styles.badge}>{human(summary?.stage,"阶段待核验")}</span><span>资产截止 {chinaTime(summary?.economic_as_of)}</span></div>
+      <div className={styles.accountbar}>
+        <button onClick={()=>change(empty)}>返回总览</button>
+        <select aria-label="切换策略账户" value={selection.accountId} onChange={e=>{setSecurityName("");change({accountId:e.target.value,tab:"positions",filters:{}});}}>
+          {!activeAccountNamed && <option value={selection.accountId}>{human(summary?.name,"当前账户")}</option>}
+          {accountOptions.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+        </select>
+        {accountChoicesError && needsAccountChoices && <span role="status">账户列表读取失败，点击刷新重试。</span>}
+        <span className={styles.badge}>{human(summary?.stage,"阶段待核验")}</span><span>资产截止 {chinaTime(summary?.economic_as_of)}</span>
+      </div>
       {summary&&<div className={styles.notice}><b>{human(summary.issue,"请核验当前进度")}</b><span>{human(summary.valuation_kind,"估值状态待核验")} · {human(summary.source,"来源待核验")}</span></div>}
       {summary&&<ValuationNote summary={summary}/>}
       <div className={styles.cards} aria-label="本策略账户资产与盈亏">

@@ -2,10 +2,11 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { LocalSimApiError, localSimApi, request } from "@/lib/simulation/localsim/api";
+import { LocalSimApiError, localSimApi, readLocalSimAccounts } from "@/lib/simulation/localsim/api";
+import type { LocalSimAccount } from "@/lib/simulation/localsim/types";
 import { packageLabel, useControlCatalog } from "@/lib/simulation/localsim/control-catalog";
 import { onlyInFlightBlocker } from "@/lib/simulation/localsim/presentation";
-import { human, amount, base, chinaTime, Overview, READ_ERROR, rememberAccount, rememberReplay, safeDate } from "@/lib/simulation/localsim/workbench";
+import { human, amount, chinaTime, READ_ERROR, rememberAccount, rememberReplay, safeDate } from "@/lib/simulation/localsim/workbench";
 import { useLocalSimReadback } from "@/lib/simulation/localsim/use-readback";
 import { LocalSimReadbackStatus } from "../components/readback-status";
 import { LocalSimReplayStatus } from "../components/replay-status";
@@ -15,12 +16,14 @@ const readReplays=async(signal:AbortSignal)=>{let page=await localSimApi.listRep
 const dateIso=(d:Date)=>d.toLocaleDateString("en-CA",{timeZone:"Asia/Shanghai"});
 export default function ReplaysPage(){
   const router=useRouter(),catalog=useControlCatalog({loadConfiguration:false}),readiness=useLocalSimReadback(localSimApi.readiness),scheduler=useLocalSimReadback(localSimApi.schedulerVerification),replays=useLocalSimReadback(readReplays);
-  const [accounts,setAccounts]=useState<Overview|null>(null),[preparedId,setPreparedId]=useState("");
+  const [accounts,setAccounts]=useState<LocalSimAccount[]>([]),[preparedId,setPreparedId]=useState("");
   const [name,setName]=useState("历史回放模拟账户"),[capital,setCapital]=useState("5000000"),[start,setStart]=useState(""),[end,setEnd]=useState("");
   const [error,setError]=useState(""),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
-  useEffect(()=>{let valid=true;const last=new Date();last.setDate(last.getDate()-1);const first=new Date();first.setMonth(first.getMonth()-6);
-    void request<Overview>(base+"/workbench/overview").then(a=>{if(valid)setAccounts(a);}).catch(()=>{if(valid)setError(READ_ERROR);});
-    Promise.all([localSimApi.tradingCalendarStatus(dateIso(first)),localSimApi.tradingCalendarStatus(dateIso(last))]).then(([s,e])=>{if(valid){setStart(s.latest_completed_trading_day||"");setEnd(e.latest_completed_trading_day||"");}}).catch(()=>{if(valid)setError(READ_ERROR);});return()=>{valid=false;};},[]);
+  useEffect(()=>{let valid=true;const controller=new AbortController(),last=new Date();last.setDate(last.getDate()-1);const first=new Date();first.setMonth(first.getMonth()-6);
+    void readLocalSimAccounts(controller.signal).then(a=>{
+      if(valid)setAccounts(current=>[...current,...a.filter(row=>!current.some(item=>item.account_id===row.account_id))]);
+    }).catch(()=>{if(valid)setError(READ_ERROR);});
+    Promise.all([localSimApi.tradingCalendarStatus(dateIso(first)),localSimApi.tradingCalendarStatus(dateIso(last))]).then(([s,e])=>{if(valid){setStart(s.latest_completed_trading_day||"");setEnd(e.latest_completed_trading_day||"");}}).catch(()=>{if(valid)setError(READ_ERROR);});return()=>{valid=false;controller.abort();};},[]);
   const ready=readiness.data&&(readiness.data.ready||onlyInFlightBlocker(readiness.data))
     &&!readiness.stale&&!readiness.error&&!catalog.loading&&!catalog.error;
   async function prepare(){
@@ -29,10 +32,11 @@ export default function ReplaysPage(){
     try{
       const result=await localSimApi.prepareReplay({account_name:name.trim(),package_id:catalog.packageId,initial_capital:capital,start_trade_date:start,end_trade_date:end});
       if(!result.replay||!result.account)throw Error(READ_ERROR);
+      const account=result.account;
+      setAccounts(previous=>[account,...previous.filter(row=>row.account_id!==account.account_id)]);
       setPreparedId(result.replay.replay_job_id);
       setNotice(result.account.status==="PAUSED"&&result.replay.status==="CREATED"?"回放准备完成，等待启动。":"已找到原回放任务。");
       await Promise.all([replays.refresh(),readiness.refresh()]);
-      setAccounts(await request<Overview>(base+"/workbench/overview").catch(()=>null));
     }catch(exc){
       const reason=exc instanceof LocalSimApiError?exc.context?.reason_code:undefined;
       const messages:Record<string,string>={
@@ -53,6 +57,13 @@ export default function ReplaysPage(){
       <label className={styles.field}>账户名称<input value={name} onChange={e=>setName(e.target.value)} maxLength={100}/></label><label className={styles.field}>初始资金（元）<input type="number" min="1" step="0.01" value={capital} onChange={e=>setCapital(e.target.value)}/></label>
       <label className={styles.field}>回放开始日<input type="date" value={start} onChange={e=>setStart(e.target.value)}/></label><label className={styles.field}>回放截止日<input type="date" value={end} onChange={e=>setEnd(e.target.value)}/></label>
     </div><div className={styles.actions}><button className={styles.button} disabled={!ready||busy||!catalog.packageId||!start||!end||start>end||!capital||Number(capital)<=0||human(name,"")!==name.trim()} onClick={()=>void prepare()}>准备回放</button></div></section>
-    <section className={styles.card} style={{marginTop:16}}><h2>已有回放与账户</h2><p className={styles.muted}>最近读取 {chinaTime(replays.updatedAt)}；已有任务保持冻结范围与原来源。{replays.stale?"状态尚待最新核验。":""}</p><div style={{overflowX:"auto"}}><table className={styles.table}><thead><tr><th>账户与初始资金</th><th>状态与处理事项</th><th>计划区间</th><th>完成 / 下一日</th><th>操作</th></tr></thead><tbody>{replays.data?.items.map(r=>{const a=accounts?.items.find(a=>a.key===r.simulation_account_id);return <tr key={r.replay_job_id}><td>{human(a?.summary.name,"历史模拟账户")}<small>{human(a?.summary.strategy,"策略名称待完善")}</small><p>{amount(a?.summary.initial_capital)} 元</p></td><td><LocalSimReplayStatus replay={r}/></td><td>{safeDate(r.start_trade_date)} 至 {safeDate(r.end_trade_date)}</td><td>{safeDate(r.completed_trade_date)}<p>下一日 {safeDate(r.next_trade_date)}</p></td><td><div className={styles.actions}><button className={styles.button} onClick={()=>{rememberReplay(r.replay_job_id);router.push("/simulation/localsim/replays/details");}}>回放详情</button><button className={styles.button+" "+styles.secondary} onClick={()=>{rememberAccount(r.simulation_account_id);router.push("/simulation/localsim/workbench");}}>账户持仓</button></div></td></tr>;})}</tbody></table></div>{!replays.data?.items.length&&<p>{replays.data?"当前完整列表没有回放任务。":"正在读取回放列表…"}</p>}</section>
+    <section className={styles.card} style={{marginTop:16}}><h2>已有回放与账户</h2><p className={styles.muted}>最近读取 {chinaTime(replays.updatedAt)}；已有任务保持冻结范围与原来源。{replays.stale?"状态尚待最新核验。":""}</p><div style={{overflowX:"auto"}}><table className={styles.table}><thead><tr><th>账户与初始资金</th><th>状态与处理事项</th><th>计划区间</th><th>完成 / 下一日</th><th>操作</th></tr></thead><tbody>{replays.data?.items.map(r=>{
+      const account=accounts.find(a=>a.account_id===r.simulation_account_id);
+      const choice=catalog.packages.find(p=>p.package_id===account?.package_id);
+      const strategy=choice&&account?.manifest_sha256&&choice.manifest_sha256===account.manifest_sha256
+        ?human(choice.display_name,human(choice.package_name,"策略名称待完善"))
+        :"冻结策略（模型与因子资料待核验）";
+      return <tr key={r.replay_job_id}><td>{human(account?.account_name,"历史模拟账户")}<small>{strategy}</small><p>{amount(account?.initial_capital)} 元</p></td><td><LocalSimReplayStatus replay={r}/></td><td>{safeDate(r.start_trade_date)} 至 {safeDate(r.end_trade_date)}</td><td>{safeDate(r.completed_trade_date)}<p>下一日 {safeDate(r.next_trade_date)}</p></td><td><div className={styles.actions}><button className={styles.button} onClick={()=>{rememberReplay(r.replay_job_id);router.push("/simulation/localsim/replays/details");}}>回放详情</button><button className={styles.button+" "+styles.secondary} onClick={()=>{rememberAccount(r.simulation_account_id);router.push("/simulation/localsim/workbench");}}>账户持仓</button></div></td></tr>;
+    })}</tbody></table></div>{!replays.data?.items.length&&<p>{replays.data?"当前完整列表没有回放任务。":"正在读取回放列表…"}</p>}</section>
   </main>;
 }

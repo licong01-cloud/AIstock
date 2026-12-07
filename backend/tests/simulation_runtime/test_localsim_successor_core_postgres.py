@@ -749,7 +749,9 @@ def test_successor_schema_and_repository_are_idempotent_atomic_and_readable_on_d
 
         paused = service.pause_account(account_id=account_id, expected_version=account.version)
         assert paused.version == 2
-        assert service.resume_account(account_id=account_id, expected_version=paused.version).status is SimulationAccountStatus.ACTIVE
+        resumed = service.resume_account(account_id=account_id, expected_version=paused.version)
+        assert resumed.status is SimulationAccountStatus.ACTIVE and resumed.version == paused.version + 1
+        assert repository.get_account_and_ledger_scope(account_id) == (resumed, ledger_scope)
 
         days = [date(2026, 8, 27), date(2026, 8, 28)]
         coordinator = LocalSimReplayCoordinator(
@@ -864,6 +866,9 @@ def test_successor_schema_and_repository_are_idempotent_atomic_and_readable_on_d
         )
         lineage_id = lineage.lineage_id
         lineage_account_id = lineage_account.account_id
+        assert repository.get_account_and_ledger_scope(lineage_account_id) == (
+            lineage_account, repository.get_ledger_scope(legacy_scope_id),
+        )
         assert _economic_scope_sha256(dsn, legacy_account_id) == economic_before
         with pytest.raises(InvalidStateTransitionError, match="identity is not repairable"):
             repository.delete_prepared_lineage_bundle(
@@ -905,7 +910,7 @@ def test_successor_schema_and_repository_are_idempotent_atomic_and_readable_on_d
                     """,
                     (account_id,),
                 )
-                assert dict(cur.fetchone()) == {"account_id": account_id, "status": "PAUSED", "version": 2}
+                assert dict(cur.fetchone()) == {"account_id": account_id, "status": "ACTIVE", "version": resumed.version}
                 cur.execute(
                     "SELECT status, completed_trade_date FROM paper_v2.localsim_replay_job_v1 WHERE replay_job_id = %s",
                     (replay_job_id,),

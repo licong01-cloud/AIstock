@@ -1,0 +1,387 @@
+{
+  "actual": "总览每次刷新读取全量明细并逐日复扫，回放页也请求该重型接口，账户区间收益和同一快照详情重复读账号和重算。",
+  "allowed_write_scope": [
+    "backend/services/simulation_runtime/localsim_workbench.py",
+    "backend/tests/simulation_runtime/test_localsim_workbench.py",
+    "frontend/src/lib/simulation/localsim/api.ts",
+    "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
+    "frontend/src/app/simulation/localsim/replays/page.tsx",
+    "frontend/tests/paper-v2/localsim-trading-workbench.spec.ts",
+    "tests/aistock_validation/bugs/20261207_BUG-2309-localsim.json",
+    "backend/services/simulation_runtime/successor_repository.py",
+    "backend/tests/simulation_runtime/test_localsim_successor_core_postgres.py",
+    "backend/tests/simulation_runtime/test_strategy_package_selection_service.py"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2309",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-07T07:28:13.080728Z",
+  "description": "总览每次刷新读取全量明细并逐日复扫，回放页也请求该重型接口，账户区间收益和同一快照详情重复读账号和重算。 Verify the ACTIVE CAS readback after resume and native/legacy account scope using the existing DEV fixtures. Main at 72dae539 reproduced six simulation_core_l2 failures because two shared-selection fixtures omit the required recommendation policy version. Update those simulation test fixtures to match the existing production contract.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261207-f50b11eee7db",
+      "timestamp": "2026-12-07T07:28:13.080710Z"
+    }
+  ],
+  "evidence_uris": [
+    "http://127.0.0.1:8001/api/v1/simulation-runtime/localsim/workbench/overview",
+    "X:/AIstock_temp/LOCALSIM/BUG-2309/final-readonly-production-workbench-parity.json"
+  ],
+  "expected": "单次数据库查询交付历史曲线输入，逐日聚集后只处理相应日期的事实。同一页面快照及同时相同请求复用，数据变化后按新版本读取。验证旧结果一致、缺证据仍显式未知。",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/simulation_runtime/localsim_workbench.py",
+      "backend/services/simulation_runtime/successor_repository.py",
+      "backend/tests/simulation_runtime/test_localsim_successor_core_postgres.py",
+      "backend/tests/simulation_runtime/test_localsim_workbench.py",
+      "backend/tests/simulation_runtime/test_strategy_package_selection_service.py",
+      "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
+      "frontend/src/app/simulation/localsim/replays/page.tsx",
+      "frontend/src/lib/simulation/localsim/api.ts",
+      "frontend/tests/paper-v2/localsim-trading-workbench.spec.ts",
+      "tests/aistock_validation/bugs/20261207_BUG-2309-localsim.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/services/simulation_runtime/localsim_workbench.py",
+      "backend/services/simulation_runtime/successor_repository.py",
+      "backend/tests/simulation_runtime/test_localsim_successor_core_postgres.py",
+      "backend/tests/simulation_runtime/test_localsim_workbench.py",
+      "backend/tests/simulation_runtime/test_strategy_package_selection_service.py",
+      "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
+      "frontend/src/app/simulation/localsim/replays/page.tsx",
+      "frontend/src/lib/simulation/localsim/api.ts",
+      "frontend/tests/paper-v2/localsim-trading-workbench.spec.ts",
+      "tests/aistock_validation/bugs/20261207_BUG-2309-localsim.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/simulation_runtime/localsim_workbench.py",
+        "backend/tests/simulation_runtime/test_localsim_workbench.py",
+        "frontend/src/lib/simulation/localsim/api.ts",
+        "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
+        "frontend/src/app/simulation/localsim/replays/page.tsx",
+        "frontend/tests/paper-v2/localsim-trading-workbench.spec.ts"
+      ],
+      "impacted_modules": [
+        "simulation_runtime",
+        "paper_v2",
+        "miniqmt_execution_runtime",
+        "simulation.localsim_successor_core",
+        "platform.db",
+        "strategy_package"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/simulation_runtime/localsim_workbench.py",
+          "impact_modules": [
+            "paper_v2",
+            "miniqmt_execution_runtime"
+          ],
+          "primary_module": "simulation_runtime",
+          "risk_level": "critical",
+          "rule_id": "simulation_runtime_core"
+        },
+        {
+          "file": "backend/tests/simulation_runtime/test_localsim_workbench.py",
+          "impact_modules": [
+            "paper_v2",
+            "miniqmt_execution_runtime"
+          ],
+          "primary_module": "simulation_runtime",
+          "risk_level": "critical",
+          "rule_id": "simulation_runtime_core"
+        },
+        {
+          "file": "frontend/src/lib/simulation/localsim/api.ts",
+          "impact_modules": [
+            "simulation_runtime",
+            "platform.db",
+            "paper_v2",
+            "strategy_package"
+          ],
+          "primary_module": "simulation.localsim_successor_core",
+          "risk_level": "critical",
+          "rule_id": "simulation_localsim_successor_core"
+        },
+        {
+          "file": "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
+          "impact_modules": [
+            "simulation_runtime",
+            "platform.db",
+            "paper_v2",
+            "strategy_package"
+          ],
+          "primary_module": "simulation.localsim_successor_core",
+          "risk_level": "critical",
+          "rule_id": "simulation_localsim_successor_core"
+        },
+        {
+          "file": "frontend/src/app/simulation/localsim/replays/page.tsx",
+          "impact_modules": [
+            "simulation_runtime",
+            "platform.db",
+            "paper_v2",
+            "strategy_package"
+          ],
+          "primary_module": "simulation.localsim_successor_core",
+          "risk_level": "critical",
+          "rule_id": "simulation_localsim_successor_core"
+        },
+        {
+          "file": "frontend/tests/paper-v2/localsim-trading-workbench.spec.ts",
+          "impact_modules": [
+            "simulation_runtime",
+            "platform.db",
+            "paper_v2",
+            "strategy_package"
+          ],
+          "primary_module": "simulation.localsim_successor_core",
+          "risk_level": "critical",
+          "rule_id": "simulation_localsim_successor_core"
+        }
+      ],
+      "risk_levels": [
+        "critical"
+      ],
+      "suggested_scope": [
+        "backend/services/simulation_runtime/localsim_workbench.py",
+        "backend/tests/simulation_runtime/test_localsim_workbench.py",
+        "frontend/src/lib/simulation/localsim/api.ts",
+        "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
+        "frontend/src/app/simulation/localsim/replays/page.tsx",
+        "frontend/tests/paper-v2/localsim-trading-workbench.spec.ts"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/simulation_runtime/localsim_workbench.py",
+      "backend/tests/simulation_runtime/test_localsim_workbench.py",
+      "frontend/src/lib/simulation/localsim/api.ts",
+      "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
+      "frontend/src/app/simulation/localsim/replays/page.tsx",
+      "frontend/tests/paper-v2/localsim-trading-workbench.spec.ts",
+      "backend/services/simulation_runtime/successor_repository.py",
+      "backend/tests/simulation_runtime/test_localsim_successor_core_postgres.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/simulation_runtime/localsim_workbench.py",
+      "backend/tests/simulation_runtime/test_localsim_workbench.py",
+      "frontend/src/lib/simulation/localsim/api.ts",
+      "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
+      "frontend/src/app/simulation/localsim/replays/page.tsx",
+      "frontend/tests/paper-v2/localsim-trading-workbench.spec.ts",
+      "backend/services/simulation_runtime/successor_repository.py",
+      "backend/tests/simulation_runtime/test_localsim_successor_core_postgres.py"
+    ]
+  },
+  "first_seen_at": "2026-12-07T07:28:13.080728Z",
+  "fix_branch": null,
+  "fix_commit": null,
+  "fixed_at": null,
+  "github_issue_number": 7558,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7558",
+  "last_seen_at": "2026-12-07T07:28:13.080728Z",
+  "module": "simulation_runtime",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "simulation_core_l2"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/simulation-runtime/localsim/workbench/overview",
+    "database_readback_ref": "not_required",
+    "fresh_process_evidence": [
+      "X:/AIstock_temp/LOCALSIM/BUG-2309/final-readonly-production-workbench-parity.json SHA256 191dad83f2c48bc58d0b93742d90caf8ec481718455e00a426b96a227062b253. In a read-only production snapshot, legacy and candidate overview payloads matched on all 9 accounts and 1,100 curve points, excluding the response creation timestamp. Business statements 8 to 1, 33.036 to 11.452 seconds, immediate revisit zero new statements.",
+      "A fresh candidate process opened the real R2719 curve and read 223 points across two pages. One bulk fact query total, no repeat fact read on the pinned second page and summary. No database writes. Browser regression checks account restoration, tab reuse and lightweight replay account reads.",
+      "All 29 browser tests selected for the LocalSIM workbench, unified control plane, and dual-mode comparison passed in a fresh isolated frontend on port 3011 with mocked API traffic on 8011. Direct account entry loads the lightweight list once, and entry from an already loaded overview reuses its account list. Error retention, history reuse, and frozen manifest fallback remain covered. TypeScript compilation passed."
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": false,
+    "runtime_identity_match": "pending",
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "status": "open",
+  "suspected_modules": [
+    "simulation_runtime"
+  ],
+  "title": "LocalSIM 页面重复读取账本和逐日复扫导致总览超时",
+  "trigger_condition": {
+    "fingerprint": "f50b11eee7db19d06145d2ef",
+    "source_event_id": "FE-20261207-f50b11eee7db"
+  },
+  "ui_intake_hints": {
+    "labels": [
+      "bug",
+      "ui",
+      "module:simulation_runtime",
+      "type:bug"
+    ],
+    "recommended_verification": [
+      "l0"
+    ],
+    "reproduce_required": true,
+    "reproduce_template": [
+      "Open the affected AIstock page/route.",
+      "Perform the visible user action that currently fails or looks wrong.",
+      "Verify the expected visible state, table, dialog, or form behavior."
+    ],
+    "schema_version": "aistock_ui_issue_intake_hints_v1",
+    "scope_source": "inferred_from_module_route_and_changed_files",
+    "ui_component_scope": [
+      "backend/services/simulation_runtime/localsim_workbench.py",
+      "backend/tests/simulation_runtime/test_localsim_workbench.py",
+      "frontend/src/lib/simulation/localsim/api.ts",
+      "frontend/src/app/simulation/localsim/components/trading-workbench.tsx",
+      "frontend/src/app/simulation/localsim/replays/page.tsx",
+      "frontend/tests/paper-v2/localsim-trading-workbench.spec.ts"
+    ],
+    "ui_issue": true,
+    "ui_route": "/services/simulation_runtime/localsim_workbench.py",
+    "ui_routes": [
+      "/services/simulation_runtime/localsim_workbench.py"
+    ],
+    "visual_acceptance_required": true
+  },
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "simulation_runtime",
+        "simulation_core"
+      ],
+      "plans": [
+        "simulation_core_l2"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Use inferred UI route/scope to avoid broad repo scans; validate with frontend tsc and focused E2E when available.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "simulation_runtime",
+          "simulation_core"
+        ],
+        "plans": [
+          "simulation_core_l2"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}
