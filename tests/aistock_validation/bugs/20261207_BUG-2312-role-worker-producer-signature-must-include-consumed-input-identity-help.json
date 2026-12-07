@@ -23,10 +23,10 @@
       "timestamp": "2026-12-07T16:54:20.634060Z"
     },
     {
-      "timestamp": "2026-12-07T17:00:42.316351+00:00",
-      "actor": "Codex",
       "action": "final_source_review",
-      "note": "Correctness/completeness and all four DESIGN-COMPLIANCE checks passed. Exact dependency of BUG-2311; backend starts fresh WSL workers per request. Catalog requires a separate worker_scheduler receipt; the actual user-owned restart is backend-main. Pure process constructor proves signature closure, two tests enforce mutation/missing-source invariants, and combined real five-model source differs only in Git LF/CRLF checkout bytes. No service control, model execution or production writes in this companion fix."
+      "actor": "Codex",
+      "note": "Correctness/completeness and all four DESIGN-COMPLIANCE checks passed. Exact dependency of BUG-2311; backend starts fresh WSL workers per request. Catalog requires a separate worker_scheduler receipt; the actual user-owned restart is backend-main. Pure process constructor proves signature closure, two tests enforce mutation/missing-source invariants, and combined real five-model source differs only in Git LF/CRLF checkout bytes. No service control, model execution or production writes in this companion fix.",
+      "timestamp": "2026-12-07T17:00:42.316351+00:00"
     }
   ],
   "evidence_uris": [
@@ -36,13 +36,20 @@
   ],
   "expected": "Producer identity covers every consumed identity-proof source; change invalidates signature without changing scores.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/strategy_package/account_decision_worker.py",
+      "backend/tests/strategy_package/test_account_decision_worker_identity.py",
+      "tests/aistock_validation/bugs/20261207_BUG-2312-role-worker-producer-signature-must-include-consumed-input-identity-help.json"
+    ],
     "added_files": [
       "backend/tests/strategy_package/test_account_decision_worker_identity.py"
     ],
     "changed_files": [
-      "backend/services/strategy_package/account_decision_worker.py"
+      "backend/services/strategy_package/account_decision_worker.py",
+      "backend/tests/strategy_package/test_account_decision_worker_identity.py",
+      "tests/aistock_validation/bugs/20261207_BUG-2312-role-worker-producer-signature-must-include-consumed-input-identity-help.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/strategy_package/account_decision_worker.py",
@@ -120,24 +127,28 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
     "fresh_process_evidence": [
       "X:\\AIstock_temp\\ADVISORY\\BUG-2312\\fresh-process-contract.json",
       "X:\\AIstock_temp\\ADVISORY\\BUG-2311\\real-database-acceptance-01.json"
     ],
-    "inference_basis": "planned_scope",
+    "health_ref": "http://127.0.0.1:8001/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "worker-scheduler"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "worker-scheduler",
     "target_ids": [
       "worker-scheduler"
-    ],
-    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
-    "health_ref": "http://127.0.0.1:8001/health",
-    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
-    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options"
+    ]
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P2",
