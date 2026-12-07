@@ -31,7 +31,9 @@ WITH latest AS (
 
 VERSION_COLUMNS = """list_version_id,program_id,binding_version_id,review_run_id,trade_date,
 previous_list_version_id,version_status,active_count,entered_count,held_count,exited_count,
-waiting_count,created_at,summary_json->'advisory_date_context' AS date_context"""
+waiting_count,created_at,summary_json->'advisory_date_context' AS date_context,
+summary_json->'historical_recommendation_prefixes' AS historical_prefixes,
+summary_json->>'historical_prefixes_sha256' AS historical_prefixes_sha256"""
 
 
 class ReadRepository:
@@ -126,6 +128,13 @@ class ReadRepository:
               AND trade_date=%s AND code=ANY(%s) AND action='ENTER' AND episode_id IS NOT NULL""",
             (program_id, version['list_version_id'], version['binding_version_id'],
              version['trade_date'], symbols)) if symbols else []
+
+    def adjustment_factors(self, symbols, days):
+        if not days:
+            return {}
+        rows = self.rows("""SELECT ts_code AS symbol,trade_date,adj_factor
+            FROM market.adj_factor WHERE ts_code=ANY(%s) AND trade_date=ANY(%s::date[])""", (symbols, days))
+        return {(r['symbol'], str(r['trade_date'])): r['adj_factor'] for r in rows}
 
     def calendar(self, start: date, end: date):
         return self.rows("""SELECT cal_date,is_trading FROM market.trading_calendar

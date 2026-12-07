@@ -6,6 +6,7 @@ No model execution, dataset configuration, SQL migration or service control.
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import json
 
 from backend.services.advisory_forward.repository import publication_timing
@@ -39,7 +40,29 @@ def publication(readback, frozen, program, binding):
     carried = [e for e in receipt.episode_snapshots
                if e.recommendation_state in {'ACTIVE', 'ACTIVE_AT_RANGE_END'}
                or (e.mark_json.get('signal_tracking') or {}).get('state') in {'PAUSED', 'EXIT_PENDING'}]
-    episodes = tuple(_core_episode(e) for e in carried)
+    episodes, prefixes = [], {}
+    for snapshot in carried:
+        core = _core_episode(snapshot)
+        mark = snapshot.mark_json
+        factor = Decimal(str(mark['current_adjustment_factor'])) if mark.get('current_adjustment_factor') else None
+        anchor = Decimal(str(mark['recommendation_anchor']))
+        if factor is not None and (not factor.is_finite() or factor <= 0):
+            raise ValueError('historical adjustment factor is invalid')
+        if not anchor.is_finite() or anchor <= 0:
+            raise ValueError('historical recommendation anchor is invalid')
+        prefix = {'schema_version': 'advisory_historical_recommendation_prefix_v1',
+            'start_date': str(snapshot.enter_decision_trade_date),
+            'consecutive_days': core.holding_trading_days + 1, 'normalized_anchor': str(anchor),
+            'source_factor': str(factor) if factor is not None else None,
+            'source_cutoff': str(readback.decision_trade_date),
+            'source_receipt_hash': readback.receipt_ref.semantic_content_hash}
+        prefixes[core.symbol] = prefix
+        episodes.append(replace(core, entry_price=float(anchor / factor) if factor is not None else None,
+            still_active_mark_price=float(mark['current_raw_reference_yuan'])
+            if mark.get('current_raw_reference_yuan') is not None else None,
+            return_bps=core.return_bps if factor is not None else None,
+            evidence={**(core.evidence or {}), 'historical_reference': prefix}))
+    episodes = tuple(episodes)
     if len({e.symbol for e in episodes}) != len(episodes):
         raise ValueError('handoff source contains duplicate recommendation state')
     state = {'policy_version': SIGNAL_RECOMMENDATION_POLICY, 'episodes': dump_episodes(episodes)}
@@ -80,6 +103,7 @@ def publication(readback, frozen, program, binding):
     if active != receipt.list_version.active_count or active > program.target_count:
         raise ValueError('handoff changed recommendation membership')
     summary = {'schema_version': 'advisory_forward_signal_summary_v1', 'signal_state': state,
+        'historical_recommendation_prefixes': prefixes, 'historical_prefixes_sha256': sha(prefixes),
         'recommendation_policy_version': SIGNAL_RECOMMENDATION_POLICY, 'historical_handoff': source,
         'target_shortfall': program.target_count - active,
         'paused_tracking_count': sum(tracking(e).get('state') in {'PAUSED', 'EXIT_PENDING'} for e in episodes),

@@ -109,10 +109,32 @@ def segments(program_id, selected_id, versions, items, calendar, symbols):
             through = min(str(selected['trade_date']), str(last['trade_date']))
             count = sum(trading is True and out['start_date'] <= day <= through for day, trading in facts.items())
             out.update(state='KNOWN', reason_code=None, consecutive_days=count)
+            prefixes = first.get('historical_prefixes')
+            if prefixes is not None and not isinstance(prefixes, dict):
+                out.update(state='UNKNOWN', reason_code='HISTORICAL_PREFIX_INVALID')
+                continue
+            prefix = (prefixes or {}).get(symbol)
+            if prefix is not None:
+                from backend.services.advisory_historical_range.canonical import canonical_json_sha256
+                try:
+                    prefix_date = date.fromisoformat(prefix['start_date'])
+                    anchor_valid = positive(float(prefix['normalized_anchor'])) is not None
+                    shape_valid = prefix_date <= date.fromisoformat(str(first['trade_date'])) and anchor_valid
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    shape_valid = False
+                if (first.get('historical_prefixes_sha256') != canonical_json_sha256(first['historical_prefixes'])
+                        or not shape_valid or not isinstance(prefix, dict)
+                        or prefix.get('schema_version') != 'advisory_historical_recommendation_prefix_v1'
+                        or type(prefix.get('consecutive_days')) is not int or prefix['consecutive_days'] < 1
+                        or prefix.get('start_date', '') > str(first['trade_date'])):
+                    out.update(state='UNKNOWN', reason_code='HISTORICAL_PREFIX_INVALID')
+                    continue
+                out.update(start_date=prefix['start_date'], historical_reference=prefix,
+                    consecutive_days=prefix['consecutive_days'] + count - 1)
     return result
 
 
-def value_segment(segment, quote, prices, now):
+def value_segment(segment, quote, prices, now, *, adjustments=None):
     out = dict(segment)
     if out['state'] != 'KNOWN':
         return out
@@ -137,6 +159,7 @@ def value_segment(segment, quote, prices, now):
         return None, None
 
     base, source = opening(start)
+    historical = out.get('historical_reference')
     ended = bool(end and (end < today or (end == today and now.time() >= time(9, 30))))
     out.update(base_price=base, base_source=source, state='ENDED' if ended else 'RECOMMENDED')
     if ended:
@@ -149,6 +172,21 @@ def value_segment(segment, quote, prices, now):
             return out
         mark = positive(quote.get('price')) if quote_date >= start else None
         out['valuation_date'] = quote.get('trade_date')
+    if historical is not None:
+        factor = positive((adjustments or {}).get((out['symbol'], out.get('valuation_date'))))
+        try:
+            anchor = positive(float(historical['normalized_anchor']))
+        except (TypeError, ValueError, KeyError):
+            anchor = None
+        out.update(base_price=anchor / factor if anchor and factor else None,
+            base_source='VERIFIED_HISTORICAL_NORMALIZED_ANCHOR', price_basis='ADJUSTED_HISTORICAL_REFERENCE')
+        if not anchor or not factor:
+            out.update(return_bps=None, reason_code='HISTORICAL_ADJUSTMENT_UNKNOWN')
+        elif not mark:
+            out.update(return_bps=None, reason_code='END_OPEN_MISSING' if ended else 'QUOTE_NOT_VALID_FOR_SEGMENT')
+        else:
+            out.update(return_bps=(mark * factor / anchor - 1) * 10000, reason_code=None)
+        return out
     if not base:
         out['reason_code'] = 'BASE_SUSPENDED' if source == 'SUSPENDED' else 'BASE_OPEN_MISSING'
     elif not mark:
@@ -182,7 +220,13 @@ class RecommendationReturns:
             prices = repo.open_prices(symbols, days)
         # No database connection or read transaction is held across TDX calls.
         quotes = self.quotes.get(raw)
+        adjustments = None
+        if any(v.get('historical_reference') for v in scopes.values()):
+            factor_days = sorted({q['trade_date'] for q in quotes['items'].values() if q.get('trade_date')}
+                | {v['end_date'] for v in scopes.values() if v.get('end_date') and v['end_date'] <= now.date().isoformat()})
+            with self.repository.transaction() as repo:
+                adjustments = repo.adjustment_factors(symbols, factor_days)
         return {**quotes, 'program_id': program_id, 'list_version_id': list_version_id,
                 'return_schema_version': 'advisory_recommendation_returns_v1',
-                'items': {s: {**q, 'recommendation': value_segment(scopes[s], q, prices, now)}
+                'items': {s: {**q, 'recommendation': value_segment(scopes[s], q, prices, now, adjustments=adjustments)}
                           for s, q in quotes['items'].items()}}
