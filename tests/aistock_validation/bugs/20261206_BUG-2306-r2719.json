@@ -8,7 +8,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2306",
-  "closed_at": null,
+  "closed_at": "2026-12-07T01:58:20.645350Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -33,19 +33,19 @@
   "expected": "A historical day uses its original native raw input cohort and yields the same factor values, model scores and native decisions regardless of later requested prediction dates; no training or manual dataset binding.",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261206_BUG-2306-r2719.json",
       "backend/services/strategy_package/account_decision_inference.py",
+      "backend/tests/strategy_package/test_account_decision_batch_cohort.py",
       "docs/architecture/r2719_strategy_package_f2_design_20261202.md",
-      "backend/tests/strategy_package/test_account_decision_batch_cohort.py"
+      "tests/aistock_validation/bugs/20261206_BUG-2306-r2719.json"
     ],
     "added_files": [
       "backend/tests/strategy_package/test_account_decision_batch_cohort.py"
     ],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261206_BUG-2306-r2719.json",
       "backend/services/strategy_package/account_decision_inference.py",
+      "backend/tests/strategy_package/test_account_decision_batch_cohort.py",
       "docs/architecture/r2719_strategy_package_f2_design_20261202.md",
-      "backend/tests/strategy_package/test_account_decision_batch_cohort.py"
+      "tests/aistock_validation/bugs/20261206_BUG-2306-r2719.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -120,8 +120,8 @@
   },
   "first_seen_at": "2026-12-06T21:25:53.740289Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "0eac771f6cce48c2a98e284075d5544a25c53365",
+  "fixed_at": "2026-12-06T22:11:35Z",
   "github_issue_number": 7549,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7549",
   "last_seen_at": "2026-12-06T21:25:53.740289Z",
@@ -129,6 +129,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7550",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -152,9 +153,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "tmp/issue_workflow/BUG-2306/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2306",
+      "business_smoke_semantic": {
+        "contract_id": "object_liveness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "c594789ce35850ed8ca366064f1630e63f981411e6078695c4c55ebf332ae93e",
+      "contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+      "expected_identity": "0eac771f6cce48c2a98e284075d5544a25c53365",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-07T01:57:27.431411Z",
+      "mode": "read_only",
+      "observed_identity": "0eac771f6cce48c2a98e284075d5544a25c53365",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "3ab83031e20e868f49ec59e74e88523e71706440c08c596f2760dff0229b1458",
+      "receipt_sha256": "4f0a3c91fc35c58175b7d4db5dc4a325afa8257462debddfd42661ab694314a8",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "57d84588289380cdbf62a213e97dcfe908bd639261a79e94ec07818f0400358e",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -164,7 +188,28 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2306",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "43a372403d556cea",
+    "recorded_at": "2026-12-06T22:13:21.888400Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "6d43195c224a5db5b3fff69c366cf374172d9db6",
+    "source_merge_commit": "0eac771f6cce48c2a98e284075d5544a25c53365",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7550",
+    "validation_evidence": [
+      "pytest backend/tests/strategy_package/test_account_decision_batch_cohort.py backend/tests/strategy_package/test_account_decision_contract.py -q -> 5 passed"
+    ],
+    "validation_evidence_digest": "17771ddb19230550c77398858268f2f048d29c8062b948cbcb187bbdaa99408b"
+  },
+  "status": "verified",
   "suspected_modules": [
     "strategy_package"
   ],
@@ -173,6 +218,9 @@
     "fingerprint": "4ec5cbc338f5fddf3178199c",
     "source_event_id": "FE-20261206-4ec5cbc338f5"
   },
+  "validation_evidence": [
+    "pytest backend/tests/strategy_package/test_account_decision_batch_cohort.py backend/tests/strategy_package/test_account_decision_contract.py -q -> 5 passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
