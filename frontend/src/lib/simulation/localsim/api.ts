@@ -27,7 +27,7 @@ export class LocalSimApiError extends Error {
   }
 }
 
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     cache: "no-store",
     ...init,
@@ -44,6 +44,40 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
     );
   }
   return payload as T;
+}
+
+const pendingReads = new Map<string, Promise<unknown>>();
+
+/** Share identical public reads across page mounts, polls and detail panels. */
+export function request<T>(path: string, init?: RequestInit): Promise<T> {
+  if (init && Object.keys(init).some(key => key !== "signal")) {
+    const result = fetchJson<T>(path, init);
+    if (init.method && init.method.toUpperCase() !== "GET") {
+      pendingReads.clear();
+      const clear = () => pendingReads.clear();
+      void result.then(clear, clear);
+    }
+    return result;
+  }
+  const signal = init?.signal;
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  let read = pendingReads.get(path) as Promise<T> | undefined;
+  if (!read) {
+    const pending = fetchJson<T>(path, { signal: AbortSignal.timeout(60_000) });
+    pendingReads.set(path, pending);
+    const remove = () => { if (pendingReads.get(path) === pending) pendingReads.delete(path); };
+    void pending.then(remove, remove);
+    read = pending;
+  }
+  if (!signal) return read;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    void read.then(
+      value => { signal.removeEventListener("abort", abort); resolve(value); },
+      error => { signal.removeEventListener("abort", abort); reject(error); },
+    );
+  });
 }
 
 const post = (payload: unknown): RequestInit => ({ method: "POST", body: JSON.stringify(payload) });

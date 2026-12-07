@@ -9,7 +9,9 @@ import io
 import json
 import secrets
 import time
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict, defaultdict
+from concurrent.futures import Future
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from threading import RLock
@@ -34,11 +36,15 @@ MAX_ROWS = 200_000
 _SIGNING_KEY = secrets.token_bytes(32)
 _CACHE: OrderedDict[tuple[str, str], tuple[float, dict]] = OrderedDict()
 _LOCK = RLock()
+_OVERVIEW_LOCK = RLock()
+_OVERVIEW_READS: dict[Callable, Future[WorkbenchOverview]] = {}
+_OVERVIEW_RECENT: OrderedDict[Callable, tuple[float, WorkbenchOverview]] = OrderedDict()
+_OVERVIEW_REUSE_SECONDS = 5
 READ_COLUMNS = {
     "snapshots": "snapshot_id,run_id,portfolio_id,trade_date,cash,market_value,nav,position_count,snapshot_time,metadata",
     "positions": "position_id,run_id,portfolio_id,trade_date,symbol,stock_name,quantity,available_quantity,avg_cost,market_price,market_value",
     "orders": "order_id,run_id,portfolio_id,symbol,stock_name,side,quantity,limit_price,status,filled_quantity,created_at,updated_at",
-    "cash": "cash_id,run_id,portfolio_id,fill_id,trade_date,symbol,stock_name,side,notional,fee,cash_delta,cash_after,created_at",
+    "cash": "cash_id,run_id,portfolio_id,fill_id,trade_date,symbol,stock_name,side,notional::text,fee::text,cash_delta::text,cash_after::text,created_at",
     "runs": "run_id,portfolio_id,trade_date,status,started_at,completed_at,md5(COALESCE(runtime_config::text,'')) AS runtime_identity",
     "fills": "fill_id,run_id,order_id,symbol,stock_name,side,quantity,price,trade_time,created_at",
     "events": "event_id,run_id,order_id,event_type,event_time,reason",
@@ -50,6 +56,27 @@ VALUATION_COLUMNS = """run_id, status, trade_date, updated_at,
         'projection_payload',jsonb_build_object('marks',run_payload_json->'local_sim_projection_outbox_v1'->'projection_payload'->'marks')) AS outbox,
     CASE WHEN run_payload_json->'local_sim_valuation_completion_v1' IS NOT NULL
         THEN jsonb_build_object('marks',run_payload_json->'local_sim_valuation_completion_v1'->'marks') END AS completion"""
+REPLAY_COLUMNS = """replay_job_id,status,start_trade_date,end_trade_date,next_trade_date,completed_trade_date,
+    activation_trade_date,historical_source_id,failure_code,created_at,updated_at"""
+FLOAT_FIELDS = {
+    "snapshots": ("cash", "market_value", "nav"),
+    "positions": ("avg_cost", "market_price", "market_value"),
+    "fills": ("price",),
+    "orders": ("limit_price",),
+}
+OVERVIEW_ACCOUNTS_SQL = """SELECT a.account_id, a.account_name, a.initial_capital::text, a.created_at, a.status,
+        a.manifest_sha256 AS account_manifest_sha256, p.manifest_sha256, p.manifest_json,
+        old.initial_cash::text AS legacy_initial_cash, p.display_name, p.package_name,
+        COALESCE(n.ledger_scope_id,l.ledger_scope_id) AS ledger_scope_id, n.scope_kind,
+        j.status AS replay_status, j.completed_trade_date, j.next_trade_date, j.failure_code,
+        j.start_trade_date, j.end_trade_date, j.historical_source_id, j.activation_trade_date
+    FROM paper_v2.simulation_account_v1 a
+    LEFT JOIN strategy_pkg.package p ON p.package_id = a.package_id
+    LEFT JOIN paper_v2.simulation_ledger_scope_v1 n ON n.native_account_id = a.account_id
+    LEFT JOIN paper_v2.legacy_localsim_account_lineage_v1 l ON l.account_id = a.account_id
+    LEFT JOIN paper_v2.portfolio old ON old.portfolio_id = COALESCE(n.ledger_scope_id,l.ledger_scope_id)
+    LEFT JOIN LATERAL (SELECT * FROM paper_v2.localsim_replay_job_v1 r WHERE r.simulation_account_id = a.account_id
+        ORDER BY created_at DESC, replay_job_id DESC LIMIT 1) j ON TRUE"""
 
 
 def money(value: Any) -> Decimal:
@@ -98,22 +125,92 @@ def _unpack(value: str) -> dict:
         raise RuntimeConfigInvalidError("分页已失效，请重新查询") from exc
 
 
+class _PnlIndex:
+    """Index one account snapshot for every point on its daily curve."""
+
+    def __init__(self, data: dict, is_close: Callable[[dict], bool]):
+        self.snapshots = sorted(
+            (s for s in data["snapshots"] if is_close(s)), key=lambda s: day(s["trade_date"]),
+        )
+        self.dates = [day(s["trade_date"]) for s in self.snapshots]
+        self.calendar = sorted(day(row["cal_date"]) for row in data["calendar"])
+        self.run_dates = {row["run_id"]: day(row["trade_date"]) for row in data["runs"]}
+        self.positions: dict[tuple[str, str], list[dict]] = defaultdict(list)
+        self.cash: dict[str, list[dict]] = defaultdict(list)
+        self.fills: dict[str, list[dict]] = defaultdict(list)
+        for row in data["positions"]:
+            self.positions[row["run_id"], day(row["trade_date"])].append(row)
+        for row in data["cash"]:
+            self.cash[day(row["trade_date"])].append(row)
+        for row in data["fills"]:
+            self.fills[self.run_dates.get(row["run_id"], day(row["trade_time"]))].append(row)
+        self.first_fact = min((day(row["trade_date"]) for row in (*data["runs"], *data["cash"])), default=None)
+
+
 class LocalSimWorkbenchService:
     def __init__(self, *, repository: Any, conn_factory: Callable | None = None):
         self.repository = repository
         self.conn_factory = conn_factory or (lambda: get_conn(autocommit=False, manage_transaction=True))
+        self._overview_source = conn_factory or get_conn
 
     @staticmethod
-    def _read(cur: Any, sql: str, params: tuple = ()) -> list[dict]:
-        cur.execute(sql + " LIMIT %s", (*params, MAX_ROWS + 1))
-        rows = [dict(r) for r in cur.fetchall()]
-        if len(rows) > MAX_ROWS:
-            raise DataUnavailableError("账户历史超过本次安全读取容量，请联系模拟盘维护人员扩展查询容量；未返回截断结果")
+    def _read_snapshot(cur: Any, *, account_id: str | None = None, scope_id: str | None = None,
+                       package_id: str | None = None) -> dict[str, list[dict]]:
+        """Read each fact relation once in one statement against one database snapshot."""
+        if account_id is None:
+            scope_query = """account_rows AS MATERIALIZED (""" + OVERVIEW_ACCOUNTS_SQL + """),
+                scopes AS (SELECT DISTINCT ledger_scope_id FROM account_rows WHERE ledger_scope_id IS NOT NULL)"""
+            extra = {"accounts": "SELECT * FROM account_rows ORDER BY created_at, account_id"}
+            params: tuple = ()
+        else:
+            scope_query = "scopes AS (SELECT %s::text AS ledger_scope_id)"
+            extra = {
+                "orders": f"SELECT {READ_COLUMNS['orders']} FROM paper_v2.orders WHERE portfolio_id IN (SELECT ledger_scope_id FROM scopes)",
+                "events": f"SELECT {READ_COLUMNS['events']} FROM paper_v2.order_events WHERE run_id IN (SELECT run_id FROM scoped_runs)",
+                "replays": f"SELECT {REPLAY_COLUMNS} FROM paper_v2.localsim_replay_job_v1 WHERE simulation_account_id = %s ORDER BY created_at DESC, replay_job_id DESC",
+                "package": "SELECT display_name, package_name, manifest_sha256, manifest_json FROM strategy_pkg.package WHERE package_id = %s",
+                "capital_origin": "SELECT initial_cash::text FROM paper_v2.portfolio WHERE portfolio_id IN (SELECT ledger_scope_id FROM scopes)",
+            }
+            params = (scope_id, account_id, package_id)
+        where_scope = "portfolio_id IN (SELECT ledger_scope_id FROM scopes)"
+        valuation_scope = " AND strategy_id IN (SELECT ledger_scope_id FROM scopes)" if account_id is None else ""
+        query = f"""WITH {scope_query},
+            scoped_runs AS MATERIALIZED (SELECT {READ_COLUMNS['runs']} FROM paper_v2.run WHERE {where_scope} LIMIT {MAX_ROWS + 1}),
+            scoped_snapshots AS MATERIALIZED (SELECT {READ_COLUMNS['snapshots']} FROM paper_v2.daily_snapshots WHERE {where_scope} LIMIT {MAX_ROWS + 1}),
+            date_bounds AS (SELECT min(trade_date) AS first_day, max(trade_date) AS last_day FROM
+                (SELECT trade_date FROM scoped_snapshots UNION ALL SELECT trade_date FROM scoped_runs) AS days)
+            """
+        sources = {
+            "snapshots": "SELECT * FROM scoped_snapshots",
+            "positions": f"SELECT {READ_COLUMNS['positions']} FROM paper_v2.positions WHERE {where_scope}",
+            "cash": f"SELECT {READ_COLUMNS['cash']} FROM paper_v2.cash_ledger WHERE {where_scope}",
+            "runs": "SELECT * FROM scoped_runs",
+            "fills": f"SELECT {READ_COLUMNS['fills']} FROM paper_v2.fills WHERE run_id IN (SELECT run_id FROM scoped_runs)",
+            "valuation": f"SELECT {VALUATION_COLUMNS} FROM paper_v2.simulation_daily_run WHERE run_id IN (SELECT run_id FROM scoped_runs){valuation_scope}",
+            "calendar": """SELECT cal_date FROM market.trading_calendar, date_bounds
+                WHERE is_trading = TRUE AND cal_date BETWEEN first_day AND last_day ORDER BY cal_date""",
+            **extra,
+        }
+        cur.execute(query + " UNION ALL ".join(
+            f"SELECT '{kind}' AS kind, row_to_json(fact)::text AS payload FROM ({statement} LIMIT {MAX_ROWS + 1}) fact"
+            for kind, statement in sources.items()
+        ), params)
+        rows: dict[str, list[dict]] = {kind: [] for kind in sources}
+        for record in cur:
+            group = rows[record["kind"]]
+            if len(group) == MAX_ROWS:
+                raise DataUnavailableError("账户历史超过本次安全读取容量，请联系模拟盘维护人员扩展查询容量；未返回截断结果")
+            row = json.loads(record["payload"])
+            for name in FLOAT_FIELDS.get(record["kind"], ()):
+                if row.get(name) is not None:
+                    row[name] = float(row[name])
+            if record["kind"] == "snapshots" and row.get("snapshot_time"):
+                row["snapshot_time"] = datetime.fromisoformat(row["snapshot_time"])
+            group.append(row)
         return rows
 
     def _load(self, account_id: str, version: str | None = None) -> dict:
-        account = self.repository.get_account(account_id)
-        scope = self.repository.resolve_ledger_scope_for_account(account_id)
+        account, scope = self.repository.get_account_and_ledger_scope(account_id)
         if version:
             with _LOCK:
                 saved = _CACHE.get((account_id, version))
@@ -125,34 +222,16 @@ class LocalSimWorkbenchService:
             cur.execute("SET LOCAL statement_timeout = '20s'")
             data = {"account": account.model_dump(mode="json"), "scope": scope.ledger_scope_id,
                     "native": str(getattr(scope.scope_kind, "value", scope.scope_kind)) == "SUCCESSOR_NATIVE"}
-            for name, table, where in (
-                ("snapshots", "daily_snapshots", "portfolio_id = %s"),
-                ("positions", "positions", "portfolio_id = %s"),
-                ("orders", "orders", "portfolio_id = %s"),
-                ("cash", "cash_ledger", "portfolio_id = %s"),
-                ("runs", "run", "portfolio_id = %s"),
-                ("fills", "fills", "run_id IN (SELECT run_id FROM paper_v2.run WHERE portfolio_id = %s)"),
-                ("events", "order_events", "run_id IN (SELECT run_id FROM paper_v2.run WHERE portfolio_id = %s)"),
-            ):
-                data[name] = self._read(cur, f"SELECT {READ_COLUMNS[name]} FROM paper_v2.{table} WHERE {where}", (data["scope"],))
-            data["replays"] = self._read(cur, "SELECT replay_job_id,status,start_trade_date,end_trade_date,next_trade_date,completed_trade_date,activation_trade_date,historical_source_id,failure_code,created_at,updated_at FROM paper_v2.localsim_replay_job_v1 WHERE simulation_account_id = %s ORDER BY created_at DESC, replay_job_id DESC", (account_id,))
-            data["valuation"] = self._read(cur, f"""SELECT {VALUATION_COLUMNS}
-                FROM paper_v2.simulation_daily_run WHERE run_id IN
-                (SELECT run_id FROM paper_v2.run WHERE portfolio_id = %s)""", (data["scope"],))
-            cur.execute("SELECT display_name, package_name, manifest_sha256, manifest_json FROM strategy_pkg.package WHERE package_id = %s", (account.package_id,))
-            data["package"] = dict(cur.fetchone() or {})
-            cur.execute("SELECT initial_cash FROM paper_v2.portfolio WHERE portfolio_id = %s", (data["scope"],))
-            data["capital_origin"] = dict(cur.fetchone() or {})
-            dates = [day(s["trade_date"]) for s in [*data["snapshots"], *data["runs"]]]
-            if dates:
-                data["calendar"] = self._read(cur, "SELECT cal_date FROM market.trading_calendar WHERE is_trading = TRUE AND cal_date BETWEEN %s AND %s ORDER BY cal_date", (min(dates), max(dates)))
-            else:
-                data["calendar"] = []
+            captured = self._read_snapshot(cur, account_id=account_id, scope_id=data["scope"], package_id=account.package_id)
+            data["package"] = next(iter(captured.pop("package")), {})
+            data["capital_origin"] = next(iter(captured.pop("capital_origin")), {})
+            data.update(captured)
         # Include all committed facts, not only the latest timestamp. Old-day revaluation invalidates the set.
         digest_data = {k: sorted(v, key=lambda r: json.dumps(r, sort_keys=True, default=str)) if isinstance(v, list) else v for k, v in data.items()}
         data["version"] = hashlib.sha256(json.dumps(digest_data, sort_keys=True, default=str).encode()).hexdigest()
         if version and version != data["version"]:
             _fail("经济数据集合已更新，请重新读取账户后查询")
+        data["_pnl_lock"] = RLock()
         with _LOCK:
             _CACHE[(account_id, data["version"])] = (time.monotonic(), data)
             _CACHE.move_to_end((account_id, data["version"]))
@@ -171,10 +250,12 @@ class LocalSimWorkbenchService:
         return local.date().isoformat() == day(snapshot["trade_date"]) and (local.hour, local.minute) >= (15, 0)
 
     @staticmethod
-    def _positions(data: dict, snap: dict | None) -> tuple[dict[str, dict], bool]:
+    def _positions(data: dict, snap: dict | None, index: _PnlIndex | None = None) -> tuple[dict[str, dict], bool]:
         if snap is None:
             return {}, True
-        rows = [p for p in data["positions"] if p["run_id"] == snap["run_id"] and day(p["trade_date"]) == day(snap["trade_date"])]
+        key = snap["run_id"], day(snap["trade_date"])
+        rows = (index.positions.get(key, []) if index is not None else
+                [p for p in data["positions"] if p["run_id"] == key[0] and day(p["trade_date"]) == key[1]])
         positions = {p["symbol"]: p for p in rows}
         complete = len(positions) == len(rows) == snap["position_count"]
         if complete:
@@ -283,7 +364,8 @@ class LocalSimWorkbenchService:
              end: date | None = None, as_of: date | None = None, security: str | None = None,
              side: str | None = None, status: str | None = None, group_by: str = "date",
              order_key: str | None = None, search: str | None = None, sort: str = "time", descending: bool = True,
-             cursor: str | None = None, page_size: int = 50, snapshot_set: str | None = None) -> WorkbenchResult:
+             cursor: str | None = None, page_size: int = 50, snapshot_set: str | None = None,
+             _captured: dict | None = None) -> WorkbenchResult:
         if start and end and start > end:
             _fail("开始日期不能晚于结束日期")
         if group_by not in {"date", "security"} or not 1 <= page_size <= 200:
@@ -298,7 +380,10 @@ class LocalSimWorkbenchService:
             _fail("分页集合与当前查询不一致，请重新查询")
         if previous and previous.get("filters") != filters:
             _fail("筛选条件已改变，请从第一页查询")
-        data = self._load(account_id, previous["version"] if previous else snapshot_set)
+        requested_version = previous["version"] if previous else snapshot_set
+        data = _captured if _captured is not None else self._load(account_id, requested_version)
+        if requested_version and data["version"] != requested_version:
+            _fail("经济数据集合已更新，请重新读取账户后查询")
         summary = self._summary(data)
         warnings: list[str] = []
         rows: list[WorkbenchRow] = []
@@ -403,30 +488,42 @@ class LocalSimWorkbenchService:
             warnings=list(dict.fromkeys(warnings)), missing_dates=missing, requested_start=str(start) if start else None,
             requested_end=str(end) if end else None, actual_start=actual_start, actual_end=actual_end)
 
-    def _pnl(self, data: dict, start: date | None, end: date | None, group_by: str) -> tuple:
-        snaps = sorted((s for s in data["snapshots"] if self._is_close(s)), key=lambda s: day(s["trade_date"]))
-        selected = [s for s in snaps if (not start or day(s["trade_date"]) >= str(start)) and (not end or day(s["trade_date"]) <= str(end))]
+    def _pnl(self, data: dict, start: date | None, end: date | None, group_by: str,
+             *, index: _PnlIndex | None = None) -> tuple:
+        if index is None:
+            lock = data.get("_pnl_lock")
+            if lock is None:
+                index = _PnlIndex(data, self._is_close)
+            else:
+                with lock:
+                    index = data.get("_pnl_index")
+                    if index is None:
+                        index = data["_pnl_index"] = _PnlIndex(data, self._is_close)
+        first = bisect_left(index.dates, start.isoformat()) if start else 0
+        last = bisect_right(index.dates, end.isoformat()) if end else len(index.dates)
+        selected = index.snapshots[first:last]
         if not selected:
             return [], ["所选区间没有已完成收盘估值"], [], {}
         begin, finish = day(selected[0]["trade_date"]), day(selected[-1]["trade_date"])
-        calendar = [day(r["cal_date"]) for r in data["calendar"]]
+        calendar = index.calendar
         requested_start, requested_end = str(start) if start else begin, str(end) if end else finish
-        missing = sorted(set(d for d in calendar if requested_start <= d <= requested_end) - {day(s["trade_date"]) for s in selected})
+        covered_dates = calendar[bisect_left(calendar, requested_start):bisect_right(calendar, requested_end)]
+        missing = sorted(set(covered_dates) - set(index.dates[first:last]))
         warnings = ["区间缺少交易日估值，不能视为完整收益"] if missing else []
-        if requested_end > finish or requested_start < min(calendar or [begin]):
+        if requested_end > finish or requested_start < (calendar[0] if calendar else begin):
             warnings.append("请求区间超出已完成估值覆盖，以下仅显示可用部分")
-        previous = [s for s in snaps if day(s["trade_date"]) < begin]
-        opening = previous[-1] if previous else None
-        native_start = (opening is None and data["native"] and selected[0] == snaps[0]
-            and not any(day(c["trade_date"]) < begin for c in data["cash"])
-            and not any(day(r["trade_date"]) < begin for r in data["runs"]))
+        opening = index.snapshots[first - 1] if first else None
+        native_start = opening is None and data["native"] and (index.first_fact is None or index.first_fact >= begin)
         opening_nav = money(opening["nav"]) if opening else money(data["account"]["initial_capital"]) if native_start else None
         opening_cash = money(opening["cash"]) if opening else opening_nav
-        op, op_complete = self._positions(data, opening)
-        ep, ep_complete = self._positions(data, selected[-1])
-        cash = [c for c in data["cash"] if begin <= day(c["trade_date"]) <= finish]
-        run_dates = {r["run_id"]: day(r["trade_date"]) for r in data["runs"]}
-        fills = [f for f in data["fills"] if begin <= run_dates.get(f["run_id"], day(f["trade_time"])) <= finish]
+        op, op_complete = self._positions(data, opening, index)
+        ep, ep_complete = self._positions(data, selected[-1], index)
+        run_dates = index.run_dates
+        if begin == finish:
+            cash, fills = index.cash.get(begin, []), index.fills.get(begin, [])
+        else:
+            cash = [c for c in data["cash"] if begin <= day(c["trade_date"]) <= finish]
+            fills = [f for f in data["fills"] if begin <= run_dates.get(f["run_id"], day(f["trade_time"])) <= finish]
         fill_by_id = {f["fill_id"]: f for f in fills}
         cash_known = (len(fill_by_id) == len(fills) == len(cash)
             and {c.get("fill_id") for c in cash} == set(fill_by_id)
@@ -447,8 +544,9 @@ class LocalSimWorkbenchService:
         inventory_balanced = all(int(ep.get(s, {}).get("quantity", 0))-int(op.get(s, {}).get("quantity", 0)) == quantities[s] for s in set(op)|set(ep)|set(quantities))
         delta = sum((money(c["cash_delta"]) for c in cash), ZERO)
         cash_balanced = opening_cash is not None and abs(money(selected[-1]["cash"])-opening_cash-delta) <= Decimal("0.02")
-        prior_calendar = [d for d in calendar if d < begin]
-        opening_adjacent = native_start or not prior_calendar or opening is not None and day(opening["trade_date"]) == max(prior_calendar)
+        previous_day = bisect_left(calendar, begin)
+        opening_adjacent = (native_start or not previous_day
+                            or opening is not None and day(opening["trade_date"]) == calendar[previous_day - 1])
         complete = op_complete and ep_complete and opening_nav is not None and cash_known and cash_balanced and inventory_balanced and opening_adjacent and not missing
         if not complete:
             warnings.append("期初、持仓或资金归属证据不完整；不可计算的分项保持未知")
@@ -493,7 +591,7 @@ class LocalSimWorkbenchService:
         else:
             for snap in selected:
                 d = day(snap["trade_date"])
-                _, ws, _, ms = self._pnl(data, date.fromisoformat(d), date.fromisoformat(d), "security")
+                _, ws, _, ms = self._pnl(data, date.fromisoformat(d), date.fromisoformat(d), "security", index=index)
                 rows.append(WorkbenchRow(key=d, date=d, value=text(snap["nav"]), pnl=ms.get("pnl"), fees=ms.get("fees"),
                     opening_value=ms.get("opening_nav"), cash_delta=ms.get("net_flows"),
                     realized=ms.get("realized"), unrealized_change=ms.get("unrealized_change"), known=not ws))
@@ -502,43 +600,53 @@ class LocalSimWorkbenchService:
         return rows, warnings, missing, metrics
 
     def overview(self) -> WorkbenchOverview:
+        with _OVERVIEW_LOCK:
+            recent = _OVERVIEW_RECENT.get(self._overview_source)
+            if recent and time.monotonic() - recent[0] < _OVERVIEW_REUSE_SECONDS:
+                return recent[1]
+            read = _OVERVIEW_READS.get(self._overview_source)
+            if read is None:
+                read = Future()
+                _OVERVIEW_READS[self._overview_source] = read
+                reader = True
+            else:
+                reader = False
+        if not reader:
+            return read.result()
+        try:
+            result = self._calculate_overview()
+        except BaseException as exc:
+            read.set_exception(exc)
+            raise
+        else:
+            with _OVERVIEW_LOCK:
+                _OVERVIEW_RECENT[self._overview_source] = (time.monotonic(), result)
+                _OVERVIEW_RECENT.move_to_end(self._overview_source)
+                while len(_OVERVIEW_RECENT) > 8:
+                    _OVERVIEW_RECENT.popitem(last=False)
+            read.set_result(result)
+            return result
+        finally:
+            with _OVERVIEW_LOCK:
+                _OVERVIEW_READS.pop(self._overview_source, None)
+
+    def _calculate_overview(self) -> WorkbenchOverview:
         with self.conn_factory() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             cur.execute("SET LOCAL statement_timeout = '20s'")
-            records = self._read(cur, """SELECT a.account_id, a.account_name, a.initial_capital, a.created_at, a.status,
-                a.manifest_sha256 AS account_manifest_sha256, p.manifest_sha256, p.manifest_json,
-                old.initial_cash AS legacy_initial_cash,
-                p.display_name, p.package_name, s.nav, s.cash, s.market_value, s.snapshot_time, s.position_count,
-                COALESCE(n.ledger_scope_id,l.ledger_scope_id) AS ledger_scope_id, n.scope_kind,
-                j.status AS replay_status, j.completed_trade_date, j.next_trade_date, j.failure_code,
-                j.start_trade_date, j.end_trade_date, j.historical_source_id, j.activation_trade_date
-                FROM paper_v2.simulation_account_v1 a
-                LEFT JOIN strategy_pkg.package p ON p.package_id = a.package_id
-                LEFT JOIN paper_v2.simulation_ledger_scope_v1 n ON n.native_account_id = a.account_id
-                LEFT JOIN paper_v2.legacy_localsim_account_lineage_v1 l ON l.account_id = a.account_id
-                LEFT JOIN paper_v2.portfolio old ON old.portfolio_id = COALESCE(n.ledger_scope_id,l.ledger_scope_id)
-                LEFT JOIN LATERAL (SELECT * FROM paper_v2.daily_snapshots d WHERE d.portfolio_id = COALESCE(n.ledger_scope_id,l.ledger_scope_id)
-                    ORDER BY trade_date DESC LIMIT 1) s ON TRUE
-                LEFT JOIN LATERAL (SELECT * FROM paper_v2.localsim_replay_job_v1 r WHERE r.simulation_account_id = a.account_id
-                    ORDER BY created_at DESC, replay_job_id DESC LIMIT 1) j ON TRUE
-                ORDER BY a.created_at, a.account_id""")
-            scopes = list({r["ledger_scope_id"] for r in records if r["ledger_scope_id"]})
-            batches = {}
-            for name, table in (("snapshots", "daily_snapshots"), ("positions", "positions"), ("cash", "cash_ledger"), ("runs", "run")):
-                batches[name] = self._read(cur, f"SELECT {READ_COLUMNS[name]} FROM paper_v2.{table} WHERE portfolio_id = ANY(%s)", (scopes,))
-            fill_columns = ",".join("f."+column for column in READ_COLUMNS["fills"].split(","))
-            batches["fills"] = self._read(cur, f"SELECT {fill_columns}, r.portfolio_id FROM paper_v2.fills f JOIN paper_v2.run r USING (run_id) WHERE r.portfolio_id = ANY(%s)", (scopes,))
-            batches["valuation"] = self._read(cur, f"""SELECT v.*, r.portfolio_id FROM
-                (SELECT {VALUATION_COLUMNS} FROM paper_v2.simulation_daily_run WHERE strategy_id = ANY(%s)) v
-                JOIN paper_v2.run r USING (run_id)""", (scopes,))
-            dates = [day(s["trade_date"]) for s in [*batches["snapshots"], *batches["runs"]]]
-            calendar = self._read(cur, "SELECT cal_date FROM market.trading_calendar WHERE is_trading = TRUE AND cal_date BETWEEN %s AND %s ORDER BY cal_date", (min(dates), max(dates))) if dates else []
+            batches = self._read_snapshot(cur)
+        records = batches.pop("accounts")
+        calendar = batches.pop("calendar")
         if len({r["account_id"] for r in records}) != len(records):
             raise DataUnavailableError("账户账本关联不唯一，请先核对归属")
-        scoped: dict[str, dict[str, list]] = {s: {k: [] for k in batches} for s in scopes}
+        scoped: dict[str, dict[str, list]] = {
+            r["ledger_scope_id"]: {k: [] for k in batches} for r in records if r["ledger_scope_id"]
+        }
+        run_scopes = {r["run_id"]: r["portfolio_id"] for r in batches["runs"]}
         for key, items in batches.items():
             for item in items:
-                scoped[item["portfolio_id"]][key].append(item)
+                scope = run_scopes[item["run_id"]] if key in {"fills", "valuation"} else item["portfolio_id"]
+                scoped[scope][key].append(item)
         counts: dict[str, int] = {}
         total_names: dict[str, int] = {}
         for r in records:
@@ -598,13 +706,14 @@ class LocalSimWorkbenchService:
             "realized": "已实现费用前", "unrealized_change": "浮盈变动", "opening_quantity": "期初数量", "closing_quantity": "期末数量",
             "buy_quantity": "区间买入数量", "sell_quantity": "区间卖出数量", "buy_amount": "区间买入金额", "sell_amount": "区间卖出金额", "description": "业务说明"}
         collected = []
-        first = self.view(account_id, kind, page_size=200, **params)
+        captured = self._load(account_id, params.get("snapshot_set"))
+        first = self.view(account_id, kind, page_size=200, _captured=captured, **params)
         page = first
         while True:
             collected.extend(page.items)
             if not page.next_cursor:
                 break
-            page = self.view(account_id, kind, page_size=200, cursor=page.next_cursor, **params)
+            page = self.view(account_id, kind, page_size=200, cursor=page.next_cursor, _captured=captured, **params)
         out = io.StringIO(newline="")
         writer = csv.writer(out)
         writer.writerow([self._csv_cell(v) for v in ["模拟盘账户", first.summary.name, "策略", first.summary.strategy]])

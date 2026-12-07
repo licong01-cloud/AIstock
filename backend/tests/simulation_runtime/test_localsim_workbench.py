@@ -1,6 +1,7 @@
 from copy import deepcopy
 from datetime import UTC, date, datetime
 from decimal import Decimal
+import json
 
 import pytest
 
@@ -363,14 +364,24 @@ def test_order_association_contains_all_partial_fills_without_cross_order_rows()
     assert service.view("a", "trades", order_key="another-account-order").total_count == 0
 
 
-def test_full_csv_has_more_than_two_pages_and_safe_account_metadata():
+def test_full_csv_has_more_than_two_pages_and_safe_account_metadata(monkeypatch):
     data = facts()
     data["account"]["account_name"] = "=测试账户"
     original = data["fills"][0]
     original_cash = data["cash"][0]
     data["fills"] = [{**original, "fill_id": f"fill_{n}"} for n in range(451)]
     data["cash"] = [{**original_cash, "cash_id": n, "fill_id": f"fill_{n}"} for n in range(451)]
-    output = Service(data).export("a", "trades")
+    service = Service(data)
+    load = service._load
+    reads = []
+
+    def capture(account_id, version=None):
+        reads.append(account_id)
+        return load(account_id, version)
+
+    monkeypatch.setattr(service, "_load", capture)
+    output = service.export("a", "trades")
+    assert reads == ["a"]
     assert output.count("测试证券") == 451
     assert "'=测试账户" in output
     assert "600000.SH" not in output and "fill_" not in output
@@ -400,13 +411,13 @@ def test_resource_cap_refuses_truncation(monkeypatch):
 
     class Cursor:
         def execute(self, sql, args):
-            assert args[-1] == 2
+            assert "LIMIT 2" in sql
 
-        def fetchall(self):
-            return [{"x": 1}, {"x": 2}]
+        def __iter__(self):
+            return iter([{"kind": "snapshots", "payload": "{}"}] * 2)
 
     with pytest.raises(DataUnavailableError):
-        LocalSimWorkbenchService._read(Cursor(), "SELECT 1")
+        LocalSimWorkbenchService._read_snapshot(Cursor())
 
 
 def test_realtime_aggregate_excludes_historical_and_misaligned_economic_clocks():
@@ -428,6 +439,33 @@ def test_realtime_aggregate_excludes_historical_and_misaligned_economic_clocks()
     assert r.nav == "10190" and r.pnl == "190" and r.return_pct == "1.900"
 
 
+def test_same_overview_is_shared_until_the_read_window_expires(monkeypatch):
+    from backend.services.simulation_runtime import localsim_workbench as module
+    from backend.services.simulation_runtime.localsim_workbench_models import WorkbenchOverview
+
+    now = 1.0
+    def factory():
+        raise AssertionError("instrumented overview should not open a DB connection")
+
+    first = LocalSimWorkbenchService(repository=None, conn_factory=factory)
+    second = LocalSimWorkbenchService(repository=None, conn_factory=factory)
+    results = []
+
+    def read():
+        result = WorkbenchOverview(items=[], generated_at=str(now), complete=True)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(module.time, "monotonic", lambda: now)
+    monkeypatch.setattr(first, "_calculate_overview", read)
+    monkeypatch.setattr(second, "_calculate_overview", read)
+    assert first.overview() == second.overview()
+    assert len(results) == 1
+    now += module._OVERVIEW_REUSE_SECONDS
+    assert second.overview().generated_at != results[0].generated_at
+    assert len(results) == 2
+
+
 def test_repeatable_read_cache_and_cursor_pin_old_facts_but_revalidate_account_scope(monkeypatch):
     from types import SimpleNamespace
     from backend.services.simulation_runtime import localsim_workbench as module
@@ -439,13 +477,10 @@ def test_repeatable_read_cache_and_cursor_pin_old_facts_but_revalidate_account_s
     class Repository:
         calls = 0
 
-        def get_account(self, account_id):
+        def get_account_and_ledger_scope(self, account_id):
             assert account_id == "a"
             self.calls += 1
-            return SimpleNamespace(package_id="p", model_dump=lambda **_: deepcopy(data["account"]))
-
-        def resolve_ledger_scope_for_account(self, account_id):
-            return scope
+            return SimpleNamespace(package_id="p", model_dump=lambda **_: deepcopy(data["account"])), scope
 
     class Cursor:
         rows = []
@@ -461,35 +496,18 @@ def test_repeatable_read_cache_and_cursor_pin_old_facts_but_revalidate_account_s
             self.rows = []
             if sql.startswith("SET"):
                 return
-            assert sql.lstrip().startswith("SELECT")
-            if "strategy_pkg.package" in sql:
-                self.rows = [deepcopy(data["package"])]
-                return
-            if "simulation_daily_run" in sql:
-                return
-            mapping = {
-                "daily_snapshots": "snapshots",
-                "positions": "positions",
-                "orders": "orders",
-                "cash_ledger": "cash",
-                "run": "runs",
-                "fills": "fills",
-                "order_events": "events",
-                "localsim_replay_job_v1": "replays",
-            }
-            for table, key in mapping.items():
-                if "FROM paper_v2." in sql and sql.split("FROM paper_v2.", 1)[1].split()[0] == table:
-                    assert args[0] in {scope.ledger_scope_id, "a"}
-                    self.rows = deepcopy(data[key])
-                    return
-            if "market.trading_calendar" in sql:
-                self.rows = deepcopy(data["calendar"])
+            assert sql.startswith("WITH")
+            assert args == (scope.ledger_scope_id, "a", "p")
+            values = {"package": [data["package"]], **{
+                name: data[name] for name in (
+                    "snapshots", "positions", "orders", "cash", "runs", "fills", "events", "replays", "calendar",
+                )
+            }}
+            self.rows = [{"kind": kind, "payload": json.dumps(row, default=str)}
+                         for kind, rows in values.items() for row in rows]
 
-        def fetchall(self):
-            return self.rows
-
-        def fetchone(self):
-            return self.rows[0] if self.rows else None
+        def __iter__(self):
+            return iter(self.rows)
 
     class Connection:
         def __enter__(self):
@@ -511,6 +529,7 @@ def test_repeatable_read_cache_and_cursor_pin_old_facts_but_revalidate_account_s
     frozen = service.view("a", "trades", page_size=1, cursor=first.next_cursor)
     assert frozen.snapshot_set == old and len(frozen.items) == 1
     assert repo.calls == 3
+    assert sum(sql.startswith("WITH") for sql, _ in queries) == 2
     assert sum("REPEATABLE READ, READ ONLY" in sql for sql, _ in queries) == 2
     scope.ledger_scope_id = "changed-authority-scope"
     with pytest.raises(RuntimeConfigInvalidError):

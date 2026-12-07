@@ -32,6 +32,9 @@ async function mock(page:Page,state:State){
     if(path.endsWith("/cutover-readiness"))return json(route,{readiness:readiness()});
     if(path.includes("scheduler/verification-status"))return json(route,{scheduler:{running:true,thread_alive:true,scheduler_loop_health:{status:"HEALTHY"},current_trade_date_blockers:{trade_date:"2026-10-19",status:"CLEAR",blocker_count:0},effective_runtime_health:"NO_CURRENT_DAY_BLOCKER"}});
     if(path===base+"/workbench/overview")return json(route,{items:[a,b].map(key=>({key,summary:{...summary(key,state.integrity),name:state.malicious?"精选 qe_20261007_141342_0221":accountName(key)},curve})),generated_at:stamp,complete:true,nav:null,pnl:null,daily_pnl:null,return_pct:null,economic_as_of:null,included_count:0,excluded_count:2,explanation:"历史回放不纳入实时合计；按各账户经济日查看",curve:[]});
+    if(path===base+"/accounts")return json(route,list([a,b].map(account_id=>({
+      account_id,account_name:accountName(account_id),package_id:"qe_private_package",initial_capital:10000,
+    }))));
     if(path==="/strategy-packages")return json(route,{packages:[{package_id:"qe_private_package",display_name:"沪深300增强",package_status:"PAPER_READY",created_at:stamp}]});
     if(path.endsWith("/execution-policies"))return json(route,{execution_policies:[{policy_id:"policy_private",policy_name:"均匀分时规则",algo_code:"TWAP"}]});
     if(path===base+"/runtime-profiles")return json(route,list([profile]));
@@ -193,6 +196,22 @@ test("legacy account links validate identity and open the same fixed workbench",
   await expect(tabs(page).getByRole("button",{name:"区间盈亏",exact:true})).toHaveAttribute("aria-current","page");await noOpaque(page);
 });
 
+test("account tabs reuse the captured history instead of reading the overview and curve again",async({page})=>{
+  const state:State={seen:[]};await mock(page,state);await seed(page,"pnl");
+  await page.goto("/simulation/localsim/workbench");
+  const refresh=page.getByRole("button",{name:"刷新",exact:true});
+  const accountRoute=(name:string)=>state.seen.filter(row=>row.path===`${base}/accounts/${a}/${name}`);
+  await expect.poll(()=>accountRoute("pnl").length).toBe(1);
+  await expect(refresh).toBeEnabled();
+  for(const tab of ["持仓","区间盈亏"]){
+    await tabs(page).getByRole("button",{name:tab,exact:true}).click();
+    await expect(refresh).toBeEnabled();
+  }
+  expect(accountRoute("summary")).toHaveLength(1);
+  expect(accountRoute("pnl")).toHaveLength(1);
+  expect(state.seen.some(row=>row.path===base+"/workbench/overview")).toBe(false);
+});
+
 test("an invalid legacy account link returns to the fixed overview with a visible identity error",async({page})=>{
   const state:State={seen:[],badAccount:true};await mock(page,state);await page.goto("/simulation/localsim/accounts/"+a+"/ledger");
   await expect(page).toHaveURL(/\/simulation\/localsim\/workbench$/);
@@ -205,6 +224,8 @@ test("configuration and replay pages preserve native controls without exposing t
   const state:State={seen:[]};await mock(page,state);await page.goto("/simulation/localsim?package_id=qe_private_package&top_k=30");
   await expect(page).toHaveURL(/\/configure$/);await expect(page.getByLabel("目标持仓股票数")).toHaveValue("30");await noOpaque(page);
   await page.goto("/simulation/localsim/replays");await expect(page.getByRole("heading",{name:"历史回放",exact:true})).toBeVisible();await noOpaque(page);
+  await expect.poll(()=>state.seen.some(row=>row.path===base+"/accounts")).toBe(true);
+  expect(state.seen.some(row=>row.path===base+"/workbench/overview")).toBe(false);
   await page.getByRole("button",{name:"回放详情",exact:true}).click();await expect(page).toHaveURL(/\/replays\/details$/);
   await expect(page.getByText("回放已终止，需诊断", {exact:true})).toBeVisible();await noOpaque(page);
   expect(state.seen.filter(r=>r.method!=="GET")).toEqual([]);

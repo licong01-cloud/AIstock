@@ -46,6 +46,8 @@ class LocalSimSuccessorRepositoryProtocol(Protocol):
 
     def get_account(self, account_id: str) -> SimulationAccountV1: ...
 
+    def get_account_and_ledger_scope(self, account_id: str) -> tuple[SimulationAccountV1, SimulationLedgerScopeV1]: ...
+
     def list_accounts(
         self,
         *,
@@ -388,6 +390,38 @@ class LocalSimSuccessorRepository:
         with self._conn_factory() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 return self._select_account(cur, account_id)
+
+    def get_account_and_ledger_scope(self, account_id: str) -> tuple[SimulationAccountV1, SimulationLedgerScopeV1]:
+        with self._conn_factory() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    """WITH account AS (SELECT * FROM paper_v2.simulation_account_v1 WHERE account_id = %s),
+                           candidates AS (
+                               SELECT scope.* FROM account a
+                               JOIN paper_v2.simulation_ledger_scope_v1 scope ON scope.native_account_id = a.account_id
+                               UNION ALL
+                               SELECT scope.* FROM account a
+                               JOIN paper_v2.legacy_localsim_account_lineage_v1 l ON l.account_id = a.account_id
+                               JOIN paper_v2.simulation_ledger_scope_v1 scope ON scope.ledger_scope_id = l.ledger_scope_id
+                           )
+                       SELECT account.*, (SELECT json_agg(candidates) FROM candidates) AS ledger_scopes FROM account""",
+                    (account_id,),
+                )
+                raw = cur.fetchone()
+        if raw is None:
+            raise DataUnavailableError(
+                "LocalSIM simulation account does not exist",
+                context={"account_id": account_id, "reason_code": "LOCALSIM_ACCOUNT_NOT_FOUND"},
+            )
+        row = dict(raw)
+        scopes = row.pop("ledger_scopes") or []
+        if len(scopes) != 1:
+            raise InvalidStateTransitionError(
+                "LocalSIM account must resolve exactly one ledger scope",
+                context={"reason_code": "LOCALSIM_LEDGER_SCOPE_RESOLUTION_INVALID",
+                         "account_id": account_id, "scope_count": len(scopes)},
+            )
+        return self._account_from_row(row), self._ledger_scope_from_row(scopes[0])
 
     def list_accounts(
         self,
@@ -2102,7 +2136,10 @@ class InMemoryLocalSimSuccessorRepository:
             ) from exc
 
     def resolve_ledger_scope_for_account(self, account_id: str) -> SimulationLedgerScopeV1:
-        self.get_account(account_id)
+        return self.get_account_and_ledger_scope(account_id)[1]
+
+    def get_account_and_ledger_scope(self, account_id: str) -> tuple[SimulationAccountV1, SimulationLedgerScopeV1]:
+        account = self.get_account(account_id)
         candidates = [scope for scope in self.ledger_scopes.values() if scope.native_account_id == account_id]
         candidates.extend(
             self.ledger_scopes[lineage.ledger_scope_id]
@@ -2114,7 +2151,7 @@ class InMemoryLocalSimSuccessorRepository:
                 "LocalSIM account must resolve exactly one ledger scope",
                 context={"reason_code": "LOCALSIM_LEDGER_SCOPE_RESOLUTION_INVALID", "account_id": account_id},
             )
-        return candidates[0]
+        return account, candidates[0]
 
     def save_ledger_scope(self, ledger_scope: SimulationLedgerScopeV1) -> SimulationLedgerScopeV1:
         snapshot = deepcopy(self.__dict__)
