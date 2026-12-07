@@ -99,12 +99,17 @@ class HistoricalRangeCandidateProducer:
         self._projector = projector or HistoricalRangeCandidateProjector()
         self._batch_inference_provider = batch_inference_provider
         self._account_decision_service = account_decision_service
-        self._prepared_role_plans: set[str] = set()
+        self._prepared_role_plans: set[tuple[str, date]] = set()
 
-    def prepare_account_role_predictions(self, *, request_payload, program):
+    def prepare_account_role_predictions(self, *, request_payload, program, missing_dates=None):
         from backend.services.advisory_account_decision.prediction_cache import AdvisoryRolePredictionCache
         plan = program.selection_input_source_plan
-        if plan["plan_hash"] in self._prepared_role_plans:
+        planned = {date.fromisoformat(row["decision_date"]) for row in plan["days"]}
+        requested = planned if missing_dates is None else set(missing_dates)
+        if not requested.issubset(planned):
+            raise ValueError("role prediction dates exceed the frozen calendar")
+        pending = tuple(sorted(day for day in requested if (plan["plan_hash"], day) not in self._prepared_role_plans))
+        if not pending:
             return
         service = self._account_decision_service
         if service is None:
@@ -112,10 +117,10 @@ class HistoricalRangeCandidateProducer:
         manifest, _, _ = service.resolve(package_id=program.package_id,config=program.runtime_config,
             target_count=program.program_config["target_count"])
         cache = AdvisoryRolePredictionCache(root=self._artifact_store.root,service=service)
-        receipts = cache.prepare(manifest=manifest,plan=plan)
+        receipts = cache.prepare(manifest=manifest,plan=plan,dates=pending)
         logging.getLogger(__name__).info("Advisory account role range prepared plan=%s blocks=%s seconds=%s",
             plan["plan_hash"],len(receipts),sum(row["seconds"] for row in receipts))
-        self._prepared_role_plans.add(plan["plan_hash"])
+        self._prepared_role_plans.update((plan["plan_hash"], day) for day in pending)
 
     def produce_dates(self, *, request_payload, research_program_id: str,
                       decision_trade_dates: tuple[date, ...], current_trade_date: date,
@@ -162,7 +167,7 @@ class HistoricalRangeCandidateProducer:
         if getattr(program.admitted_package_projection,"account_decision_method",None) == "r2719_role_separated":
             # Account decisions require the immediately preceding committed day.
             # Only model scores can be prepared ahead of that ordered writer.
-            self.prepare_account_role_predictions(request_payload=request_payload, program=program)
+            self.prepare_account_role_predictions(request_payload=request_payload, program=program, missing_dates=missing_dates)
             return None
         return self._produce_prediction_blocks(
             request_payload=request_payload, research_program_id=research_program_id,
