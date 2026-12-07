@@ -31,13 +31,20 @@
   ],
   "expected": "取价和收盘校验使用同一冻结停牌凭据。全天停牌可用已验前收，正常股票仍校验真实收盘分钟价，复用原交易和账本，仅补完收盘并安全前进。",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/simulation_execution/localsim/runtime.py",
+      "backend/services/simulation_runtime/scheduler.py",
+      "backend/tests/simulation_runtime/test_localsim_replay_close_valuation.py",
+      "tests/aistock_validation/bugs/20261207_BUG-2307-localsim.json"
+    ],
     "added_files": [],
     "changed_files": [
       "backend/services/simulation_execution/localsim/runtime.py",
       "backend/services/simulation_runtime/scheduler.py",
-      "backend/tests/simulation_runtime/test_localsim_replay_close_valuation.py"
+      "backend/tests/simulation_runtime/test_localsim_replay_close_valuation.py",
+      "tests/aistock_validation/bugs/20261207_BUG-2307-localsim.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/simulation_execution/localsim/runtime.py",
@@ -136,11 +143,15 @@
       "The directed replay regression reproduced LOCALSIM_MARK_PROVENANCE_CONFLICT on the base source. The repaired source closes a restored broker from the existing committed generation, preserves the original orders, fills and cash, and leaves the generation unchanged on exact retry."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
-    "inference_basis": "planned_scope",
+    "inference_basis": "actual_changed_files",
     "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
