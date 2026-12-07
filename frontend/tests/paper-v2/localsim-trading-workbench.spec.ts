@@ -3,9 +3,10 @@ import { readFileSync } from "node:fs";
 
 const a="simacct_private_a", b="simacct_private_b", symbol="600000.SH";
 const stamp="2026-01-06T15:00:00+08:00";
+const manifest="a".repeat(64);
 const base="/simulation-runtime/localsim";
 type Seen={method:string;path:string;query:string;body:unknown};
-type State={many?:boolean;integrity?:boolean;fail?:boolean;wrongIdentity?:boolean;badAccount?:boolean;malicious?:boolean;pointOnly?:boolean;gate?:Promise<void>;paused?:boolean;seen:Seen[]};
+type State={many?:boolean;integrity?:boolean;fail?:boolean;wrongIdentity?:boolean;badAccount?:boolean;malicious?:boolean;pointOnly?:boolean;gate?:Promise<void>;paused?:boolean;changedManifest?:boolean;seen:Seen[]};
 const accountName=(id:string)=>id===a?"历史模拟账户甲":"日常模拟账户乙";
 function summary(id:string,integrity=false){
   return {name:accountName(id),strategy:id===a?"LSTM长短期记忆＋Alpha158价量因子＋26项因子":"TCN时序卷积＋Alpha158价量因子＋24项因子",stage:"历史回放",status:"启用",initial_capital:id===a?"10000":"20000",created_at:"2026-01-01T00:00:00Z",
@@ -33,9 +34,9 @@ async function mock(page:Page,state:State){
     if(path.includes("scheduler/verification-status"))return json(route,{scheduler:{running:true,thread_alive:true,scheduler_loop_health:{status:"HEALTHY"},current_trade_date_blockers:{trade_date:"2026-10-19",status:"CLEAR",blocker_count:0},effective_runtime_health:"NO_CURRENT_DAY_BLOCKER"}});
     if(path===base+"/workbench/overview")return json(route,{items:[a,b].map(key=>({key,summary:{...summary(key,state.integrity),name:state.malicious?"精选 qe_20261007_141342_0221":accountName(key)},curve})),generated_at:stamp,complete:true,nav:null,pnl:null,daily_pnl:null,return_pct:null,economic_as_of:null,included_count:0,excluded_count:2,explanation:"历史回放不纳入实时合计；按各账户经济日查看",curve:[]});
     if(path===base+"/accounts")return json(route,list([a,b].map(account_id=>({
-      account_id,account_name:accountName(account_id),package_id:"qe_private_package",initial_capital:10000,
+      account_id,account_name:accountName(account_id),package_id:"qe_private_package",initial_capital:10000,manifest_sha256:manifest,
     }))));
-    if(path==="/strategy-packages")return json(route,{packages:[{package_id:"qe_private_package",display_name:"沪深300增强",package_status:"PAPER_READY",created_at:stamp}]});
+    if(path==="/strategy-packages")return json(route,{packages:[{package_id:"qe_private_package",display_name:"沪深300增强",package_status:"PAPER_READY",created_at:stamp,manifest_sha256:state.changedManifest?"b".repeat(64):manifest}]});
     if(path.endsWith("/execution-policies"))return json(route,{execution_policies:[{policy_id:"policy_private",policy_name:"均匀分时规则",algo_code:"TWAP"}]});
     if(path===base+"/runtime-profiles")return json(route,list([profile]));
     if(path.includes("/runtime-profiles/")&&path.endsWith("/versions"))return json(route,list([version]));
@@ -220,10 +221,20 @@ test("an invalid legacy account link returns to the fixed overview with a visibl
   expect(state.seen.filter(r=>r.method!=="GET")).toEqual([]);
 });
 
+test("replay lists preserve the frozen strategy identity when the catalog advances",async({page})=>{
+  const state:State={seen:[],changedManifest:true};await mock(page,state);
+  await page.goto("/simulation/localsim/replays");
+  const row=page.getByRole("row").filter({hasText:"历史模拟账户甲"});
+  await expect(row.getByText("冻结策略（模型与因子资料待核验）")).toBeVisible();
+  await expect(row.getByText("沪深300增强")).toHaveCount(0);
+  expect(state.seen.some(item=>item.path===base+"/workbench/overview")).toBe(false);
+});
+
 test("configuration and replay pages preserve native controls without exposing technical strings",async({page})=>{
   const state:State={seen:[]};await mock(page,state);await page.goto("/simulation/localsim?package_id=qe_private_package&top_k=30");
   await expect(page).toHaveURL(/\/configure$/);await expect(page.getByLabel("目标持仓股票数")).toHaveValue("30");await noOpaque(page);
   await page.goto("/simulation/localsim/replays");await expect(page.getByRole("heading",{name:"历史回放",exact:true})).toBeVisible();await noOpaque(page);
+  await expect(page.getByRole("row").filter({hasText:"历史模拟账户甲"}).getByText("沪深300增强",{exact:true})).toBeVisible();
   await expect.poll(()=>state.seen.some(row=>row.path===base+"/accounts")).toBe(true);
   expect(state.seen.some(row=>row.path===base+"/workbench/overview")).toBe(false);
   await page.getByRole("button",{name:"回放详情",exact:true}).click();await expect(page).toHaveURL(/\/replays\/details$/);

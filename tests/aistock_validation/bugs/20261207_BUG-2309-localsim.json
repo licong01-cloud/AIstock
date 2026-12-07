@@ -208,7 +208,8 @@
     "database_readback_ref": "not_required",
     "fresh_process_evidence": [
       "X:/AIstock_temp/LOCALSIM/BUG-2309/final-readonly-production-workbench-parity.json SHA256 191dad83f2c48bc58d0b93742d90caf8ec481718455e00a426b96a227062b253. In a read-only production snapshot, legacy and candidate overview payloads matched on all 9 accounts and 1,100 curve points, excluding the response creation timestamp. Business statements 8 to 1, 33.036 to 11.452 seconds, immediate revisit zero new statements.",
-      "A fresh candidate process opened the real R2719 curve and read 223 points across two pages. One bulk fact query total, no repeat fact read on the pinned second page and summary. No database writes. Browser regression checks account restoration, tab reuse and lightweight replay account reads."
+      "A fresh candidate process opened the real R2719 curve and read 223 points across two pages. One bulk fact query total, no repeat fact read on the pinned second page and summary. No database writes. Browser regression checks account restoration, tab reuse and lightweight replay account reads.",
+      "Final browser validation used a newly launched isolated frontend on DEV port 3011 and mocked API traffic on 8011: 5 Playwright tests passed, covering deduplicated history, replay account metadata, mismatched frozen manifests, overview navigation, and error retention. TypeScript compilation passed."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "actual_changed_files",

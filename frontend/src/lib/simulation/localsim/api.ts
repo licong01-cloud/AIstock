@@ -88,8 +88,8 @@ export const localSimApi = {
     return request(`/trading-calendar/status${suffix}`);
   },
 
-  async listPackages(): Promise<Array<{ package_id: string; display_name?: string; package_name?: string; package_status: string; created_at?: string }>> {
-    const data = await request<{ packages: Array<{ package_id: string; display_name?: string; package_name?: string; package_status: string; created_at?: string }> }>(
+  async listPackages(): Promise<Array<{ package_id: string; manifest_sha256?: string; display_name?: string; package_name?: string; package_status: string; created_at?: string }>> {
+    const data = await request<{ packages: Array<{ package_id: string; manifest_sha256?: string; display_name?: string; package_name?: string; package_status: string; created_at?: string }> }>(
       "/strategy-packages?view=summary&limit=200",
     );
     return data.packages || [];
