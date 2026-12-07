@@ -204,8 +204,8 @@
   },
   "first_seen_at": "2026-12-07T15:57:55.365528Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "eb3eff2d3e465220c1126fc21c3beb36ee5ed87f",
+  "fixed_at": "2026-12-07T17:01:45Z",
   "github_issue_number": 7563,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7563",
   "last_seen_at": "2026-12-07T15:57:55.365528Z",
@@ -215,6 +215,7 @@
     "Do not rewrite sealed requests, input receipts or the 220 committed historical days. Recovery prepares only uncommitted dates through native API.",
     "Do not weaken legacy mismatched/unknown input guards or change LocalSIM ledgers."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7566",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -241,6 +242,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -252,7 +254,28 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2311",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "c5b820fb59dda632",
+    "recorded_at": "2026-12-07T17:02:31.289266Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "4f5c71978ff8b1960fc58ada40ccbbf0e8529c37",
+    "source_merge_commit": "eb3eff2d3e465220c1126fc21c3beb36ee5ed87f",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7566",
+    "validation_evidence": [
+      "gh pr checks 7566 at 4f5c71978ff8b1960fc58ada40ccbbf0e8529c37 -> passed"
+    ],
+    "validation_evidence_digest": "7e20e500717a4b91038e8df8d7f0a44b8824c9a95d4adb93bf92f50969e7a373"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "advisory.historical_range"
   ],
@@ -261,6 +284,9 @@
     "fingerprint": "e15967a748f12f14fd1cef86",
     "source_event_id": "FE-20261207-e15967a748f1"
   },
+  "validation_evidence": [
+    "gh pr checks 7566 at 4f5c71978ff8b1960fc58ada40ccbbf0e8529c37 -> passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
