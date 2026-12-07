@@ -135,7 +135,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
-    "post_restart_receipt_ref": null,
+    "post_restart_receipt_ref": "F:/Dev/AIstock_worktrees/BUG-2310-close-sync-20261207/tmp/issue_workflow/BUG-2310/post-restart-verify.json",
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -178,7 +178,8 @@
     "source_event_id": "FE-20261207-0dfb1f8373b7"
   },
   "validation_evidence": [
-    "gh pr checks 7560 at dc07a554752db4d6bb6738179088f647d6e0cb63 -> passed"
+    "gh pr checks 7560 at dc07a554752db4d6bb6738179088f647d6e0cb63 -> passed",
+    "post-restart-verify BUG-2310 backend-main 69564cc0 -> passed"
   ],
   "verification_budget": {
     "budget": "standard",
