@@ -31,6 +31,7 @@ class AccountDecisionWorker(WslStrategyPackageInferenceProvider):
             **{name: package_sources / f"{name}.py" for name in (
                 "account_decision_worker", "account_decision_inference", "account_decision_features",
                 "account_decision_sequences", "account_decision_model_probe", "r2719_graph_inputs",
+                "account_decision_input_identity",
             )},
         }.items()})
 
