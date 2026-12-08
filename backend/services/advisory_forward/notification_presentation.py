@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from .notification_details import CHANGES, GROUPS, HEADERS, DetailDeliveryError, cell, validate_snapshot
 
-PRESENTATION_VERSION = 'advisory_feishu_mobile_full_tables_v3'
+PRESENTATION_VERSION = 'advisory_feishu_mobile_full_tables_v4'
 MAX_MOBILE_TABLES = 5
 
 
@@ -42,7 +42,7 @@ def overview_table(snapshot):
     validate_snapshot(snapshot)
     header = ['策略包', '目标交易日', '在荐', '新入选(已确认)', '持续推荐(已确认)', '移出(已确认)',
               '推荐状态待核验', '观察', '待复核', '待退出', '分组待核验', '名单总行数',
-              '在荐有效报价数', '在荐收益可用数', '名单版本', '绑定版本', '快照时间']
+              '在荐有效报价数', '在荐收益可用数', '快照时间']
     cells = [header]
     for p in snapshot['programs']:
         s = statistics(p)
@@ -51,7 +51,7 @@ def overview_table(snapshot):
                       s['changes'][CHANGES['REMOVED']], s['changes'][CHANGES['UNKNOWN']],
                       s['groups'][GROUPS['OBSERVATION']], s['groups'][GROUPS['OUTSIDE_PENDING']],
                       s['groups'][GROUPS['OUTSIDE_EXIT']], s['groups'][GROUPS['UNKNOWN']], len(s['rows']),
-                      s['quote_known'], s['return_known'], p['list_version_id'], p['binding_version_id'],
+                      s['quote_known'], s['return_known'],
                       snapshot['captured_at']])
     return cells
 
@@ -93,6 +93,10 @@ def mobile_rows(program):
             value = '待开盘' if '开盘基准尚未形成' in row['缺失原因'] else '待核验'
         elif value.startswith('不适用'):
             value = '不适用'
+        valuation = str(row['收益估值日'])
+        if (len(valuation) == 10 and valuation[4] == '-' and valuation[7] == '-'
+                and valuation != str(row['行情日期']) and value.endswith('%')):
+            value += '\n截至' + valuation[5:]
         table_rows.append(dict(s=name + '\n' + display(row['股票代码'], 16), t=status, v=value))
     return table_rows, dict(active=len(active), exits=len(exits), pending=len(pending))
 
@@ -137,7 +141,7 @@ def mobile_card(payload, url):
             f"快照 {snapshot['captured_at']}；累计涨跌按连续荐股期间计算。\n"
             '移出指不在本次推荐范围；退出建议、待复核分别标注，成交结算另看详情。'))]),
     ])
-    card = dict(config={'wide_screen_mode': False},
+    card = dict(config={'wide_screen_mode': False, 'update_multi': True},
                 header=dict(title=dict(tag='plain_text', content=display(payload['subject'], 80)), template='blue'),
                 elements=elements)
     # Check capacity on the complete app request before recording send-started.
