@@ -26,6 +26,20 @@ LAYOUTS = ("components/minute_bin_candidate", "minute_bin/qlib")
 SYMBOL = re.compile(r"[0-9]{6}\.(SH|SZ)")
 WITNESS_NAME = re.compile(r"[A-Za-z0-9_.-]+\.json")
 F32 = struct.Struct("<f")
+UNKNOWN_VOLUME_WITNESS = "tdx_observed_trade_unknown_shares"
+TDX_AMENDMENTS = {"tdx_minute_wire_amount", UNKNOWN_VOLUME_WITNESS}
+
+
+def fact_evidence_root(repair):
+    if repair.get("scope") != UNKNOWN_VOLUME_WITNESS:
+        return PREFIX
+    digest = repair["patch_sha256"]
+    require(re.fullmatch(r"[a-f0-9]{64}", digest), "invalid unknown-volume patch identity")
+    return f"{PREFIX}unknown-volume-{digest[:16]}/"
+
+
+def fact_report_path(repair):
+    return fact_evidence_root(repair) + "amendment.json"
 
 
 def _digest(value):
@@ -41,7 +55,7 @@ def _pinned(root, path, manifest_pins):
 def _verify_witness(payload, authority, key, original, amount, shares):
     symbol, minute = key
     prices = ("open", "high", "low", "close")
-    if authority["format"] == "tdx_minute_wire_amount":
+    if authority["format"] in TDX_AMENDMENTS:
         uri = urlsplit(authority["endpoint"])
         query = parse_qs(uri.query)
         require(uri.scheme == "http" and uri.hostname in {"localhost", "127.0.0.1"}
@@ -68,11 +82,23 @@ def _verify_witness(payload, authority, key, original, amount, shares):
             "exact-share witness values differ")
 
 
+def _verify_trade_tick(payload, key, original):
+    # TDX history timestamps are minute buckets. The target's end label
+    # corresponds to the previous clock minute in the history response.
+    _, minute = key
+    bucket = minute.replace(tzinfo=timezone(timedelta(hours=8))) - timedelta(minutes=1)
+    require(payload["code"] == 0, "TDX trade history capture failed")
+    require(any(datetime.fromisoformat(row["Time"]) == bucket
+                and row["Volume"] == 0 and row["Price"] == original["close_li"]
+                for row in payload["data"]["List"]), "no matching trade in TDX history")
+
+
 def _source_keys(candidate, after, repair, predecessor):
-    plan_path = _pinned(candidate, PREFIX + "source-plan-reused-wire-v2.json", after)
-    production_path = _pinned(candidate, PREFIX + "production-readback-v2.json", after)
-    patch_path = _pinned(candidate, PREFIX + "patch.json", after)
-    preview = read(_pinned(candidate, PREFIX + "readback.json", after))
+    prefix = fact_evidence_root(repair)
+    plan_path = _pinned(candidate, prefix + "source-plan-reused-wire-v2.json", after)
+    production_path = _pinned(candidate, prefix + "production-readback-v2.json", after)
+    patch_path = _pinned(candidate, prefix + "patch.json", after)
+    preview = read(_pinned(candidate, prefix + "readback.json", after))
     plan, production, patch = (read(path) for path in (plan_path, production_path, patch_path))
     require(
         plan.get("schema_version") == "aistock_exact_minute_fact_repair_v1"
@@ -111,6 +137,9 @@ def _source_keys(candidate, after, repair, predecessor):
         "minute fact keys differ",
     )
     witnesses = set()
+    unknown_only = repair.get("scope") == UNKNOWN_VOLUME_WITNESS
+    if unknown_only:
+        require(production.get("mode") == "READ_ONLY_UNKNOWN_MINUTE_VOLUME", "missing read-only share fact receipt")
     for key, row in keys.items():
         original = upstream[key]["before"]
         authority = upstream[key]["authority"]
@@ -125,11 +154,23 @@ def _source_keys(candidate, after, repair, predecessor):
             and WITNESS_NAME.fullmatch(authority["file"]),
             "minute fact readback differs from scoped source",
         )
-        witness = PREFIX + authority["file"]
+        witness = prefix + authority["file"]
         witness_path = _pinned(candidate, witness, after)
         require(file_pin(witness_path) == {"sha256": authority["sha256"], "size": authority["bytes"]}, "vendor witness differs")
         witnesses.add(witness)
-        if authority["format"] == "tdx_minute_wire_amount":
+        if unknown_only:
+            require(authority["format"] == UNKNOWN_VOLUME_WITNESS and amount == original["amount_li"]
+                    and shares is None and fact["volume_shares_sha256"] is None
+                    and fact["volume_shares_source"] is None, "unknown share correction exceeds volume scope")
+            tick_ref = authority["trade_history"]
+            require(WITNESS_NAME.fullmatch(tick_ref["file"]), "invalid trade history filename")
+            tick_path = prefix + tick_ref["file"]
+            tick_file = _pinned(candidate, tick_path, after)
+            require(file_pin(tick_file) == {"sha256": tick_ref["sha256"], "size": tick_ref["bytes"]},
+                    "TDX trade history witness differs")
+            _verify_trade_tick(read(tick_file), key, original)
+            witnesses.add(tick_path)
+        elif authority["format"] == "tdx_minute_wire_amount":
             require(amount != original["amount_li"] and shares is None
                     and fact["volume_shares_sha256"] is None, "invalid TDX amount correction")
         else:
@@ -209,20 +250,26 @@ def validate_minute_fact_files(*, predecessor_root, candidate, manifest, repair)
     require({k: v for k, v in old.items() if k not in excluded} == {k: v for k, v in manifest.items() if k not in excluded},
             "minute fact manifest semantics differ")
     source = dict(manifest["source_contract"])
-    amendment = source.pop("minute_fact_correction")
-    require(source == old["source_contract"] and amendment == {
+    prefix = fact_evidence_root(repair)
+    report = fact_report_path(repair)
+    amendment_key = "minute_fact_correction" if prefix == PREFIX else "minute_unknown_volume_correction"
+    amendment = source.pop(amendment_key)
+    prior_source = dict(old["source_contract"])
+    if prefix != PREFIX:
+        prior_source.pop(amendment_key, None)
+    require(source == prior_source and amendment == {
         "predecessor_manifest_sha256": repair["predecessor_manifest_sha256"],
         "predecessor_manifest_file_sha256": repair["predecessor_manifest_file_sha256"],
         "patch_sha256": repair["patch_sha256"],
         "verified_stock_minutes": repair["verified_stock_minutes"],
-        "amendment_sha256": file_pin(_pinned(candidate, REPORT, after))["sha256"],
+        "amendment_sha256": file_pin(_pinned(candidate, report, after))["sha256"],
     }, "minute fact amendment is not bound to the manifest")
-    require(read(candidate / REPORT) == repair, "minute fact amendment bytes differ")
+    require(read(candidate / report) == repair, "minute fact amendment bytes differ")
     require(manifest["deployment_content_sha256"] == _digest(manifest["components"])
             and manifest["deployment_snapshot_id"] == manifest["release_id"] + "_" + manifest["deployment_content_sha256"][:16],
             "minute fact deployment identity differs")
     keys, applied, witnesses = _source_keys(candidate, after, repair, old)
-    added = witnesses | {REPORT, *(PREFIX + name for name in (
+    added = witnesses | {report, *(prefix + name for name in (
         "patch.json", "readback.json", "production-readback-v2.json", "source-plan-reused-wire-v2.json"))}
     require(set(after) == set(before) | added, "minute fact component paths differ")
     actual = {path for path, pin in before.items() if after[path] != pin}
