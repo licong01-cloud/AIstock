@@ -8,7 +8,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2317",
-  "closed_at": null,
+  "closed_at": "2026-12-08T15:48:02.352785Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -143,10 +143,32 @@
     "planned_target_ids": [
       "worker-scheduler"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
-    "post_restart_receipt_ref": null,
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock/tmp/issue_workflow/BUG-2317/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2317",
+      "business_smoke_semantic": {
+        "contract_id": "monthly_release_worker_supervision",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "c594789ce35850ed8ca366064f1630e63f981411e6078695c4c55ebf332ae93e",
+      "contract_digest": "030e3dda72008edb83703df558ad43b6fa93b39b9343a3cb6f86efaa0a17af9e",
+      "expected_identity": "b8d63a8ca3b8fbe99189893035f28780d820c626",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-08T15:43:16.571293Z",
+      "mode": "read_only",
+      "observed_identity": "b8d63a8ca3b8fbe99189893035f28780d820c626",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "dec720a343136bf97e9f5c654ee1b09f6ac5ddcae49bf4bba290607904393cd5",
+      "receipt_sha256": "1ffae57780d94cb880ca635cf9cad5e885c594b7fccf5c72b509d5769b425573",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "31ac9ea22c63aad3362a6870332e88cadcc681c711927f1b3f53a67c1b406ff3",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "worker-scheduler"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "worker-scheduler",
@@ -178,7 +200,7 @@
     ],
     "validation_evidence_digest": "6780d9ab5ec1d2db8a8b003f2bcca89c00f15b8c59d2443ebf18f3b119b45b76"
   },
-  "status": "fixed_source_pending_user_restart",
+  "status": "verified",
   "suspected_modules": [
     "local_data"
   ],
@@ -189,7 +211,8 @@
   },
   "validation_evidence": [
     "python -m nox -s l0 -- backend/services/dataset_release/monthly_minute_fact_adoption.py scripts/dataset_release_margin_detail_correction.py backend/tests/dataset_release/test_monthly_unified_v2.py -> passed with zero blocking findings",
-    "rtk pytest backend/tests/dataset_release/test_monthly_existing_adoption.py backend/tests/dataset_release/test_monthly_unified_v2.py backend/tests/scripts/test_monthly_unified_dataset_release.py -q -> 152 passed, 1 skipped"
+    "rtk pytest backend/tests/dataset_release/test_monthly_existing_adoption.py backend/tests/dataset_release/test_monthly_unified_v2.py backend/tests/scripts/test_monthly_unified_dataset_release.py -q -> 152 passed, 1 skipped",
+    "Post-restart-verify on worker-scheduler passed. Formal November activation and both QE dataset identity readbacks verified in operation dmr_5e4b14778172410c86f96d89d5789575."
   ],
   "verification_budget": {
     "budget": "standard",
