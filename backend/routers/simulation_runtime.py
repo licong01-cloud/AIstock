@@ -34,6 +34,9 @@ from backend.services.simulation_runtime.localsim_dependencies import (
 from backend.services.simulation_runtime.localsim_economic_query import LocalSimEconomicQueryService
 from backend.services.simulation_runtime.localsim_workbench import LocalSimWorkbenchService
 from backend.services.simulation_runtime.localsim_workbench_models import WorkbenchOverview, WorkbenchResult
+from backend.services.simulation_runtime.localsim_workbench_read_model import (
+    LocalSimWorkbenchReadModel, PublishedCurve, PublishedOverview,
+)
 from backend.services.simulation_runtime.localsim_product_control import (
     LocalSimAccountCreateRequestV1,
     LocalSimBulkLifecycleRequestV1,
@@ -1074,10 +1077,21 @@ def execute_miniqmt_operator_command(
     }
 
 
-@router.get("/localsim/workbench/overview", response_model=WorkbenchOverview)
-def localsim_workbench_overview(service: LocalSimWorkbenchService = Depends(get_localsim_workbench_service)):
+@router.get("/localsim/workbench/overview", response_model=WorkbenchOverview | PublishedOverview)
+def localsim_workbench_overview(service: LocalSimWorkbenchService = Depends(get_localsim_workbench_service),
+                               projection: bool = False, known_revision: str | None = None):
     try:
+        if projection:
+            return LocalSimWorkbenchReadModel().overview(known_revision)
         return service.overview()
+    except TradingCoreError as exc:
+        _raise_localsim_http(exc)
+
+
+@router.get("/localsim/accounts/{account_id}/curve", response_model=PublishedCurve)
+def localsim_published_curve(account_id: str, known_revision: str | None = None):
+    try:
+        return LocalSimWorkbenchReadModel().curve(account_id, known_revision)
     except TradingCoreError as exc:
         _raise_localsim_http(exc)
 

@@ -3,15 +3,15 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { LocalSimApiError, localSimApi, readLocalSimAccounts, request } from "@/lib/simulation/localsim/api";
+import { LocalSimApiError, localSimApi, readLocalSimAccounts } from "@/lib/simulation/localsim/api";
 import type { LocalSimAccount } from "@/lib/simulation/localsim/types";
-import { accountPath, amount, profitAmount, base, chinaTime, Filters, human, Overview, query, READ_ERROR, readView, readAllView, Result, Row, safeDate, Summary, Tab, TAB_NAMES, rememberAccount, selectionKey } from "@/lib/simulation/localsim/workbench";
+import { accountPath, amount, profitAmount, chinaTime, Filters, human, Overview, PublishedCurve, query, READ_ERROR, readView, readAllView, readOverview, readPublishedCurve, Result, Row, safeDate, Summary, Tab, TAB_NAMES, rememberAccount, selectionKey } from "@/lib/simulation/localsim/workbench";
 import { useLocalSimReadback } from "@/lib/simulation/localsim/use-readback";
 import styles from "./trading-workbench.module.css";
 import { DualModeStudyList } from "./dual-mode-comparison";
 
 type Selection = { accountId: string; tab: Tab; filters: Filters };
-type Bundle = { accountId: string; filters: string; refresh: number; summary: Result; income: Result; views: Partial<Record<Tab, Result>> };
+type Bundle = { accountId: string; filters: string; refresh: number; summary: Result; views: Partial<Record<Tab, Result>> };
 type Column = [keyof Row, string, "money" | "count" | "date" | "time" | "text"];
 const positions: Column[] = [["name","股票","text"],["quantity","持仓","count"],["available","可卖","count"],["frozen","冻结","count"],["cost","成本价","money"],["price","估值价","money"],["value","持仓市值","money"],["unrealized","浮动盈亏","money"],["return_pct","浮盈比例","money"],["pnl","估值日净贡献","money"],["weight","账户占比","money"]];
 const trades: Column[] = [["time","成交时间","time"],["name","股票","text"],["side","方向","text"],["price","成交价","money"],["quantity","数量","count"],["amount","成交金额","money"],["commission","佣金分项","money"],["tax","税费分项","money"],["fees","实际费用合计","money"],["description","费用说明","text"]];
@@ -48,8 +48,8 @@ function Table({ rows, columns, onStock, onOrder, onDay }: { rows:Row[]; columns
     return <td key={key} className={`${type==="money"||type==="count"?styles.numeric:""} ${["pnl","unrealized","realized","unrealized_change","cash_delta"].includes(key)?gain(value):""}`}>{key==="name"&&row.security&&onStock?<button className={styles.link} onClick={()=>onStock(row)}>{content}<small>{human(row.market,"市场待核验")}</small></button>:key==="date"&&onDay?<button className={styles.link} onClick={()=>onDay(row)}>{content}</button>:content}{!row.known&&key==="name"&&<small>部分信息待核验</small>}</td>;
   })}{onOrder&&<td><button className={styles.link} onClick={()=>onOrder(row)}>查看关联委托</button></td>}</tr>)}</tbody></table>{!rows.length&&<p className={styles.empty}>当前已读取的筛选结果中没有记录；完整性与覆盖范围见下方说明。</p>}</div>;
 }
-function Curve({ result, points }: { result?:Result; points?:Row[] }) {
-  const rows = [...(points||result?.items || [])].sort((a,b)=>a.date.localeCompare(b.date));
+function Curve({ points }: { points: Row[] }) {
+  const rows = [...points].sort((a,b)=>a.date.localeCompare(b.date));
   const values = rows.map(r=>r.known&&r.value!=null?Number(r.value):null).filter((x):x is number=>x!==null&&Number.isFinite(x));
   if(values.length<2)return <div className={styles.empty}>当前区间不足两个合法估值点，暂不绘制趋势。</div>;
   const min=Math.min(...values), max=Math.max(...values), scale=max-min||1;
@@ -63,6 +63,10 @@ export default function TradingWorkbench() {
   const [accountChoices, setAccountChoices] = useState<LocalSimAccount[] | null>(null);
   const [accountChoicesError, setAccountChoicesError] = useState(false);
   const [accountChoicesRetry, setAccountChoicesRetry] = useState(0);
+  const [overviewRefreshing, setOverviewRefreshing] = useState(false);
+  const [curve, setCurve] = useState<PublishedCurve | null>(null);
+  const savedCurves = useRef(new Map<string, PublishedCurve>());
+  const [curveError, setCurveError] = useState(false);
   const [restored,setRestored]=useState(false);
   const [error,setError]=useState(""),[busy,setBusy]=useState(false),[refresh,setRefresh]=useState(0),[search,setSearch]=useState(""),[stage,setStage]=useState("");
   const [entryError,setEntryError]=useState(false),[failedAt,setFailedAt]=useState<string|null>(null);
@@ -71,9 +75,9 @@ export default function TradingWorkbench() {
   const [ready,setReady]=useState<{ready:boolean;time:string;count:number}|null>(null),[readAt,setReadAt]=useState<string|null>(null);
   const [securityName,setSecurityName]=useState(""),[exporting,setExporting]=useState(false);
   const [accountSort,setAccountSort]=useState("newest"),[orderDetail,setOrderDetail]=useState<Row|null>(null),[orderParts,setOrderParts]=useState<Result[]>([]),[orderError,setOrderError]=useState("");
-  const selectionRef=useRef(selection),bundleRef=useRef(bundle),pageRequest=useRef<AbortController|null>(null);
+  const selectionRef=useRef(selection),bundleRef=useRef(bundle),overviewRef=useRef(overview),pageRequest=useRef<AbortController|null>(null);
   const loading=useRef(false);
-  selectionRef.current=selection;bundleRef.current=bundle;
+  selectionRef.current=selection;bundleRef.current=bundle;overviewRef.current=overview;
   const dialog=useRef<HTMLDivElement>(null), returnFocus=useRef<HTMLElement|null>(null);
   const change=useCallback((next:Selection, replace=false)=>{
     pageRequest.current?.abort();setSelection(next);setDrawer(null);setDrawerData(null);setOrderDetail(null);if(next.accountId)setEntryError(false);
@@ -83,7 +87,7 @@ export default function TradingWorkbench() {
   },[]);
   useEffect(()=>{
     const restore=()=>{try{const v=history.state?.localsim || JSON.parse(sessionStorage.getItem(storageKey)||"null");if(v&&typeof v.accountId==="string"&&v.tab in TAB_NAMES&&v.filters&&typeof v.filters==="object")setSelection(v);else setSelection(empty);}catch{sessionStorage.removeItem(storageKey);setSelection(empty);}};
-    const logout=()=>{[storageKey,"localsim-replay-selection","localsim-configure-selection"].forEach(key=>sessionStorage.removeItem(key));setSelection(empty);setBundle(null);setOverview(null);setAccountChoices(null);setAccountChoicesError(false);history.replaceState({...history.state,localsim:empty},"","/simulation/localsim/workbench");};
+    const logout=()=>{[storageKey,"localsim-replay-selection","localsim-configure-selection"].forEach(key=>sessionStorage.removeItem(key));setSelection(empty);setBundle(null);setOverview(null);setCurve(null);savedCurves.current.clear();setAccountChoices(null);setAccountChoicesError(false);history.replaceState({...history.state,localsim:empty},"","/simulation/localsim/workbench");};
     if(sessionStorage.getItem("localsim-entry-error")){setEntryError(true);sessionStorage.removeItem("localsim-entry-error");}
     restore();setRestored(true);window.addEventListener("popstate",restore);window.addEventListener("logout",logout);
     return()=>{window.removeEventListener("popstate",restore);window.removeEventListener("logout",logout);};
@@ -114,31 +118,40 @@ export default function TradingWorkbench() {
       setBusy(true);
       try{
         const id=selection.accountId;
-        let displayedAt: string;
+        let displayedAt: string | null;
         if(!id){
-          const list=await request<Overview>(`${base}/workbench/overview`,{signal:controller.signal});
+          const previous = overviewRef.current;
+          const list = await readOverview(previous?.revision, controller.signal);
           if(controller.signal.aborted)return;
-          if(!Array.isArray(list.items)||!list.complete)throw Error();
-          setOverview(list);
-          displayedAt=list.generated_at;
+          setOverviewRefreshing(list.refreshing === true);
+          if (list.revision && !list.complete && list.refreshing && list.items === null) {
+            setError("");
+            return;
+          }
+          if (!list.complete && (!list.revision || !list.refreshing)) throw Error(READ_ERROR);
+          if (Array.isArray(list.items)) {
+            setOverview({ items: list.items, revision: list.revision, generated_at: list.generated_at });
+          } else if (!previous || !list.revision || previous.revision !== list.revision) {
+            throw Error(READ_ERROR);
+          }
+          displayedAt = list.generated_at;
         }else{
           const prior=bundleRef.current;
           const pinned=prior?.accountId===id&&prior.refresh===refresh?prior:null;
           const summary=pinned?.summary??await readView(id,"summary",{},controller.signal);
           const version=summary.snapshot_set, common={snapshot_set:version};
           const filters=JSON.stringify(selection.filters);
-          const fullIncome=pinned?Promise.resolve(pinned.income):readAllView(id,"pnl",common,controller.signal);
           const keys=selection.tab==="monitor"?["positions","trades","orders","events"]:[selection.tab];
-          const [income,responses]=await Promise.all([fullIncome,Promise.all(keys.map(key=>{
+          const responses=await Promise.all(keys.map(key=>{
             const saved=pinned?.filters===filters?pinned.views[key as Tab]:undefined;
             if(saved)return Promise.resolve(saved);
-            if(key==="pnl"&&Object.values(selection.filters).every(value=>value===undefined||value===null||value===""))return fullIncome;
+            if(key==="pnl"&&Object.values(selection.filters).every(value=>value===undefined||value===null||value===""))return readAllView(id,key,common,controller.signal);
             return readView(id,key,{...selection.filters,...common,page_size:50},controller.signal);
-          }))]);
+          }));
           if(controller.signal.aborted)return;
-          if(responses.some(r=>r.snapshot_set!==version)||income.snapshot_set!==version)throw Error();
+          if(responses.some(r=>r.snapshot_set!==version))throw Error();
           displayedAt=summary.generated_at;
-          setBundle({accountId:id,filters,refresh,summary,income,views:{
+          setBundle({accountId:id,filters,refresh,summary,views:{
             ...(pinned?.filters===filters?pinned.views:{}),...Object.fromEntries(keys.map((k,i)=>[k,responses[i]])),
           }});
         }
@@ -153,6 +166,37 @@ export default function TradingWorkbench() {
     void localSimApi.readiness(controller.signal).then(r=>{if(!controller.signal.aborted)setReady({ready:r.ready,time:r.checked_at,count:r.in_flight_economic_run_count});}).catch(()=>{if(!controller.signal.aborted)setReady(null);});
     return()=>{clearTimeout(timeout);controller.abort();};
   },[selection,refresh,change,restored]);
+  const curveAccount = selection.tab === "monitor" ? "" : selection.accountId;
+  useEffect(() => {
+    if (!curveAccount) return;
+    const controller = new AbortController();
+    const previous = savedCurves.current.get(curveAccount);
+    setCurve(previous ?? null);
+    setCurveError(false);
+    async function readCurve(): Promise<PublishedCurve> {
+      try {
+        return await readPublishedCurve(curveAccount, previous, controller.signal);
+      } catch (error) {
+        // The old backend treats the new curve route as an invalid detail view during source rollout.
+        if (!(error instanceof LocalSimApiError) || error.status !== 422) throw error;
+        const current = bundleRef.current;
+        const pinned = current?.accountId === curveAccount && current.refresh === refresh
+          ? current.summary : await readView(curveAccount, "summary", {}, controller.signal);
+        if (previous?.legacy && previous.revision === pinned.snapshot_set) return previous;
+        const result = await readAllView(curveAccount, "pnl", { snapshot_set: pinned.snapshot_set }, controller.signal);
+        return { account_id: curveAccount, revision: pinned.snapshot_set, generated_at: result.generated_at, items: result.items, legacy: true };
+      }
+    }
+    void readCurve().then(value => {
+      if (!controller.signal.aborted) {
+        savedCurves.current.set(curveAccount, value);
+        setCurve(value);
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) setCurveError(true);
+    });
+    return () => controller.abort();
+  }, [curveAccount, refresh]);
   useEffect(()=>{
     if(!drawer||!selection.accountId)return;
     returnFocus.current=document.activeElement as HTMLElement;dialog.current?.focus();
@@ -181,7 +225,8 @@ export default function TradingWorkbench() {
     setRefresh(value => value + 1);
   }
   const selected=selection.tab==="monitor"||active?.filters!==JSON.stringify(selection.filters)?undefined:active?.views[selection.tab];
-  const financial=selected&&selection.tab==="pnl"?selected.summary:active?.income.summary;
+  const financial=selection.tab==="pnl"?selected?.summary:undefined;
+  const activeCurve = curve?.account_id === selection.accountId ? curve : null;
   const filter=(values:Filters)=>change({...selection,filters:{...selection.filters,...values}},true);
   const openStock=(row:Row)=>{setDrawer(row);setDrawerData(null);};
   const fullStock=(tab:Tab)=>{if(!drawer)return;setSecurityName(human(drawer.name));change({...selection,tab,filters:{...stockFilters(selection.filters,drawer,selection.tab),group_by:tab==="pnl"?"security":undefined}});};
@@ -219,7 +264,8 @@ export default function TradingWorkbench() {
     {!selection.accountId?<>
       <DualModeStudyList/>
       {!!blocked&&<div className={styles.notice}><b>{blocked} 个账户需要处理</b>{overview?.items.filter(a=>(a.summary.stage.includes("受阻")||a.summary.valuation_state==="PENDING")).map(a=><button key={a.key} onClick={()=>change({accountId:a.key,tab:"events",filters:{}})}>{human(a.summary.name)} · 已完成 {safeDate(a.summary.completed_date)}</button>)}</div>}
-      <p className={styles.muted}>共 {overview?.items.length??0} 个策略账户 · 资产和盈亏按各自估值时点分别展示，点击账户查看持仓与交易。</p>
+      {overview && <p className={styles.muted}>共 {overview.items.length} 个策略账户 · 资产和盈亏按各自估值时点分别展示，点击账户查看持仓与交易。</p>}
+      {overviewRefreshing && <p role="status" className={styles.muted}>{overview ? "正在核对最新账本，显示上次已核对结果。" : "正在准备账户摘要。"}</p>}
       <section className={styles.accountgrid} aria-label="逐策略资产与盈亏">{accounts.map(a=><article className={styles.accountcard} key={a.key} aria-label={human(a.summary.name)}>
         <header><div><h2>{human(a.summary.strategy)}</h2><small>{human(a.summary.name)}</small></div><span className={styles.badge}>{human(a.summary.stage,"阶段待核验")}</span></header>
         <p className={styles.muted}>资产估值 {chinaTime(a.summary.economic_as_of)} · {human(a.summary.valuation_kind,"估值待核验")}</p>
@@ -256,7 +302,7 @@ export default function TradingWorkbench() {
         <Metric label="持仓浮动盈亏" value={summary?.unrealized} profit/>
         <Metric label="较上次估值变动" value={summary?.valuation_change} profit note={`${chinaTime(summary?.previous_valuation_at)} 起；${summary?.change_note||"估值边界待核验"}`}/>
       </div>
-      {selection.tab!=="monitor"&&<div className={styles.chartrow}><section className={styles.panel}><div className={styles.panelhead}><h2>账户收盘资产走势</h2><span>权威估值 · 不跨账户拼接</span></div><Curve result={active?.income}/></section><section className={styles.panel}><div className={styles.panelhead}><h2>持仓与交易费用</h2></div><dl><dt>初始资金</dt><dd>{amount(summary?.initial_capital)}</dd><dt>持仓股票</dt><dd>{amount(summary?.position_count,0)}</dd><dt>累计实际交易费用</dt><dd>{amount(summary?.cumulative_fees)}</dd><dt>可用现金</dt><dd>{summary?.available_cash==null?"未单独记录":amount(summary.available_cash)}</dd><dt>冻结现金</dt><dd>{summary?.frozen_cash==null?"未单独记录":amount(summary.frozen_cash)}</dd><dt>成本口径</dt><dd>{human(summary?.cost_basis,"成本口径待核验")}</dd></dl></section></div>}
+      {selection.tab!=="monitor"&&<div className={styles.chartrow}><section className={styles.panel}><div className={styles.panelhead}><h2>账户收盘资产走势</h2>{activeCurve && <span>{activeCurve.legacy ? "账本读取" : "已核对"} {chinaTime(activeCurve.generated_at)}</span>}</div>{curveError && <p className={styles.warning}>历史曲线暂时无法读取。</p>}{activeCurve ? <Curve points={activeCurve.items}/> : !curveError && <p>正在读取历史曲线…</p>}</section><section className={styles.panel}><div className={styles.panelhead}><h2>持仓与交易费用</h2></div><dl><dt>初始资金</dt><dd>{amount(summary?.initial_capital)}</dd><dt>持仓股票</dt><dd>{amount(summary?.position_count,0)}</dd><dt>累计实际交易费用</dt><dd>{amount(summary?.cumulative_fees)}</dd><dt>可用现金</dt><dd>{summary?.available_cash==null?"未单独记录":amount(summary.available_cash)}</dd><dt>冻结现金</dt><dd>{summary?.frozen_cash==null?"未单独记录":amount(summary.frozen_cash)}</dd><dt>成本口径</dt><dd>{human(summary?.cost_basis,"成本口径待核验")}</dd></dl></section></div>}
       <section className={styles.panel}><nav className={styles.tabs} aria-label="账户详情标签">{Object.entries(TAB_NAMES).map(([key,label])=><button key={key} aria-current={selection.tab===key?"page":undefined} onClick={()=>change({...selection,tab:key as Tab,filters:key==="pnl"&&(selection.filters.security||selection.filters.search)?{...selection.filters,group_by:"security"}:selection.filters})}>{label}</button>)}</nav>
       {selection.tab!=="monitor"&&<div className={styles.toolbar}>
         <div className={styles.filters}>{selection.tab==="positions"?<label>持仓估值日<input aria-label="持仓估值日期" type="date" value={selection.filters.as_of||summary?.economic_as_of?.slice(0,10)||""} onChange={e=>filter({as_of:e.target.value})}/></label>:<><label>开始日期<input type="date" value={selection.filters.start||""} onChange={e=>filter({start:e.target.value})}/></label><label>结束日期<input type="date" value={selection.filters.end||""} onChange={e=>filter({end:e.target.value})}/></label></>}
@@ -270,7 +316,7 @@ export default function TradingWorkbench() {
       {selection.tab==="pnl"&&<><div className={styles.cards}><Metric label="区间净盈亏" value={financial?.pnl} profit/><Metric label="已实现（费用前）" value={financial?.realized} profit/><Metric label="浮盈变动" value={financial?.unrealized_change} profit/><Metric label="区间实际交易费用" value={financial?.fees}/></div><p className={styles.explanation}>卡片为账户整体区间金额；按股票表为筛选后的证券贡献。期初资产 {amount(financial?.opening_nav)} ＋ 净外部流入 {amount(financial?.net_flows)} ＋ 净盈亏 {amount(financial?.pnl)} ＝ 期末资产 {amount(financial?.closing_nav)}。费用已在净盈亏中计入，不重复扣减。实际估值边界 {safeDate(selected?.actual_start)} 至 {safeDate(selected?.actual_end)}。</p></>}
       {selection.tab==="monitor"?<div className={styles.monitor}>{(["positions","trades","orders","events"] as Tab[]).map(k=><section key={k} className={styles.subpanel}><header><h3>{TAB_NAMES[k]} · 最近一页</h3><button onClick={()=>change({...selection,tab:k})}>完整查询</button></header><p className={styles.explanation}>读取于 {chinaTime(active?.views[k]?.generated_at)}；完整记录请进入查询。</p>{section(k,active?.filters===JSON.stringify(selection.filters)?active?.views[k]:undefined)}</section>)}</div>:section(selection.tab,selected)}
       {selected&&<footer className={styles.footer}><span>已载入 {selected.items.length} / {selected.total_count} 条 · {selected.status==="complete"?"当前查询完整":"存在未核验或缺失信息"}</span><button disabled={!selected.next_cursor||busy} onClick={()=>void more()}>加载更多</button></footer>}
-      {Array.from(new Set([...(selected?.warnings||[]),...(active?.income.warnings||[])])).map((w,i)=><p className={styles.warning} key={i}>{human(w,"数据覆盖需要核验")}</p>)}
+      {selected?.warnings.map((w,i)=><p className={styles.warning} key={i}>{human(w,"数据覆盖需要核验")}</p>)}
       {selected&&<p className={styles.explanation}>本查询经济集合读取于 {chinaTime(selected.generated_at)}；翻页超过一页后固定本集合，点击刷新重新查询。</p>}
       {selection.tab==="events"&&<><div className={styles.toolbar}><p>计划区间 {safeDate(summary?.start_date)} 至 {safeDate(summary?.end_date)}；已完成 {safeDate(summary?.completed_date)}；下一交易日 {safeDate(summary?.next_date)}。资产截止时间见页首。</p><Link href="/simulation/localsim/replays">回放列表与任务控制</Link></div><AccountControls accountId={selection.accountId} ready={ready?.ready===true}/></>}
       {selected?.missing_dates.length? <p className={styles.warning}>缺失估值日：{selected.missing_dates.map(safeDate).join("、")}</p>:null}

@@ -6,7 +6,7 @@ const stamp="2026-01-06T15:00:00+08:00";
 const manifest="a".repeat(64);
 const base="/simulation-runtime/localsim";
 type Seen={method:string;path:string;query:string;body:unknown};
-type State={many?:boolean;integrity?:boolean;fail?:boolean;wrongIdentity?:boolean;badAccount?:boolean;malicious?:boolean;pointOnly?:boolean;gate?:Promise<void>;paused?:boolean;changedManifest?:boolean;seen:Seen[]};
+type State={many?:boolean;integrity?:boolean;fail?:boolean;wrongIdentity?:boolean;badAccount?:boolean;malicious?:boolean;pointOnly?:boolean;gate?:Promise<void>;paused?:boolean;changedManifest?:boolean;legacyCurve?:boolean;seen:Seen[]};
 const accountName=(id:string)=>id===a?"历史模拟账户甲":"日常模拟账户乙";
 function summary(id:string,integrity=false){
   return {name:accountName(id),strategy:id===a?"LSTM长短期记忆＋Alpha158价量因子＋26项因子":"TCN时序卷积＋Alpha158价量因子＋24项因子",stage:"历史回放",status:"启用",initial_capital:id===a?"10000":"20000",created_at:"2026-01-01T00:00:00Z",
@@ -32,7 +32,10 @@ async function mock(page:Page,state:State){
     state.seen.push({method:req.method(),path,query:url.search,body:req.postData()?req.postDataJSON():null});
     if(path.endsWith("/cutover-readiness"))return json(route,{readiness:readiness()});
     if(path.includes("scheduler/verification-status"))return json(route,{scheduler:{running:true,thread_alive:true,scheduler_loop_health:{status:"HEALTHY"},current_trade_date_blockers:{trade_date:"2026-10-19",status:"CLEAR",blocker_count:0},effective_runtime_health:"NO_CURRENT_DAY_BLOCKER"}});
-    if(path===base+"/workbench/overview")return json(route,{items:[a,b].map(key=>({key,summary:{...summary(key,state.integrity),name:state.malicious?"精选 qe_20261007_141342_0221":accountName(key)},curve})),generated_at:stamp,complete:true,nav:null,pnl:null,daily_pnl:null,return_pct:null,economic_as_of:null,included_count:0,excluded_count:2,explanation:"历史回放不纳入实时合计；按各账户经济日查看",curve:[]});
+    if(path===base+"/workbench/overview")return json(route,{
+      revision:"overview-revision",generated_at:stamp,complete:true,refreshing:false,
+      items:url.searchParams.get("known_revision")==="overview-revision"?null:[a,b].map(key=>({key,summary:{...summary(key,state.integrity),name:state.malicious?"精选 qe_20261007_141342_0221":accountName(key)}})),
+    });
     if(path===base+"/accounts")return json(route,list([a,b].map(account_id=>({
       account_id,account_name:accountName(account_id),package_id:"qe_private_package",initial_capital:10000,manifest_sha256:manifest,
     }))));
@@ -52,6 +55,9 @@ async function mock(page:Page,state:State){
       if(!view)return json(route,{ok:true,schema_version:"localsim_control_response_v1",account:{account_id:state.badAccount?b:id,account_name:accountName(id),status:state.paused?"PAUSED":"ACTIVE",version:7}});
       if(view==="summary"&&id===a&&state.gate)await state.gate;
       if(state.fail)return json(route,{detail:{message:"qe_20261007_141342_0221 C:/private/model.json",code:"RAW_FAILURE"}},500);
+      if(view==="curve"&&state.legacyCurve)return json(route,{detail:[{type:"literal_error",loc:["path","view_kind"]}]},422);
+      if(view==="curve")return json(route,{account_id:id,revision:"curve-revision",generated_at:stamp,
+        items:url.searchParams.get("known_revision")==="curve-revision"?null:state.pointOnly?[]:curve});
       if(view==="export")return route.fulfill({contentType:"text/csv; charset=utf-8",body:"\ufeff证券名称,数量,实际费用\n"+Array.from({length:state.many?121:2},()=>"测试证券,100,5.00").join("\n")});
       let rows:Record<string,unknown>[]=[];
       if(view==="positions"&&url.searchParams.get("as_of")==="2026-01-05")rows=[{...securityRow,name:id===a?"测试证券":"乙方证券",quantity:100,available:0,frozen:null,cost:"10",price:"11",value:"1100",unrealized:"100",return_pct:"10",weight:"10.89",pnl:"95"}];
@@ -80,11 +86,45 @@ async function noOpaque(page:Page){
   expect(await page.title()).not.toMatch(/simacct_|qe_|lsreplay_/);
 }
 
+test("DEV-backed published overview meets first-paint latency", async ({ browser, request }) => {
+  test.skip(process.env.LOCALSIM_READ_MODEL_DEV_BENCHMARK !== "1", "requires the guarded DEV read-model HTTP fixture");
+  const url = "/simulation/localsim/workbench";
+  const compiled = await request.get(url);
+  expect(compiled.ok()).toBe(true);
+  const times: number[] = [];
+  for (let index = 0; index < 20; index += 1) {
+    const page = await browser.newPage();
+    try {
+      await page.route("**/api/v1/**", async route => {
+        const path = new URL(route.request().url()).pathname;
+        if (path.endsWith("/workbench/overview")) return route.continue();
+        return json(route, { items: [], count: 0, alerts: [] });
+      });
+      const start = performance.now();
+      await page.goto(url, { waitUntil: "commit" });
+      await expect(page.getByRole("region", { name: "逐策略资产与盈亏" }).getByRole("article")).toHaveCount(9);
+      times.push(performance.now() - start);
+    } finally {
+      await page.close();
+    }
+  }
+  const coldMs = times[0];
+  const steady = times.slice(1).sort((left, right) => left - right);
+  const p95Ms = steady[Math.ceil(steady.length * 0.95) - 1];
+  console.info(JSON.stringify({ cold_ms: Math.round(coldMs), p95_ms: Math.round(p95Ms), samples: times.length }));
+  expect(coldMs).toBeLessThanOrEqual(2000);
+  expect(p95Ms).toBeLessThanOrEqual(1000);
+});
+
 test("overview shows separate strategy assets and profit and preserves original navigation",async({page},info)=>{
   const state:State={seen:[]};await mock(page,state);await page.setViewportSize({width:1440,height:1000});await page.goto("/simulation/localsim");
   await expect(page.getByRole("heading",{name:"模拟盘总览",exact:true})).toBeVisible();
   await expect(page.getByRole("button",{name:"详情",exact:true})).toHaveCount(2);
   const cards=page.getByRole("region",{name:"逐策略资产与盈亏"});
+  await expect(cards.getByRole("article")).toHaveCount(2);
+  expect(state.seen.some(row=>row.path.endsWith("/curve")||row.path.endsWith("/pnl"))).toBe(false);
+  await page.getByRole("button",{name:"刷新",exact:true}).click();
+  await expect.poll(()=>state.seen.some(row=>row.path===base+"/workbench/overview"&&row.query.includes("known_revision=overview-revision"))).toBe(true);
   await expect(cards.getByRole("article")).toHaveCount(2);
   const first=cards.getByRole("article",{name:accountName(a),exact:true});
   const second=cards.getByRole("article",{name:accountName(b),exact:true});
@@ -111,6 +151,9 @@ test("overview shows separate strategy assets and profit and preserves original 
   await page.setViewportSize({width:1440,height:1000});
   await page.getByRole("button",{name:"详情",exact:true}).first().click();
   await expect(page.getByLabel("切换策略账户").locator("option")).toHaveCount(2);
+  await expect(page.getByRole("img",{name:"权威收盘资产走势"})).toBeVisible();
+  expect(state.seen.filter(row=>row.path.endsWith("/curve"))).toHaveLength(1);
+  expect(state.seen.some(row=>row.path.endsWith("/pnl"))).toBe(false);
   expect(state.seen.filter(row=>row.path===base+"/accounts")).toHaveLength(0);
   expect(state.seen.filter(r=>r.method!=="GET")).toEqual([]);
 });
@@ -199,9 +242,13 @@ test("all tabs and safe failures contain no raw objects, IDs or arbitrary backen
 });
 
 test("legacy account links validate identity and open the same fixed workbench",async({page})=>{
-  const state:State={seen:[]};await mock(page,state);await page.goto("/simulation/localsim/accounts/"+a+"/performance");
+  const state:State={seen:[],legacyCurve:true};await mock(page,state);await page.goto("/simulation/localsim/accounts/"+a+"/performance");
   await expect(page).toHaveURL(/\/simulation\/localsim\/workbench$/);
-  await expect(tabs(page).getByRole("button",{name:"区间盈亏",exact:true})).toHaveAttribute("aria-current","page");await noOpaque(page);
+  await expect(tabs(page).getByRole("button",{name:"区间盈亏",exact:true})).toHaveAttribute("aria-current","page");
+  await expect(page.getByRole("img",{name:"权威收盘资产走势"})).toBeVisible();
+  await expect(page.getByText("账本读取",{exact:false})).toBeVisible();
+  expect(state.seen.some(row=>row.path.endsWith("/pnl")&&row.query.includes("snapshot_set="))).toBe(true);
+  await noOpaque(page);
 });
 
 test("account tabs reuse the captured history instead of reading the overview and curve again",async({page})=>{
@@ -217,6 +264,7 @@ test("account tabs reuse the captured history instead of reading the overview an
   }
   expect(accountRoute("summary")).toHaveLength(1);
   expect(accountRoute("pnl")).toHaveLength(1);
+  expect(accountRoute("curve")).toHaveLength(1);
   expect(state.seen.some(row=>row.path===base+"/workbench/overview")).toBe(false);
 });
 

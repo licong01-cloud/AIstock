@@ -39,8 +39,23 @@ export interface Result {
   next_cursor: string | null; missing_dates: string[]; warnings: string[];
   requested_start?: string | null; requested_end?: string | null; actual_start?: string | null; actual_end?: string | null;
 }
-export interface Overview { items: { key: string; summary: Summary; curve: Row[] }[]; generated_at: string; complete: boolean;
-  nav: string|null; pnl: string|null; daily_pnl:string|null; return_pct:string|null; economic_as_of:string|null; included_count:number; excluded_count:number; explanation:string; curve:Row[] }
+export interface Overview {
+  items: { key: string; summary: Summary }[];
+  generated_at: string | null;
+  revision?: string;
+}
+export interface OverviewRead extends Omit<Overview, "items"> {
+  items: Overview["items"] | null;
+  complete: boolean;
+  refreshing?: boolean;
+}
+export interface PublishedCurve {
+  account_id: string;
+  revision: string;
+  generated_at: string;
+  items: Row[];
+  legacy?: boolean;
+}
 export interface Filters { start?: string; end?: string; as_of?: string; security?: string; side?: string; status?: string; group_by?: "date" | "security"; order_key?:string; search?:string; sort?:string; descending?:boolean }
 export const base = "/simulation-runtime/localsim";
 export interface DualModeStudy {key:string;name:string;start_date:string;end_date:string;account_count:number;status:string;complete:boolean;purpose:string}
@@ -64,6 +79,18 @@ export function query(filters: object): string {
   const result = new URLSearchParams();
   Object.entries(filters).forEach(([key, value]) => { if (value !== undefined && value !== null && value !== "") result.set(key, String(value)); });
   return result.toString();
+}
+export function readOverview(revision: string | undefined, signal: AbortSignal): Promise<OverviewRead> {
+  return request(`${base}/workbench/overview?${query({ projection: true, known_revision: revision })}`, { signal });
+}
+export async function readPublishedCurve(id: string, previous: PublishedCurve | undefined, signal: AbortSignal): Promise<PublishedCurve> {
+  const result = await request<Omit<PublishedCurve, "items"> & { items: Row[] | null }>(
+    `${accountPath(id)}/curve?${query({ known_revision: previous?.revision })}`, { signal },
+  );
+  if (result.account_id !== id || !result.revision) throw Error(READ_ERROR);
+  if (Array.isArray(result.items)) return { ...result, items: result.items };
+  if (result.items === null && previous?.revision === result.revision) return previous;
+  throw Error(READ_ERROR);
 }
 export async function readView(id: string, view: string, filters: Filters & { cursor?: string; snapshot_set?: string; page_size?: number }, signal?: AbortSignal): Promise<Result> {
   const result = await request<Result>(`${accountPath(id)}/${view}?${query(filters)}`, { signal });
