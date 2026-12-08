@@ -15,6 +15,12 @@
   ],
   "created_at": "2026-12-08T03:50:58.295012Z",
   "description": "KeyError before GAT/list publication; LSTM prediction evidence retained.",
+  "design_compliance_review": {
+    "completeness": "PASS source: all real current LSTM score symbols read successfully; no list written in this check.",
+    "correctness": "PASS: actual sparse projection with no-event SQL absence is preserved.",
+    "fail_closed": "PASS: UNRESOLVED and omitted actual events block; full-day/intraday distinction tested.",
+    "semantic_change": "No fallback boolean, untracked data, package status, gate or training changes. Original queried absent-event evidence retained; projection overrides only covered symbols."
+  },
   "events": [
     {
       "action": "promote_candidate_to_bug",
@@ -24,17 +30,25 @@
     }
   ],
   "evidence_uris": [
-    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/today-publication-result-03.json"
+    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/today-publication-result-03.json",
+    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/bug-2315-fresh-process-final.json"
   ],
   "expected": "Normal symbols without events remain non-suspended using queried absence evidence; actual events use shared projection and unknown states block.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261208_BUG-2315-advisory-native-signal-market-marks-crash-for-symbols-without-suspension.json",
+      "backend/services/advisory_program.py",
+      "backend/tests/advisory_model_first/test_signal_market_mark_suspension.py"
+    ],
     "added_files": [
       "backend/tests/advisory_model_first/test_signal_market_mark_suspension.py"
     ],
     "changed_files": [
-      "backend/services/advisory_program.py"
+      "tests/aistock_validation/bugs/20261208_BUG-2315-advisory-native-signal-market-marks-crash-for-symbols-without-suspension.json",
+      "backend/services/advisory_program.py",
+      "backend/tests/advisory_model_first/test_signal_market_mark_suspension.py"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/advisory_program.py",
@@ -106,11 +120,21 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
+    "fresh_process_evidence": [
+      "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/bug-2315-fresh-process-final.json"
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",

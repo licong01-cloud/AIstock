@@ -2310,8 +2310,14 @@ class AdvisoryProgramService:
                     if any(r["state"] == "UNRESOLVED" for r in projected):
                         raise DataUnavailableError("recommendation suspension authority is unresolved")
                     by_symbol = {r["ts_code"]: r["state"] == "FULL_DAY_SUSPENDED" for r in projected}
+                    if any(str(event["ts_code"]).strip().upper() not in by_symbol for event in events):
+                        raise DataUnavailableError("recommendation suspension projection omitted an event")
                     for row in rows:
-                        row["suspended"] = by_symbol[str(row["symbol"]).strip().upper()]
+                        symbol = str(row["symbol"]).strip().upper()
+                        if symbol in by_symbol:
+                            row["suspended"] = by_symbol[symbol]
+                        # Projection is sparse. For no-event symbols retain the
+                        # completed SQL EXISTS result, rather than inventing a row.
         marks: dict[str, AdvisoryMarketMark] = {}
         for row in rows:
             symbol = str(row["symbol"]).strip().upper()
