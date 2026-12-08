@@ -28,17 +28,17 @@
   "expected": "Expected behavior should be restored.",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261208_BUG-2317-preserve-observed-trade-with-unknown-shares-in-an-activated-monthly-minu.json",
       "backend/services/dataset_release/monthly_minute_fact_adoption.py",
       "backend/tests/dataset_release/test_monthly_unified_v2.py",
-      "scripts/dataset_release_margin_detail_correction.py"
+      "scripts/dataset_release_margin_detail_correction.py",
+      "tests/aistock_validation/bugs/20261208_BUG-2317-preserve-observed-trade-with-unknown-shares-in-an-activated-monthly-minu.json"
     ],
     "added_files": [],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261208_BUG-2317-preserve-observed-trade-with-unknown-shares-in-an-activated-monthly-minu.json",
       "backend/services/dataset_release/monthly_minute_fact_adoption.py",
       "backend/tests/dataset_release/test_monthly_unified_v2.py",
-      "scripts/dataset_release_margin_detail_correction.py"
+      "scripts/dataset_release_margin_detail_correction.py",
+      "tests/aistock_validation/bugs/20261208_BUG-2317-preserve-observed-trade-with-unknown-shares-in-an-activated-monthly-minu.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -112,8 +112,8 @@
   },
   "first_seen_at": "2026-12-08T07:07:53.182506Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "b8d63a8ca3b8fbe99189893035f28780d820c626",
+  "fixed_at": "2026-12-08T07:38:34Z",
   "github_issue_number": 7586,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7586",
   "last_seen_at": "2026-12-08T07:07:53.182506Z",
@@ -121,6 +121,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7589",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -143,6 +144,7 @@
       "worker-scheduler"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
@@ -154,7 +156,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2317",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "c1939772c2126f7f",
+    "recorded_at": "2026-12-08T07:39:38.546045Z",
+    "runtime_contract_digest": "030e3dda72008edb83703df558ad43b6fa93b39b9343a3cb6f86efaa0a17af9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "21dabf1fbe3a1c54e04b2ec1f4e8da35d8c4c3eb",
+    "source_merge_commit": "b8d63a8ca3b8fbe99189893035f28780d820c626",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7589",
+    "validation_evidence": [
+      "python -m nox -s l0 -- backend/services/dataset_release/monthly_minute_fact_adoption.py scripts/dataset_release_margin_detail_correction.py backend/tests/dataset_release/test_monthly_unified_v2.py -> passed with zero blocking findings",
+      "rtk pytest backend/tests/dataset_release/test_monthly_existing_adoption.py backend/tests/dataset_release/test_monthly_unified_v2.py backend/tests/scripts/test_monthly_unified_dataset_release.py -q -> 152 passed, 1 skipped"
+    ],
+    "validation_evidence_digest": "6780d9ab5ec1d2db8a8b003f2bcca89c00f15b8c59d2443ebf18f3b119b45b76"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "local_data"
   ],
@@ -163,6 +187,10 @@
     "fingerprint": "933d9fb203f382e9d5626074",
     "source_event_id": "FE-20261208-933d9fb203f3"
   },
+  "validation_evidence": [
+    "python -m nox -s l0 -- backend/services/dataset_release/monthly_minute_fact_adoption.py scripts/dataset_release_margin_detail_correction.py backend/tests/dataset_release/test_monthly_unified_v2.py -> passed with zero blocking findings",
+    "rtk pytest backend/tests/dataset_release/test_monthly_existing_adoption.py backend/tests/dataset_release/test_monthly_unified_v2.py backend/tests/scripts/test_monthly_unified_dataset_release.py -q -> 152 passed, 1 skipped"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
