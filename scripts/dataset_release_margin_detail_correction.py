@@ -219,7 +219,7 @@ def seal(args):
         SOURCE_READINESS_SCHEMA, COMPONENT_VALIDATION_SCHEMA, RELEASE_LINEAGE_SCHEMA,
     )
     from backend.services.dataset_release.monthly_minute_fact_adoption import (
-        REPORT as MINUTE_FACT_REPORT, SCHEMA as MINUTE_FACT_SCHEMA, validate_minute_fact_files,
+        SCHEMA as MINUTE_FACT_SCHEMA, fact_report_path, validate_minute_fact_files,
     )
     from backend.services.dataset_release.monthly_profile_candidate import SealedMonthlyProfileCandidateBuilder
     from backend.services.dataset_release.monthly_worker import ProducerContext
@@ -339,7 +339,7 @@ def seal(args):
     inherited = {"path": str(Path(correction["predecessor_candidate_root"]) / "release_closure_receipt.json"),
                  "sha256": physical_profile["components"]["release_closure_sha256"]}
     if minute_fact:
-        amendment_path = MINUTE_FACT_REPORT
+        amendment_path = fact_report_path(correction)
         validation_scope = "EXACT_SOURCE_VERIFIED_MINUTE_KEYS"
         validation_detail = {"minute_fact_amendment_ref": by_path[amendment_path],
                              "minute_keys_verified": correction["verified_stock_minutes"]}

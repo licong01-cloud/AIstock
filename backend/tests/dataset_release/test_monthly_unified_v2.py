@@ -2149,3 +2149,18 @@ def test_rejects_vendor_witness_drift(amendment):
     _write_minute_fact_test_file(amendment["candidate"], PREFIX + "provider-exact-shares.json", {"vol": 5})
     with pytest.raises(ValueError, match="pin differs"):
         validate_minute_fact_adoption(**amendment)
+
+
+def test_unknown_share_trade_history_uses_previous_clock_minute():
+    from datetime import datetime
+    from backend.services.dataset_release.monthly_minute_fact_adoption import _verify_trade_tick
+
+    key = ("688680.SH", datetime(2026, 10, 8, 14, 36))
+    original = {"close_li": 38090}
+    row = {"Time": "2026-10-08T14:35:00+08:00", "Price": 38090, "Volume": 0}
+    _verify_trade_tick({"code": 0, "data": {"List": [row]}}, key, original)
+    with pytest.raises(ValueError, match="no matching trade"):
+        _verify_trade_tick(
+            {"code": 0, "data": {"List": [{**row, "Time": "2026-10-08T14:36:00+08:00"}]}},
+            key, original,
+        )
