@@ -29,19 +29,19 @@
   "expected": "Expected behavior should be restored.",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261208_BUG-2318-reject-stale-dataset-bindings-and-saved-scores-for-new-qe-tasks.json",
       "backend/services/dispatch_service.py",
       "backend/services/quantevolver/qe_evolution_service.py",
       "backend/tests/test_dispatch_service_env.py",
-      "backend/tests/unified_engine/test_qe_prediction_replay.py"
+      "backend/tests/unified_engine/test_qe_prediction_replay.py",
+      "tests/aistock_validation/bugs/20261208_BUG-2318-reject-stale-dataset-bindings-and-saved-scores-for-new-qe-tasks.json"
     ],
     "added_files": [],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261208_BUG-2318-reject-stale-dataset-bindings-and-saved-scores-for-new-qe-tasks.json",
       "backend/services/dispatch_service.py",
       "backend/services/quantevolver/qe_evolution_service.py",
       "backend/tests/test_dispatch_service_env.py",
-      "backend/tests/unified_engine/test_qe_prediction_replay.py"
+      "backend/tests/unified_engine/test_qe_prediction_replay.py",
+      "tests/aistock_validation/bugs/20261208_BUG-2318-reject-stale-dataset-bindings-and-saved-scores-for-new-qe-tasks.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -135,8 +135,8 @@
   },
   "first_seen_at": "2026-12-08T07:13:23.723548Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "e431705df1f6e014e0745a5a577081f158d601ae",
+  "fixed_at": "2026-12-08T07:31:58Z",
   "github_issue_number": 7587,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7587",
   "last_seen_at": "2026-12-08T07:13:23.723548Z",
@@ -144,6 +144,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7588",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -169,6 +170,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -180,7 +182,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2318",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "dce6a02cce1eeaca",
+    "recorded_at": "2026-12-08T07:33:46.211860Z",
+    "runtime_contract_digest": "861d369a9b945ef2f48a76df7d524e8249d43677e8def20e271cd0cc7704ff94",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "6475642f445150aa9137f49942d7f516674b2351",
+    "source_merge_commit": "e431705df1f6e014e0745a5a577081f158d601ae",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7588",
+    "validation_evidence": [
+      "python -m nox -s l0 -- backend/services/dispatch_service.py backend/services/quantevolver/qe_evolution_service.py backend/tests/test_dispatch_service_env.py backend/tests/unified_engine/test_qe_prediction_replay.py -> passed with zero blocking findings",
+      "rtk pytest backend/tests/test_dispatch_service_env.py backend/tests/unified_engine/test_qe_prediction_replay.py -q -> 62 passed"
+    ],
+    "validation_evidence_digest": "9c199ab3856d7cc81beb2048caa143a3f8caad1ce643ae2d01c375ee594e9889"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "qe.core"
   ],
@@ -189,6 +213,10 @@
     "fingerprint": "f95f76233fd21e4b6ddca808",
     "source_event_id": "FE-20261208-f95f76233fd2"
   },
+  "validation_evidence": [
+    "python -m nox -s l0 -- backend/services/dispatch_service.py backend/services/quantevolver/qe_evolution_service.py backend/tests/test_dispatch_service_env.py backend/tests/unified_engine/test_qe_prediction_replay.py -> passed with zero blocking findings",
+    "rtk pytest backend/tests/test_dispatch_service_env.py backend/tests/unified_engine/test_qe_prediction_replay.py -q -> 62 passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
