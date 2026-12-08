@@ -41,19 +41,19 @@
   "expected": "An asset-admitted Advisory package resolves current global PIT and exact input windows regardless of legacy DRAFT label; invalid or retired assets remain blocked.",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261208_BUG-2313-advisory-daily-readiness-rejects-runtime-admitted-draft-account-decision.json",
       "backend/services/data_integrity/dependency_source.py",
       "backend/services/data_integrity/inputs.py",
       "backend/services/data_integrity/service.py",
-      "backend/tests/test_daily_data_integrity_inputs.py"
+      "backend/tests/test_daily_data_integrity_inputs.py",
+      "tests/aistock_validation/bugs/20261208_BUG-2313-advisory-daily-readiness-rejects-runtime-admitted-draft-account-decision.json"
     ],
     "added_files": [],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261208_BUG-2313-advisory-daily-readiness-rejects-runtime-admitted-draft-account-decision.json",
       "backend/services/data_integrity/dependency_source.py",
       "backend/services/data_integrity/inputs.py",
       "backend/services/data_integrity/service.py",
-      "backend/tests/test_daily_data_integrity_inputs.py"
+      "backend/tests/test_daily_data_integrity_inputs.py",
+      "tests/aistock_validation/bugs/20261208_BUG-2313-advisory-daily-readiness-rejects-runtime-admitted-draft-account-decision.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
