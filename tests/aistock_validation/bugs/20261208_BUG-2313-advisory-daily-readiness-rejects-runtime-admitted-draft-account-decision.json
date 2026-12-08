@@ -1,0 +1,281 @@
+{
+  "actual": "readiness returns UNKNOWN admitted_binding_not_resolved and current-day publish performs zero inference. After the lifecycle check is fixed, static dependency projection omits the canonical l2_code_id export field required by admitted GAT factors.",
+  "allowed_write_scope": [
+    "backend/services/data_integrity/service.py",
+    "backend/tests/test_daily_data_integrity_inputs.py",
+    "tests/aistock_validation/bugs/20261208_BUG-2313-advisory-daily-readiness-rejects-runtime-admitted-draft-account-decision.json",
+    "backend/services/data_integrity/inputs.py",
+    "backend/services/data_integrity/dependency_source.py"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2313",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-08T03:04:01.350779Z",
+  "description": "Daily readiness and final commit recheck reject runtime-admitted Advisory DRAFT packages. Reuse canonical immutable asset admission, retain lifecycle state and fail-closed PIT/partition checks.",
+  "design_compliance_review": {
+    "completeness": "PASS source scope: industry identity from shared dated producer; finite literal loops and helper arguments statically resolved without executing factors. Runtime activation remains pending user restart.",
+    "correctness": "PASS: canonical immutable asset admission used at prepare and locked commit; legacy DRAFT accepted only for ADVISORY with valid assets.",
+    "fail_closed": "PASS: retired, invalid assets, dynamic fields, source revisions and PIT drift retain rejection; producer WAITING remains visible.",
+    "final_review": "PASS: bounded nested expansion and allocation reviewed and tested; modified tests lint/compile pass.",
+    "semantic_change": "No package status/model/data mutation, no new manual gate/RBAC, no training or inference in source verification; non-Advisory lifecycle checks unchanged."
+  },
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261208-b764dc5cb785",
+      "timestamp": "2026-12-08T03:04:01.350779Z"
+    }
+  ],
+  "evidence_uris": [
+    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/input-readiness-diagnosis-01.json",
+    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/today-publication-result-01.json",
+    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/input-readiness-candidate-05.json",
+    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/bug-2313-fresh-process-final.json"
+  ],
+  "expected": "An asset-admitted Advisory package resolves current global PIT and exact input windows regardless of legacy DRAFT label; invalid or retired assets remain blocked.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/data_integrity/dependency_source.py",
+      "backend/services/data_integrity/inputs.py",
+      "backend/services/data_integrity/service.py",
+      "backend/tests/test_daily_data_integrity_inputs.py",
+      "tests/aistock_validation/bugs/20261208_BUG-2313-advisory-daily-readiness-rejects-runtime-admitted-draft-account-decision.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/services/data_integrity/dependency_source.py",
+      "backend/services/data_integrity/inputs.py",
+      "backend/services/data_integrity/service.py",
+      "backend/tests/test_daily_data_integrity_inputs.py",
+      "tests/aistock_validation/bugs/20261208_BUG-2313-advisory-daily-readiness-rejects-runtime-admitted-draft-account-decision.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/data_integrity/service.py",
+        "backend/tests/test_daily_data_integrity_inputs.py"
+      ],
+      "impacted_modules": [
+        "local_data",
+        "qlib_data",
+        "qe.core",
+        "paper_v2"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/data_integrity/service.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/tests/test_daily_data_integrity_inputs.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/data_integrity/service.py",
+        "backend/tests/test_daily_data_integrity_inputs.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/data_integrity/service.py",
+      "backend/tests/test_daily_data_integrity_inputs.py",
+      "backend/services/data_integrity/inputs.py",
+      "backend/services/data_integrity/dependency_source.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/data_integrity/service.py",
+      "backend/tests/test_daily_data_integrity_inputs.py",
+      "backend/services/data_integrity/inputs.py",
+      "backend/services/data_integrity/dependency_source.py"
+    ]
+  },
+  "first_seen_at": "2026-12-08T03:04:01.350779Z",
+  "fix_branch": null,
+  "fix_commit": null,
+  "fixed_at": null,
+  "github_issue_number": 7573,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7573",
+  "last_seen_at": "2026-12-08T03:04:01.350779Z",
+  "module": "advisory",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "data_sync_autonomy_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
+    "fresh_process_evidence": [
+      "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/bug-2313-fresh-process-final.json"
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": false,
+    "runtime_identity_match": "pending",
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "status": "open",
+  "suspected_modules": [
+    "advisory"
+  ],
+  "title": "Advisory daily readiness rejects runtime-admitted DRAFT account-decision package",
+  "trigger_condition": {
+    "fingerprint": "b764dc5cb7855589e4166061",
+    "source_event_id": "FE-20261208-b764dc5cb785"
+  },
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "advisory",
+        "data_sync_autonomy"
+      ],
+      "plans": [
+        "data_sync_autonomy_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "advisory",
+          "data_sync_autonomy"
+        ],
+        "plans": [
+          "data_sync_autonomy_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

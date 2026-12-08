@@ -1,7 +1,10 @@
 """Bounded static source/column projection; factor code is never executed."""
 import ast
 from collections import defaultdict
+import copy
 import inspect
+from itertools import product
+from math import prod
 
 
 class DependencyUnknown(ValueError):
@@ -32,7 +35,7 @@ def literal(node, values):
     return None
 
 
-def _output_fields(function):
+def _output_fields(function, *, output_names=("out", "df_price_momentum")):
     """Read field names from the shared producer, including its finite loops."""
     tree = ast.parse(inspect.getsource(function))
     result = set()
@@ -47,7 +50,7 @@ def _output_fields(function):
                 return
         if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store) and isinstance(node.value, ast.Name):
             value = literal(node.slice, values)
-            if isinstance(value, str) and node.value.id in {"out", "df_price_momentum"}:
+            if isinstance(value, str) and node.value.id in output_names:
                 result.add(value)
         for child in ast.iter_child_nodes(node):
             walk(child, values)
@@ -70,7 +73,84 @@ def field_sources():
     result.update({f: frozenset({"moneyflow_ts", "kline_daily_raw"}) for f in _output_fields(derive_moneyflow_factors)})
     result.update({f: frozenset({"daily_basic"}) for f in _output_fields(data.compute_daily_basic_precomputed_factors)})
     result.update({f: frozenset({"kline_daily_raw"}) for f in _output_fields(data.build_static_factors)})
+    # Categorical industry identity is projected by the shared dated membership
+    # producer, rather than stored among the numeric sector_data columns.
+    result.update({f: frozenset({"sw_index_member", "sw_index_classify"})
+        for f in _output_fields(data._project_sector_membership, output_names=("result",))})
     return result
+
+
+def _specialize_literal_fields(tree):
+    """Expand finite literal field loops/call arguments as syntax, never code."""
+    expansion_size = 0
+
+    def account(nodes):
+        nonlocal expansion_size
+        expansion_size += sum(1 for node in nodes for _ in ast.walk(node))
+        if expansion_size > 30000:
+            raise DependencyUnknown("literal field expansion exceeds static analysis budget")
+
+    class Substitute(ast.NodeTransformer):
+        def __init__(self, values):
+            self.values = values
+
+        def visit_Name(self, node):
+            if isinstance(node.ctx, ast.Load) and node.id in self.values:
+                return ast.copy_location(ast.Constant(self.values[node.id]), node)
+            return node
+
+    class Loops(ast.NodeTransformer):
+        def visit_For(self, node):
+            items = literal(node.iter, {})
+            if (isinstance(node.target, ast.Name) and isinstance(items, list) and 0 < len(items) <= 32
+                    and all(isinstance(value, str) for value in items) and not node.orelse
+                    and not any(isinstance(child, (ast.Break, ast.Continue)) or (
+                        isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+                        and child.id == node.target.id) for statement in node.body for child in ast.walk(statement))):
+                result = []
+                for value in items:
+                    for statement in node.body:
+                        account([statement])
+                        expanded = self.visit(Substitute({node.target.id: value}).visit(copy.deepcopy(statement)))
+                        result.extend(expanded if isinstance(expanded, list) else [expanded])
+                return result
+            return self.generic_visit(node)
+
+    parents = {id(child): parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    for function in [node for node in tree.body if isinstance(node, ast.FunctionDef)]:
+        references = [node for node in ast.walk(tree) if isinstance(node, ast.Name)
+                      and isinstance(node.ctx, ast.Load) and node.id == function.name]
+        calls = [parents[id(node)] for node in references]
+        if not calls or any(not isinstance(call, ast.Call) or call.func is not node
+                            for call, node in zip(calls, references)):
+            continue
+        alternatives = {}
+        for index, parameter in enumerate(function.args.args):
+            if any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef))
+                   for statement in function.body for node in ast.walk(statement)):
+                continue
+            if any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == parameter.arg
+                   for node in ast.walk(function)):
+                continue
+            arguments = [literal(call.args[index], {}) if index < len(call.args) else
+                next((literal(kw.value, {}) for kw in call.keywords if kw.arg == parameter.arg), None)
+                for call in calls]
+            if arguments and all(isinstance(value, str) for value in arguments):
+                alternatives[parameter.arg] = sorted(set(arguments))
+        if alternatives:
+            if prod(len(values) for values in alternatives.values()) > 32:
+                raise DependencyUnknown("literal field specialization exceeds static analysis budget")
+            variants = product(*alternatives.values())
+            position = tree.body.index(function)
+            specialized = []
+            for values in variants:
+                account([function])
+                specialized.append(Substitute(dict(zip(alternatives, values))).visit(copy.deepcopy(function)))
+            tree.body[position:position+1] = specialized
+    tree = Loops().visit(tree)
+    if sum(1 for _ in ast.walk(tree)) > 30000:
+        raise DependencyUnknown("specialized factor syntax exceeds static analysis budget")
+    return tree
 
 
 def factor_fields(source, mapping):
@@ -83,6 +163,8 @@ def factor_fields(source, mapping):
     nodes = list(ast.walk(tree))
     if len(nodes) > 30000:
         raise DependencyUnknown("factor syntax exceeds static analysis budget")
+    tree = _specialize_literal_fields(tree)
+    nodes = list(ast.walk(tree))
     values, frames, found, derived = {}, set(), set(), defaultdict(dict)
     ambiguous = set()
     assignments = sorted((n for n in nodes if isinstance(n, ast.Assign)), key=lambda n: n.lineno)
