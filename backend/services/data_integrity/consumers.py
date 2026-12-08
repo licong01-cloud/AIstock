@@ -89,6 +89,7 @@ def package_dependencies(manifest, asset_store) -> ConsumerDependencies:
     from backend.services.strategy_package.advisory_input_projection import (
         project_advisory_inputs, get_strategy_package_inference_required_window,
     )
+    from backend.services.strategy_package.account_decision_contract import uses_account_decision
     projection = project_advisory_inputs(manifest)
     mapping = field_datasets()
     fields = {"open", "high", "low", "close", "volume", "amount", "factor"}
@@ -134,6 +135,10 @@ def package_dependencies(manifest, asset_store) -> ConsumerDependencies:
     lengths = _sequence_lengths(manifest, asset_store)
     window = max(max(windows), max(code_windows, default=1), *(get_strategy_package_inference_required_window(leg.factor_order)
                                  for leg in projection.legs)) + max(n for _, n in lengths) - 1 + 5
+    # Native account-role inputs load one additional prior-close row for their
+    # market context. Bind that actual row too, so its revisions fence commit.
+    if uses_account_decision(manifest):
+        window += 1
     identity = digest({"manifest": manifest.manifest_sha256, "assets": identities,
                        "fields": sorted(fields), "datasets": datasets, "window": window,
                        "sequence_lengths": lengths, "rule": "frozen_dependency_projection_v2"})

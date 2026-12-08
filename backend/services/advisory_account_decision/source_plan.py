@@ -54,9 +54,24 @@ def live_source_plan(*, manifest, clocks, config):
             (clocks.data_cutoff, needed + 1),
         )
         calendar = sorted(row[0] for row in cur.fetchall())
+        # Future session identity is calendar metadata, not prediction input.
+        # Shared plans need all three clocks while market reads stay at cutoff.
+        cur.execute(
+            """SELECT cal_date FROM market.trading_calendar WHERE is_trading
+                       AND cal_date>%s AND cal_date<=%s ORDER BY cal_date""",
+            (clocks.data_cutoff, clocks.target_trade_date),
+        )
+        following = [row[0] for row in cur.fetchall()]
     if len(calendar) != needed + 1 or calendar[-1] != clocks.data_cutoff:
         raise DataUnavailableError(
             "Advisory role window exceeds the authoritative trading calendar",
+            context={"reason_code": "ADVISORY_ACCOUNT_CALENDAR_UNAVAILABLE"},
+        )
+    calendar += following
+    if (clocks.decision_date not in calendar or clocks.target_trade_date not in calendar
+            or next((day for day in calendar if day > clocks.decision_date), None) != clocks.target_trade_date):
+        raise DataUnavailableError(
+            "Advisory role target is not the next authoritative trading session",
             context={"reason_code": "ADVISORY_ACCOUNT_CALENDAR_UNAVAILABLE"},
         )
     policy = {
