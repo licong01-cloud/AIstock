@@ -27,13 +27,20 @@
   "evidence_uris": [],
   "expected": "Expected behavior should be restored.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261208_BUG-2317-preserve-observed-trade-with-unknown-shares-in-an-activated-monthly-minu.json",
+      "backend/services/dataset_release/monthly_minute_fact_adoption.py",
+      "backend/tests/dataset_release/test_monthly_unified_v2.py",
+      "scripts/dataset_release_margin_detail_correction.py"
+    ],
     "added_files": [],
     "changed_files": [
+      "tests/aistock_validation/bugs/20261208_BUG-2317-preserve-observed-trade-with-unknown-shares-in-an-activated-monthly-minu.json",
       "backend/services/dataset_release/monthly_minute_fact_adoption.py",
-      "scripts/dataset_release_margin_detail_correction.py",
-      "backend/tests/dataset_release/test_monthly_unified_v2.py"
+      "backend/tests/dataset_release/test_monthly_unified_v2.py",
+      "scripts/dataset_release_margin_detail_correction.py"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/dataset_release/monthly_minute_fact_adoption.py",
@@ -126,11 +133,18 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "fresh_process_evidence": [
+      "Three native Qlib readers returned UNKNOWN volume and 38 CNY with identical neighbors. Isolated adoption and activation of 610879a18b8064d4e2e2e5f7a232cac902e0a4290801fab61658c47c55cec3fc passed. Receipt SHA256 9405b7b0c1554fcd5bd5d4c36bde824deb329f62017f3ff71f9464e5318fc3bd"
+    ],
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "worker-scheduler"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "worker-scheduler",
