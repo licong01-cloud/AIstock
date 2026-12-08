@@ -305,26 +305,28 @@ def _freeze_dispatch_dataset_binding(
         raise ValueError(f"task type has no registered dataset consumer: {task_type}")
     if explicit_profile_path and frozen_binding is not None:
         raise ValueError("explicit profile and frozen dataset binding are mutually exclusive")
+    active = freeze_optional_active_dataset_task_binding(consumer_id=consumer_id, node_id=node_id)
     if frozen_binding is not None:
-        return require_frozen_dataset_task_binding(
-            frozen_binding,
-            consumer_id=consumer_id,
-            node_id=node_id,
-        )
-    if explicit_profile_path:
+        selected = require_frozen_dataset_task_binding(frozen_binding, consumer_id=consumer_id, node_id=node_id)
+    elif explicit_profile_path:
         if task_type not in {"official_factor_full_compute", "correlation_compute"}:
-            raise ValueError(
-                f"explicit dataset profile is not supported for task type {task_type}"
-            )
-        return freeze_explicit_dataset_task_binding(
-            profile_path=explicit_profile_path,
-            consumer_id=consumer_id,
-            node_id=node_id,
+            raise ValueError(f"explicit dataset profile is not supported for task type {task_type}")
+        selected = freeze_explicit_dataset_task_binding(
+            profile_path=explicit_profile_path, consumer_id=consumer_id, node_id=node_id,
         )
-    return freeze_optional_active_dataset_task_binding(
-        consumer_id=consumer_id,
-        node_id=node_id,
-    )
+    else:
+        return active
+    if active is not None and selected != active:
+        raise ValueError("DATASET_BINDING_NOT_ACTIVE: new task must use the global active dataset")
+    return active or selected
+
+
+def _require_active_dispatch_payload(payload: Mapping[str, Any], env: Mapping[str, str]) -> None:
+    # Worker payload paths must not shadow the frozen environment.
+    expected = {"qlib_bin_path": env["QE_QLIB_DATA_PATH"], "factor_data_dir": env["RDAGENT_FACTOR_DATA_WSL"]}
+    for key, path in expected.items():
+        if payload.get(key) not in (None, "", path):
+            raise ValueError(f"DATASET_PAYLOAD_PATH_NOT_ACTIVE: {key}")
 
 
 class DispatchService:
@@ -1163,10 +1165,9 @@ class DispatchService:
             config["dataset_binding"] = frozen_dataset_binding
         env_overrides = _normalize_env_overrides(data.get("custom_env"))
         if frozen_dataset_binding is not None:
-            _merge_dataset_environment(
-                env_overrides,
-                frozen_dataset_environment(frozen_dataset_binding),
-            )
+            dataset_env = frozen_dataset_environment(frozen_dataset_binding)
+            _require_active_dispatch_payload(payload, dataset_env)
+            _merge_dataset_environment(env_overrides, dataset_env)
         task = self._insert_task(
             {
                 "task_name": data["task_name"],

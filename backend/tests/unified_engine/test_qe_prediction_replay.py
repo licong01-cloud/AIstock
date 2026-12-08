@@ -798,3 +798,37 @@ def test_frontend_exposes_replay_without_manual_identity_input() -> None:
     assert "可执行面板 SHA256" in detail
     assert 'value={loop.prediction_source_task_id}' not in page
     assert 'value={loop.prediction_source_sha256}' not in page
+
+
+@pytest.mark.parametrize("root_matches,manifest_matches", [(True, True), (False, True), (True, False)])
+def test_prediction_admission_requires_active_market_dataset(monkeypatch, root_matches, manifest_matches):
+    from backend.services.quantevolver import qe_active_dataset_profile, qe_dataset_contract
+
+    node_id = "wsl2-5080"
+    manifest = "a" * 64
+    release = "qe_hmm_full_v2_20261130"
+    root = "/current"
+    monkeypatch.setattr(qe_active_dataset_profile, "load_active_qe_profile", lambda: SimpleNamespace(
+        release_id=release, raw={"components": {"dataset_manifest_sha256": manifest},
+                                 "node_bindings": {node_id: {"candidate_root": root}}},
+    ))
+    monkeypatch.setattr(qe_dataset_contract, "require_qe_direct_v2_dataset_binding", lambda payload: SimpleNamespace(
+        candidate_root=root if root_matches else "/previous", release_id=release,
+    ))
+    client = SimpleNamespace(get_workspace_file=AsyncMock(return_value={}),
+                             get_dataset_identity=AsyncMock(return_value=SimpleNamespace(
+                                 complete=True, dataset={
+                                     "dataset_manifest_sha256": manifest if manifest_matches else "b" * 64,
+                                     "resolved_data_root_uri": root, "resolved_node_id": node_id,
+                                 },
+                             )))
+    async def read():
+        await AutoEvolutionScheduler._require_active_prediction_dataset(
+            None, client, "source_test", 1, source_node_id=node_id,
+        )
+    if root_matches and manifest_matches:
+        asyncio.run(read())
+    else:
+        with pytest.raises(ValueError, match="QE_PREDICTION_DATASET_(NOT_ACTIVE|IDENTITY_MISMATCH)"):
+            asyncio.run(read())
+    assert client.get_dataset_identity.await_count == int(root_matches)

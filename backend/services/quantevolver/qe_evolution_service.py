@@ -1050,6 +1050,38 @@ class AutoEvolutionScheduler:
             )
         return {"status": status, "node_id": node_id}
 
+    async def _require_active_prediction_dataset(
+        self, source_client: QEWorkspaceClient, source_task_id: str, source_loop_index: int,
+        *, source_node_id: str,
+    ) -> None:
+        from .qe_active_dataset_profile import load_active_qe_profile
+        from .qe_dataset_contract import require_qe_direct_v2_dataset_binding
+
+        profile = load_active_qe_profile()
+        if profile is None:
+            return
+        node = profile.raw.get("node_bindings", {}).get(source_node_id) or {}
+        expected_root = node.get("candidate_root")
+        expected_manifest = profile.raw["components"].get("dataset_manifest_sha256")
+        if not expected_root or not expected_manifest:
+            raise ValueError("QE_PREDICTION_DATASET_IDENTITY_UNAVAILABLE")
+        try:
+            payload = await source_client.get_workspace_file(
+                source_task_id, f"Loop{source_loop_index}", "qe_direct_v2_dataset_binding.json",
+            )
+            if isinstance(payload, (str, bytes)):
+                payload = json.loads(payload)
+            binding = require_qe_direct_v2_dataset_binding(payload)
+        except (TypeError, ValueError, QEWorkspaceAssetReadUnavailable) as exc:
+            raise ValueError("QE_PREDICTION_DATASET_BINDING_UNAVAILABLE") from exc
+        if binding.candidate_root != expected_root or binding.release_id != profile.release_id:
+            raise ValueError("QE_PREDICTION_DATASET_NOT_ACTIVE: regenerate scores under the active dataset")
+        observed = await source_client.get_dataset_identity(node_id=source_node_id, data_root_uri=binding.candidate_root)
+        actual = observed.dataset or {}
+        if (not observed.complete or actual.get("dataset_manifest_sha256") != expected_manifest
+                or actual.get("resolved_data_root_uri") != expected_root or actual.get("resolved_node_id") != source_node_id):
+            raise ValueError("QE_PREDICTION_DATASET_IDENTITY_MISMATCH")
+
     async def _build_prediction_replay_payload(
         self,
         source_client: QEWorkspaceClient,
@@ -8288,6 +8320,10 @@ class AutoEvolutionScheduler:
                 )
                 source_node_id = source_runtime["node_id"]
                 source_client = self._get_workspace_client_for_node_id(source_node_id)
+                await self._require_active_prediction_dataset(
+                    source_client, cfg.prediction_source_task_id, cfg.prediction_source_loop_index,
+                    source_node_id=source_node_id,
+                )
                 if cfg.prediction_recovery is not None:
                     from .saved_prediction_recovery import verify_saved_prediction_recovery
 
