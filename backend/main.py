@@ -407,6 +407,11 @@ async def _lifespan(app: FastAPI):
     # coalesces local submit/callback wakes and performs one aggregate read-only
     # safety sweep per minute for restart/cross-process recovery.
     shutdown_event = asyncio.Event()
+    from .services.simulation_runtime.localsim_workbench_read_model import run_workbench_publication
+
+    localsim_workbench_task = asyncio.create_task(
+        run_workbench_publication(shutdown_event), name="localsim-workbench-publication",
+    )
     from .services.quantevolver.qe_reconciliation_coordinator import (
         run_qe_reconciliation_coordinator,
     )
@@ -471,6 +476,7 @@ async def _lifespan(app: FastAPI):
     finally:
         # ── SHUTDOWN ──
         shutdown_event.set()
+        await _cancel_background_task(localsim_workbench_task, task_name="localsim-workbench-publication")
         await _cancel_background_task(
             qe_reconciliation_task,
             task_name="qe-reconciliation-coordinator",

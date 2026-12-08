@@ -49,9 +49,10 @@ READ_COLUMNS = {
     "fills": "fill_id,run_id,order_id,symbol,stock_name,side,quantity,price,trade_time,created_at",
     "events": "event_id,run_id,order_id,event_type,event_time,reason",
 }
-VALUATION_COLUMNS = """run_id, status, trade_date, updated_at,
+VALUATION_STATE_COLUMNS = """run_id, status, trade_date, updated_at,
     run_payload_json->'local_sim_valuation_pending_v1' AS pending,
-    run_payload_json->'local_sim_projection_outbox_v1'->>'status' AS outbox_status,
+    run_payload_json->'local_sim_projection_outbox_v1'->>'status' AS outbox_status"""
+VALUATION_COLUMNS = VALUATION_STATE_COLUMNS + """,
     jsonb_build_object('outbox_id',run_payload_json->'local_sim_projection_outbox_v1'->'outbox_id',
         'projection_payload',jsonb_build_object('marks',run_payload_json->'local_sim_projection_outbox_v1'->'projection_payload'->'marks')) AS outbox,
     CASE WHEN run_payload_json->'local_sim_valuation_completion_v1' IS NOT NULL
@@ -155,13 +156,15 @@ class LocalSimWorkbenchService:
 
     @staticmethod
     def _read_snapshot(cur: Any, *, account_id: str | None = None, scope_id: str | None = None,
-                       package_id: str | None = None) -> dict[str, list[dict]]:
+                       package_id: str | None = None, account_ids: list[str] | None = None) -> dict[str, list[dict]]:
         """Read each fact relation once in one statement against one database snapshot."""
         if account_id is None:
-            scope_query = """account_rows AS MATERIALIZED (""" + OVERVIEW_ACCOUNTS_SQL + """),
-                scopes AS (SELECT DISTINCT ledger_scope_id FROM account_rows WHERE ledger_scope_id IS NOT NULL)"""
+            account_filter = "AND account_id = ANY(%s)" if account_ids is not None else ""
+            scope_query = f"""account_rows AS MATERIALIZED ({OVERVIEW_ACCOUNTS_SQL}),
+                scopes AS (SELECT DISTINCT ledger_scope_id FROM account_rows
+                    WHERE ledger_scope_id IS NOT NULL {account_filter})"""
             extra = {"accounts": "SELECT * FROM account_rows ORDER BY created_at, account_id"}
-            params: tuple = ()
+            params: tuple = (account_ids,) if account_ids is not None else ()
         else:
             scope_query = "scopes AS (SELECT %s::text AS ledger_scope_id)"
             extra = {
@@ -174,11 +177,16 @@ class LocalSimWorkbenchService:
             params = (scope_id, account_id, package_id)
         where_scope = "portfolio_id IN (SELECT ledger_scope_id FROM scopes)"
         valuation_scope = " AND strategy_id IN (SELECT ledger_scope_id FROM scopes)" if account_id is None else ""
+        valuation_columns = VALUATION_STATE_COLUMNS if account_ids is not None else VALUATION_COLUMNS
+        date_sources = "SELECT trade_date FROM scoped_snapshots UNION ALL SELECT trade_date FROM scoped_runs"
+        if account_ids is not None:
+            all_scopes = "portfolio_id IN (SELECT ledger_scope_id FROM account_rows)"
+            date_sources = (f"SELECT trade_date FROM paper_v2.daily_snapshots WHERE {all_scopes} "
+                            f"UNION ALL SELECT trade_date FROM paper_v2.run WHERE {all_scopes}")
         query = f"""WITH {scope_query},
             scoped_runs AS MATERIALIZED (SELECT {READ_COLUMNS['runs']} FROM paper_v2.run WHERE {where_scope} LIMIT {MAX_ROWS + 1}),
             scoped_snapshots AS MATERIALIZED (SELECT {READ_COLUMNS['snapshots']} FROM paper_v2.daily_snapshots WHERE {where_scope} LIMIT {MAX_ROWS + 1}),
-            date_bounds AS (SELECT min(trade_date) AS first_day, max(trade_date) AS last_day FROM
-                (SELECT trade_date FROM scoped_snapshots UNION ALL SELECT trade_date FROM scoped_runs) AS days)
+            date_bounds AS (SELECT min(trade_date) AS first_day, max(trade_date) AS last_day FROM ({date_sources}) AS days)
             """
         sources = {
             "snapshots": "SELECT * FROM scoped_snapshots",
@@ -186,7 +194,7 @@ class LocalSimWorkbenchService:
             "cash": f"SELECT {READ_COLUMNS['cash']} FROM paper_v2.cash_ledger WHERE {where_scope}",
             "runs": "SELECT * FROM scoped_runs",
             "fills": f"SELECT {READ_COLUMNS['fills']} FROM paper_v2.fills WHERE run_id IN (SELECT run_id FROM scoped_runs)",
-            "valuation": f"SELECT {VALUATION_COLUMNS} FROM paper_v2.simulation_daily_run WHERE run_id IN (SELECT run_id FROM scoped_runs){valuation_scope}",
+            "valuation": f"SELECT {valuation_columns} FROM paper_v2.simulation_daily_run WHERE run_id IN (SELECT run_id FROM scoped_runs){valuation_scope}",
             "calendar": """SELECT cal_date FROM market.trading_calendar, date_bounds
                 WHERE is_trading = TRUE AND cal_date BETWEEN first_day AND last_day ORDER BY cal_date""",
             **extra,
@@ -489,7 +497,7 @@ class LocalSimWorkbenchService:
             requested_end=str(end) if end else None, actual_start=actual_start, actual_end=actual_end)
 
     def _pnl(self, data: dict, start: date | None, end: date | None, group_by: str,
-             *, index: _PnlIndex | None = None) -> tuple:
+             *, index: _PnlIndex | None = None, point_start: str | None = None) -> tuple:
         if index is None:
             lock = data.get("_pnl_lock")
             if lock is None:
@@ -589,13 +597,14 @@ class LocalSimWorkbenchService:
                 for row in rows:
                     row.known = False
         else:
-            for snap in selected:
+            point_first = bisect_left(index.dates, point_start, first, last) if point_start else first
+            for snap in index.snapshots[point_first:last]:
                 d = day(snap["trade_date"])
                 _, ws, _, ms = self._pnl(data, date.fromisoformat(d), date.fromisoformat(d), "security", index=index)
                 rows.append(WorkbenchRow(key=d, date=d, value=text(snap["nav"]), pnl=ms.get("pnl"), fees=ms.get("fees"),
                     opening_value=ms.get("opening_nav"), cash_delta=ms.get("net_flows"),
                     realized=ms.get("realized"), unrealized_change=ms.get("unrealized_change"), known=not ws))
-            for d in missing:
+            for d in missing[bisect_left(missing, point_start):] if point_start else missing:
                 rows.append(WorkbenchRow(key=d, date=d, known=False, description="缺少权威收盘估值"))
         return rows, warnings, missing, metrics
 
@@ -635,6 +644,10 @@ class LocalSimWorkbenchService:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             cur.execute("SET LOCAL statement_timeout = '20s'")
             batches = self._read_snapshot(cur)
+        return self._aggregate_overview(self.project_accounts(batches))
+
+    def project_accounts(self, batches: dict, *, changed_from: dict[str, str] | None = None,
+                         prior_curves: dict[str, list[WorkbenchRow]] | None = None) -> list[WorkbenchAccount]:
         records = batches.pop("accounts")
         calendar = batches.pop("calendar")
         if len({r["account_id"] for r in records}) != len(records):
@@ -654,9 +667,12 @@ class LocalSimWorkbenchService:
             total_names[label] = total_names.get(label, 0)+1
         result = []
         for r in records:
+            account_id = r["account_id"]
+            if changed_from is not None and account_id not in changed_from:
+                continue
             label = account_name({**r, "manifest_sha256": r.get("account_manifest_sha256")}, r)
             counts[label] = counts.get(label, 0)+1
-            if total_names[label] > 1:
+            if changed_from is None and total_names[label] > 1:
                 label += " · 同名账户" + str(counts[label])
             data = {**scoped.get(r["ledger_scope_id"], {k: [] for k in batches}),
                 "account": {**r, "manifest_sha256": r.get("account_manifest_sha256")}, "package": r,
@@ -666,15 +682,20 @@ class LocalSimWorkbenchService:
                 data["replays"] = [{**r, "status": r["replay_status"]}]
             summary = self._summary(data)
             summary.name = label
-            curve, ws, _, metrics = self._pnl(data, None, None, "date")
+            point_start = changed_from[account_id] if changed_from is not None else None
+            curve, ws, _, metrics = self._pnl(data, None, None, "date", point_start=point_start)
+            if point_start is not None and metrics:
+                prefix = (prior_curves or {}).get(account_id, [])
+                first_close, last_close = metrics["actual_start"], metrics["actual_end"]
+                curve.extend(row for row in prefix if first_close <= row.date <= last_close and row.date < point_start)
             summary.pnl, summary.return_pct = metrics.get("pnl"), metrics.get("return_pct")
             curve.sort(key=lambda row: row.date)
             if curve:
                 summary.daily_pnl, summary.daily_date = curve[-1].pnl, curve[-1].date
             if ws and not r.get("failure_code") and summary.valuation_state != "PENDING":
                 summary.issue = "收益覆盖存在缺口，请进入账户核验"
-            result.append(WorkbenchAccount(key=r["account_id"], summary=summary, curve=curve))
-        return self._aggregate_overview(result)
+            result.append(WorkbenchAccount(key=account_id, summary=summary, curve=curve))
+        return result
 
     @staticmethod
     def _aggregate_overview(items: list[WorkbenchAccount]) -> WorkbenchOverview:
