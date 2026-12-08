@@ -1,9 +1,11 @@
 {
-  "actual": "readiness returns UNKNOWN admitted_binding_not_resolved and current-day publish performs zero inference.",
+  "actual": "readiness returns UNKNOWN admitted_binding_not_resolved and current-day publish performs zero inference. After the lifecycle check is fixed, static dependency projection omits the canonical l2_code_id export field required by admitted GAT factors.",
   "allowed_write_scope": [
     "backend/services/data_integrity/service.py",
     "backend/tests/test_daily_data_integrity_inputs.py",
-    "tests/aistock_validation/bugs/20261208_BUG-2313-advisory-daily-readiness-rejects-runtime-admitted-draft-account-decision.json"
+    "tests/aistock_validation/bugs/20261208_BUG-2313-advisory-daily-readiness-rejects-runtime-admitted-draft-account-decision.json",
+    "backend/services/data_integrity/inputs.py",
+    "backend/services/data_integrity/dependency_source.py"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2313",
@@ -14,7 +16,14 @@
     "Keep BUG JSON and GitHub Issue synchronized."
   ],
   "created_at": "2026-12-08T03:04:01.350779Z",
-  "description": "readiness returns UNKNOWN admitted_binding_not_resolved and current-day publish performs zero inference.",
+  "description": "Daily readiness and final commit recheck reject runtime-admitted Advisory DRAFT packages. Reuse canonical immutable asset admission, retain lifecycle state and fail-closed PIT/partition checks.",
+  "design_compliance_review": {
+    "completeness": "PASS source scope: industry identity from shared dated producer; finite literal loops and helper arguments statically resolved without executing factors. Runtime activation remains pending user restart.",
+    "correctness": "PASS: canonical immutable asset admission used at prepare and locked commit; legacy DRAFT accepted only for ADVISORY with valid assets.",
+    "fail_closed": "PASS: retired, invalid assets, dynamic fields, source revisions and PIT drift retain rejection; producer WAITING remains visible.",
+    "final_review": "PASS: bounded nested expansion and allocation reviewed and tested; modified tests lint/compile pass.",
+    "semantic_change": "No package status/model/data mutation, no new manual gate/RBAC, no training or inference in source verification; non-Advisory lifecycle checks unchanged."
+  },
   "events": [
     {
       "action": "promote_candidate_to_bug",
@@ -24,16 +33,29 @@
     }
   ],
   "evidence_uris": [
-    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/input-readiness-diagnosis-01.json"
+    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/input-readiness-diagnosis-01.json",
+    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/today-publication-result-01.json",
+    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/input-readiness-candidate-05.json",
+    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/bug-2313-fresh-process-final.json"
   ],
   "expected": "An asset-admitted Advisory package resolves current global PIT and exact input windows regardless of legacy DRAFT label; invalid or retired assets remain blocked.",
   "file_scope_contract": {
-    "added_files": [],
-    "changed_files": [
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261208_BUG-2313-advisory-daily-readiness-rejects-runtime-admitted-draft-account-decision.json",
+      "backend/services/data_integrity/dependency_source.py",
+      "backend/services/data_integrity/inputs.py",
       "backend/services/data_integrity/service.py",
       "backend/tests/test_daily_data_integrity_inputs.py"
     ],
-    "changed_files_source": "planned_intake",
+    "added_files": [],
+    "changed_files": [
+      "tests/aistock_validation/bugs/20261208_BUG-2313-advisory-daily-readiness-rejects-runtime-admitted-draft-account-decision.json",
+      "backend/services/data_integrity/dependency_source.py",
+      "backend/services/data_integrity/inputs.py",
+      "backend/services/data_integrity/service.py",
+      "backend/tests/test_daily_data_integrity_inputs.py"
+    ],
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/data_integrity/service.py",
@@ -80,12 +102,16 @@
     },
     "planned_files": [
       "backend/services/data_integrity/service.py",
-      "backend/tests/test_daily_data_integrity_inputs.py"
+      "backend/tests/test_daily_data_integrity_inputs.py",
+      "backend/services/data_integrity/inputs.py",
+      "backend/services/data_integrity/dependency_source.py"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
       "backend/services/data_integrity/service.py",
-      "backend/tests/test_daily_data_integrity_inputs.py"
+      "backend/tests/test_daily_data_integrity_inputs.py",
+      "backend/services/data_integrity/inputs.py",
+      "backend/services/data_integrity/dependency_source.py"
     ]
   },
   "first_seen_at": "2026-12-08T03:04:01.350779Z",
@@ -111,11 +137,21 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
+    "fresh_process_evidence": [
+      "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/bug-2313-fresh-process-final.json"
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",

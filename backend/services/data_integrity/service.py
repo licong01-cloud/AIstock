@@ -184,13 +184,17 @@ class DailyIntegrityService:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("SELECT manifest_json,manifest_sha256,package_status FROM strategy_pkg.package WHERE package_id=%s", (binding_id,))
                 record = cur.fetchone()
-            if not record or record["package_status"] in {"DRAFT", "RETIRED"}:
+            if (not record or record["package_status"] == "RETIRED"
+                    or (consumer.upper() != "ADVISORY" and record["package_status"] == "DRAFT")):
                 return {**base, **project_readiness(None, [], {}, pit_binding=None, reason="admitted_binding_not_resolved")}
             base["manifest_sha256"] = record["manifest_sha256"]
             try:
                 manifest = StrategyPackageManifest.model_validate(record["manifest_json"])
                 if manifest.manifest_sha256 != record["manifest_sha256"]:
                     raise DependencyUnknown("frozen package manifest identity differs")
+                if consumer.upper() == "ADVISORY":
+                    from .inputs import require_advisory_assets
+                    require_advisory_assets(binding_id, record, manifest=manifest)
                 dependencies = package_dependencies(manifest, self.asset_store or LocalPackageAssetStore())
             except (ValueError, TradingCoreError) as exc:
                 return {**base, **project_readiness(None, [], {}, pit_binding=None, reason=str(exc)),

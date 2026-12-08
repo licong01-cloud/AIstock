@@ -15,6 +15,21 @@ class InputReadinessError(DataUnavailableError):
     error_code = "ADVISORY_INPUT_NOT_READY"
 
 
+def require_advisory_assets(package_id, record, *, manifest=None):
+    """Use asset admission, never the legacy research lifecycle, for Advisory."""
+    from types import SimpleNamespace
+    from backend.services.strategy_package.asset_eligibility import StrategyPackageAssetEligibilityService
+    from backend.services.strategy_package.models import StrategyPackageManifest
+
+    if manifest is None:
+        manifest = StrategyPackageManifest.model_validate(record["manifest_json"])
+    StrategyPackageAssetEligibilityService().require_eligible(SimpleNamespace(
+        package_id=package_id, manifest_sha256=record["manifest_sha256"],
+        package_status=record["package_status"], manifest=manifest,
+    ))
+    return manifest
+
+
 def ready_binding(readiness):
     """Bind resolved content once; producer quality is diagnostic, not a token."""
     required = ("binding_id", "manifest_sha256", "data_date", "dependencies", "partition_refs", "global_pit")
@@ -22,6 +37,8 @@ def ready_binding(readiness):
             or not readiness["dependencies"].get("datasets")):
         raise InputReadinessError("策略包、输入窗口或 PIT 身份无法绑定")
     body = {key: readiness[key] for key in required}
+    if readiness.get("consumer") == "ADVISORY":
+        body["consumer"] = "ADVISORY"
     if "input_scope" in readiness:
         body["input_scope"] = readiness["input_scope"]
     body = json.loads(json.dumps(body, default=str))
@@ -123,12 +140,23 @@ def verify_current(conn, bindings, *, lock=False):
             ).require_trade_date(date.fromisoformat(binding["data_date"]))
         except (CanonicalPitRuntimeError, CanonicalPitGenerationDriftError) as exc:
             raise InputReadinessError("发布时 PIT 绑定已改变或无法证明兼容") from exc
+        advisory = binding.get("consumer") == "ADVISORY"
         with conn.cursor() as cur:
-            cur.execute("SELECT manifest_sha256,package_status FROM strategy_pkg.package WHERE package_id=%s" +
+            cur.execute("SELECT manifest_sha256,package_status" + (",manifest_json" if advisory else "") +
+                        " FROM strategy_pkg.package WHERE package_id=%s" +
                         (" FOR SHARE" if lock else ""), (package_id,))
             row = cur.fetchone()
-        if not row or row[0] != binding["manifest_sha256"] or row[1] in {"DRAFT", "RETIRED"}:
+        if (not row or row[0] != binding["manifest_sha256"] or row[1] == "RETIRED"
+                or (not advisory and row[1] == "DRAFT")):
             raise InputReadinessError("策略包冻结版本或准入状态已改变")
+        if advisory:
+            from backend.services.trading_core.errors import TradingCoreError
+            try:
+                require_advisory_assets(package_id, {
+                    "manifest_sha256": row[0], "package_status": row[1], "manifest_json": row[2],
+                })
+            except (ValueError, TradingCoreError) as exc:
+                raise InputReadinessError("Advisory package asset admission changed") from exc
         refs = binding["partition_refs"]
         actual = partition_pins(conn, date.fromisoformat(min(r["fact_date"] for r in refs)),
             date.fromisoformat(binding["data_date"]), list(binding["dependencies"]["datasets"]), lock=lock)

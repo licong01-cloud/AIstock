@@ -231,7 +231,8 @@ def test_scoped_gaps_use_shared_dated_source_aliases(monkeypatch):
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_publish_recheck_independently_recomputes_scope(monkeypatch, changed):
+@pytest.mark.parametrize("advisory_status", [None, "DRAFT", "RETIRED", "INVALID_ASSETS"])
+def test_publish_recheck_independently_recomputes_scope(monkeypatch, changed, advisory_status):
     from dataclasses import asdict, replace
     import json
     from backend.services import canonical_equity_pit as pit_module
@@ -242,27 +243,44 @@ def test_publish_recheck_independently_recomputes_scope(monkeypatch, changed):
     ready.update(binding_id="pkg", manifest_sha256="a"*64, data_date=row["trade_date"])
     pit = replace(_binding(generation=1, active=True), coverage_end=date.fromisoformat(row["trade_date"]))
     ready["global_pit"] = json.loads(json.dumps(asdict(pit), default=str))
+    if advisory_status:
+        ready["consumer"] = "ADVISORY"
     binding = inputs.ready_binding(ready)
+    statements, admissions = [], []
 
     class Cursor:
         def __enter__(self): return self
         def __exit__(self, *_): pass
-        def execute(self, *_): pass
-        def fetchone(self): return "a"*64, "ACTIVE"
+        def execute(self, query, *_): statements.append(query)
+        def fetchone(self):
+            if "stock_universe_pit_authority_pointer" in statements[-1]:
+                return ("authority",)
+            return ("a"*64, "DRAFT" if advisory_status == "INVALID_ASSETS" else advisory_status, {}) if advisory_status else ("a"*64, "ACTIVE")
 
     class Connection:
         def cursor(self): return Cursor()
 
     monkeypatch.setattr(pit_module.CanonicalPitAuthorityResolver, "resolve_live_binding", lambda _: pit)
     monkeypatch.setattr(inputs, "partition_pins", lambda *a, **kw: [row])
+    def require_assets(package_id, record):
+        admissions.append((package_id, record))
+        if advisory_status == "INVALID_ASSETS":
+            raise ValueError("asset admission failed")
+    monkeypatch.setattr(inputs, "require_advisory_assets", require_assets)
     # Bind actual PIT scope identity, not a producer quality projection.
     monkeypatch.setattr(advisory_scope, "resolve_scope", lambda *a: (
         {**scope, "universe_sha256": "changed"} if changed else scope, {"000001.SZ"}))
-    if changed:
+    if advisory_status in {"RETIRED", "INVALID_ASSETS"}:
+        with pytest.raises(inputs.InputReadinessError):
+            inputs.verify_current(Connection(), {"pkg": binding}, lock=True)
+    elif changed:
         with pytest.raises(inputs.InputReadinessError, match="输入范围"):
             inputs.verify_current(Connection(), {"pkg": binding})
     else:
         inputs.verify_current(Connection(), {"pkg": binding})
+    if advisory_status == "DRAFT":
+        assert admissions[0][0] == "pkg"
+        assert admissions[0][1]["manifest_sha256"] == "a"*64
 
 
 def test_partition_capture_keeps_validation_and_adapts_dataset_sequence(monkeypatch):
@@ -544,3 +562,113 @@ def test_inert_metadata_rejects_ambiguous_or_unbound_length(raw):
     from backend.services.data_integrity.frozen_metadata import dataset_sequence_length
     with pytest.raises(ValueError):
         dataset_sequence_length(raw)
+
+
+@pytest.mark.parametrize("consumer,status,eligible,accepted", [
+    ("ADVISORY", "DRAFT", True, True), ("advisory", "DRAFT", True, True),
+    ("ADVISORY", "DRAFT", False, False), ("ADVISORY", "RETIRED", True, False),
+    ("LOCALSIM", "DRAFT", True, False),
+])
+def test_advisory_readiness_uses_shared_assets_without_lifecycle_mutation(monkeypatch, consumer, status, eligible, accepted):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from backend.services import canonical_equity_pit as pit_module
+    from backend.services.data_integrity import advisory_scope, consumers, service as module
+    from backend.services.strategy_package.asset_eligibility import StrategyPackageAssetEligibilityService
+    from backend.services.strategy_package.models import StrategyPackageManifest
+    from backend.tests.selection_center.test_canonical_pit_runtime import _binding
+
+    day = date(2026, 10, 28)
+    manifest = SimpleNamespace(package_id="pkg", manifest_sha256="a"*64)
+    record = {"manifest_json": {}, "manifest_sha256": "a"*64, "package_status": status}
+    statements, checked = [], []
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def execute(self, query, *_): statements.append(query)
+        def fetchone(self): return record
+        def fetchall(self): return [(day,)]
+
+    class Repository:
+        @contextmanager
+        def transaction(self, *, readonly):
+            assert readonly
+            yield SimpleNamespace(cursor=lambda **_: Cursor())
+
+    def require(_self, value):
+        checked.append(value)
+        assert value.manifest is manifest and value.package_status == status
+        if not eligible:
+            raise ValueError("canonical assets invalid")
+    monkeypatch.setattr(StrategyPackageManifest, "model_validate", lambda *_: manifest)
+    monkeypatch.setattr(StrategyPackageAssetEligibilityService, "require_eligible", require)
+    monkeypatch.setattr(consumers, "package_dependencies", lambda *_: consumers.ConsumerDependencies(
+        ("kline_daily_raw",), ("close",), 1, "dep"))
+    monkeypatch.setattr(module, "schema_installed", lambda _: False)
+    monkeypatch.setattr(pit_module.CanonicalPitAuthorityResolver, "resolve_live_binding",
+                        lambda _: replace(_binding(generation=1, active=True), coverage_end=day))
+    monkeypatch.setattr(advisory_scope, "resolve_scope", lambda *_: ({"scope": "exact"}, {"000001.SZ"}))
+    result = module.DailyIntegrityService(Repository()).readiness(
+        data_date=day.isoformat(), consumer=consumer, binding_id="pkg")
+    assert bool(result.get("dependencies")) == accepted
+    assert bool(checked) == (consumer.upper() == "ADVISORY" and status != "RETIRED")
+    assert record["package_status"] == status
+    assert all(query.lstrip().upper().startswith("SELECT") for query in statements)
+    if accepted:
+        from backend.services.data_integrity.inputs import ready_binding
+        assert ready_binding(result)["consumer"] == "ADVISORY"
+        assert not result["prediction_ready"]  # no fabricated producer acceptance
+
+
+def test_industry_category_dependency_comes_from_shared_dated_producer():
+    from backend.services.data_integrity.dependency_source import field_sources
+    assert field_sources()["l2_code_id"] == {"sw_index_member", "sw_index_classify"}
+
+
+def test_literal_field_loops_and_helper_calls_are_resolved_without_execution():
+    from backend.services.data_integrity.dependency_source import factor_fields
+    source = '''
+def panel(frame, column):
+    return frame.loc[frame[column].notna(), ["l2_code_id", column]]
+def compute_factor(data):
+    for column in ("sw2_amount", "sw2_close"):
+        data[column] = data[column].astype(float)
+    first = panel(data, "sw2_amount")
+    second = panel(data, "sw2_close")
+    raise AssertionError("static inspection must not execute")
+'''
+    assert factor_fields(source, {name: set() for name in ["l2_code_id", "sw2_amount", "sw2_close"]}) == {
+        "l2_code_id", "sw2_amount", "sw2_close"}
+
+
+@pytest.mark.parametrize("statement", [
+    'for column in external_columns:\n        data[column] = data[column]',
+    'for column in ("close",):\n        column = external_column\n        data[column] = data[column]',
+    'result = panel(data, external_column)',
+    'alias = panel\n    result = alias(data, "close")',
+])
+def test_dynamic_field_specialization_stays_unknown(statement):
+    from backend.services.data_integrity.dependency_source import factor_fields
+    source = ('def panel(frame, column):\n    return frame[column]\n'
+              'def compute_factor(data):\n    ' + statement + '\n')
+    with pytest.raises(ValueError):
+        factor_fields(source, {"close": set()})
+
+
+def test_nested_literal_field_loops_keep_complete_dependencies_and_bound_growth():
+    from backend.services.data_integrity.dependency_source import factor_fields
+    source = '''
+def compute_factor(data):
+    for first in ("open", "close"):
+        for second in ("low", "high"):
+            value = data[first] + data[second]
+'''
+    assert factor_fields(source, {name: set() for name in ["open", "close", "low", "high"]}) == {
+        "open", "close", "low", "high"}
+    source = 'def compute_factor(data):\n'
+    for depth in range(10):
+        source += '    '*(depth+1) + f'for key{depth} in ("open", "close", "high", "low"):\n'
+    source += '    '*11 + 'value = data[key9]\n'
+    with pytest.raises(ValueError, match="budget"):
+        factor_fields(source, {"open": set(), "close": set(), "high": set(), "low": set()})
