@@ -1,9 +1,10 @@
 {
-  "actual": "SourcePlanError SOURCE_DAY_NOT_IN_CALENDAR, no model calls or published list.",
+  "actual": "SourcePlanError SOURCE_DAY_NOT_IN_CALENDAR, no model calls or published list. Input binding also needs to cover the existing extra prior-close row loaded by the account-role source plan.",
   "allowed_write_scope": [
     "backend/services/advisory_account_decision/source_plan.py",
     "backend/tests/advisory_model_first/test_account_live_source_plan.py",
-    "tests/aistock_validation/bugs/20261208_BUG-2314-advisory-r2719-live-source-plan-omits-next-target-session-from-its-calen.json"
+    "tests/aistock_validation/bugs/20261208_BUG-2314-advisory-r2719-live-source-plan-omits-next-target-session-from-its-calen.json",
+    "backend/services/data_integrity/consumers.py"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2314",
@@ -15,6 +16,12 @@
   ],
   "created_at": "2026-12-08T03:30:07.912820Z",
   "description": "SourcePlanError SOURCE_DAY_NOT_IN_CALENDAR, no model calls or published list.",
+  "design_compliance_review": {
+    "completeness": "PASS: actual R2719 source-plan construction now succeeds with Dec7 data and Dec8 target; source-only complete, backend activation pending.",
+    "correctness": "PASS: next official target session must be present; historical window validation remains exact.",
+    "fail_closed": "PASS: missing/non-next target or incomplete history blocks; calendar metadata queries only.",
+    "semantic_change": "Prediction/data cutoff unchanged. No future prices, training, other package writes, lifecycle/status or new manual gates."
+  },
   "events": [
     {
       "action": "promote_candidate_to_bug",
@@ -24,17 +31,27 @@
     }
   ],
   "evidence_uris": [
-    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/today-publication-result-02.json"
+    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/today-publication-result-02.json",
+    "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/bug-2314-fresh-process-final.json"
   ],
   "expected": "Official target and decision calendar metadata resolve without reading target-day prices; frozen input window remains at cutoff.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261208_BUG-2314-advisory-r2719-live-source-plan-omits-next-target-session-from-its-calen.json",
+      "backend/services/advisory_account_decision/source_plan.py",
+      "backend/services/data_integrity/consumers.py",
+      "backend/tests/advisory_model_first/test_account_live_source_plan.py"
+    ],
     "added_files": [
       "backend/tests/advisory_model_first/test_account_live_source_plan.py"
     ],
     "changed_files": [
-      "backend/services/advisory_account_decision/source_plan.py"
+      "tests/aistock_validation/bugs/20261208_BUG-2314-advisory-r2719-live-source-plan-omits-next-target-session-from-its-calen.json",
+      "backend/services/advisory_account_decision/source_plan.py",
+      "backend/services/data_integrity/consumers.py",
+      "backend/tests/advisory_model_first/test_account_live_source_plan.py"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/advisory_account_decision/source_plan.py",
@@ -74,12 +91,14 @@
     },
     "planned_files": [
       "backend/services/advisory_account_decision/source_plan.py",
-      "backend/tests/advisory_model_first/test_account_live_source_plan.py"
+      "backend/tests/advisory_model_first/test_account_live_source_plan.py",
+      "backend/services/data_integrity/consumers.py"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
       "backend/services/advisory_account_decision/source_plan.py",
-      "backend/tests/advisory_model_first/test_account_live_source_plan.py"
+      "backend/tests/advisory_model_first/test_account_live_source_plan.py",
+      "backend/services/data_integrity/consumers.py"
     ]
   },
   "first_seen_at": "2026-12-08T03:30:07.912820Z",
@@ -106,11 +125,21 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
+    "fresh_process_evidence": [
+      "X:/AIstock_temp/ADVISORY/LIVE-HANDOFF-20261208/bug-2314-fresh-process-final.json"
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
