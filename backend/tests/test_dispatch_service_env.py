@@ -307,3 +307,19 @@ def test_custom_task_persists_same_frozen_binding_and_environment(monkeypatch) -
     assert len(captured) == 1
     assert captured[0]["config"]["dataset_binding"]["binding_sha256"]
     assert captured[0]["env_overrides"]["AISTOCK_DATASET_ROOT"] == "/releases/frozen"
+
+
+def test_dispatch_rejects_old_frozen_binding_and_shadow_paths(monkeypatch):
+    old = _frozen_factor_binding()
+    active = {**old, "profile_sha256": "c" * 64}
+    monkeypatch.setattr(dispatch_service, "freeze_optional_active_dataset_task_binding", lambda **kwargs: active)
+    monkeypatch.setattr(dispatch_service, "freeze_explicit_dataset_task_binding", lambda **kwargs: old)
+    for explicit in ({"frozen_binding": old}, {"explicit_profile_path": "old.json"}):
+        with pytest.raises(ValueError, match="DATASET_BINDING_NOT_ACTIVE"):
+            dispatch_service._freeze_dispatch_dataset_binding(
+                task_type="official_factor_full_compute", node_id="rdagent-node1", **explicit,
+            )
+    env = {"QE_QLIB_DATA_PATH": "/active/day", "RDAGENT_FACTOR_DATA_WSL": "/active/factor"}
+    dispatch_service._require_active_dispatch_payload({"factor_data_dir": "/active/factor"}, env)
+    with pytest.raises(ValueError, match="DATASET_PAYLOAD_PATH_NOT_ACTIVE"):
+        dispatch_service._require_active_dispatch_payload({"qlib_bin_path": "/old/day"}, env)
