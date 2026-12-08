@@ -28,7 +28,7 @@ def membership(row: dict) -> str:
         return "IN_SCOPE"
     if action == "WATCH" and reason == "PENDING_TARGET_OPEN_ENTRY":
         return "IN_SCOPE"
-    if action == "WATCH" and reason == "OUTSIDE_ENTRY_THRESHOLD":
+    if action == "WATCH" and reason in {"OUTSIDE_ENTRY_THRESHOLD", "ACCOUNT_NO_BUY_PLAN"}:
         return "OBSERVATION"
     if action == "WAITING" and reason == "PENDING_TARGET_OPEN_REVIEW":
         return "OUTSIDE_PENDING"

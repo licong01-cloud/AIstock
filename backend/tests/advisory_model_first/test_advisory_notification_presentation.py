@@ -77,8 +77,8 @@ def test_desktop_overview_is_first_complete_and_not_a_return_ranking():
     assert row[head.index('名单总行数')] == 3
     assert row[head.index('在荐有效报价数')] == 1
     assert row[head.index('在荐收益可用数')] == 0
-    assert row[head.index('名单版本')] == 'l1'
-    assert tables[-1][1] == before
+    assert '名单版本' not in head and '绑定版本' not in head
+    assert tables[-1][1] == [row[:-2] for row in before]
 
 
 def test_oversized_many_package_card_fails_instead_of_omitting_any_package():

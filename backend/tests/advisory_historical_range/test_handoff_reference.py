@@ -38,10 +38,10 @@ def test_adjusted_return_survives_split_and_matches_original_historical_basis(pr
     segment = segments('p', 'next', versions, items, calendar, ['A'])['A']
     value = value_segment(segment, {'trade_date': '2026-12-07', 'price': price}, {},
         datetime(2026, 12, 8, 8, 30, tzinfo=ZoneInfo('Asia/Shanghai')),
-        adjustments={('A', '2026-12-07'): factor})
+        adjustments={('A', '2026-12-07'): factor, ('A', '2026-09-01'): 2})
     assert value['consecutive_days'] == 33
     assert value['return_bps'] == pytest.approx(1000)
-    assert value['base_price'] == pytest.approx(20 / factor)
+    assert value['base_price'] == pytest.approx(10)  # Original anchor price, not rebased after a split.
     assert value['reason_code'] is None
 
 

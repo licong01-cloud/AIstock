@@ -136,6 +136,23 @@ class ReadRepository:
             FROM market.adj_factor WHERE ts_code=ANY(%s) AND trade_date=ANY(%s::date[])""", (symbols, days))
         return {(r['symbol'], str(r['trade_date'])): r['adj_factor'] for r in rows}
 
+    def latest_adjusted_closes(self, bounds):
+        """One bounded point per symbol, with price and factor from the SAME day."""
+        if not bounds:
+            return {}
+        rows = self.rows("""SELECT wanted.symbol,point.trade_date,point.close_price,point.adjustment_factor
+            FROM unnest(%s::text[],%s::date[],%s::date[]) AS wanted(symbol,first_day,last_day)
+            CROSS JOIN LATERAL (
+                SELECT k.trade_date,k.close_li / %s AS close_price,a.adj_factor AS adjustment_factor
+                FROM market.kline_daily_raw k JOIN market.adj_factor a
+                  ON a.ts_code=k.ts_code AND a.trade_date=k.trade_date
+                WHERE k.ts_code=wanted.symbol AND k.trade_date BETWEEN wanted.first_day AND wanted.last_day
+                  AND k.close_li>0 AND a.adj_factor>0 AND (k.volume_hand>0 OR k.volume_shares>0)
+                ORDER BY k.trade_date DESC LIMIT 1
+            ) point""", ([b[0] for b in bounds], [b[1] for b in bounds], [b[2] for b in bounds],
+                         MARKET_PRICE_UNIT_DIVISOR))
+        return {r['symbol']: r for r in rows}
+
     def calendar(self, start: date, end: date):
         return self.rows("""SELECT cal_date,is_trading FROM market.trading_calendar
             WHERE cal_date BETWEEN %s AND %s ORDER BY cal_date""", (start, end + timedelta(days=30)))

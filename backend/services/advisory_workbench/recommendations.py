@@ -49,6 +49,7 @@ def segments(program_id, selected_id, versions, items, calendar, symbols):
     result = {}
     for symbol in symbols:
         out = dict(symbol=symbol, segment_id=None, start_date=None, end_date=None,
+                   first_effective_date=None,
                    base_price=None, end_price=None, return_bps=None, price_basis='RAW_CNY',
                    state='UNKNOWN', reason_code='CONTINUITY_UNKNOWN')
         result[symbol] = out
@@ -90,7 +91,8 @@ def segments(program_id, selected_id, versions, items, calendar, symbols):
         if not valid or facts.get(str(first['trade_date'])) is not True:
             continue
         out.update(segment_id=identity((program_id, first['binding_version_id'], first['list_version_id'], symbol)),
-                   start_date=str(first['trade_date']), binding_version_id=first['binding_version_id'])
+                   start_date=str(first['trade_date']), first_effective_date=str(first['trade_date']),
+                   binding_version_id=first['binding_version_id'])
         last = current
         for following in (v for v in versions if str(v['trade_date']) > str(current['trade_date'])):
             if not adjacent(last, following) or following.get('previous_list_version_id') != last['list_version_id']:
@@ -131,10 +133,17 @@ def segments(program_id, selected_id, versions, items, calendar, symbols):
                     continue
                 out.update(start_date=prefix['start_date'], historical_reference=prefix,
                     consecutive_days=prefix['consecutive_days'] + count - 1)
+                # Historical anchor is the decision-day close; its first
+                # effective recommendation is the next official session.
+                effective = prefix_date + timedelta(days=1)
+                while facts.get(effective.isoformat()) is False:
+                    effective += timedelta(days=1)
+                out['first_effective_date'] = (effective.isoformat()
+                    if facts.get(prefix_date.isoformat()) is True and facts.get(effective.isoformat()) is True else None)
     return result
 
 
-def value_segment(segment, quote, prices, now, *, adjustments=None):
+def value_segment(segment, quote, prices, now, *, adjustments=None, verified_close=None):
     out = dict(segment)
     if out['state'] != 'KNOWN':
         return out
@@ -178,8 +187,19 @@ def value_segment(segment, quote, prices, now, *, adjustments=None):
             anchor = positive(float(historical['normalized_anchor']))
         except (TypeError, ValueError, KeyError):
             anchor = None
-        out.update(base_price=anchor / factor if anchor and factor else None,
-            base_source='VERIFIED_HISTORICAL_NORMALIZED_ANCHOR', price_basis='ADJUSTED_HISTORICAL_REFERENCE')
+        start_factor = positive((adjustments or {}).get((out['symbol'], start)))
+        out.update(base_price=anchor / start_factor if anchor and start_factor else None,
+            base_source='VERIFIED_HISTORICAL_ANCHOR_AT_START', price_basis='ADJUSTED_HISTORICAL_REFERENCE')
+        if anchor and not factor and verified_close:
+            close_day = str(verified_close.get('trade_date', ''))
+            close = positive(verified_close.get('close_price'))
+            close_factor = positive(verified_close.get('adjustment_factor'))
+            ceiling = min(today, out.get('known_through_date', today), end or today)
+            if (start <= close_day <= ceiling and close and close_factor):
+                out.update(return_bps=(close * close_factor / anchor - 1) * 10000,
+                    valuation_date=close_day, valuation_source='LOCAL_CLOSE_AND_SAME_DAY_ADJUSTMENT',
+                    reason_code='REFERENCE_AT_LAST_VERIFIED_CLOSE')
+                return out
         if not anchor or not factor:
             out.update(return_bps=None, reason_code='HISTORICAL_ADJUSTMENT_UNKNOWN')
         elif not mark:
@@ -211,6 +231,19 @@ class RecommendationReturns:
             if len(versions) > 4096:
                 raise WorkbenchError('RETURN_HISTORY_LIMIT', '名单历史超出单次读取限额。', 422)
             start = min([date.fromisoformat(str(v['trade_date'])) for v in versions] + [now.date()])
+            from backend.services.advisory_historical_range.canonical import canonical_json_sha256
+            for version in versions:
+                prefixes = version.get('historical_prefixes')
+                if (isinstance(prefixes, dict) and prefixes
+                        and version.get('historical_prefixes_sha256') == canonical_json_sha256(prefixes)):
+                    for symbol in symbols:
+                        prefix = prefixes.get(symbol) or {}
+                        try:
+                            anchor_day = date.fromisoformat(prefix['start_date'])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        if anchor_day <= date.fromisoformat(str(version['trade_date'])):
+                            start = min(start, anchor_day)
             end = max([date.fromisoformat(str(v['trade_date'])) for v in versions] + [now.date()])
             calendar = repo.calendar(start, end)
             items = repo.recommendation_items(program_id, [v['list_version_id'] for v in versions], symbols)
@@ -221,12 +254,24 @@ class RecommendationReturns:
         # No database connection or read transaction is held across TDX calls.
         quotes = self.quotes.get(raw)
         adjustments = None
+        verified_closes = {}
         if any(v.get('historical_reference') for v in scopes.values()):
             factor_days = sorted({q['trade_date'] for q in quotes['items'].values() if q.get('trade_date')}
-                | {v['end_date'] for v in scopes.values() if v.get('end_date') and v['end_date'] <= now.date().isoformat()})
+                | {v[k] for v in scopes.values() for k in ('start_date', 'end_date')
+                   if v.get(k) and v[k] <= now.date().isoformat()})
             with self.repository.transaction() as repo:
                 adjustments = repo.adjustment_factors(symbols, factor_days)
+                bounds = []
+                for symbol, scope in scopes.items():
+                    if scope.get('historical_reference') and scope.get('state') == 'KNOWN':
+                        upper = min(now.date().isoformat(), scope.get('known_through_date', now.date().isoformat()),
+                                    scope.get('end_date') or now.date().isoformat(),
+                                    quotes['items'].get(symbol, {}).get('trade_date') or now.date().isoformat())
+                        if scope['start_date'] <= upper:
+                            bounds.append((symbol, scope['start_date'], upper))
+                verified_closes = repo.latest_adjusted_closes(bounds)
         return {**quotes, 'program_id': program_id, 'list_version_id': list_version_id,
                 'return_schema_version': 'advisory_recommendation_returns_v1',
-                'items': {s: {**q, 'recommendation': value_segment(scopes[s], q, prices, now, adjustments=adjustments)}
+                'items': {s: {**q, 'recommendation': value_segment(scopes[s], q, prices, now,
+                    adjustments=adjustments, verified_close=verified_closes.get(s))}
                           for s, q in quotes['items'].items()}}
