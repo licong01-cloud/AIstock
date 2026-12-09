@@ -157,8 +157,16 @@ def validate_valuation_adoption(*, predecessor_root, predecessor_profile, candid
     if ({key: value for key, value in profile.items() if key not in relocated}
             != {key: value for key, value in predecessor_profile.items() if key not in relocated}):
         raise ValueError("valuation amendment changed unrelated profile semantics")
+    derived_refs = {
+        "derived_asset_registry_path": "derived/derived_asset_registry.json",
+        "release_closure_path": "release_closure_receipt.json",
+    }
+    for key, relative in derived_refs.items():
+        if (Path(profile["components"][key]) != candidate / relative
+                or Path(predecessor_profile["components"][key]) != predecessor_root / relative):
+            raise ValueError("valuation amendment relocated an unexpected derived path")
     eligible_pins = {"dataset_manifest_sha256", "dataset_manifest_file_sha256", "factor_meta_sha256",
-                     "derived_asset_registry_sha256", "release_closure_sha256"}
+                     "derived_asset_registry_sha256", "release_closure_sha256", *derived_refs}
     if (profile["components"].keys() != predecessor_profile["components"].keys()
             or any(profile["components"][k] != v for k, v in predecessor_profile["components"].items()
                    if k not in eligible_pins)):
