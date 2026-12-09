@@ -162,8 +162,8 @@
   },
   "first_seen_at": "2026-12-09T16:12:44.144753Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "858b1802863b0a0fb2b8baf1c4eb52ec4d3a87bd",
+  "fixed_at": "2026-12-09T17:01:22Z",
   "github_issue_number": 7602,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7602",
   "last_seen_at": "2026-12-09T16:12:44.144753Z",
@@ -171,6 +171,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7603",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -196,6 +197,7 @@
       "worker-scheduler"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -207,7 +209,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2322",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "81730da9aae3059f",
+    "recorded_at": "2026-12-09T17:02:20.738186Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "a899ed8ad03e418c4346ca4d2b89cb16aa65b864",
+    "source_merge_commit": "858b1802863b0a0fb2b8baf1c4eb52ec4d3a87bd",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7603",
+    "validation_evidence": [
+      "validation-receipt: id=cb21d5f75ec0526c commit=a899ed8ad03e418c4346ca4d2b89cb16aa65b864 kind=pytest plan=direct status=passed command=`pytest backend/tests/strategy_package/test_account_decision_batch_cohort.py backend/tests/strategy_package/test_account_decision_worker_identity.py backend/tests/strategy_package/test_account_decision_contract.py backend/tests/strategy_package/test_account_decision_input_identity.py -q` result=`passed`",
+      "validation-receipt: id=0bcbf594869fb608 commit=a899ed8ad03e418c4346ca4d2b89cb16aa65b864 kind=nox plan=l0 status=passed command=`nox -s l0 -- backend/services/strategy_package/account_decision_inference.py backend/tests/strategy_package/test_account_decision_batch_cohort.py backend/tests/strategy_package/test_account_decision_worker_identity.py` result=`passed`"
+    ],
+    "validation_evidence_digest": "56901a5d3b2ce89d9a0a9f450a6c9a526fe206be9b4850470fb928100028c9dc"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "strategy_package"
   ],
@@ -216,6 +240,10 @@
     "fingerprint": "8adc1710b486512730b7d55b",
     "source_event_id": "FE-20261209-8adc1710b486"
   },
+  "validation_evidence": [
+    "validation-receipt: id=cb21d5f75ec0526c commit=a899ed8ad03e418c4346ca4d2b89cb16aa65b864 kind=pytest plan=direct status=passed command=`pytest backend/tests/strategy_package/test_account_decision_batch_cohort.py backend/tests/strategy_package/test_account_decision_worker_identity.py backend/tests/strategy_package/test_account_decision_contract.py backend/tests/strategy_package/test_account_decision_input_identity.py -q` result=`passed`",
+    "validation-receipt: id=0bcbf594869fb608 commit=a899ed8ad03e418c4346ca4d2b89cb16aa65b864 kind=nox plan=l0 status=passed command=`nox -s l0 -- backend/services/strategy_package/account_decision_inference.py backend/tests/strategy_package/test_account_decision_batch_cohort.py backend/tests/strategy_package/test_account_decision_worker_identity.py` result=`passed`"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
