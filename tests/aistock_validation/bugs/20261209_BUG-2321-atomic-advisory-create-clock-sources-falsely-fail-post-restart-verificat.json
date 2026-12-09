@@ -15,6 +15,7 @@
   ],
   "created_at": "2026-12-09T06:57:21.411240Z",
   "description": "advisory_historical_operation_status_readback returns operation timestamps contradict lifecycle ordering for the real batch, preventing post-restart receipt and close-sync.",
+  "diagnosis": "repository._complete_planning_create_operation uses one application datetime.now(UTC) for CREATE start and finish; database INSERT supplies row created_at using its own clock. Exact PLANNING_CREATED, first attempt/fence and zero duration identify the atomic path. No clock epsilon or ordinary operation order weakening is introduced.",
   "events": [
     {
       "action": "promote_candidate_to_bug",
@@ -24,7 +25,8 @@
     }
   ],
   "evidence_uris": [
-    "F:/Dev/AIstock_worktrees/BUG-2319-close-sync-20261209/tmp/issue_workflow/BUG-2319/post-restart-verify.json"
+    "F:/Dev/AIstock_worktrees/BUG-2319-close-sync-20261209/tmp/issue_workflow/BUG-2319/post-restart-verify.json",
+    "X:/AIstock_temp/ADVISORY/unified-year-replay-20261208/BUG-2319/BUG-2321-candidate-live-readback.json"
   ],
   "expected": "Completed atomic planning CREATE with its exact zero-duration producer contract validates across application/database clocks; malformed CREATE and ordinary lifecycle inversions still fail.",
   "file_scope_contract": {
@@ -105,6 +107,11 @@
     "l0",
     "validation_workflow_automation"
   ],
+  "review": {
+    "boundaries": "Read-only CLI and tests only; no backend API, DB record, frozen input, service, task activation, numerical algorithm or gate/RBAC/config changes.",
+    "completeness_and_regression": "42 direct semantic cases pass, including real 3.576ms clock split, bad atomic result/attempt/fence/hash and nonzero durations. Candidate pure CLI validates all three live original operations; execution_completed remains false.",
+    "correctness": "Exact atomic CREATE producer contract is recognized; all existing artifact, lease, status, hash and error checks remain active. Ordinary backwards operation times still fail."
+  },
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
