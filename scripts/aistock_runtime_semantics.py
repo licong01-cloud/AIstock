@@ -841,7 +841,16 @@ def _validate_advisory_historical_operations(
         created, started, finished, expiry = (times[name] for name in (
             "created_at", "started_at", "finished_at", "lease_expires_at",
         ))
-        if (started is not None and started < created) or (
+        # The atomic planning CREATE uses one application-clock instant for
+        # start/finish, while INSERT assigns created_at on the database clock.
+        # Those distinct clock sources need not have sub-millisecond ordering.
+        # Its exact producer contract and result artifact are still required.
+        atomic_planning_create = (
+            kind == "CREATE" and status == "COMPLETED" and attempt == 1 and fencing == 1
+            and row.get("result_status") == "PLANNING_CREATED"
+            and started is not None and finished == started
+        )
+        if (started is not None and started < created and not atomic_planning_create) or (
             finished is not None and (started is None or finished < started)
         ):
             return "failed", "operation timestamps contradict lifecycle ordering", {}
