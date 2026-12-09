@@ -13,10 +13,12 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date
+import ast
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import uuid
 from typing import Any
@@ -36,6 +38,71 @@ from .inference_session import (
 )
 from .selection_signal_kernel import SelectionSignalDayV1
 from . import input_source_plan as source_plans
+
+
+def sanitized_native_failure(value: Any) -> dict[str, Any]:
+    """Keep bounded worker diagnostics, never its shell, environment or traceback."""
+    if not isinstance(value, dict):
+        return {}
+    result = {}
+    for key in ("error_type", "reason_code", "failed_stage"):
+        item = value.get(key)
+        if isinstance(item, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", item):
+            result[key] = item
+    clocks = value.get("failed_clocks")
+    if isinstance(clocks, dict):
+        try:
+            result["failed_clocks"] = {key: date.fromisoformat(clocks[key]).isoformat()
+                                      for key in ("decision_date", "data_cutoff", "target_trade_date")}
+        except (KeyError, TypeError, ValueError):
+            pass
+    message = value.get("message")
+    details = value.get("feature_filter")
+    if isinstance(message, str) and len(message) <= 32768:
+        # The existing CLI serializes ValueError(message, receipt) as a tuple.
+        # Extract the typed receipt without persisting arbitrary exception args.
+        if message.startswith("("):
+            try:
+                args = ast.literal_eval(message)
+                if isinstance(args, tuple) and len(args) == 2 and isinstance(args[0], str):
+                    message, details = args
+            except (ValueError, SyntaxError, RecursionError):
+                pass
+        for key, secret in os.environ.items():
+            if any(part in key.upper() for part in ("PASSWORD", "TOKEN", "SECRET", "API_KEY", "WEBHOOK", "DSN")) and secret:
+                message = message.replace(secret, "[REDACTED]")
+        message = re.sub(r"(?i)(?:[a-z][a-z0-9+.-]*://)[^\s\"']+", "[REDACTED_URI]", message)
+        message = re.sub(r"(?i)\b(password|token|secret|api_key|authorization)\s*[:=]\s*[^\s,;]+",
+                         r"\1=[REDACTED]", message)
+        result["message"] = message[:1500]
+    if isinstance(details, dict):
+        feature_filter = {key: item for key in ("input_rows", "kept_rows", "dropped_rows", "invalid_cell_count")
+                          if type(item := details.get(key)) is int and 0 <= item <= 10**12}
+        columns = details.get("invalid_column_details")
+        if isinstance(columns, list):
+            feature_filter["invalid_column_details"] = [
+                {"column": item["column"], "invalid_count": item["invalid_count"]}
+                for item in columns[:200] if isinstance(item, dict)
+                and isinstance(item.get("column"), str)
+                and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,199}", item["column"])
+                and type(item.get("invalid_count")) is int and 0 <= item["invalid_count"] <= 10**12
+            ]
+        if feature_filter:
+            result["feature_filter"] = feature_filter
+    return result
+
+
+def _worker_failure(completed: Any) -> dict[str, Any]:
+    marker = "AISTOCK_LIVE_INFERENCE_ERROR="
+    # Only the structured marker belongs to this protocol. Shell stderr can
+    # contain connection credentials and is deliberately never copied.
+    for line in reversed((getattr(completed, "stderr", "") or "").splitlines()):
+        if line.startswith(marker) and len(line) <= 65536:
+            try:
+                return sanitized_native_failure(json.loads(line[len(marker):]))
+            except (ValueError, TypeError):
+                continue
+    return {}
 
 
 @dataclass
@@ -249,6 +316,7 @@ class AdvisoryBatchInferenceProvider(WslStrategyPackageInferenceProvider):
                 "failed_stage": index.get("failed_stage"), "failed_clocks": index.get("failed_clocks"),
                 "batch_status": index.get("status"), "trade_date": trade_date.isoformat(),
                 "own_batch_index": str(root / "batch.json"),
+                **({"native_failure": index["native_failure"]} if index.get("native_failure") else {}),
                 **({"source_gap_receipt": index["source_gap_receipt"]} if "source_gap_receipt" in index else {}),
             })
         is_portable = index.get("workspace_identity_contract") == PORTABLE_WORKSPACE_ID
@@ -323,6 +391,7 @@ class AdvisoryBatchInferenceProvider(WslStrategyPackageInferenceProvider):
                      "--historical-plan", win_to_wsl_path(str(plan_path)), "--historical-read-only",
                      "--consumer-scope", "ADVISORY", "--run-id", scope.run_id, "--input-revision", scope.source_revision,
                      "--temp-root", win_to_wsl_path(str(root)), "--output-path", win_to_wsl_path(str(output))]
+        verification_only = False
         if scope.source_plan is not None:
             source_path = root / "source-plan.json"
             if source_path.exists():
@@ -336,6 +405,15 @@ class AdvisoryBatchInferenceProvider(WslStrategyPackageInferenceProvider):
             if scope.source_plan["file_source"] is not None:
                 source_root = scope.source_plan["file_source"]["binding"]["profile"]["controller_paths"]["candidate_root"]
                 arguments.extend(["--dataset-root", win_to_wsl_path(source_root)])
+            if output.is_file():
+                previous = json.loads(output.read_bytes())
+                if (previous.get("status") == "COMPLETE" and previous.get("ok") is True
+                        and all(source_plans.resolve_prediction_source(scope.source_plan, day)["source"] == "DATABASE"
+                                for day in clocks)):
+                    # This verifier never scores models or changes the old index.
+                    # The original numerical code binding is still checked exact.
+                    arguments = ["-m", "backend.services.advisory_historical_range.checkpoint_verifier", *arguments[1:]]
+                    verification_only = True
         command = (f"source {self.conda_sh} && conda activate {self.conda_env} && cd {self._quote(win_to_wsl_path(str(self.repo_root)))} && "
                    + self._build_env_exports(historical_read_only=True) + " python " + " ".join(self._quote(arg) for arg in arguments))
         previous_index_stamp = output.stat().st_mtime_ns if output.exists() else None
@@ -349,17 +427,33 @@ class AdvisoryBatchInferenceProvider(WslStrategyPackageInferenceProvider):
                 "reason_code": "advisory_batch_timeout", "run_id": scope.run_id,
                 "timeout_seconds": self.timeout_seconds,
             }) from None
+        failure = _worker_failure(completed) if completed.returncode else {}
         # Do not expose a shell command or environment containing credentials.
         if not output.is_file():
             raise DataUnavailableError("own node inference wrote no batch index", context={
                 "reason_code": "advisory_batch_index_missing", "returncode": completed.returncode, "own_output": str(output),
+                **({"native_failure": failure} if failure else {}),
             })
         if completed.returncode != 0 and previous_index_stamp == output.stat().st_mtime_ns:
             raise DataUnavailableError("native worker rejected exact checkpoint reuse", context={
-                "reason_code": "advisory_batch_retry_rejected", "run_id": scope.run_id,
+                "reason_code": failure.get("reason_code", "advisory_batch_retry_rejected"), "run_id": scope.run_id,
                 "returncode": completed.returncode, "own_output": str(output),
+                **({"native_failure": failure} if failure else {}),
             })
         index = json.loads(output.read_text(encoding="utf-8"))
+        if verification_only and completed.returncode == 0:
+            marker = "AISTOCK_HISTORICAL_EXACT_RETRY="
+            receipts = [json.loads(line[len(marker):]) for line in (getattr(completed, "stdout", "") or "").splitlines()
+                        if line.startswith(marker) and len(line) <= 8192]
+            expected_verifier = hashlib.sha256(Path(__file__).with_name("checkpoint_verifier.py").read_bytes()).hexdigest()
+            if (len(receipts) != 1 or not isinstance(receipts[0], dict)
+                    or receipts[0].get("verification_contract") != "native_database_checkpoint_verification_v1"
+                    or receipts[0].get("binding") != index.get("binding")
+                    or receipts[0].get("verified_scores") != len(requested_days)
+                    or receipts[0].get("new_score_commits") != 0
+                    or receipts[0].get("resource_loads") != {}
+                    or receipts[0].get("verifier_sha256") != expected_verifier):
+                raise ValueError("native checkpoint verifier did not return its bound read-only receipt")
         if (index.get("consumer_scope") != "ADVISORY" or index.get("run_id") != scope.run_id
                 or index.get("status") not in {"COMPLETE", "FAILED"} or not isinstance(index.get("results"), list)
                 or not index.get("binding") or (scope.source_plan is not None
@@ -373,4 +467,7 @@ class AdvisoryBatchInferenceProvider(WslStrategyPackageInferenceProvider):
             completed.returncode != 0 or index.get("ok") is not True or indexed != expected
         ):
             raise ValueError("node batch claims complete without all dates and successful exit")
+        if index["status"] == "FAILED":
+            failure.update({key: index[key] for key in ("failed_stage", "failed_clocks") if key in index})
+            index["native_failure"] = sanitized_native_failure(failure)
         return root, index

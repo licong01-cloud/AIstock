@@ -870,6 +870,11 @@ class HistoricalRangeDayExecutor:
                 error_json["source_revision_context"] = source_context
         if isinstance(error, TradingCoreError):
             error_json["domain_error_code"] = error.error_code
+            from .batch_inference_provider import sanitized_native_failure
+
+            native_failure = sanitized_native_failure(error.context.get("native_failure"))
+            if native_failure:
+                error_json["native_failure"] = native_failure
         elif isinstance(error, HistoricalRangeSourceInputUnavailable):
             source_context = {
                 key: str(error.context[key])

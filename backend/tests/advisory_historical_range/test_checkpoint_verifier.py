@@ -1,0 +1,110 @@
+from copy import deepcopy
+from datetime import date
+import hashlib
+import json
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+
+from backend.inference_engine import InferenceEngine
+from backend.services.advisory_historical_range import checkpoint_verifier as verifier
+from backend.services.advisory_historical_range.inference_session import PORTABLE_WORKSPACE_ID
+from backend.services.advisory_historical_range.input_source_plan import SourcePlanError
+from backend.services.advisory_historical_range.selection_signal_kernel import SelectionSignalDayV1
+from scripts import strategy_package_live_inference as native
+
+
+def _capture():
+    return {"schema_version": "aistock_input_capture_v1", "start": "2026-12-01", "end": "2026-12-03",
+            "ledger_available": True, "snapshot_kind": "REPEATABLE_READ_READ_ONLY",
+            "model_compute_in_transaction": False, "input_revision_sha256": "old-ledger",
+            "partition_refs": [{"dataset": name, "trade_date": "2026-12-03", "data_revision": 1}
+                               for name in (*verifier._DATABASE_PREFETCH_DATASETS, "stk_seasoned")]}
+
+
+def test_unread_dataset_change_requires_exact_used_pins_and_full_original_frame_proof():
+    old = _capture()
+    current = deepcopy(old)
+    current["partition_refs"][-1]["data_revision"] = 2
+    current["input_revision_sha256"] = "new-ledger"
+    engine = object.__new__(verifier.DatabaseCheckpointVerifier)
+    engine._original_capture = old
+    market = pd.DataFrame({"close": [10.0]})
+    fundamental = pd.DataFrame({"pe": [15.0]})
+    args = dict(universe=["SH600000"], pit=SimpleNamespace(as_dict=lambda: {"generation": 1}),
+                start=date(2026, 12, 1), end=date(2026, 12, 3), resolution="frozen_prediction_plan_calendar")
+    expected = InferenceEngine._historical_db_frame_proof(market, fundamental, old, **args)
+    assert engine._historical_db_frame_proof(market, fundamental, current, **args) == expected
+    assert engine._historical_db_frame_proof(market * 2, fundamental, current, **args) != expected
+    assert engine._historical_db_frame_proof(market, fundamental * 2, current, **args) != expected
+    assert engine._historical_db_frame_proof(market, fundamental, current, **{**args, "universe": ["SH600001"]}) != expected
+    with pytest.raises(RuntimeError, match="cannot run model"):
+        engine.run_inference()
+
+
+@pytest.mark.parametrize("change", ["revision", "missing", "duplicate", "no_ledger", "interval"])
+def test_used_partition_change_or_unprovable_capture_is_rejected(change):
+    old, current = _capture(), _capture()
+    if change == "revision":
+        current["partition_refs"][0]["data_revision"] = 2
+    elif change == "missing":
+        current["partition_refs"].pop(0)
+    elif change == "duplicate":
+        current["partition_refs"].append(deepcopy(current["partition_refs"][0]))
+    elif change == "no_ledger":
+        current["ledger_available"] = False
+    else:
+        current["start"] = "2026-12-02"
+    with pytest.raises(SourcePlanError):
+        verifier._require_same_used_partitions(old, current)
+
+
+@pytest.mark.parametrize("tamper", [None, "code", "score", "commit", "receipt", "foreign_run"])
+def test_complete_native_retry_preserves_scores_and_checks_identity(tmp_path, monkeypatch, tamper):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    root = tmp_path / "checkpoint"
+    root.mkdir()
+    clocks = SelectionSignalDayV1(date(2026, 12, 3), date(2026, 12, 3), date(2026, 12, 3))
+    row = {**clocks.to_dict(), "runtime_workspace": str(workspace)}
+    plan_path = root / "plan.json"
+    plan_path.write_text(json.dumps([row]))
+    score = native._day_output(root / "batch_dates", clocks, None)
+    native._atomic_json(score, {"ok": True, "scores": [{"instrument": "SH600000", "score": 0.1}],
+        "universe_count": 1, "source_read_receipts": [], "input_context": {"source_plan_receipt": {"bound": True}},
+        "metadata": {"binding": "original-code", "clocks": clocks.to_dict(), "consumer_scope": "ADVISORY",
+                     "run_id": "own", "request_id": None, "workspace_content_identity": "original-model",
+                     "effective_trade_date": "2026-12-03"}})
+    digest = hashlib.sha256(score.read_bytes()).hexdigest()
+    native._atomic_json(score.with_name("commit.json"), {"binding": "original-code", "clocks": clocks.to_dict(), "sha256": digest})
+    output = root / "batch.json"
+    native._atomic_json(output, {"ok": True, "status": "COMPLETE", "binding": "original-code", "consumer_scope": "ADVISORY",
+        "run_id": "own" if tamper != "foreign_run" else "other", "workspace_identity_contract": PORTABLE_WORKSPACE_ID,
+        "results": [{"trade_date": str(clocks.decision_date), "request_id": None, "output_path": str(score), "sha256": digest}]})
+    calls = []
+    monkeypatch.setattr(verifier.sources, "load_source_plan", lambda *a, **k: {"plan_hash": "source"})
+    monkeypatch.setattr(verifier.sources, "resolve_prediction_source", lambda *a: {"source": "DATABASE"})
+    monkeypatch.setattr(verifier.sources, "input_receipt", lambda *a: {"bound": tamper != "receipt"})
+    monkeypatch.setattr(native, "_portable_plan_workspaces", lambda *a: ("original-model",))
+    monkeypatch.setattr(native, "_plan_binding", lambda *a, **k: "changed-code" if tamper == "code" else "original-code")
+    monkeypatch.setattr(verifier.sources, "create_input_session", lambda *a, **k: SimpleNamespace(
+        source_plan_route={"source": "DATABASE"}, close=lambda: None))
+    monkeypatch.setattr(verifier.DatabaseCheckpointVerifier, "verify_checkpoint", lambda self, **k: calls.append(k["clocks"]))
+    if tamper == "score":
+        score.write_text("tampered")
+    if tamper == "commit":
+        score.with_name("commit.json").write_text("{}")
+    args = SimpleNamespace(resume=True, historical_read_only=True, portable_workspaces=True, consumer_scope="ADVISORY",
+        run_id="own", input_revision="source", temp_root=str(root), output_path=str(output), source_plan_file="source.json",
+        historical_plan=str(plan_path), runtime_workspace=str(workspace), dataset_root=None)
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    if tamper:
+        with pytest.raises((ValueError, SourcePlanError)):
+            verifier.verify_complete_checkpoint(args)
+    else:
+        for _ in range(2):
+            result = verifier.verify_complete_checkpoint(args)
+            assert result["verified_scores"] == 1 and result["new_score_commits"] == 0
+        assert calls == [clocks, clocks]
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before

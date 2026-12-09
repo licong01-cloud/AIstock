@@ -8,7 +8,9 @@
     "backend/tests/advisory_historical_range/test_batch_inference_provider.py",
     "backend/tests/advisory_historical_range/test_strategy_package_live_inference.py",
     "backend/tests/advisory_historical_range/test_r3_executor.py",
-    "tests/aistock_validation/bugs/20261209_BUG-2319-advisory-historical-replay-cannot-reuse-retained-database-checkpoints-an.json"
+    "tests/aistock_validation/bugs/20261209_BUG-2319-advisory-historical-replay-cannot-reuse-retained-database-checkpoints-an.json",
+    "backend/services/advisory_historical_range/checkpoint_verifier.py",
+    "backend/tests/advisory_historical_range/test_checkpoint_verifier.py"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2319",
@@ -29,11 +31,15 @@
     }
   ],
   "evidence_uris": [
-    "X:/AIstock_temp/ADVISORY/unified-year-replay-20261208"
+    "X:/AIstock_temp/ADVISORY/unified-year-replay-20261208",
+    "X:/AIstock_temp/ADVISORY/unified-year-replay-20261208/BUG-2319"
   ],
   "expected": "Same-request recovery verifies and reuses compatible stored prediction outputs without duplicate inference or list writes; incompatible inputs remain rejected with precise redacted evidence; feature failure is diagnosable and corrected without changing frozen package semantics.",
   "file_scope_contract": {
-    "added_files": [],
+    "added_files": [
+      "backend/services/advisory_historical_range/checkpoint_verifier.py",
+      "backend/tests/advisory_historical_range/test_checkpoint_verifier.py"
+    ],
     "changed_files": [
       "scripts/strategy_package_live_inference.py",
       "backend/services/advisory_historical_range/batch_inference_provider.py",
@@ -41,7 +47,9 @@
       "backend/services/advisory_historical_range/executor.py",
       "backend/tests/advisory_historical_range/test_batch_inference_provider.py",
       "backend/tests/advisory_historical_range/test_strategy_package_live_inference.py",
-      "backend/tests/advisory_historical_range/test_r3_executor.py"
+      "backend/tests/advisory_historical_range/test_r3_executor.py",
+      "backend/services/advisory_historical_range/checkpoint_verifier.py",
+      "backend/tests/advisory_historical_range/test_checkpoint_verifier.py"
     ],
     "changed_files_source": "planned_intake",
     "ownership": {
@@ -144,7 +152,9 @@
       "backend/services/advisory_historical_range/executor.py",
       "backend/tests/advisory_historical_range/test_batch_inference_provider.py",
       "backend/tests/advisory_historical_range/test_strategy_package_live_inference.py",
-      "backend/tests/advisory_historical_range/test_r3_executor.py"
+      "backend/tests/advisory_historical_range/test_r3_executor.py",
+      "backend/services/advisory_historical_range/checkpoint_verifier.py",
+      "backend/tests/advisory_historical_range/test_checkpoint_verifier.py"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
@@ -154,7 +164,9 @@
       "backend/services/advisory_historical_range/executor.py",
       "backend/tests/advisory_historical_range/test_batch_inference_provider.py",
       "backend/tests/advisory_historical_range/test_strategy_package_live_inference.py",
-      "backend/tests/advisory_historical_range/test_r3_executor.py"
+      "backend/tests/advisory_historical_range/test_r3_executor.py",
+      "backend/services/advisory_historical_range/checkpoint_verifier.py",
+      "backend/tests/advisory_historical_range/test_checkpoint_verifier.py"
     ]
   },
   "first_seen_at": "2026-12-09T03:17:07.580847Z",
@@ -180,17 +192,23 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
+    "fresh_process_evidence": [
+      "AIstock-CI fresh pytest: 30 related tests passed; 3 additional native transport invariants passed. No production writes or process control.",
+      "Fresh WSL process verified all 12 retained UPDATED3 Dec3-4 predictions under original numerical binding; zero model loads, zero score commits; receipt X:/AIstock_temp/ADVISORY/unified-year-replay-20261208/BUG-2319/retry-real-v6-diagnostic-result.json. Final source adds verifier self-digest race check; OLD5 verification of final source is in progress."
+    ],
     "inference_basis": "planned_scope",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
     "target_ids": [
       "backend-main"
-    ]
+    ],
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-batches/ahrb_2a8f13008ec0df8a6f599ecd3815dd38/operations?limit=20"
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
@@ -308,5 +326,11 @@
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-45%"
     }
+  },
+  "scope_expansion_reason": "Read-only verifier reuses the original numerical code/input/model binding; compares only native model dependencies and full raw frames, retaining immutable legacy scores and refusing numerical/source drift.",
+  "diagnosis": {
+    "checkpoint_false_drift": "Only unused stk_seasoned Dec2 revision changed (3 to 4); all original raw-frame proof constituents match when retaining original ledger digest. Exact used partition versions are required by the new independent read-only verifier. Numerical code files remain unchanged.",
+    "single_alpha_source_gap": "Global market.daily_basic on 2026-08-28 has 5547 rows and zero non-null pe; immutable monthly static projection has 5210 rows and zero finite db_pe. Neighboring Aug27/Aug31 are valid. Missing feature neg_valuation_liquidity_interaction excludes all 4909 PIT stocks; must remain WAITING_INPUT pending authorized global-data repair/release.",
+    "data_repair_boundary": "No DB writes, frozen dataset edits, fallback or zero filling. Same frozen replay inputs cannot silently adopt a revised global release."
   }
 }
