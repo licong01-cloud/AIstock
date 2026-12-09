@@ -2164,3 +2164,71 @@ def test_unknown_share_trade_history_uses_previous_clock_minute():
             {"code": 0, "data": {"List": [{**row, "Time": "2026-10-08T14:36:00+08:00"}]}},
             key, original,
         )
+
+
+def test_daily_basic_valuation_only_fills_frozen_null_cells(tmp_path):
+    import pandas as pd
+
+    from backend.services.dataset_release.monthly_daily_basic_valuation import (
+        FILES, readback_valuation_files, repair_valuation_files,
+    )
+    from backend.services.dataset_release.monthly_late_publication import file_pin
+
+    day = "2026-08-28"
+    index = pd.MultiIndex.from_tuples(
+        [(pd.Timestamp(day), code) for code in ("000001.SZ", "000002.SZ", "000003.SZ")]
+        + [(pd.Timestamp("2026-08-31"), "000002.SZ")],
+        names=["datetime", "instrument"],
+    )
+    frame = pd.DataFrame({"db_pe": [20, np.nan, np.nan, np.nan], "db_ps": [2, np.nan, np.nan, 3],
+                          "db_turnover_rate": [7, 8, 9, 10]}, dtype="float32", index=index)
+    old = tmp_path / "old"
+    old.mkdir()
+    frame.to_hdf(old / FILES[0], key="data", format="table", data_columns=["datetime", "instrument"])
+    frame.to_parquet(old / FILES[1])
+    before = {name: file_pin(old / name) for name in FILES}
+    facts = tmp_path / "facts.parquet"
+    pd.DataFrame({"ts_code": ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ"],
+                  "trade_date": ["20260828"] * 4, "pe": [100, 40, np.nan, 60],
+                  "ps": [9, 4, np.nan, 6]}).to_parquet(facts, index=False)
+    target = tmp_path / "successor"
+    observed = repair_valuation_files(old, target, source=facts, source_sha256=file_pin(facts)["sha256"], trade_date=day)
+    for name in FILES:
+        assert observed[name]["fields"] == {
+            "db_pe": {"before": 1, "filled": 1, "after": 2},
+            "db_ps": {"before": 1, "filled": 1, "after": 2},
+        }
+        assert file_pin(old / name) == before[name]
+    expected = frame.copy()
+    expected.iloc[1, :2] = [40, 4]
+    pd.testing.assert_frame_equal(pd.read_parquet(target / FILES[1]), expected, check_exact=True)
+    pd.testing.assert_frame_equal(pd.read_hdf(target / FILES[0], "data"), expected, check_exact=True)
+    assert readback_valuation_files(old, target, source=facts, trade_date=day) == observed
+    with pytest.raises(ValueError, match="pinned daily_basic valuation facts"):
+        repair_valuation_files(old, tmp_path / "rejected", source=facts, source_sha256="0" * 64, trade_date=day)
+    changed = expected.copy()
+    changed.iloc[0, 0] = 100
+    changed.to_parquet(target / FILES[1])
+    with pytest.raises(AssertionError):
+        readback_valuation_files(old, target, source=facts, trade_date=day)
+
+
+def test_daily_basic_valuation_audit_flags_only_a_whole_column_outage():
+    from backend.services.dataset_release.monthly_frozen_source_audit import (
+        GateCounter, _audit_daily_basic_valuation_availability,
+    )
+
+    normal_day = date(2026, 8, 27)
+    gap_day = date(2026, 8, 28)
+    no_valuation_panel = date(2026, 8, 31)
+    issues = []
+    gate = GateCounter("daily_basic_required_fields", emit=issues.append)
+    _audit_daily_basic_valuation_availability(
+        {normal_day: {"pe", "pe_ttm", "ps", "ps_ttm"},
+         gap_day: {"pe_ttm", "ps_ttm"}, no_valuation_panel: set()}, gate,
+    )
+    assert gate.status == "BLOCKED"
+    assert gate.invalid_count == 1
+    assert issues == [{"gate": "daily_basic_required_fields", "dataset": "daily_basic", "symbol": "MARKET",
+                       "trade_date": gap_day.isoformat(), "reason": "valuation_partition_field_unavailable",
+                       "details": {"missing_fields": ["pe", "ps"]}}]

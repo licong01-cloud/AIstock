@@ -261,3 +261,17 @@ def test_main_defaults_to_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
     assert backfill.main(["--trade-date", "2026-07-13"]) == 0
     assert captured["apply"] is False
     assert captured["fields"] == backfill.DEFAULT_FIELDS
+
+
+def test_frozen_provider_csv_is_pinned_and_preserves_identifier(tmp_path):
+    import hashlib
+
+    source = tmp_path / "snapshot.csv"
+    raw = b"ts_code,trade_date,pe,ps\n000001.SZ,20260828,12.1,\n"
+    source.write_bytes(raw)
+    captured = backfill.load_frozen_snapshot(source, hashlib.sha256(raw).hexdigest())
+    assert captured.loc[0, "trade_date"] == "20260828"
+    assert captured.loc[0, "ts_code"] == "000001.SZ"
+    assert pd.isna(captured.loc[0, "ps"])
+    with pytest.raises(backfill.DailyBasicBackfillError, match="SHA-256 differs"):
+        backfill.load_frozen_snapshot(source, "0" * 64)

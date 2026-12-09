@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
+import io
 import json
 import os
 import sys
@@ -145,6 +147,13 @@ def fetch_tushare_snapshot(trade_date: dt.date, *, pro: Any | None = None) -> pd
     return frame.reindex(columns=ALL_COLUMNS).copy()
 
 
+def load_frozen_snapshot(path: Path, expected_sha256: str) -> pd.DataFrame:
+    _require(path.is_file() and not path.is_symlink(), "frozen provider input must be a regular CSV")
+    raw = path.read_bytes()
+    _require(hashlib.sha256(raw).hexdigest() == expected_sha256, "frozen provider CSV SHA-256 differs")
+    return pd.read_csv(io.BytesIO(raw), dtype={"ts_code": str, "trade_date": str}, float_precision="round_trip")
+
+
 def validate_snapshot(
     frame: pd.DataFrame,
     *,
@@ -198,8 +207,10 @@ def _select_columns(fields: Sequence[str]) -> str:
     return ", ".join(("ts_code", *fields))
 
 
-def preview_database(conn: Any, trade_date: dt.date, fields: Sequence[str]) -> DatabasePreview:
+def preview_database(conn: Any, trade_date: dt.date, fields: Sequence[str], *, lock_rows: bool = False) -> DatabasePreview:
     sql = f"SELECT {_select_columns(fields)} FROM market.daily_basic WHERE trade_date = %s ORDER BY ts_code"
+    if lock_rows:
+        sql += " FOR UPDATE"
     with conn.cursor() as cur:
         cur.execute(sql, (trade_date,))
         rows = cur.fetchall()
@@ -373,9 +384,14 @@ def execute_backfill(
     min_non_null_ratio: float,
     pro: Any | None = None,
     connection_factory: Callable[[], Any] = connect_db,
+    frozen_snapshot: tuple[Path, str] | None = None,
 ) -> dict[str, Any]:
     fill_fields = parse_fields(fields)
-    frame = fetch_tushare_snapshot(trade_date, pro=pro)
+    if frozen_snapshot is None:
+        frame = fetch_tushare_snapshot(trade_date, pro=pro)
+    else:
+        _require(pro is None, "frozen input and a provider client cannot both be supplied")
+        frame = load_frozen_snapshot(*frozen_snapshot)
     source = validate_snapshot(
         frame,
         trade_date=trade_date,
@@ -390,7 +406,17 @@ def execute_backfill(
     conn = connection_factory()
     try:
         conn.autocommit = False
-        before = preview_database(conn, trade_date, fill_fields)
+        if apply:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"aistock.daily_basic.backfill:{trade_date.isoformat()}",),
+                )
+        if frozen_snapshot is None:
+            before = preview_database(conn, trade_date, fill_fields)
+        else:
+            before = preview_database(conn, trade_date, fill_fields, lock_rows=apply)
+            _require(source_codes == before.existing_codes, "frozen repair must match the existing partition keys exactly")
         _require(before.stats.row_count > 0, f"database has no daily_basic rows for {trade_date}")
         if not apply:
             conn.rollback()
@@ -406,10 +432,6 @@ def execute_backfill(
             )
 
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                (f"aistock.daily_basic.backfill:{trade_date.isoformat()}",),
-            )
             changed = execute_values(cur, build_upsert_sql(fill_fields), snapshot_rows(frame, trade_date), page_size=1000, fetch=True)
         from backend.services.data_integrity.repository import mark_changed
         mark_changed(conn, "daily_basic", [r[0] for r in changed], reason="fill_missing_fields", source="tushare_backfill")
@@ -444,6 +466,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--apply", action="store_true", help="Apply the atomic upsert; omitted means dry-run.")
     parser.add_argument("--confirm-apply", default="", help="Exact confirmation token required with --apply.")
+    parser.add_argument("--source-file", type=Path, help="Use a frozen CSV and update existing keys only.")
+    parser.add_argument("--source-sha256", help="Exact SHA-256 of --source-file.")
     parser.add_argument("--output", help="Optional JSON report path.")
     return parser
 
@@ -463,6 +487,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         fields = parse_fields(args.fields)
+        _require(bool(args.source_file) == bool(args.source_sha256), "--source-file and --source-sha256 are required together")
+        frozen = (args.source_file, args.source_sha256) if args.source_file else None
         if args.apply:
             _require(
                 args.confirm_apply == CONFIRM_APPLY,
@@ -474,7 +500,10 @@ def main(argv: Iterable[str] | None = None) -> int:
             apply=args.apply,
             min_rows=args.min_rows,
             min_non_null_ratio=args.min_non_null_ratio,
+            frozen_snapshot=frozen,
         )
+        if frozen:
+            report["source_file_sha256"] = args.source_sha256
         emit(report, args.output)
         return 0
     except DailyBasicBackfillError as exc:

@@ -160,6 +160,16 @@ class GateCounter:
             self.issue(key, invalid_reason, dataset, details=invalid_details)
 
 
+def _audit_daily_basic_valuation_availability(fields_by_day: Mapping[date, set[str]], gate: GateCounter) -> None:
+    """A missing stock value is nullable. An absent partition column with a live TTM peer is a source gap."""
+    for day, fields in sorted(fields_by_day.items()):
+        missing = [field for field in ("pe", "ps") if field not in fields and f"{field}_ttm" in fields]
+        if missing:
+            gate.check(("MARKET", day), [{"missing": missing}], valid=lambda row: not row["missing"],
+                       dataset="daily_basic", invalid_reason="valuation_partition_field_unavailable",
+                       invalid_details={"missing_fields": missing})
+
+
 @dataclass(slots=True)
 class MinuteSummary:
     trade_date: date
@@ -318,6 +328,7 @@ def audit_month_rows(
             values = [*values, *indexed.get(dataset, {}).get(key, [])]
         return values
 
+    valuation_fields_by_day: dict[date, set[str]] = defaultdict(set)
     for key in sorted(expected):
 
         def exception(dataset: str) -> TypedGap | None:
@@ -345,9 +356,14 @@ def audit_month_rows(
             valid=lambda row: _finite(row.get("adj_factor")) and float(row["adj_factor"]) > 0,
             exception=exception("adj_factor"),
         )
+        basic = facts("daily_basic", key)
+        valuation_fields_by_day[key[1]].update(
+            field for row in basic for field in ("pe", "pe_ttm", "ps", "ps_ttm")
+            if _finite(row.get(field))
+        )
         gates["daily_basic_required_fields"].check(
             key,
-            facts("daily_basic", key),
+            basic,
             valid=lambda row: all(
                 _finite(row.get(name)) for name in ("turnover_rate", "turnover_rate_f", "volume_ratio")
             ) and all(
@@ -434,6 +450,8 @@ def audit_month_rows(
             gate = gates["pit_stock_pools"]
             present = bool(daily) and (key[1] < minute_start or key in summaries)
             gate.check(key, [{}] if present else [], valid=lambda _: True, exception=exception(pool), dataset=pool)
+    _audit_daily_basic_valuation_availability(valuation_fields_by_day, gates["daily_basic_required_fields"])
+
     return indexed, suspended
 
 
