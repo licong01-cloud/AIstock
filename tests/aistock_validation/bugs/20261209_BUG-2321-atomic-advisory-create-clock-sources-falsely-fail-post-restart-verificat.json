@@ -8,7 +8,7 @@
   "assigned_agent": null,
   "bug_id": "BUG-2321",
   "ci_followup": "Initial CI: all semantic cases passed; honest test SLOC ratio exceeded 30 percent and one independent isolated fsck timed out. Reused the original CREATE fixture instead of duplicating it; retained all earlier assertions and direct clock regression. Failed nodes passed locally; CI retry required for final HEAD.",
-  "closed_at": null,
+  "closed_at": "2026-12-09T07:35:55Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -96,8 +96,8 @@
   },
   "first_seen_at": "2026-12-09T06:57:21.411240Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "ffdaea6957557d9a8234acaa941c13eeebecf987",
+  "fixed_at": "2026-12-09T07:35:55Z",
   "github_issue_number": 7597,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7597",
   "last_seen_at": "2026-12-09T06:57:21.411240Z",
@@ -105,6 +105,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7598",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -127,6 +128,7 @@
     "persistence_basis": "not_required",
     "planned_target_ids": [],
     "post_restart_effective_gate": "not_required",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "not_required",
     "runtime_impact": "none",
@@ -136,7 +138,34 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2321",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "89eb35f3ceca10fb",
+    "recorded_at": "2026-12-09T07:36:42.274217Z",
+    "runtime_contract_digest": "4df999da60cd8921d14e1dad10cfc9aae6898b731f8600555a45daa0bae4c538",
+    "runtime_identity_match": "not_required",
+    "runtime_verification": "not_required",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9",
+    "source_merge_commit": "ffdaea6957557d9a8234acaa941c13eeebecf987",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7598",
+    "validation_evidence": [
+      "validation-receipt: id=8f6772acd1760f23 commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=nox plan=l0 status=passed command=`python -m nox -s l0 -- three explicit changed files` result=`passed zero blockers`",
+      "validation-receipt: id=60848b392b831733 commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/scripts/test_aistock_issue_workflow_fast.py::test_advisory_operation_readback_is_not_execution_success -q` result=`passed final 36 cases`",
+      "validation-receipt: id=b376b8e8f324c68b commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/scripts/test_aistock_validation_budget.py::test_workflow_automation_has_an_honest_production_denominator -q` result=`passed unchanged ceiling`",
+      "validation-receipt: id=b3dc7d7f59c73f3d commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/scripts/test_aistock_issue_workflow_fast.py::test_reviewed_disposal_accepts_cold_recoverable_unique_source -q` result=`passed unchanged fsck timeout`",
+      "validation-receipt: id=58f860a4e22e9947 commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=workflow_smoke plan=direct status=passed command=`python scripts/aistock_issue_workflow.py workflow-smoke --bug-id BUG-2321 --changed-file scripts/aistock_runtime_semantics.py --module validation` result=`passed`",
+      "validation-receipt: id=bd3eb15e8c0d4315 commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=ruff plan=direct status=passed command=`python -m ruff check scripts/aistock_runtime_semantics.py backend/tests/scripts/test_aistock_issue_workflow_fast.py` result=`passed`",
+      "validation-receipt: id=9961f947402fb20a commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=diff_check plan=direct status=passed command=`git diff --check` result=`passed`"
+    ],
+    "validation_evidence_digest": "d0decb5680c6ab2c6aa976ea0ae5b78717e633efa8e2666d5428902ece86dacd"
+  },
+  "status": "fixed",
   "suspected_modules": [
     "validation"
   ],
@@ -145,6 +174,15 @@
     "fingerprint": "5ed55ab03064040aa4fe6812",
     "source_event_id": "FE-20261209-5ed55ab03064"
   },
+  "validation_evidence": [
+    "validation-receipt: id=8f6772acd1760f23 commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=nox plan=l0 status=passed command=`python -m nox -s l0 -- three explicit changed files` result=`passed zero blockers`",
+    "validation-receipt: id=60848b392b831733 commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/scripts/test_aistock_issue_workflow_fast.py::test_advisory_operation_readback_is_not_execution_success -q` result=`passed final 36 cases`",
+    "validation-receipt: id=b376b8e8f324c68b commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/scripts/test_aistock_validation_budget.py::test_workflow_automation_has_an_honest_production_denominator -q` result=`passed unchanged ceiling`",
+    "validation-receipt: id=b3dc7d7f59c73f3d commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/scripts/test_aistock_issue_workflow_fast.py::test_reviewed_disposal_accepts_cold_recoverable_unique_source -q` result=`passed unchanged fsck timeout`",
+    "validation-receipt: id=58f860a4e22e9947 commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=workflow_smoke plan=direct status=passed command=`python scripts/aistock_issue_workflow.py workflow-smoke --bug-id BUG-2321 --changed-file scripts/aistock_runtime_semantics.py --module validation` result=`passed`",
+    "validation-receipt: id=bd3eb15e8c0d4315 commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=ruff plan=direct status=passed command=`python -m ruff check scripts/aistock_runtime_semantics.py backend/tests/scripts/test_aistock_issue_workflow_fast.py` result=`passed`",
+    "validation-receipt: id=9961f947402fb20a commit=2b7221278835ccf8b1cd2839d28b0bcd4a4e3df9 kind=diff_check plan=direct status=passed command=`git diff --check` result=`passed`"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
