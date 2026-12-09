@@ -39,9 +39,30 @@
   ],
   "expected": "Restore authentic PE facts through global data pipeline and publish an independently validated successor with explicit frozen-consumer handoff.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/dataset_release/monthly_daily_basic_valuation.py",
+      "backend/services/dataset_release/monthly_frozen_source_audit.py",
+      "backend/services/dataset_release/monthly_repair_inputs.py",
+      "backend/services/dataset_release/monthly_unified.py",
+      "backend/tests/dataset_release/test_monthly_unified_v2.py",
+      "backend/tests/scripts/test_backfill_tushare_daily_basic_fields.py",
+      "scripts/backfill_tushare_daily_basic_fields.py",
+      "scripts/dataset_release_margin_detail_correction.py",
+      "tests/aistock_validation/bugs/20261209_BUG-2320-daily-basic-pe-entirely-missing-on-2026-08-28-blocks-frozen-advisory-rep.json"
+    ],
     "added_files": [],
-    "changed_files": [],
-    "changed_files_source": "planned_intake",
+    "changed_files": [
+      "backend/services/dataset_release/monthly_daily_basic_valuation.py",
+      "backend/services/dataset_release/monthly_frozen_source_audit.py",
+      "backend/services/dataset_release/monthly_repair_inputs.py",
+      "backend/services/dataset_release/monthly_unified.py",
+      "backend/tests/dataset_release/test_monthly_unified_v2.py",
+      "backend/tests/scripts/test_backfill_tushare_daily_basic_fields.py",
+      "scripts/backfill_tushare_daily_basic_fields.py",
+      "scripts/dataset_release_margin_detail_correction.py",
+      "tests/aistock_validation/bugs/20261209_BUG-2320-daily-basic-pe-entirely-missing-on-2026-08-28-blocks-frozen-advisory-rep.json"
+    ],
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [],
       "impacted_modules": [],
@@ -56,8 +77,8 @@
   },
   "first_seen_at": "2026-12-09T04:37:40.035710Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "8ba16b503d8eaf9d71a1bfb04797ba2b329d9db1",
+  "fixed_at": "2026-12-09T10:28:12Z",
   "github_issue_number": 7594,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7594",
   "last_seen_at": "2026-12-09T04:37:40.035710Z",
@@ -67,6 +88,7 @@
     "No training, replay execution, production list edits, or notifications.",
     "Production DML, activation and consumer rebind remain separately authorized. Preserve existing frozen runs."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7600",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -88,8 +110,10 @@
     "inference_basis": "actual_changed_files",
     "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md",
     "persistence_basis": "git_tracked_source",
-    "post_restart_effective_gate": "pending",
+    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "worker-scheduler",
@@ -99,7 +123,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2320",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "0a8156f4067a917f",
+    "recorded_at": "2026-12-09T10:29:25.703423Z",
+    "runtime_contract_digest": "030e3dda72008edb83703df558ad43b6fa93b39b9343a3cb6f86efaa0a17af9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "91cc47b152f6bd93bb4eb772f98f95a864ebb06c",
+    "source_merge_commit": "8ba16b503d8eaf9d71a1bfb04797ba2b329d9db1",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7600",
+    "validation_evidence": [
+      "python -m nox -s l0 -- touched valuation and backfill sources -> passed with zero blocking findings",
+      "rtk pytest backend/tests/dataset_release/test_monthly_unified_v2.py backend/tests/dataset_release/test_monthly_existing_adoption.py backend/tests/dataset_release/test_monthly_repair_inputs.py backend/tests/dataset_release/test_monthly_source_audit.py backend/tests/scripts/test_backfill_tushare_daily_basic_fields.py -q -> 189 passed 1 skipped"
+    ],
+    "validation_evidence_digest": "0135858bf48d56d54c2d4fac56caa25e32060bb083ed614d20f267cfb36c748c"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "local_data"
   ],
@@ -109,25 +155,9 @@
     "source_event_id": "FE-20261209-3c64f9564560"
   },
   "validation_evidence": [
-    {
-      "changed_files_digest": "e170ab778c249369b40014af56e11667c4e9769ea9b8a004953f723ee3ade027",
-      "command": "git diff --check",
-      "commit": "aafada94803e7ce21049d74df9d4301bda9dce65",
-      "environment_identity": {
-        "executable": "python.exe",
-        "os": "nt",
-        "platform": "windows",
-        "python": "3.12.12"
-      },
-      "evidence_kind": "diff_check",
-      "plan": null,
-      "receipt_id": "a7b67f7fe48cb3f1",
-      "recorded_at": "2026-12-09T04:55:20.659434Z",
-      "result": "passed registry metadata only",
-      "reuse_key": "a7b67f7fe48cb3f1cb268b71793a60dcea6c98124fe9969e2d7e0a35dff92d17",
-      "schema_version": "aistock_validation_receipt_v1",
-      "status": "passed"
-    }
+    "{'changed_files_digest': 'e170ab778c249369b40014af56e11667c4e9769ea9b8a004953f723ee3ade027', 'command': 'git diff --check', 'commit': 'aafada94803e7ce21049d74df9d4301bda9dce65', 'environment_identity': {'executable': 'python.exe', 'os': 'nt', 'platform': 'windows', 'python': '3.12.12'}, 'evidence_kind': 'diff_check', 'plan': None, 'receipt_id': 'a7b67f7fe48cb3f1', 'recorded_at': '2026-12-09T04:55:20.659434Z', 'result': 'passed registry metadata only', 'reuse_key': 'a7b67f7fe48cb3f1cb268b71793a60dcea6c98124fe9969e2d7e0a35dff92d17', 'schema_version': 'aistock_validation_receipt_v1', 'status': 'passed'}",
+    "python -m nox -s l0 -- touched valuation and backfill sources -> passed with zero blocking findings",
+    "rtk pytest backend/tests/dataset_release/test_monthly_unified_v2.py backend/tests/dataset_release/test_monthly_existing_adoption.py backend/tests/dataset_release/test_monthly_repair_inputs.py backend/tests/dataset_release/test_monthly_source_audit.py backend/tests/scripts/test_backfill_tushare_daily_basic_fields.py -q -> 189 passed 1 skipped"
   ],
   "verification_budget": {
     "budget": "standard",
