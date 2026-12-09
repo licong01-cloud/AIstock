@@ -1,3 +1,4 @@
+import json
 from pathlib import Path, PureWindowsPath
 import shutil
 from types import SimpleNamespace
@@ -5,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from backend.services.strategy_package import account_decision_worker as worker
+from backend.services.trading_core.errors import DataUnavailableError
 
 
 @pytest.fixture
@@ -38,3 +40,22 @@ def test_missing_consumed_proof_source_fails_closed(isolated_worker_source):
     proof.unlink()
     with pytest.raises(FileNotFoundError):
         create()
+
+
+def test_frozen_units_contract_source_change_invalidates_worker_identity(isolated_worker_source):
+    create, proof = isolated_worker_source
+    original = create()._code_sha256
+    inference = proof.with_name("account_decision_inference.py")
+    inference.write_bytes(inference.read_bytes() + b"\n# Changed the role units contract.\n")
+    assert create()._code_sha256 != original
+
+
+@pytest.mark.parametrize("changed", ["producer_sha256", "source_plan"])
+def test_r2719_worker_rejects_cached_output_from_old_producer_or_release(tmp_path, changed):
+    request = {"producer_sha256": "old-producer", "source_plan": "old-release"}
+    content = {"request_sha256": worker.digest(request), "receipt": {}}
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps({**content, "result_sha256": worker.digest(content)}), encoding="utf-8")
+    assert worker.AccountDecisionWorker._read_output(path, worker.digest(request)) == content
+    with pytest.raises(DataUnavailableError, match="receipt identity changed"):
+        worker.AccountDecisionWorker._read_output(path, worker.digest({**request, changed: "current"}))

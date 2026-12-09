@@ -20,7 +20,7 @@ from backend.services.advisory_historical_range.inference_inputs import frame_id
 from backend.services.advisory_historical_range.selection_signal_kernel import SelectionSignalDayV1
 from backend.services.trading_core.errors import DataUnavailableError
 
-from .account_decision_contract import account_decision_roles
+from .account_decision_contract import AccountDecisionRole, account_decision_roles
 from .account_decision_input_identity import KEY as DATABASE_INPUT_IDENTITY, build_database_input_identity
 from .account_decision_features import assemble_account_role_panel, build_account_dynamic_panel
 from .account_decision_model_probe import load_account_role
@@ -36,6 +36,17 @@ from .r2719_release import load_signed
 from .runtime_schema import find_alpha158_node
 
 DB_CACHE_LIMIT = 3 * 1024**3
+ROLE_INPUT_UNIT_RECEIPTS = "role_input_units"
+_R2719_LSTM_MONEY_FLOW_COLUMNS = (
+    "LargeOrder_Cost_Interaction",
+    "ChipWinnerRateEliteBuyIntensity",
+    "dynamic_flow_volatility_sentiment",
+)
+_R2719_FROZEN_LSTM_WEIGHTS = {
+    "main_lstm_2026": "6aa7da5a9fdd034ea73c130544393650f13708b7de0f134752126a2c13720799",
+    "last_buy_lstm_2024": "964d9791eaaccad1d10517f64023a6821c2e4ad08bf5b2fed7d96c97e8280365",
+}
+_R2719_FROZEN_LSTM_PROCESSOR = "5c00df17dbb5bee001e687fd6517358756162fde3e064cc0f5cd91aadcf010a9"
 
 
 @dataclass(frozen=True)
@@ -43,6 +54,65 @@ class AccountRoleFrames:
     roles: dict[str, pd.DataFrame]
     context: dict[str, Any]
     breadth: FiveDayIndustryBreadth | None
+
+
+def _role_input_unit_contracts(roles: tuple[AccountDecisionRole, ...]) -> dict[str, dict]:
+    """Resolve training units by exact frozen asset, within the hashed inference source."""
+    contracts = {}
+    for role in roles:
+        weight = _R2719_FROZEN_LSTM_WEIGHTS.get(role.component_id)
+        if weight is None or role.model.sha256 != weight:
+            continue
+        processor = role.model.preprocessor_asset
+        if (
+            processor is None or processor.sha256 != _R2719_FROZEN_LSTM_PROCESSOR
+            or not set(_R2719_LSTM_MONEY_FLOW_COLUMNS) <= set(role.factor_order)
+        ):
+            raise DataUnavailableError("Frozen R2719 LSTM does not match its input unit contract",
+                                       context={"role": role.component_id, "reason_code": "R2719_INPUT_UNIT_CONTRACT"})
+        contracts[role.component_id] = {
+            "schema": "r2719_frozen_lstm_input_units_v1",
+            "weight_sha256": weight,
+            "processor_sha256": processor.sha256,
+            "columns": list(_R2719_LSTM_MONEY_FLOW_COLUMNS),
+            "divisor": 10000,
+        }
+    return contracts
+
+
+def _apply_role_input_units(roles, raw_by_order):
+    contracts = _role_input_unit_contracts(roles)
+    panels, receipts, converted_by_rule = {}, {}, {}
+    for role in roles:
+        role_id = role.component_id
+        raw = raw_by_order[role.factor_order]
+        contract = contracts.get(role_id)
+        if contract is None:
+            panels[role_id] = raw
+            continue
+        columns = contract["columns"]
+        key = (role.factor_order, tuple(columns), contract["divisor"])
+        if key not in converted_by_rule:
+            original = raw.loc[:, columns]
+            converted = original.div(contract["divisor"])
+            converted_by_rule[key] = (
+                raw.assign(**converted), frame_identity(original), frame_identity(converted),
+            )
+        panels[role_id], original_sha, converted_sha = converted_by_rule[key]
+        receipts[role_id] = {"contract": contract, "raw_sha256": original_sha, "converted_sha256": converted_sha}
+    return panels, receipts
+
+
+def _verify_processor_input_units(frames, groups):
+    receipts = frames.context.get(ROLE_INPUT_UNIT_RECEIPTS, {})
+    for role, contract in _role_input_unit_contracts(groups).items():
+        receipt = receipts.get(role, {})
+        if receipt.get("contract") != contract:
+            raise DataUnavailableError("R2719 processor lacks its input unit receipt",
+                                       context={"role": role, "reason_code": "R2719_INPUT_UNIT_RECEIPT"})
+        if frame_identity(frames.roles[role].loc[:, contract["columns"]]) != receipt["converted_sha256"]:
+            raise DataUnavailableError("R2719 processor received a different input conversion",
+                                       context={"role": role, "reason_code": "R2719_INPUT_UNIT_VALUES"})
 
 
 def _pit_index(members: dict[date, list[str]], first: date, last: date) -> pd.MultiIndex:
@@ -256,15 +326,17 @@ def prepare_role_frames(
         )
         pit = _pit_index(members, context_start, last)
         native = "DynamicFactorsOnlyLoader" if graph_day is not None else "NestedDataLoader"
-        role_frames = {order: assemble_account_role_panel(
+        raw_by_order = {order: assemble_account_role_panel(
             dynamic=raw, alpha=alpha, factor_order=order, native_loader=native, pit_index=pit,
         ) for order in {role.factor_order for role in groups}}
-        return AccountRoleFrames({role.component_id: role_frames[role.factor_order] for role in groups}, {
+        role_frames, input_units = _apply_role_input_units(groups, raw_by_order)
+        return AccountRoleFrames(role_frames, {
             "source": latest_route["source"], "file_binding_hash": latest_route.get("file_binding_hash"),
             "source_routes_sha256": sources.digest([sources.resolve_prediction_source(plan, value) for value in clocks]),
             "market_sha256": market_hash or frame_identity(price), "static_sha256": static_hash or frame_identity(static),
             "database_revision": database_revision,
             **({DATABASE_INPUT_IDENTITY: database_identity} if database_identity is not None else {}),
+            **({ROLE_INPUT_UNIT_RECEIPTS: input_units} if input_units else {}),
             "source_members": {str(day): members[day] for day in {value.data_cutoff for value in clocks}},
             "phase": "graph" if graph_day is not None else "lstm",
         }, breadth)
@@ -278,7 +350,8 @@ def score_account_role_frames(
 ):
     """Use one sampler for each distinct processor and feature order."""
     samplers, models = {}, {}
-    groups = [role for role in account_decision_roles(manifest) if role.component_id in frames.roles]
+    groups = tuple(role for role in account_decision_roles(manifest) if role.component_id in frames.roles)
+    _verify_processor_input_units(frames, groups)
     with TemporaryDirectory(dir=workspace) as root:
         for role in groups:
             directory = Path(root) / role.component_id
@@ -289,7 +362,7 @@ def score_account_role_frames(
                 (directory / name).write_bytes(load_signed(store, ref.model_dump(mode="json")))
             model, fitted, step = load_account_role(directory, {"role": role.component_id, "kind": asset.model_type,
                 "shape": role.model_shape, "feature_order": list(role.factor_order)})
-            key = (asset.preprocessor_asset.sha256, role.factor_order, step)
+            key = (asset.preprocessor_asset.sha256, id(frames.roles[role.component_id]), step)
             if key not in samplers:
                 samplers[key] = prepare_account_sequences(frames.roles[role.component_id], feature_order=role.factor_order,
                                                            fitted_dataset=fitted, first=first, last=last)
