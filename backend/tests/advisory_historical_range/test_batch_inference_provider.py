@@ -11,6 +11,76 @@ from backend.services.trading_core.errors import DataUnavailableError
 from scripts.strategy_package_live_inference import _atomic_json
 
 
+def test_worker_error_keeps_exact_cause_and_feature_counts_without_shell_secrets(monkeypatch):
+    from backend.services.advisory_historical_range.batch_inference_provider import _worker_failure
+
+    monkeypatch.setenv("TDX_DB_PASSWORD", "sensitive-value")
+    details = {"input_rows": 4909, "kept_rows": 0, "dropped_rows": 4909,
+               "invalid_column_details": [{"column": "neg_valuation_liquidity_interaction", "invalid_count": 4909}]}
+    marker = {"error_type": "ValueError", "reason_code": "ValueError",
+              "message": str(("missing features sensitive-value", details)), "shell": "must-not-persist"}
+    failure = _worker_failure(SimpleNamespace(stderr="shell PASSWORD=must-not-persist\nAISTOCK_LIVE_INFERENCE_ERROR=" + json.dumps(marker)))
+    assert failure["feature_filter"]["kept_rows"] == 0
+    assert failure["feature_filter"]["invalid_column_details"] == details["invalid_column_details"]
+    assert failure["message"] == "missing features [REDACTED]"
+    assert "shell" not in failure
+    assert _worker_failure(SimpleNamespace(stderr="unstructured shell sensitive-value")) == {}
+
+
+@pytest.mark.parametrize("failure", [None, "SOURCE_INPUT_DRIFT", "missing_receipt"])
+def test_completed_db_checkpoint_uses_readonly_verifier_and_never_overwrites_index(tmp_path, monkeypatch, failure):
+    from backend.services.advisory_historical_range import batch_inference_provider as adapter
+    from backend.services.advisory_historical_range import input_source_plan as sources
+    from backend.services.advisory_historical_range.inference_session import PORTABLE_WORKSPACE_ID
+    from backend.services.advisory_historical_range.selection_signal_kernel import SelectionSignalDayV1
+    from backend.tests.advisory_historical_range.test_input_source_plan import POLICY
+
+    provider, workspace, days, _ = _fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(provider, "_execute", AdvisoryBatchInferenceProvider._execute.__get__(provider))
+    monkeypatch.setattr(adapter, "_workspace_identity", lambda *a, **k: "frozen-model")
+    plan = sources.build_source_plan(mode="DATABASE_ONLY", consumer_scope="ADVISORY", run_id="own",
+        trading_calendar=["2026-06-01", *map(str, days)], native_policy=POLICY,
+        days=[{**SelectionSignalDayV1(day, day, day).to_dict(), "history_start": "2026-06-01"} for day in days])
+    scope = adapter._BatchScope(days=days, run_id="own", source_revision=plan["plan_hash"], source_plan=plan)
+    clocks = tuple(SelectionSignalDayV1(day, day, day) for day in days)
+    calls = []
+    original = None
+
+    def execute(args, **kwargs):
+        nonlocal original
+        calls.append(args[-1])
+        output = next((provider.temporary_root / "ADVISORY").glob("*/*/plan-*.json")).with_name("batch.json")
+        if len(calls) == 1:
+            assert "checkpoint_verifier" not in args[-1]
+            _atomic_json(output, {"ok": True, "status": "COMPLETE", "binding": "original-numerical-code",
+                "consumer_scope": "ADVISORY", "run_id": "own", "workspace_identity_contract": PORTABLE_WORKSPACE_ID,
+                "results": [{"trade_date": str(day), "request_id": None} for day in days]})
+            original = output.read_bytes()
+            return SimpleNamespace(returncode=0)
+        assert "checkpoint_verifier" in args[-1] and "--resume" in args[-1]
+        assert output.read_bytes() == original
+        if failure == "SOURCE_INPUT_DRIFT":
+            return SimpleNamespace(returncode=1, stdout="", stderr="AISTOCK_LIVE_INFERENCE_ERROR=" + json.dumps({
+                "error_type": "SourcePlanError", "reason_code": failure, "failed_stage": "checkpoint_verification"}))
+        digest = hashlib.sha256(adapter.Path(adapter.__file__).with_name("checkpoint_verifier.py").read_bytes()).hexdigest()
+        receipt = {"verification_contract": "native_database_checkpoint_verification_v1", "verified_scores": len(days),
+                   "new_score_commits": 0, "resource_loads": {}, "binding": "original-numerical-code", "verifier_sha256": digest}
+        return SimpleNamespace(returncode=0, stderr="", stdout="" if failure else "AISTOCK_HISTORICAL_EXACT_RETRY=" + json.dumps(receipt))
+
+    monkeypatch.setattr(adapter.subprocess, "run", execute)
+    root, _ = provider._execute(workspace.workspace_path, clocks, scope)
+    if failure:
+        with pytest.raises(DataUnavailableError if failure == "SOURCE_INPUT_DRIFT" else ValueError) as rejected:
+            provider._execute(workspace.workspace_path, clocks, scope)
+        if failure == "SOURCE_INPUT_DRIFT":
+            assert rejected.value.context["reason_code"] == failure
+            assert rejected.value.context["native_failure"]["failed_stage"] == "checkpoint_verification"
+    else:
+        provider._execute(workspace.workspace_path, clocks, scope)
+    assert (root / "batch.json").read_bytes() == original
+    assert len(calls) == 2
+
+
 def _fixture(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()

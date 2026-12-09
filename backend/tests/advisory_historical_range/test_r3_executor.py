@@ -423,6 +423,33 @@ def test_executor_preserves_trading_core_reason_and_domain_error_code(tmp_path) 
     assert repository.failure_calls[0]["error_json"] == attempt.error_json
 
 
+def test_executor_retains_sanitized_native_failure_in_durable_attempt(tmp_path) -> None:
+    store, batch, run, claim, *_ = _sealed_execution_context(tmp_path)
+    repository = _Repository(batch=batch, run=run, claim=claim)
+
+    def fail(**_kwargs):
+        raise DataUnavailableError("native checkpoint rejected", context={
+            "reason_code": "SOURCE_INPUT_DRIFT", "native_failure": {
+                "reason_code": "SOURCE_INPUT_DRIFT", "error_type": "SourcePlanError",
+                "failed_stage": "checkpoint_verification", "stdout_tail": "must-not-persist",
+                "failed_clocks": {"decision_date": "2026-12-03", "data_cutoff": "2026-12-03",
+                                  "target_trade_date": "2026-12-03"},
+            }, "stderr_tail": "must-not-persist"})
+
+    executor = HistoricalRangeDayExecutor(repository=repository, artifact_store=store,
+        candidate_producer=SimpleNamespace(produce=fail), decision_mark_provider=SimpleNamespace())
+    result = executor.execute_batch_slice(batch_id=batch.batch_id, worker_id="test-worker", max_day_commits_per_slice=1)
+    assert result[0].status is HistoricalRangeDayStatus.WAITING_INPUT
+    assert not repository.commit_calls
+    attempt = repository.failure_calls[0]["attempt"]
+    receipt = store.load(attempt.attempt_receipt_ref)
+    assert receipt.payload["sanitized_error"] == attempt.error_json
+    failure = attempt.error_json["native_failure"]
+    assert failure["reason_code"] == "SOURCE_INPUT_DRIFT"
+    assert failure["failed_clocks"]["decision_date"] == "2026-12-03"
+    assert "must-not-persist" not in str(attempt.error_json)
+
+
 def test_executor_preserves_source_input_reason_and_safe_context(tmp_path) -> None:
     store, batch, run, claim, _request, _candidate_payload, _candidate_ref, _mark_set, _mark_ref = (
         _sealed_execution_context(tmp_path)
