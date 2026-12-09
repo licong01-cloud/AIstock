@@ -32,16 +32,20 @@
   ],
   "expected": "正式入口两日期三列为发布原值除以 10000 一次，旧缓存、漏转和重复转换不能通过",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/strategy_package/account_decision_inference.py",
+      "backend/tests/strategy_package/test_account_decision_batch_cohort.py",
+      "backend/tests/strategy_package/test_account_decision_worker_identity.py",
+      "tests/aistock_validation/bugs/20261209_BUG-2322-r2719.json"
+    ],
     "added_files": [],
     "changed_files": [
-      "backend/services/strategy_package/account_decision_contract.py",
       "backend/services/strategy_package/account_decision_inference.py",
-      "backend/services/strategy_package/account_decision_worker.py",
-      "backend/services/strategy_package/account_decision_cli.py",
       "backend/tests/strategy_package/test_account_decision_batch_cohort.py",
-      "backend/tests/strategy_package/test_account_decision_worker_identity.py"
+      "backend/tests/strategy_package/test_account_decision_worker_identity.py",
+      "tests/aistock_validation/bugs/20261209_BUG-2322-r2719.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/strategy_package/account_decision_contract.py",
@@ -184,17 +188,21 @@
       "wsl2-5080 job qe-r3370-610879a1-r2719-unit-repair-final-dev; receipt SHA256 7f6308fa461035057db3e8490bfeb4cba6528992c0d039eed5f4566530155be0. Fresh StrategyPackage CLI on release 610879a1, 2026-01-05 and 2026-11-27: both frozen LSTM roles, 27325 nonzero input values per role match the single conversion, 4908 and 4946 finite scores per role, omitted and repeated conversions plus old producer and release cache identities rejected."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
-    "inference_basis": "planned_scope",
+    "inference_basis": "actual_changed_files",
     "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
-    "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
-    "runtime_impact": "worker_scheduler",
-    "schema_version": "aistock_bug_runtime_contract_v1",
-    "target_id": null,
-    "target_ids": [
+    "planned_target_ids": [
       "backend-main",
       "worker-scheduler"
+    ],
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": false,
+    "runtime_identity_match": "pending",
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
     ]
   },
   "schema_version": "aistock_validation_bug_v1",
