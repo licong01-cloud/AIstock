@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from backend.services.strategy_package import account_decision_inference as inference
+from backend.services.strategy_package.account_decision_inference import ROLE_INPUT_UNIT_RECEIPTS
 from backend.services.advisory_historical_range.selection_signal_kernel import SelectionSignalDayV1
 from backend.services.trading_core.errors import DataUnavailableError
 
@@ -88,3 +89,66 @@ def test_empty_native_observation_domain_does_not_fall_back_to_the_pit_union(mon
     prepare, _, days = frame_fixture(monkeypatch, missing_domain=True)
     with pytest.raises(DataUnavailableError, match="empty frozen observation domain"):
         prepare(days[2])
+
+
+@pytest.fixture
+def frozen_money_flow_panel():
+    columns = ("LargeOrder_Cost_Interaction", "ChipWinnerRateEliteBuyIntensity", "dynamic_flow_volatility_sentiment")
+    other = tuple(f"feature_{index}" for index in range(40))
+    order = columns[:1] + other + columns[1:]
+    index = pd.MultiIndex.from_tuples(
+        [(pd.Timestamp("2026-01-05"), "A"), (pd.Timestamp("2026-11-27"), "B")],
+        names=["datetime", "instrument"],
+    )
+    raw = pd.DataFrame(7.0, index=index, columns=order)
+    raw.loc[:, list(columns)] = ((10000.0, -10000.0, 0.0), (float("nan"), float("inf"), 1000.0))
+    processor = SimpleNamespace(sha256="5c00df17dbb5bee001e687fd6517358756162fde3e064cc0f5cd91aadcf010a9")
+    roles = tuple(SimpleNamespace(component_id=name, factor_order=order, model=SimpleNamespace(
+        sha256=weight, preprocessor_asset=processor,
+    )) for name, weight in (
+        ("main_lstm_2026", "6aa7da5a9fdd034ea73c130544393650f13708b7de0f134752126a2c13720799"),
+        ("last_buy_lstm_2024", "964d9791eaaccad1d10517f64023a6821c2e4ad08bf5b2fed7d96c97e8280365"),
+    ))
+    return columns, order, raw, roles
+
+
+def test_r2719_lstm_input_units_apply_once_and_preserve_other_roles(frozen_money_flow_panel):
+    columns, order, raw, roles = frozen_money_flow_panel
+    unrelated = SimpleNamespace(component_id="sell_gat_123", factor_order=order)
+    panels, receipts = inference._apply_role_input_units((*roles, unrelated), {order: raw})
+
+    expected = raw.copy()
+    expected.loc[:, list(columns)] = ((1.0, -1.0, 0.0), (float("nan"), float("inf"), 0.1))
+    for role in roles:
+        pd.testing.assert_frame_equal(panels[role.component_id], expected)
+        assert receipts[role.component_id]["contract"]["weight_sha256"] == role.model.sha256
+    assert panels[unrelated.component_id] is raw
+    assert unrelated.component_id not in receipts
+    assert raw.iloc[0][columns[0]] == 10000.0
+    inference._verify_processor_input_units(inference.AccountRoleFrames(
+        panels, {ROLE_INPUT_UNIT_RECEIPTS: receipts}, None,
+    ), roles)
+
+
+@pytest.mark.parametrize("fault", ["omitted", "repeated", "missing_receipt"])
+def test_r2719_rejects_wrong_processor_inputs_before_opening_model(
+    frozen_money_flow_panel, fault, monkeypatch,
+):
+    columns, order, raw, roles = frozen_money_flow_panel
+    panels, receipts = inference._apply_role_input_units(roles, {order: raw})
+    first = roles[0].component_id
+    context = {ROLE_INPUT_UNIT_RECEIPTS: receipts}
+    if fault == "omitted":
+        panels[first] = raw
+    elif fault == "repeated":
+        panels[first] = panels[first].assign(**panels[first].loc[:, list(columns)].div(10000))
+    else:
+        context = {}
+    monkeypatch.setattr(inference, "account_decision_roles", lambda _: roles)
+    with pytest.raises(DataUnavailableError) as exc:
+        inference.score_account_role_frames(
+            manifest=None, store=None, workspace=None, frames=inference.AccountRoleFrames(panels, context, None),
+            first=date(2026, 1, 5), last=date(2026, 11, 27),
+        )
+    expected = "R2719_INPUT_UNIT_RECEIPT" if fault == "missing_receipt" else "R2719_INPUT_UNIT_VALUES"
+    assert exc.value.context["reason_code"] == expected

@@ -179,8 +179,13 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
+    "fresh_process_evidence": [
+      "wsl2-5080 job qe-r3370-610879a1-r2719-unit-repair-final-dev; receipt SHA256 7f6308fa461035057db3e8490bfeb4cba6528992c0d039eed5f4566530155be0. Fresh StrategyPackage CLI on release 610879a1, 2026-01-05 and 2026-11-27: both frozen LSTM roles, 27325 nonzero input values per role match the single conversion, 4908 and 4946 finite scores per role, omitted and repeated conversions plus old producer and release cache identities rejected."
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "planned_scope",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
     "provisional": true,
