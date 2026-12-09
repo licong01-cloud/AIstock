@@ -19,7 +19,7 @@ from time import perf_counter
 from backend.inference_engine import InferenceEngine
 from . import input_source_plan as sources
 from .inference_inputs import _DATABASE_PREFETCH_DATASETS
-from .inference_session import PORTABLE_WORKSPACE_ID
+from .inference_session import PORTABLE_WORKSPACE_ID, inference_output_lease
 from .selection_signal_kernel import SelectionSignalDayV1
 from .source_evidence import read_input_capture
 
@@ -180,7 +180,10 @@ def main():
     args = parser.parse_args()
     started = perf_counter()
     try:
-        result = verify_complete_checkpoint(args)
+        # Share the native runner's OS lease. A concurrent writer must fail
+        # before any checkpoint/input read, including across worker restarts.
+        with inference_output_lease(Path(args.output_path)):
+            result = verify_complete_checkpoint(args)
         result["seconds"] = perf_counter() - started
         print("AISTOCK_HISTORICAL_EXACT_RETRY=" + json.dumps(result))
         return 0

@@ -2,6 +2,7 @@ from copy import deepcopy
 from datetime import date
 import hashlib
 import json
+import sys
 from types import SimpleNamespace
 
 import pandas as pd
@@ -13,6 +14,26 @@ from backend.services.advisory_historical_range.inference_session import PORTABL
 from backend.services.advisory_historical_range.input_source_plan import SourcePlanError
 from backend.services.advisory_historical_range.selection_signal_kernel import SelectionSignalDayV1
 from scripts import strategy_package_live_inference as native
+
+
+def test_worker_entry_uses_native_output_lease_before_verification(tmp_path, monkeypatch, capsys):
+    output = tmp_path / "batch.json"
+    output.write_text("immutable checkpoint")
+    arguments = ["checkpoint_verifier"]
+    for key, value in {"runtime-workspace": str(tmp_path), "historical-plan": "plan.json", "consumer-scope": "ADVISORY",
+                       "run-id": "own", "input-revision": "frozen", "temp-root": str(tmp_path),
+                       "output-path": str(output), "source-plan-file": "source.json"}.items():
+        arguments.extend(["--" + key, value])
+    arguments.extend(["--resume", "--historical-read-only", "--portable-workspaces"])
+    monkeypatch.setattr(sys, "argv", arguments)
+    calls = []
+    monkeypatch.setattr(verifier, "verify_complete_checkpoint", lambda args: calls.append(args) or {"new_score_commits": 0})
+    with verifier.inference_output_lease(output):
+        assert verifier.main() == 1
+    assert not calls
+    assert "already has a writer" in capsys.readouterr().err
+    assert verifier.main() == 0
+    assert len(calls) == 1 and output.read_text() == "immutable checkpoint"
 
 
 def _capture():

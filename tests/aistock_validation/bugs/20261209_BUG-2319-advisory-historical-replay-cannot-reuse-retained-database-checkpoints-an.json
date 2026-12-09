@@ -201,13 +201,18 @@
     "l0",
     "advisory_historical_range_backend"
   ],
+  "review": {
+    "completeness_and_regression": "Real-data source gap remains WAITING_INPUT. Native errors and actual failing clocks/feature counts survive into durable attempts; shell/env/tracebacks are excluded. Source and runtime states remain separate.",
+    "correctness": "Original numerical code closure, model bytes, scope, clocks, score/commit hashes, used partition versions and full raw frames remain exact; unrelated stk_seasoned metadata cannot invalidate complete DB scores.",
+    "final_revision": "Added original OS output lease after review; contention refuses before input verification. No approval flag, numerical semantics change, zero-fill, fallback, production write or hidden partial-success claim."
+  },
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
     "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-batches/ahrb_2a8f13008ec0df8a6f599ecd3815dd38/operations?limit=20",
     "fresh_process_evidence": [
-      "AIstock-CI fresh pytest: 30 related tests passed; 3 additional native transport invariants passed. No production writes or process control.",
-      "Fresh WSL process verified all 12 retained UPDATED3 Dec3-4 predictions under original numerical binding; zero model loads, zero score commits; receipt X:/AIstock_temp/ADVISORY/unified-year-replay-20261208/BUG-2319/retry-real-v6-diagnostic-result.json. Final source adds verifier self-digest race check; OLD5 verification of final source is in progress."
+      "AIstock-CI fresh processes: 30 related tests, 3 native transport invariants and 1 native OS-lease entry test passed; ruff and L0 passed. No production writes or service control.",
+      "Real WSL UPDATED3: all 12 retained Dec3-4 predictions verified under original binding, 481.6487s; OLD5: all 20 verified, 692.0257s. Both zero model loads/score commits, original COMPLETE indexes unchanged. Evidence under X:/AIstock_temp/ADVISORY/unified-year-replay-20261208/BUG-2319. Final entry adds native output lease; direct fresh-process lock refusal passed; final-source UPDATED3 repeat is tracked in the same evidence directory."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "actual_changed_files",
