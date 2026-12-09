@@ -1,8 +1,15 @@
 {
-  "actual": "All Aug28 PE are NULL both in production daily_basic and published static projection; neighbors valid.",
+  "actual": "On 2026-08-28 market.daily_basic retained all 5547 keys but pe and ps had zero finite values; the active static projection retained 5210 keys with both fields wholly unavailable.",
   "allowed_write_scope": [
     "tests/aistock_validation/bugs/20261209_BUG-2320-daily-basic-pe-entirely-missing-on-2026-08-28-blocks-frozen-advisory-rep.json",
-    "tests/aistock_validation/bugs/.bug_id_allocator.json"
+    "backend/services/dataset_release/monthly_daily_basic_valuation.py",
+    "backend/services/dataset_release/monthly_repair_inputs.py",
+    "backend/services/dataset_release/monthly_unified.py",
+    "scripts/dataset_release_margin_detail_correction.py",
+    "scripts/backfill_tushare_daily_basic_fields.py",
+    "backend/tests/dataset_release/test_monthly_unified_v2.py",
+    "backend/tests/scripts/test_backfill_tushare_daily_basic_fields.py",
+    "backend/services/dataset_release/monthly_frozen_source_audit.py"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2320",
@@ -24,7 +31,11 @@
   ],
   "evidence_uris": [
     "X:/AIstock_temp/ADVISORY/unified-year-replay-20261208/BUG-2319/frozen-db-pe-readback.json",
-    "X:/AIstock_temp/ADVISORY/unified-year-replay-20261208/BUG-2319/database-db-pe-readback.json"
+    "X:/AIstock_temp/ADVISORY/unified-year-replay-20261208/BUG-2319/database-db-pe-readback.json",
+    "X:/AIstock_temp/DATA_PREPARATION/BUG-2320-daily-basic-pe-20261209/tushare-production-20260828-reconciliation.json",
+    "X:/AIstock_temp/DATA_PREPARATION/BUG-2320-daily-basic-pe-20261209/dev-operator-frozen-backfill.json",
+    "X:/AIstock_temp/DATA_PREPARATION/BUG-2320-daily-basic-pe-20261209/advisory-shared-feature-readback.json",
+    "X:/AIstock_temp/DATA_PREPARATION/BUG-2320-daily-basic-pe-20261209/private-valuation-candidate/seal-result.json"
   ],
   "expected": "Restore authentic PE facts through global data pipeline and publish an independently validated successor with explicit frozen-consumer handoff.",
   "file_scope_contract": {
@@ -52,30 +63,39 @@
   "last_seen_at": "2026-12-09T04:37:40.035710Z",
   "module": "local_data",
   "non_goals": [
-    "Do not start, stop, or restart any user backend without explicit per-target approval."
+    "Do not start, stop, or restart any user backend without explicit per-target approval.",
+    "No training, replay execution, production list edits, or notifications.",
+    "Production DML, activation and consumer rebind remain separately authorized. Preserve existing frozen runs."
   ],
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
-  "registry_validation_scope": "Registry metadata only; no global data repair, DEV/production writes, inference, publication or issue closure.",
+  "registry_validation_scope": "Global daily_basic authenticated null-only backfill, immutable H5/static valuation correction, and same-cutoff adoption validation.",
   "repository_allocator_persistence": "registry_intake_updates_legacy_observation",
-  "reproduce_command": "n/a",
+  "reproduce_command": "python -m pytest backend/tests/dataset_release/test_monthly_unified_v2.py -k daily_basic_valuation",
   "required_verification": [
     "l0",
     "data_sync_autonomy_backend"
   ],
   "risk_area": "bug",
+  "root_cause": "The historical ingestion accepted row completeness without detecting vanished PE/PS columns; published daily_basic H5 and static Parquet faithfully inherited the holes. No original provider payload remains to attribute initial loss between that fetch and persistence. Current explicit Tushare response restores 4092 PE and 5545 PS for exactly the existing keys.",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
-    "persistence_basis": "not_required",
-    "post_restart_effective_gate": "not_required",
-    "provisional": true,
-    "runtime_impact": "none",
+    "fresh_process_evidence": [
+      "Actual frozen backfill executed twice on aistock_dev in a rollback transaction. Valid counts PE 0 to 4092, PS 0 to 5545, no non-target changes, zero retries. Evidence X:/AIstock_temp/DATA_PREPARATION/BUG-2320-daily-basic-pe-20261209/dev-operator-frozen-backfill.json SHA-256 9d353dcb97a09bd06a5fa28598f2d72aeb8a8fd609ba23581a1b05f6fb2ebdbf.",
+      "Fresh Python read the active and sealed same-cutoff immutable candidate via shared Parquet. Confirmed PE x turnover 0 to 3804 finite without inference, replay or training. Evidence X:/AIstock_temp/DATA_PREPARATION/BUG-2320-daily-basic-pe-20261209/advisory-shared-feature-readback.json SHA-256 7a46ca805b0634a5bc0ad9d29dc85fe6071c86b2f0f8e226ea791d26899ffa6b."
+    ],
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "post_restart_effective_gate": "pending",
+    "provisional": false,
+    "runtime_impact": "worker_scheduler",
     "schema_version": "aistock_bug_runtime_contract_v1",
-    "target_id": null,
-    "target_ids": []
+    "target_id": "worker-scheduler",
+    "target_ids": [
+      "worker-scheduler"
+    ]
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
@@ -216,6 +236,5 @@
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-45%"
     }
-  },
-  "workflow_gate": "triage_only_until_allowed_write_scope_is_set"
+  }
 }

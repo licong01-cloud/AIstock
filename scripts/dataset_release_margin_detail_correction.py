@@ -19,6 +19,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.services.dataset_release.canonical import canonical_json_bytes  # noqa: E402
+from backend.services.dataset_release.monthly_daily_basic_valuation import (  # noqa: E402
+    COLUMNS as VALUATION_COLUMNS, FACTS as VALUATION_FACTS, FILES as VALUATION_FILES,
+    REPORT as VALUATION_REPORT, SCHEMA as VALUATION_SCHEMA, repair_valuation_files,
+)
 from backend.services.dataset_release.monthly_late_publication import (  # noqa: E402
     MARGIN_FIELDS, amend_margin_files, file_pin, validate_margin_source,
 )
@@ -114,8 +118,47 @@ def build(args):
     return result
 
 
+def build_valuation(args):
+    from scripts.backfill_tushare_daily_basic_fields import load_frozen_snapshot
+
+    profile_path = args.profile.absolute()
+    profile = json.loads(profile_path.read_bytes())
+    day = date.fromisoformat(args.trade_date)
+    if day > date.fromisoformat(profile["cutoff"]):
+        raise ValueError("valuation source date is outside the release")
+    root = Path(profile["controller_paths"]["candidate_root"])
+    manifest_file = root / "qe_dataset_manifest.json"
+    if file_pin(manifest_file)["sha256"] != profile["components"]["dataset_manifest_file_sha256"]:
+        raise ValueError("valuation predecessor manifest changed")
+    manifest = json.loads(manifest_file.read_bytes())
+    for name in VALUATION_FILES:
+        pin = manifest["components"]["factor_bundle__" + name]
+        if file_pin(root / "factor_bundle" / name) != {key: pin[key] for key in ("sha256", "size")}:
+            raise ValueError("valuation predecessor file differs")
+    frame = load_frozen_snapshot(args.source_file, args.source_sha256)
+    source = args.output.with_name(args.output.name + "-source.parquet")
+    with source.open("xb") as handle:
+        frame[["ts_code", "trade_date", *VALUATION_COLUMNS]].to_parquet(handle, index=False)
+    facts_pin = file_pin(source)
+    counts = repair_valuation_files(root / "factor_bundle", args.output, source=source,
+                                   source_sha256=facts_pin["sha256"], trade_date=args.trade_date)
+    os.rename(source, args.output / "valuation-source.parquet")
+    result = {
+        "schema_version": VALUATION_SCHEMA, "status": "PRIVATE_COMPONENTS_NOT_A_RELEASE",
+        "trade_date": args.trade_date, "source": facts_pin, "provider_csv_sha256": args.source_sha256,
+        "predecessor_profile": {"path": str(profile_path), **file_pin(profile_path)},
+        "predecessor_candidate_root": str(root),
+        "predecessor_manifest_sha256": manifest["dataset_manifest_sha256"],
+        "predecessor_manifest_file_sha256": file_pin(manifest_file)["sha256"],
+        "files": {name: file_pin(args.output / name) for name in VALUATION_FILES}, "field_readback": counts,
+        "database_write": False, "active_profile_write": False, "runtime_action": False,
+    }
+    _write(args.output / "component-amendment.json", result)
+    return result
+
+
 def assemble(args):
-    """Create an independent same-September content revision; never activate it."""
+    """Create an independent same-cutoff content revision; never activate it."""
     profile = json.loads(args.profile.read_text(encoding="utf-8"))
     component = json.loads((args.component / "component-amendment.json").read_text(encoding="utf-8"))
     if (component["predecessor_profile"]["sha256"] != file_pin(args.profile)["sha256"]
@@ -134,7 +177,9 @@ def assemble(args):
     # The root is not READY while this script assembles it. Resume reuses the
     # completed private component; it never repeats DB capture or Parquet build.
     target.mkdir(exist_ok=False)
-    changed_names = {"margin_detail.h5", "static_factors.parquet"}
+    valuation = component.get("schema_version") == VALUATION_SCHEMA
+    suffix = "-valuation1" if valuation else "-margin1"
+    changed_names = set(VALUATION_FILES if valuation else ("margin_detail.h5", "static_factors.parquet"))
     changed = {"components/factor_h5_static_candidate_v2/" + name for name in changed_names}
     changed |= {"factor_bundle/" + name for name in changed_names}
     meta_path = "components/factor_h5_static_candidate_v2/meta.json"
@@ -161,25 +206,37 @@ def assemble(args):
         alias.parent.mkdir(parents=True, exist_ok=True)
         os.link(destination, alias)
     meta = json.loads((base / meta_path).read_text(encoding="utf-8"))
-    meta["late_financing_content_revision"] = {"trade_date": component["trade_date"],
-        "receipt": "reports/late-financing-amendment.json", "source_sha256": component["capture_ref"]["sha256"]}
+    if valuation:
+        report = VALUATION_REPORT
+        scope = "daily_basic_valuation_amendment"
+        source = args.component / "valuation-source.parquet"
+        if file_pin(source) != component["source"]:
+            raise ValueError("private valuation facts changed")
+        shutil.copyfile(source, target / VALUATION_FACTS)
+        additions = [report, VALUATION_FACTS]
+        meta["daily_basic_valuation_content_revision"] = {"trade_date": component["trade_date"],
+            "receipt": report, "source_sha256": component["source"]["sha256"]}
+    else:
+        report = "reports/late-financing-amendment.json"
+        scope = "late_fact_amendment"
+        meta["late_financing_content_revision"] = {"trade_date": component["trade_date"],
+            "receipt": report, "source_sha256": component["capture_ref"]["sha256"]}
+        proof_root = target / "reports/late-financing-source"
+        proof_root.mkdir(parents=True)
+        capture_path = Path(component["capture_ref"]["path"])
+        for name in ("capture.json", "source.parquet"):
+            shutil.copyfile(capture_path.parent / name, proof_root / name)
+        additions = [report, "reports/late-financing-source/capture.json", "reports/late-financing-source/source.parquet"]
     _write(target / meta_path, meta)
-    proof_root = target / "reports/late-financing-source"
-    proof_root.mkdir(parents=True)
-    capture_path = Path(component["capture_ref"]["path"])
-    for name in ("capture.json", "source.parquet"):
-        shutil.copyfile(capture_path.parent / name, proof_root / name)
-    _write(target / "reports/late-financing-amendment.json", component)
-    additions = ["reports/late-financing-amendment.json", "reports/late-financing-source/capture.json",
-                 "reports/late-financing-source/source.parquet"]
+    _write(target / report, component)
     revised = copy.deepcopy(manifest)
     for key, pin in revised["components"].items():
         if pin["path"] in changed:
             pin.update(file_pin(target / pin["path"]))
     for relative in additions:
         revised["components"][relative.replace("/", "__")] = {"path": relative, **file_pin(target / relative)}
-    revised["revision"] = manifest["revision"] + "-margin1"
-    revised["source_contract"]["late_fact_amendment"] = {"predecessor_manifest_sha256": manifest["dataset_manifest_sha256"],
+    revised["revision"] = manifest["revision"] + suffix
+    revised["source_contract"][scope] = {"predecessor_manifest_sha256": manifest["dataset_manifest_sha256"],
         "receipt_sha256": file_pin(target / additions[0])["sha256"], "trade_date": component["trade_date"]}
     revised["deployment_content_sha256"] = hashlib.sha256(canonical_json_bytes(revised["components"])).hexdigest()
     revised["deployment_snapshot_id"] = revised["release_id"] + "_" + revised["deployment_content_sha256"][:16]
@@ -187,7 +244,7 @@ def assemble(args):
     revised["dataset_manifest_sha256"] = hashlib.sha256(canonical_json_bytes(revised)).hexdigest()
     _write(target / "qe_dataset_manifest.json", revised)
     draft = copy.deepcopy(profile)
-    draft["generation"] = profile["generation"] + "-margin1"
+    draft["generation"] = profile["generation"] + suffix
     draft["controller_paths"] = {key: value.replace(str(base), str(target)) for key, value in profile["controller_paths"].items()}
     for node, binding in draft["node_bindings"].items():
         old = profile["node_bindings"][node]["candidate_root"]
@@ -245,6 +302,7 @@ def seal(args):
     correction = json.loads((args.component / "component-amendment.json").read_text(encoding="utf-8"))
     minute_amendment = correction.get("schema_version") == "aistock_monthly_minute_coverage_amendment_v1"
     minute_fact = correction.get("schema_version") == MINUTE_FACT_SCHEMA
+    valuation = correction.get("schema_version") == VALUATION_SCHEMA
     physical_profile_path = Path(correction["predecessor_profile"]["path"])
     if file_pin(physical_profile_path)["sha256"] != correction["predecessor_profile"]["sha256"]:
         raise ValueError("physical correction predecessor changed before sealing")
@@ -307,7 +365,10 @@ def seal(args):
             "generation": predecessor["generation"], "release_id": predecessor["release_id"],
             "cutoff": predecessor["cutoff"], "candidate_root": predecessor["controller_paths"]["candidate_root"],
             "dataset_manifest_sha256": predecessor["components"]["dataset_manifest_sha256"]}}
-    operation_prefix = "minute-amendment-" if minute_amendment or minute_fact else "margin-amendment-"
+    operation_prefix = (
+        "valuation-amendment-" if valuation else
+        "minute-amendment-" if minute_amendment or minute_fact else "margin-amendment-"
+    )
     context = ProducerContext(stage="DERIVE", operation_id=operation_prefix + identity[:16], attempt=1,
         request={}, plan=plan, prior_receipts={"BUILD": {"scope": {"dataset_manifest_sha256": identity}}})
     derive_receipt = args.component / "derive-scope.json"
@@ -348,6 +409,10 @@ def seal(args):
         validation_scope = "FULL_EXECUTION_WINDOW_AND_EXACT_MINUTE_REPAIRS"
         validation_detail = {"minute_full_window_validation_ref": by_path[proof_relative],
                              "minute_cells_filled": correction["filled_cells"]}
+    elif valuation:
+        amendment_path = VALUATION_REPORT
+        validation_scope = "EXACT_DAILY_BASIC_VALUATION_CELLS"
+        validation_detail = {"field_readback": correction["field_readback"]}
     else:
         amendment_path = "reports/late-financing-amendment.json"
         validation_scope = "EXACT_LATE_FACT_DATE_AND_INHERITED_PINS"
@@ -396,6 +461,12 @@ def main():
     patch.add_argument("--profile", type=Path, required=True)
     patch.add_argument("--capture", type=Path, required=True)
     patch.add_argument("--output", type=Path, required=True)
+    valuation = sub.add_parser("build-valuation")
+    valuation.add_argument("--profile", type=Path, required=True)
+    valuation.add_argument("--trade-date", required=True)
+    valuation.add_argument("--source-file", type=Path, required=True)
+    valuation.add_argument("--source-sha256", required=True)
+    valuation.add_argument("--output", type=Path, required=True)
     assembly = sub.add_parser("assemble")
     assembly.add_argument("--profile", type=Path, required=True)
     assembly.add_argument("--component", type=Path, required=True)
@@ -405,7 +476,8 @@ def main():
     sealing.add_argument("--component", type=Path, required=True)
     sealing.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    result = {"capture": capture, "build": build, "assemble": assemble, "seal": seal}[args.action](args)
+    result = {"capture": capture, "build": build, "build-valuation": build_valuation,
+              "assemble": assemble, "seal": seal}[args.action](args)
     print(json.dumps(result, ensure_ascii=False))
 
 

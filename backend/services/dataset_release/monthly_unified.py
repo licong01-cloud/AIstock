@@ -1346,7 +1346,9 @@ class MonthlyReleaseService:
         normalized_evidence: list[dict[str, Any]] = []
         schemas: set[str] = set()
         typed_evidence: dict[str, Mapping[str, Any]] = {}
+        from .monthly_daily_basic_valuation import SCHEMA as VALUATION, READBACK_SCHEMA as VALUATION_READBACK, validate_valuation_adoption
         from .monthly_quote_adoption import QUOTE_SCHEMAS, validate_quote_adoption
+        valuation_schemas = {VALUATION, VALUATION_READBACK}
         from .monthly_suspension_adoption import SCHEMAS as SUSPENSION_SCHEMAS, validate_suspension_adoption
         from .monthly_late_publication import SCHEMA as LATE_SCHEMA, READBACK_SCHEMA as LATE_READBACK, validate_late_financing_adoption
         from .monthly_minute_fact_adoption import SCHEMAS as MINUTE_FACT_SCHEMAS, validate_minute_fact_adoption
@@ -1376,7 +1378,7 @@ class MonthlyReleaseService:
             if value.get("schema_version") != schema:
                 raise MonthlyReleaseConflict("adoption evidence schema differs")
             if value.get("status") not in {None, "PASS"} and not (
-                (schema == LATE_SCHEMA and value.get("status") == "PRIVATE_COMPONENTS_NOT_A_RELEASE")
+                (schema in {LATE_SCHEMA, VALUATION} and value.get("status") == "PRIVATE_COMPONENTS_NOT_A_RELEASE")
                 or (schema == MINUTE_AMENDMENT and value.get("status") == "PRIVATE_COMPONENT_NOT_A_RELEASE")
             ):
                 raise MonthlyReleaseNotReady("adoption evidence is not PASS")
@@ -1395,7 +1397,7 @@ class MonthlyReleaseService:
             ):
                 raise MonthlyReleaseNotReady("HMM adoption evidence binds another manifest")
             schemas.add(schema)
-            if schema in QUOTE_SCHEMAS | {LATE_SCHEMA, LATE_READBACK} | MINUTE_SCHEMAS | SUSPENSION_SCHEMAS | MINUTE_FACT_SCHEMAS and schema in typed_evidence:
+            if schema in QUOTE_SCHEMAS | {LATE_SCHEMA, LATE_READBACK} | MINUTE_SCHEMAS | SUSPENSION_SCHEMAS | MINUTE_FACT_SCHEMAS | valuation_schemas and schema in typed_evidence:
                 raise MonthlyReleaseConflict("adoption evidence schema is duplicated")
             typed_evidence[schema] = value
             normalized_evidence.append(
@@ -1415,10 +1417,25 @@ class MonthlyReleaseService:
         minute_repair = bool(MINUTE_SCHEMAS.intersection(schemas))
         suspension_repair = bool(SUSPENSION_SCHEMAS.intersection(schemas))
         minute_fact = bool(MINUTE_FACT_SCHEMAS.intersection(schemas))
+        valuation = bool(valuation_schemas.intersection(schemas))
         supersession = None
-        if profile.get("schema_version") == "aistock_active_dataset_profile_v4" and not (late_financing or quote_only or minute_repair or suspension_repair or minute_fact):
-            raise MonthlyReleaseNotReady("v4 adoption requires its typed late-financing proof")
-        if minute_fact:
+        if profile.get("schema_version") == "aistock_active_dataset_profile_v4" and not (
+            late_financing or quote_only or minute_repair or suspension_repair or minute_fact or valuation
+        ):
+            raise MonthlyReleaseNotReady("v4 adoption requires its typed late-financing proof or an exact amendment proof")
+        if valuation:
+            if any((late_financing, quote_only, minute_repair, suspension_repair, minute_fact)) or not valuation_schemas.issubset(schemas):
+                raise MonthlyReleaseNotReady("daily_basic valuation proof is incomplete or mixed")
+            try:
+                validate_valuation_adoption(
+                    predecessor_root=Path(predecessor.candidate_root),
+                    predecessor_profile=_read_json(predecessor.path, label="valuation predecessor profile"),
+                    candidate=candidate, profile=profile, manifest=manifest,
+                    evidence=typed_evidence, required_nodes=REQUIRED_NODES,
+                )
+            except (ValueError, KeyError, TypeError, OSError, RuntimeError, ArithmeticError, AssertionError) as exc:
+                raise MonthlyReleaseNotReady(f"daily_basic valuation adoption proof failed: {exc}") from exc
+        elif minute_fact:
             if any((late_financing, quote_only, minute_repair, suspension_repair)) or not MINUTE_FACT_SCHEMAS.issubset(schemas):
                 raise MonthlyReleaseNotReady("minute fact proof is incomplete or mixed")
             try:
@@ -1499,7 +1516,7 @@ class MonthlyReleaseService:
                 verify_pending_predecessor(self, supersession, expected_predecessor, target_profile_hash)
             activated_ancestors = self._verified_adoption_ancestors(
                 product_profile, target_cutoff, expected_predecessor,
-            ) if any((minute_fact, minute_repair, late_financing, quote_only, suspension_repair)) else set()
+            ) if any((minute_fact, minute_repair, late_financing, quote_only, suspension_repair, valuation)) else set()
             for child in self.store.operations.iterdir():
                 request_path = child / "request.json"
                 if not request_path.is_file():

@@ -22,7 +22,8 @@ from .monthly_legacy_prefix import (
 )
 
 SCHEMA = "aistock_monthly_repair_inputs_v1"
-FIELDS = {"db_dv_ratio": "dv_ratio", "db_dv_ttm": "dv_ttm", "db_turnover_rate_f": "turnover_rate_f"}
+FIELDS = {"db_dv_ratio": "dv_ratio", "db_dv_ttm": "dv_ttm", "db_turnover_rate_f": "turnover_rate_f",
+          "db_pe": "pe", "db_ps": "ps"}
 RECEIPTS = {
     "daily_basic_source_history_repair": {"qe_daily_basic_source_history_repair_v1"},
     "moneyflow_alias_repair": {"aistock_moneyflow_source_alias_repair_v1", "aistock_moneyflow_source_alias_repair_v2"},
