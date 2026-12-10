@@ -564,6 +564,7 @@ _R5_CODE_RELEASE_CLOSURE = (
     "backend/services/advisory_historical_range/source_roles.py",
     "backend/services/advisory_historical_range/inference_features.py",
     "backend/services/advisory_historical_range/feature_panel_store.py",
+    "backend/services/advisory_historical_range/feature_panel_lifecycle.py",
     "backend/services/advisory_historical_range/inference_session.py",
     "backend/services/advisory_historical_range/factor_input_materialization.py",
     "backend/services/advisory_historical_range/alpha158_batch.py",

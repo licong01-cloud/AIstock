@@ -40,7 +40,9 @@ from backend.services.advisory_historical_range.inference_session import (  # no
 )
 from backend.services.advisory_historical_range.inference_inputs import database_input_session, file_input_session  # noqa: E402
 from backend.services.advisory_historical_range import input_source_plan as source_plans  # noqa: E402
-from backend.services.advisory_historical_range.feature_panel_store import FeaturePanelStore  # noqa: E402
+from backend.services.advisory_historical_range.feature_panel_store import (  # noqa: E402
+    FeaturePanelStore, open_profile_feature_store,
+)
 from backend.services.advisory_historical_range.inference_features import InferenceFeatureSession  # noqa: E402
 from backend.services.advisory_historical_range.historical_feature_batch import HistoricalFeatureBatch  # noqa: E402
 from backend.services.advisory_historical_range.selection_signal_kernel import SelectionSignalDayV1  # noqa: E402
@@ -137,6 +139,7 @@ def main() -> int:
     parser.add_argument("--data-cache-mib", type=int, default=2048)
     parser.add_argument("--feature-cache-mib", type=int, default=512)
     parser.add_argument("--feature-store-root", type=Path, help="Shared frozen feature panel root on X")
+    parser.add_argument("--feature-store-profile", type=Path, help="Active profile locator for disposable cache maintenance")
     parser.add_argument("--feature-store-mib", type=int, default=32 * 1024,
                         help="Disk budget for frozen feature panels, zero disables persistence")
     parser.add_argument("--consumer-scope", choices=("ADVISORY", "LOCALSIM"), default="ADVISORY")
@@ -510,7 +513,17 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
             if not store_root.is_relative_to(x_drive) or store_root == x_drive:
                 raise ValueError("shared frozen feature panels must be stored within X")
             if store_mib > 0:
-                panel_store = FeaturePanelStore(root=store_root, max_bytes=store_mib * 1024**2)
+                cache_binding = ((source_plan or {}).get("file_source") or {}).get("binding") or binding_value or {}
+                cache_profile = getattr(args, "feature_store_profile", None)
+                if cache_profile and not completed_retry and cache_binding.get("profile_sha256"):
+                    panel_store, cache_maintenance = open_profile_feature_store(
+                        root=store_root, max_bytes=store_mib * 1024**2, profile=cache_profile,
+                        generation=cache_binding["profile_sha256"], stack=stack,
+                    )
+                    index["shared_feature_cache"] = {"maintenance": cache_maintenance, "publication": panel_store.stats}
+                else:
+                    panel_store = FeaturePanelStore(root=store_root, max_bytes=store_mib * 1024**2,
+                                                    read_only=completed_retry)
         native_bridge = None
         native_inputs = None
         native_requests = {}
@@ -836,7 +849,7 @@ def _plan_binding(plan, parsed, consumer_scope, run_id, source_revision, referen
     leaf = REPO_ROOT / "backend/services/advisory_historical_range"
     files += [leaf / (name + ".py") for name in (
         "alpha158_batch", "inference_session", "inference_inputs", "inference_features", "selection_signal_kernel",
-        "factor_input_materialization", "input_source_plan", "feature_panel_store", "historical_feature_batch",
+        "factor_input_materialization", "input_source_plan", "feature_panel_store", "feature_panel_lifecycle", "historical_feature_batch",
         "frozen_prediction_prefix", "source_evidence", "quarterly_factor_history")]
     assets = {}
     if native_workspaces:

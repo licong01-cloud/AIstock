@@ -414,6 +414,10 @@ class AdvisoryBatchInferenceProvider(WslStrategyPackageInferenceProvider):
                     # The original numerical code binding is still checked exact.
                     arguments = ["-m", "backend.services.advisory_historical_range.checkpoint_verifier", *arguments[1:]]
                     verification_only = True
+        if not verification_only and (scope.source_plan or {}).get("file_source") is not None:
+            from .feature_panel_lifecycle import cache_profile_arguments
+
+            arguments.extend(cache_profile_arguments())
         command = (f"source {self.conda_sh} && conda activate {self.conda_env} && cd {self._quote(win_to_wsl_path(str(self.repo_root)))} && "
                    + self._build_env_exports(historical_read_only=True) + " python " + " ".join(self._quote(arg) for arg in arguments))
         previous_index_stamp = output.stat().st_mtime_ns if output.exists() else None

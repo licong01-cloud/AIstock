@@ -228,6 +228,9 @@ flowchart TD
 | F-006 | 批次断点、版本漂移、重启与 exact retry 的前缀、幂等和错误语义正确 |
 | F-007 | 完成冷、热、预测就绪和数据库分段基准，独立报告两模块吞吐 |
 | F-008 | 按现有发布和运行边界完成切换验证，保留存量任务、结果和原游标证据 |
+| F-009 | 新的可重建数值缓存记录发布版归属，两端新回放按同一活动 profile 自动回收旧版本 |
+| F-010 | 回收保护在用对象、旧工件和精确重试证据，现存未登记缓存可只读盘点 |
+| F-011 | 新旧缓存统一计入现有配额，回收、异常和空间耗尽提供可读状态 |
 
 ## Design Acceptance Matrix
 
@@ -243,6 +246,9 @@ flowchart TD
 | F-006 | 原生回执读回与准确恢复 | 最终候选两包 8 个 LocalSIM 账户日 exact retry 无新增成交、选股读取或经济提交，荐股逐日投影重试一致。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/minute-close-verified.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/r2/prediction-verified.json | pass | - |
 | F-007 | 按阶段对比耗时、查询次数和数据量 | 11 月发布版两包的 21 日同源冷、热预测和 219 日批量预测、原生名单、TWAP 及重试均有实测回执。原数据库短样本的查询次数和返回行数继续引用已归档证据。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-november-20261202/candidate-acceptance.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/r2/prediction-verified.json；artifact:X:/AIstock_temp/LOCALSIM/shared-replay-interval-optimization-20261130/minute-close-verified.json | pass | - |
 | F-008 | 共享入口覆盖和上线前身份验收 | 用户确认本次切换通用共享回放代码及现有账户。UPDATED3、OLD5 已完成原生双端验收。L16、LSTM、TCN 和 LightGBM 的文件与数据库段共 32,921 条双端评分逐值一致，八次精确重试零模型加载、零新增评分提交，最新日数据库只读荐股推理通过。R2719 保持 DRAFT，L16 继续原账户绑定，待独立准入后再新建回放。生产加载和游标读回在重启后验收。 artifact:X:/AIstock_temp/LOCALSIM/shared-replay-cutover-20261204/production-cutover-readback-0518d0448.json | pass | - |
+| F-009 | backend/services/advisory_historical_range/feature_panel_lifecycle.py 与 scripts/strategy_package_live_inference.py | backend/tests/advisory_historical_range/test_feature_panel_lifecycle.py 在 WSL 的 X 挂载卷上验证旧版失效、新版写入及活动指针异常 | pass | - |
+| F-010 | backend/services/advisory_historical_range/feature_panel_lifecycle.py 的代际共享租约、原工件保护和只读盘点 | backend/tests/advisory_historical_range/test_feature_panel_lifecycle.py 跨进程持有旧代租约，结束后自动回收；保留原始面板和未登记文件 | pass | - |
+| F-011 | backend/services/advisory_historical_range/feature_panel_store.py 和两端的现有共享 worker 入口 | backend/tests/advisory_historical_range/test_feature_panel_lifecycle.py 验证共享配额、拒绝指标、字节数和释放后的读写。两个消费者、worker 和精确重试共 158 项相关回归通过 | pass | - |
 
 设计评审覆盖批量预测、两入口直接复用、QE 能力清单、执行时序、数据身份和恢复。完成态以真实日级结果与回执为准。缺失数据、失败种子及源差异按现有语义返回。业务行为差异应在对应的策略和输入配置中明确声明。生产接入沿用已有控制流程。
 
@@ -428,6 +434,20 @@ artifact:X:/AIstock_temp/LOCALSIM/shared-replay-database-assembly-20261201/candi
 - F-008。隔离验收分别核对两端创建计划、文件与数据库边界、发布时间生效与未纳入包兼容。正式提交、CI、用户侧运行态切换及切换后的业务读回继续分别记录。
 
 ## 月度发布自动接续
+
+### 月度切换后的缓存生命周期
+
+当前发布前的数值面板和自建原始因子面板共用 32 GiB 配额。写入满额仅拒绝发布，没有代际登记和回收；旧条目不能仅凭修改时间推断已退役。新生命周期覆盖可再计算的数值面板，包括特征分区、派生因子与种子评分缓存。完整原始因子面板、QE 固定面板、已提交评分/名单/账本，以及旧 exact retry 所需的输入字节继续由原协议保管。历史目录仍可按原精确键只读命中。未具备可信发布版归属的旧条目单独盘点，不能据此自动释放旧目录的全部空间。
+
+荐股和 LocalSIM 的常规回放 launcher 把配置中的权威活动 profile 定位交给同一个 WSL worker。worker 用自己的冻结请求中原 profile 的 SHA-256 标记新数值条目。活动 profile 只判断回收，任何回放数据和 PIT 仍按已冻结的请求读取。仅当启动的是当前活动版的未完成任务时，机会式扫描其余代际。指针读取或复核失败时保留缓存。长跑的旧 worker 不追新数据，旧进程对未登记目录的读写和新进程回收隔离。切换后第一个使用新版的文件回放触发回收，无任务时没有后台删除进程。
+
+数值面板保存在隔离的代际命名空间，目录深度保持旧版配额统计的覆盖范围。原哈希键、时间、PIT、股票池、精度和校验规则不变。每个 worker 在缓存可用期间持该代的共享租约。回收仅在取到旧代排他租约后执行，并与全局配额发布锁协调。锁文件不随回收删除。回收前核验权威指针、隔离命名空间、条目键、代际标记及允许文件列表，按确切名称移除可重建文件。当前代、在用代、无法识别的条目和重定向路径保留。路径扫描、锁和只读盘点均无生产数据库操作。旧任务间隔重启可重建派生缓存，已提交 exact retry 不触发维护或删除。
+
+新旧数值缓存与原始因子面板仍共同计入原配额。回收回执含已回收字节、阻塞的在用代和未知条目。受管数值缓存的发布回执记录空余字节、配额拒绝和写入错误。只读清单用 `python -m backend.services.advisory_historical_range.feature_panel_lifecycle --root <共享缓存路径>` 列出各条目分类与占用。2026-12-10 只读盘点得知 2,440 个未登记条目、4 个保留原始面板，原配额仅余 4,039 字节。首次切换仍可能没有空间发布新缓存，已有任务可在原隔离工作区继续。存量目录释放需要有独立证据证明并按原运行授权办理，自动功能无需逐月人工确认。
+
+回滚到旧程序后仍能读取旧格式缓存。若活动 profile 回切，拿它创建的新任务会保护其代际；已淘汰的数值缓存按原输入重建。部署前复核活动任务的源码与旧目录安全，后端重启及首次生产回收读回独立于源码合入。
+
+第一轮审核校验分区、发布与配额并发，修订为旧版 census 也能统计的目录布局。第二轮审核校验月度指针与冻结请求解绑、普通读取与重试隔离、旧代码身份及两个边界错误。验证包括 X 挂载卷上的真实 Parquet 读写、跨进程租约、容量不足恢复、未知条目保护和中断清理续接。验收覆盖本节的更新回收功能。全区间逐值和业务性能仍分别遵循 F-001 至 F-008 的运行周期验证。
 
 - F-001、F-004。模拟盘网页和荐股 API 创建新回放时默认使用 `FILE_THEN_DATABASE`，保留显式指定来源的入口。两端预测按数据截止日、模拟盘成交按交易日分段。追平最后一个已完成交易日后，日常预测继续使用数据库和全局 PIT，盘中模拟成交使用 TDX 当日分钟线。
 - F-002、F-003。以现有生效 profile、统一发布的数据集和 PIT 为共同上游。因子面板由荐股与模拟盘的共享回放模块生成和登记，生命周期独立于月度发布。新建及追赶任务从生效 profile 固定其文件覆盖与版本，在回放缓存中选择对应面板。

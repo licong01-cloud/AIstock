@@ -625,6 +625,10 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
                               "--input-revision", dataset.identity])
         if self.performance_reference:
             arguments.append("--performance-reference")
+        elif dataset is not None or (scope.source_plan or {}).get("file_source") is not None:
+            from backend.services.advisory_historical_range.feature_panel_lifecycle import cache_profile_arguments
+
+            arguments.extend(cache_profile_arguments())
         command = (f"source {self.conda_sh} && conda activate {self.conda_env} && cd {self._quote(win_to_wsl_path(str(self.repo_root)))} && "
                    + self._build_env_exports(historical_read_only=True)
                    + " PGOPTIONS='-c default_transaction_read_only=on' PYTHONDONTWRITEBYTECODE=1 python "
