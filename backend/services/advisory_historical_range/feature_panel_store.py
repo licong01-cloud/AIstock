@@ -16,6 +16,7 @@ import pandas as pd
 
 from .inference_inputs import frame_identity
 from .inference_session import inference_output_lease
+from .feature_panel_lifecycle import generation_lease, generation_root, sweep_retired_profiles
 
 
 logger = logging.getLogger(__name__)
@@ -64,20 +65,30 @@ def published_panel_bytes(root: Path) -> int:
 
 
 class FeaturePanelStore:
-    def __init__(self, *, root: Path, max_bytes: int) -> None:
+    def __init__(self, *, root: Path, max_bytes: int, generation: str | None = None, read_only: bool = False) -> None:
         self.root = root.resolve()
         self.max_bytes = max_bytes
+        self.generation = generation
+        self.entries = generation_root(self.root, generation) if generation else self.root
+        self.read_only = read_only
+        self.stats = {"bytes_free_before_publish": None, "quota_rejections": 0, "publication_errors": 0}
 
-    def _entry(self, key: str) -> Path:
+    def _entry(self, key: str, *, legacy: bool = False) -> Path:
         if re.fullmatch(r"[0-9a-f]{64}", key) is None:
             raise ValueError("feature panel identity must be a SHA-256")
-        path = (self.root / key[:2] / key).resolve()
-        if path != self.root / key[:2] / key:
+        path = self.entries / key if self.generation and not legacy else self.root / key[:2] / key
+        if path.resolve() != path:
             raise ValueError("feature panel path differs from its content identity")
         return path
 
     def read(self, key: str) -> pd.DataFrame | None:
-        entry = self._entry(key)
+        if self.generation is not None:
+            frame = self._read(self._entry(key), key, self.generation)
+            if frame is not None:
+                return frame
+        return self._read(self._entry(key, legacy=True), key, None)
+
+    def _read(self, entry: Path, key: str, generation: str | None) -> pd.DataFrame | None:
         if not entry.exists():
             return None
         try:
@@ -85,7 +96,9 @@ class FeaturePanelStore:
             if any(path.resolve() != path for path in (manifest, panel)):
                 raise ValueError("feature panel contains redirected files")
             metadata = json.loads(manifest.read_text(encoding="utf-8"))
-            if metadata["schema"] != 2 or metadata["key"] != key or not 0 < metadata["bytes"] <= self.max_bytes:
+            if (metadata["schema"] != 2 or metadata["key"] != key
+                    or metadata.get("cache_profile_sha256") != generation
+                    or not 0 < metadata["bytes"] <= self.max_bytes):
                 raise ValueError("feature panel manifest is incompatible")
             frame, _ = _checked_panel(panel, metadata["float_dtypes"], expected_size=metadata["bytes"],
                                       expected_sha256=metadata["sha256"])
@@ -100,6 +113,8 @@ class FeaturePanelStore:
         return bool(self.publish_many(((key, frame),), allow_empty=allow_empty))
 
     def publish_many(self, frames: Iterable[tuple[str, pd.DataFrame]], *, allow_empty: bool = False) -> int:
+        if self.read_only:
+            return 0
         entries = []
         for key, frame in frames:
             if ((frame.empty and not allow_empty) or frame.attrs or not frame.columns.is_unique
@@ -119,20 +134,26 @@ class FeaturePanelStore:
             # one census so neighboring partitions cannot exceed the budget.
             with inference_output_lease(self.root / "publication"):
                 remaining = self.max_bytes - published_panel_bytes(self.root)
+                self.stats["bytes_free_before_publish"] = max(0, remaining)
                 for key, frame, entry in entries:
-                    if remaining <= 0:
-                        break
                     if entry.exists():
+                        continue
+                    if remaining <= 0:
+                        self.stats["quota_rejections"] += 1
                         continue
                     try:
                         size = self._publish_entry(key, frame, entry, remaining, allow_empty)
                     except (OSError, ValueError, ImportError, NotImplementedError, RuntimeError) as exc:
+                        self.stats["publication_errors"] += 1
                         logger.warning("Shared frozen feature panel publish unavailable key=%s error_type=%s", key, type(exc).__name__)
                         continue
                     if size:
                         committed += 1
                         remaining -= size
+                    else:
+                        self.stats["quota_rejections"] += 1
         except (OSError, ValueError, RuntimeError) as exc:
+            self.stats["publication_errors"] += 1
             logger.warning("Shared frozen feature panel publication unavailable error_type=%s", type(exc).__name__)
         return committed
 
@@ -161,6 +182,8 @@ class FeaturePanelStore:
                 raise ValueError("feature panel format changed index, layout or values")
             metadata = {"schema": 2, "key": key, "bytes": size, "sha256": digest,
                         "frame_identity": fingerprint, "float_dtypes": float_dtypes}
+            if self.generation is not None:
+                metadata["cache_profile_sha256"] = self.generation
             with manifest.open("x", encoding="utf-8") as stream:
                 json.dump(metadata, stream, separators=(",", ":"))
                 stream.flush()
@@ -172,3 +195,18 @@ class FeaturePanelStore:
             manifest.unlink(missing_ok=True)
             if staging.exists():
                 staging.rmdir()
+
+
+def open_profile_feature_store(*, root: Path, max_bytes: int, profile: Path, generation: str, stack):
+    """Hold the generation reference until the worker has finished its cache reads and writes."""
+    fallback = FeaturePanelStore(root=root, max_bytes=max_bytes, read_only=True)
+    if os.name != "posix":
+        return fallback, {"state": "managed_cache_requires_wsl"}
+    try:
+        root = root.resolve()
+        if not stack.enter_context(generation_lease(root, generation)):
+            return fallback, {"state": "generation_busy"}
+        store = FeaturePanelStore(root=root, max_bytes=max_bytes, generation=generation)
+    except (OSError, ValueError) as exc:
+        return fallback, {"state": "generation_lease_unavailable", "error_type": type(exc).__name__}
+    return store, sweep_retired_profiles(root, profile, generation)

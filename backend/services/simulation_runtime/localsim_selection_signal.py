@@ -65,7 +65,7 @@ def _selection_code_identity():
     )
     paths += tuple(base / "advisory_historical_range" / (name + ".py") for name in (
         "alpha158_batch", "inference_session", "inference_features", "factor_input_materialization", "historical_predictions",
-        "feature_panel_store", "historical_feature_batch", "frozen_prediction_prefix", "source_evidence"))
+        "feature_panel_store", "feature_panel_lifecycle", "historical_feature_batch", "frozen_prediction_prefix", "source_evidence"))
     paths += (base.parent / "data_service/qe_data_service.py",)
     paths += tuple(base / "strategy_package" / (name + ".py") for name in (
         "selection_computation", "selection_artifact", "selection_signal_preparation", "live_inference", "runtime",
