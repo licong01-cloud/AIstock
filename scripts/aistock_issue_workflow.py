@@ -11298,6 +11298,7 @@ CLIENT_CODEX_SKILLS: tuple[tuple[str, str], ...] = (
     ("docs_handoff", "aistock-docs-handoff"),
     ("merge_aftercare", "aistock-merge-aftercare"),
     ("readonly_triage", "aistock-readonly-triage"),
+    ("research_hub", "aistock-research-hub"),
     ("validation_delegation", "aistock-validation-delegation"),
 )
 

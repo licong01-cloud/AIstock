@@ -72,6 +72,8 @@ WORKFLOW_VALIDATION_FAST_LANE_FILES = {
     ".codex/skills/aistock-docs-handoff/SKILL.md",
     ".codex/skills/aistock-merge-aftercare/SKILL.md",
     ".codex/skills/aistock-readonly-triage/SKILL.md",
+    ".codex/skills/aistock-research-hub/SKILL.md",
+    ".codex/skills/aistock-research-hub/agents/openai.yaml",
     ".codex/skills/aistock-task-router/SKILL.md",
     ".codex/skills/aistock-validation-delegation/SKILL.md",
     ".codex/skills/aistock-validation-delegation/agents/openai.yaml",

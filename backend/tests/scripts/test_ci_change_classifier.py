@@ -2474,6 +2474,8 @@ def test_workflow_instruction_skill_changes_use_focused_fast_lane(tmp_path: Path
             ".codex/skills/aistock-task-router/SKILL.md",
             ".codex/skills/fix-aistock-issue/SKILL.md",
             ".codex/skills/verify-aistock-feature/SKILL.md",
+            ".codex/skills/aistock-research-hub/SKILL.md",
+            ".codex/skills/aistock-research-hub/agents/openai.yaml",
             ".codex/skills/aistock-validation-delegation/SKILL.md",
             ".codex/skills/aistock-validation-delegation/agents/openai.yaml",
             ".claude/commands/aistock-task-router.md",
