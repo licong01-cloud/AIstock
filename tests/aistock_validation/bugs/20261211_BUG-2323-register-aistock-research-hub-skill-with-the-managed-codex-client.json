@@ -29,9 +29,6 @@
     }
   ],
   "evidence_uris": [],
-  "execution_restrictions": [
-    "no_merge"
-  ],
   "expected": "Register the Codex skill and verify its selected-lane install contract while retaining the sole v1.5 authority and the existing shared CLI for both peers.",
   "file_scope_contract": {
     "actual_changed_files": [
