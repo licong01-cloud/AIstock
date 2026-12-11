@@ -25,6 +25,7 @@ Use this as the lightweight entry for broad or unclear AIstock work. The sole de
 
 ## Execution Boundaries
 
+- For AIstock Research Hub tree queries, updates, reviews, or peer dispatch, use `aistock-research-hub` as the shared CLI entrypoint. Apply the selected lane to any underlying development or validation task.
 - Load one selected lane plus its task card and direct artifacts.
 - If `doctor` reports client entry staleness, run `python F:\Dev\AIstock\scripts\aistock_issue_workflow.py verify-clients --workflow-only --selected-lane <lane>` against this window's explicit client home. Always use the canonical CLI, even while the task itself is in another worktree. Verification uses the clean canonical `main` aligned with `origin/main` as merged client authority: an older/ahead task checkout is advisory and must never be installed over the profile. Only router/current-lane profile drift blocks the task; unrelated lane drift is warning-only.
 - When verification returns `request_single_owner_sync`, do not self-install from the active task window. One explicit owner runs the emitted target-profile command from merged canonical authority; every other window only reruns the emitted verification command. `continue_without_install` means proceed without install or restart.

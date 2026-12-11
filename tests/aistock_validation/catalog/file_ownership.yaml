@@ -2081,6 +2081,7 @@ rules:
       - .codex/skills/aistock-docs-handoff/**
       - .codex/skills/aistock-merge-aftercare/**
       - .codex/skills/aistock-readonly-triage/**
+      - .codex/skills/aistock-research-hub/**
       - .codex/skills/aistock-validation-delegation/**
       - .codex/skills/fix-aistock-issue/**
       - .codex/skills/verify-aistock-feature/**

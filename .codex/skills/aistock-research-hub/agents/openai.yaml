@@ -1,0 +1,4 @@
+interface:
+  display_name: "AIstock Research Hub"
+  short_description: "Operate shared AIstock decision trees and peer dispatch"
+  default_prompt: "Use $aistock-research-hub to inspect a tree and identify the next authorized node update or peer dispatch."

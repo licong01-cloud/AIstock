@@ -6,7 +6,9 @@
     "tests/aistock_validation/catalog/file_ownership.yaml",
     "backend/tests/scripts/test_ci_change_classifier.py",
     ".codex/skills/aistock-task-router/SKILL.md",
-    "tests/aistock_validation/bugs/20261211_BUG-2323-register-aistock-research-hub-skill-with-the-managed-codex-client.json"
+    "tests/aistock_validation/bugs/20261211_BUG-2323-register-aistock-research-hub-skill-with-the-managed-codex-client.json",
+    ".codex/skills/aistock-research-hub/SKILL.md",
+    ".codex/skills/aistock-research-hub/agents/openai.yaml"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2323",
@@ -27,9 +29,15 @@
     }
   ],
   "evidence_uris": [],
+  "execution_restrictions": [
+    "no_merge"
+  ],
   "expected": "Register the Codex skill and verify its selected-lane install contract while retaining the sole v1.5 authority and the existing shared CLI for both peers.",
   "file_scope_contract": {
-    "added_files": [],
+    "added_files": [
+      ".codex/skills/aistock-research-hub/SKILL.md",
+      ".codex/skills/aistock-research-hub/agents/openai.yaml"
+    ],
     "changed_files": [
       "scripts/aistock_issue_workflow.py",
       "scripts/ci_change_classifier.py",
@@ -44,7 +52,9 @@
         "scripts/ci_change_classifier.py",
         "tests/aistock_validation/catalog/file_ownership.yaml",
         "backend/tests/scripts/test_ci_change_classifier.py",
-        ".codex/skills/aistock-task-router/SKILL.md"
+        ".codex/skills/aistock-task-router/SKILL.md",
+        ".codex/skills/aistock-research-hub/SKILL.md",
+        ".codex/skills/aistock-research-hub/agents/openai.yaml"
       ],
       "impacted_modules": [
         "validation.workflow_automation",
@@ -109,6 +119,26 @@
           "primary_module": "docs.standards",
           "risk_level": "medium",
           "rule_id": "codex_project_instructions"
+        },
+        {
+          "file": ".codex/skills/aistock-research-hub/SKILL.md",
+          "impact_modules": [
+            "validation.guardrails",
+            "validation.module_quality"
+          ],
+          "primary_module": "docs.standards",
+          "risk_level": "medium",
+          "rule_id": "codex_project_instructions"
+        },
+        {
+          "file": ".codex/skills/aistock-research-hub/agents/openai.yaml",
+          "impact_modules": [
+            "validation.guardrails",
+            "validation.module_quality"
+          ],
+          "primary_module": "docs.standards",
+          "risk_level": "medium",
+          "rule_id": "codex_project_instructions"
         }
       ],
       "risk_levels": [
@@ -120,7 +150,9 @@
         "scripts/ci_change_classifier.py",
         "tests/aistock_validation/catalog/file_ownership.yaml",
         "backend/tests/scripts/test_ci_change_classifier.py",
-        ".codex/skills/aistock-task-router/SKILL.md"
+        ".codex/skills/aistock-task-router/SKILL.md",
+        ".codex/skills/aistock-research-hub/SKILL.md",
+        ".codex/skills/aistock-research-hub/agents/openai.yaml"
       ],
       "unmatched_files": []
     },
@@ -129,7 +161,9 @@
       "scripts/ci_change_classifier.py",
       "tests/aistock_validation/catalog/file_ownership.yaml",
       "backend/tests/scripts/test_ci_change_classifier.py",
-      ".codex/skills/aistock-task-router/SKILL.md"
+      ".codex/skills/aistock-task-router/SKILL.md",
+      ".codex/skills/aistock-research-hub/SKILL.md",
+      ".codex/skills/aistock-research-hub/agents/openai.yaml"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
@@ -137,7 +171,9 @@
       "scripts/ci_change_classifier.py",
       "tests/aistock_validation/catalog/file_ownership.yaml",
       "backend/tests/scripts/test_ci_change_classifier.py",
-      ".codex/skills/aistock-task-router/SKILL.md"
+      ".codex/skills/aistock-task-router/SKILL.md",
+      ".codex/skills/aistock-research-hub/SKILL.md",
+      ".codex/skills/aistock-research-hub/agents/openai.yaml"
     ]
   },
   "first_seen_at": "2026-12-11T18:13:59.531491Z",
