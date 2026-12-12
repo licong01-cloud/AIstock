@@ -184,7 +184,8 @@ def _sector_revision_rows(cur, old, accepted, code):
         return accepted
     prior = [row for row in old if row["ts_code"] == _SW_HANDOFF_SYMBOL]
     if (
-        len(prior) != 1 or prior[0]["out_date"] is not None or prior[0]["l3_code"] != "850816.SI"
+        len(prior) != 1 or prior[0]["out_date"] is not None
+        or (prior[0]["l1_code"], prior[0]["l3_code"]) != ("801080.SI", "850816.SI")
         or _day(prior[0]["in_date"]) != _SW_HANDOFF_OLD_IN
     ):
         return accepted
@@ -194,8 +195,12 @@ def _sector_revision_rows(cur, old, accepted, code):
 
     cur.execute(
         """SELECT COUNT(*) = 3 AND COUNT(*) FILTER (WHERE is_trading IS FALSE) = 3
+                  AND NOT EXISTS (
+                      SELECT 1 FROM market.sw_index_member
+                      WHERE ts_code = %s AND l2_code <> %s AND (out_date IS NULL OR out_date >= %s)
+                  )
            FROM market.trading_calendar WHERE cal_date > %s AND cal_date < %s""",
-        (_SW_HANDOFF_OLD_OUT, _SW_HANDOFF_NEW_IN),
+        (_SW_HANDOFF_SYMBOL, code, _SW_HANDOFF_NEW_IN, _SW_HANDOFF_OLD_OUT, _SW_HANDOFF_NEW_IN),
     )
     row = cur.fetchone()
     if row and row[0] is True:

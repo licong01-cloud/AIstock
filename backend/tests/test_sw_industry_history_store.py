@@ -189,7 +189,9 @@ def test_same_l2_handoff_invalidation_uses_actual_trading_calendar(calendar_prov
     cursor = Mock()
     cursor.fetchone.return_value = (calendar_proven,)
     revision = _sector_revision_rows(cursor, [prior], resolved, "801081.SI")
-    assert cursor.execute.call_args.args[1] == (date(2026, 9, 24), date(2026, 9, 28))
+    assert cursor.execute.call_args.args[1] == (
+        "688691.SH", "801081.SI", date(2026, 9, 28), date(2026, 9, 24), date(2026, 9, 28),
+    )
     assert revision == ([other] if calendar_proven else resolved)
 
 
