@@ -27,18 +27,27 @@
   ],
   "evidence_uris": [
     "X:/AIstock_temp/DATA_PREPARATION/20261213-daily-gap/688691-dev-projection.json",
-    "X:/AIstock_temp/DATA_PREPARATION/20261213-daily-gap/688691-dev-consumers.json"
+    "X:/AIstock_temp/DATA_PREPARATION/20261213-daily-gap/688691-dev-consumers.json",
+    "X:/AIstock_temp/DATA_PREPARATION/20261213-daily-gap/688691-BUG-2324-dev-fresh-process.json"
   ],
   "expected": "当前和历史各一条，采集重试幂等，规范化键与实际写入一致，同级行业覆盖不变",
   "file_scope_contract": {
-    "added_files": [],
-    "changed_files": [
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261212_BUG-2324-688691-sh.json",
       "backend/services/sw_industry_history_store.py",
       "backend/services/tushare_sync_engine.py",
       "backend/tests/test_sw_industry_history_store.py",
       "backend/tests/test_tushare_sync_engine.py"
     ],
-    "changed_files_source": "planned_intake",
+    "added_files": [],
+    "changed_files": [
+      "tests/aistock_validation/bugs/20261212_BUG-2324-688691-sh.json",
+      "backend/services/sw_industry_history_store.py",
+      "backend/services/tushare_sync_engine.py",
+      "backend/tests/test_sw_industry_history_store.py",
+      "backend/tests/test_tushare_sync_engine.py"
+    ],
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/sw_industry_history_store.py",
@@ -143,7 +152,7 @@
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
   "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
-  "reproduce_command": "n/a",
+  "reproduce_command": "rtk pytest backend/tests/test_sw_industry_history_store.py backend/tests/test_tushare_sync_engine.py -q",
   "required_verification": [
     "l0",
     "data_sync_autonomy_backend"
@@ -151,11 +160,22 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "business_smoke_contract_id": "local_data_freshness",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/local-data/overview",
+    "fresh_process_evidence": [
+      "Fresh worktree Python exercised real aistock_dev projection SQL, pinned official and raw facts, normalized scan parity, zero physical changes on replay and rollback. X:/AIstock_temp/DATA_PREPARATION/20261213-daily-gap/688691-BUG-2324-dev-fresh-process.json SHA256 7a7ce979020630a292d31cdd3d37fabb51a77b0d27bbd7fc48bb751064aad296."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",

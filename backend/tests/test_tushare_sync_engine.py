@@ -1159,6 +1159,28 @@ def test_by_code_batched_preserves_history_without_delete(monkeypatch):
     assert any("INSERT INTO market.sw_industry_source_fact_v1" in sql for sql, _ in conn.executed)
 
 
+def test_sw_by_code_scan_uses_the_committed_projection_keys(monkeypatch):
+    from backend.services.data_integrity.provider import verify_scan
+
+    engine, conn = TushareSyncEngine(), _FakeConn()
+    raw = _member_row("688691.SH", l2_code="801081.SI", in_date="20260924")
+    committed = dict(raw, in_date="20260928")
+    scans = []
+    _patch_by_code_loop(engine, monkeypatch, conn, ["801081.SI"], [raw])
+    monkeypatch.setattr(engine._refresh_audit, "record_success", lambda **kw: scans.append(kw))
+    monkeypatch.setattr(engine, "_upsert_sw_member_batch", lambda _conn, _spec, rows: (len(rows), [committed]))
+
+    result = engine._sync_by_code_batched(SW_INDEX_MEMBER, None, None, uuid.uuid4())
+
+    assert result.success_batches == result.total_batches == 1
+    assert result.failed_batches == 0
+    assert raw["in_date"] == "20260924"
+    assert len(scans) == 1
+    scan = scans[0]["metadata"]["provider_scan"]
+    assert verify_scan(SW_INDEX_MEMBER, scan, [committed]) == ([], [])
+    assert verify_scan(SW_INDEX_MEMBER, scan, [raw])[0] == [["801081.SI", "688691.SH", "2026-09-28"]]
+
+
 def test_by_code_batched_refuses_to_mirror_empty_payload(monkeypatch):
     engine = TushareSyncEngine()
     conn = _FakeConn()
