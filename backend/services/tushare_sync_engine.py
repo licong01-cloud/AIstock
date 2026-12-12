@@ -748,9 +748,8 @@ class TushareSyncEngine:
             return (self._upsert_plain_batch(conn, spec, original)
                     + self._upsert_plain_batch(conn, spec, supplemented, fill_only_reference=True))
         if spec.name == "sw_index_member":
-            from .sw_industry_history_store import store_member_refresh
-
-            return store_member_refresh(conn, rows, lambda accepted: self._upsert_plain_batch(conn, spec, accepted))
+            count, _ = self._upsert_sw_member_batch(conn, spec, rows)
+            return count
         if spec.name == "stock_basic":
             from .data_integrity.listing_scope import store_listing_refresh
             return store_listing_refresh(conn, rows, lambda accepted: self._upsert_plain_batch(conn, spec, accepted))
@@ -766,6 +765,11 @@ class TushareSyncEngine:
             from .data_integrity.stock_scope import wake_delisting_panel_validations
             wake_delisting_panel_validations(conn, rows)
         return inserted
+
+    def _upsert_sw_member_batch(self, conn, spec: DatasetSpec, rows: List[Dict[str, Any]]):
+        from .sw_industry_history_store import store_member_refresh
+
+        return store_member_refresh(conn, rows, lambda accepted: self._upsert_plain_batch(conn, spec, accepted))
 
     def _upsert_plain_batch(self, conn, spec: DatasetSpec, rows: List[Dict[str, Any]], *, fill_only_reference=False) -> int:
         """Upsert rows into target table using execute_values + ON CONFLICT."""
@@ -2385,6 +2389,10 @@ class TushareSyncEngine:
 
                         if spec.replace_by_code:
                             inserted = self._replace_code_batch(conn, spec, code_val, rows)
+                        elif spec.name == "sw_index_member":
+                            # The scan verifies written identities. Original observations
+                            # are retained separately by the source writer.
+                            inserted, rows = self._upsert_sw_member_batch(conn, spec, rows)
                         else:
                             if not rows and local_history_exists:
                                 # BUG-947: upsert-mode datasets (e.g. sw_daily)

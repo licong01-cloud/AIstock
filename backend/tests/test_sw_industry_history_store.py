@@ -6,7 +6,10 @@ from datetime import date
 import pytest
 
 from backend.services.sw_industry_history_store import (
+    _resolve_observed_handoff,
+    _sector_revision_rows,
     canonical_bytes,
+    digest,
     prepare_member_refresh,
     source_fact,
 )
@@ -127,6 +130,69 @@ def test_inclusive_end_requires_next_day_handoff():
     old["out_date"] = "20210730"
     with pytest.raises(ValueError, match="overlap"):
         prepare_member_refresh([], [old, member()], "801783.SI")
+
+
+def observed_handoff():
+    previous = member("688691.SH", start="20240322", end="20260924", current="N")
+    previous.update(l1_code="801080.SI", l1_name="电子", l2_code="801081.SI", l2_name="半导体",
+                    l3_code="850816.SI", l3_name="集成电路制造", name="灿芯股份")
+    current = dict(previous, l3_code="850814.SI", l3_name="数字芯片设计", in_date="20260924",
+                   out_date=None, is_new="Y")
+    return previous, current
+
+def test_confirmed_sw_handoff_keeps_original_source_and_is_retryable():
+    from backend.services.data_integrity.provider import provider_scan, verify_scan
+    from backend.services.tushare_dataset_specs import SW_INDEX_MEMBER
+
+    ended, current = observed_handoff()
+    before = [dict(ended, out_date=None, is_new="Y")]
+    raw = [ended, current]
+    unchanged = deepcopy(raw)
+    with pytest.raises(ValueError, match="overlap"):
+        prepare_member_refresh(before, raw, "801081.SI")
+
+    resolved, facts = _resolve_observed_handoff(raw, "801081.SI")
+    assert raw == unchanged
+    assert resolved == [ended, dict(current, in_date="20260928")]
+    assert len(facts) == 2
+    assert facts[1]["payload"]["request"]["official_fact_sha256"] == facts[0]["fact_sha256"]
+    assert set(facts[1]["payload"]["request"]["tushare_row_sha256"]) == {digest(ended), digest(current)}
+    accepted = prepare_member_refresh(before, resolved, "801081.SI")
+    assert prepare_member_refresh(accepted, resolved, "801081.SI") == accepted
+    assert _resolve_observed_handoff(resolved, "801081.SI") == (resolved, [])
+    assert verify_scan(SW_INDEX_MEMBER, provider_scan(SW_INDEX_MEMBER, resolved, parameters={}), accepted) == ([], [])
+    with pytest.raises(ValueError, match="unexplained active"):
+        prepare_member_refresh(accepted, raw, "801081.SI")
+
+
+@pytest.mark.parametrize("extra", [None, {"name": "different"}, {"l3_code": "850817.SI"}])
+def test_unwitnessed_sw_handoff_remains_subject_to_overlap_validation(extra):
+    ended, current = observed_handoff()
+    if extra is None:
+        ended["name"] = "different"
+    else:
+        current.update(extra)
+    raw = [ended, current]
+    assert _resolve_observed_handoff(raw, "801081.SI") == (raw, [])
+    with pytest.raises(ValueError, match="overlap"):
+        prepare_member_refresh([], raw, "801081.SI")
+
+
+@pytest.mark.parametrize("calendar_proven", [True, False])
+def test_same_l2_handoff_invalidation_uses_actual_trading_calendar(calendar_proven):
+    from unittest.mock import Mock
+
+    ended, current = observed_handoff()
+    prior = dict(ended, out_date=None, is_new="Y")
+    other = dict(current, ts_code="600000.SH")
+    resolved, _ = _resolve_observed_handoff([ended, current, other], "801081.SI")
+    cursor = Mock()
+    cursor.fetchone.return_value = (calendar_proven,)
+    revision = _sector_revision_rows(cursor, [prior], resolved, "801081.SI")
+    assert cursor.execute.call_args.args[1] == (
+        "688691.SH", "801081.SI", date(2026, 9, 28), date(2026, 9, 24), date(2026, 9, 28),
+    )
+    assert revision == ([other] if calendar_proven else resolved)
 
 
 def test_source_revision_creates_new_fact_and_never_changes_old_fact():

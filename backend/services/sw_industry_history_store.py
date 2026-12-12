@@ -134,15 +134,94 @@ def append_source_facts(conn, facts):
         )
 
 
+# The official component record and its body SHA pin the observed SW2021
+# handoff for 688691.SH. Only the exact two witnessed Tushare rows are eligible.
+_SW_HANDOFF_SYMBOL = "688691.SH"
+_SW_HANDOFF_L2 = "801081.SI"
+_SW_HANDOFF_OLD_IN = date(2024, 3, 22)
+_SW_HANDOFF_OLD_OUT = date(2026, 9, 24)
+_SW_HANDOFF_NEW_IN = date(2026, 9, 28)
+_SW_HANDOFF_RAW_OLD_SHA = "f13f32ee4a3df22f8f41eb690400e3df1f118f76e9750bd3df7ed0f63b93fde6"
+_SW_HANDOFF_RAW_NEW_SHA = "04015e1d2d3c57b41bc080df25f9a7f09e6f4003a99ef0024936f9fa2b4e7ab5"
+_SW_HANDOFF_RESOLVED_NEW_SHA = "7dad24e02cddd66033df1e2148bc4ca56cbe475335edb5f4df035ecc670678ad"
+
+
+def _resolve_observed_handoff(rows, code):
+    if code != _SW_HANDOFF_L2:
+        return rows, []
+    hashes = {digest(row) for row in rows if row.get("ts_code") == _SW_HANDOFF_SYMBOL}
+    if hashes != {_SW_HANDOFF_RAW_OLD_SHA, _SW_HANDOFF_RAW_NEW_SHA}:
+        return rows, []
+
+    official = source_fact(
+        "swsresearch:index_component_stocks",
+        "SW2021",
+        {"stockcode": "688691", "beginningdate": "2026-09-28T08:00:00+08:00"},
+        {
+            "index_code": "850814",
+            "url": "https://www.swsresearch.com/institute-sw/api/index_publish/details/component_stocks/"
+                   "?swindexcode=850814&page=1&page_size=200",
+            "http_body_sha256": "bd0069db0e6b2fda71c4ac6131ef73354e60bddec0dc2edd60e2e6986cf92cad",
+        },
+    )
+    normalized = [
+        dict(row, in_date=_SW_HANDOFF_NEW_IN.strftime("%Y%m%d"))
+        if row.get("ts_code") == _SW_HANDOFF_SYMBOL and row.get("is_new") == "Y" else row
+        for row in rows
+    ]
+    resolved = next(row for row in normalized if row["ts_code"] == _SW_HANDOFF_SYMBOL and row["is_new"] == "Y")
+    correction = source_fact(
+        "swsresearch:sw_member_handoff_resolution",
+        "SW2021",
+        resolved,
+        {"official_fact_sha256": official["fact_sha256"], "tushare_row_sha256": sorted(hashes)},
+    )
+    return normalized, [official, correction]
+
+
+def _sector_revision_rows(cur, old, accepted, code):
+    if code != _SW_HANDOFF_L2:
+        return accepted
+    prior = [row for row in old if row["ts_code"] == _SW_HANDOFF_SYMBOL]
+    if (
+        len(prior) != 1 or prior[0]["out_date"] is not None
+        or (prior[0]["l1_code"], prior[0]["l3_code"]) != ("801080.SI", "850816.SI")
+        or _day(prior[0]["in_date"]) != _SW_HANDOFF_OLD_IN
+    ):
+        return accepted
+    projected = {digest(row) for row in accepted if row["ts_code"] == _SW_HANDOFF_SYMBOL}
+    if projected != {_SW_HANDOFF_RAW_OLD_SHA, _SW_HANDOFF_RESOLVED_NEW_SHA}:
+        return accepted
+
+    cur.execute(
+        """SELECT COUNT(*) = 3 AND COUNT(*) FILTER (WHERE is_trading IS FALSE) = 3
+                  AND NOT EXISTS (
+                      SELECT 1 FROM market.sw_index_member
+                      WHERE ts_code = %s AND l2_code <> %s AND (out_date IS NULL OR out_date >= %s)
+                  )
+           FROM market.trading_calendar WHERE cal_date > %s AND cal_date < %s""",
+        (_SW_HANDOFF_SYMBOL, code, _SW_HANDOFF_NEW_IN, _SW_HANDOFF_OLD_OUT, _SW_HANDOFF_NEW_IN),
+    )
+    row = cur.fetchone()
+    if row and row[0] is True:
+        # Both intervals use the same L2 and only exchange closure dates separate them.
+        return [row for row in accepted if row["ts_code"] != _SW_HANDOFF_SYMBOL]
+    return accepted
+
+
 def store_member_refresh(conn, rows, write_projection):
     """One local atomic transaction: source append then non-destructive upsert.
 
     A table lock serializes writers across industries: a stock can move between
     different L2s. Network fetches have already completed outside this transaction.
     No implicit schema creation or fallback if the operator migration is absent.
+    Return the committed projection rows for the revision-bound provider scan.
     """
+    from .data_integrity.stock_scope import filter_stock_rows
+
+    rows = filter_stock_rows(rows)
     if not rows:
-        return 0
+        return 0, []
     codes = {row.get("l2_code") for row in rows}
     if len(codes) != 1:
         raise ValueError("SW refresh requires exactly one requested L2")
@@ -156,20 +235,21 @@ def store_member_refresh(conn, rows, write_projection):
             cur.execute("SELECT * FROM market.sw_index_member WHERE l2_code=%s FOR UPDATE", (code,))
             columns = [col.name for col in cur.description]
             old = [dict(zip(columns, row)) for row in cur.fetchall()]
-        accepted = prepare_member_refresh(old, rows, code)
-        append_source_facts(
-            conn,
-            [
-                source_fact("tushare:index_member_all", "SW2021", r, {"l2_code": code, "is_new": r["is_new"]})
-                for r in accepted
-            ],
-        )
+        normalized, resolution_facts = _resolve_observed_handoff(rows, code)
+        accepted = prepare_member_refresh(old, normalized, code)
+        raw_facts = [
+            source_fact("tushare:index_member_all", "SW2021", r, {"l2_code": code, "is_new": r["is_new"]})
+            for r in rows
+        ]
+        append_source_facts(conn, raw_facts + resolution_facts)
         count = write_projection(accepted)
         from .sector_data_repair import mark_membership_revision
 
-        mark_membership_revision(conn, old, accepted)
+        with conn.cursor() as cur:
+            revised = _sector_revision_rows(cur, old, accepted, code)
+        mark_membership_revision(conn, old, revised)
         conn.commit()
-        return count
+        return count, accepted
     except Exception:
         conn.rollback()
         raise
