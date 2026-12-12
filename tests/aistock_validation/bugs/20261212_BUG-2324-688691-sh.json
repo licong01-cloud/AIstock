@@ -9,7 +9,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2324",
-  "closed_at": null,
+  "closed_at": "2026-12-12T20:05:43.619960Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -33,19 +33,19 @@
   "expected": "当前和历史各一条，采集重试幂等，规范化键与实际写入一致，同级行业覆盖不变",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261212_BUG-2324-688691-sh.json",
       "backend/services/sw_industry_history_store.py",
       "backend/services/tushare_sync_engine.py",
       "backend/tests/test_sw_industry_history_store.py",
-      "backend/tests/test_tushare_sync_engine.py"
+      "backend/tests/test_tushare_sync_engine.py",
+      "tests/aistock_validation/bugs/20261212_BUG-2324-688691-sh.json"
     ],
     "added_files": [],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261212_BUG-2324-688691-sh.json",
       "backend/services/sw_industry_history_store.py",
       "backend/services/tushare_sync_engine.py",
       "backend/tests/test_sw_industry_history_store.py",
-      "backend/tests/test_tushare_sync_engine.py"
+      "backend/tests/test_tushare_sync_engine.py",
+      "tests/aistock_validation/bugs/20261212_BUG-2324-688691-sh.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -139,8 +139,8 @@
   },
   "first_seen_at": "2026-12-12T19:33:16.177274Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "7155f6ccf8d717a15c2c74823638a3af78fce74b",
+  "fixed_at": "2026-12-12T19:45:42Z",
   "github_issue_number": 7610,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7610",
   "last_seen_at": "2026-12-12T19:33:16.177274Z",
@@ -148,6 +148,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7611",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -173,9 +174,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "X:/AIstock_temp/DATA_PREPARATION/20261213-daily-gap/BUG-2324-post-restart.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2324",
+      "business_smoke_semantic": {
+        "contract_id": "local_data_freshness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "c594789ce35850ed8ca366064f1630e63f981411e6078695c4c55ebf332ae93e",
+      "contract_digest": "559d144bb2757f7df8a8a3dce716fc8e0c8f82b85dd1115eedf3cbd6a0c43784",
+      "expected_identity": "7155f6ccf8d717a15c2c74823638a3af78fce74b",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-12T20:01:46.741134Z",
+      "mode": "read_only",
+      "observed_identity": "7155f6ccf8d717a15c2c74823638a3af78fce74b",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "f112495b376537481d81df89602f9d22af6e40118eb8fa371bc06917eec7bfe1",
+      "receipt_sha256": "b948a324c4985263174a9580200924bd4cfe89f549f8b2296a8880f621d92e8c",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "bbd26b2af2e9b34cb59e1e1339e7f0093a6a4ca0cd0ff41845c53edeeb668de4",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -185,7 +209,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2324",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "ee38399cbddc9f50",
+    "recorded_at": "2026-12-12T19:46:33.695773Z",
+    "runtime_contract_digest": "559d144bb2757f7df8a8a3dce716fc8e0c8f82b85dd1115eedf3cbd6a0c43784",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "d2a8fb92596d42e5c8f0d6529569c8ab01c06340",
+    "source_merge_commit": "7155f6ccf8d717a15c2c74823638a3af78fce74b",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7611",
+    "validation_evidence": [
+      "validation-receipt: id=67d26c78c29e1808 commit=d2a8fb92596d42e5c8f0d6529569c8ab01c06340 kind=nox plan=l0 status=passed command=`rtk nox -s l0` result=`passed; 0 blocking findings`",
+      "validation-receipt: id=5ddb93be3260bf20 commit=d2a8fb92596d42e5c8f0d6529569c8ab01c06340 kind=pytest plan=direct status=passed command=`rtk pytest backend/tests/test_sw_industry_history_store.py backend/tests/test_tushare_sync_engine.py backend/tests/test_daily_data_integrity.py -q` result=`504 passed, 2 skipped`"
+    ],
+    "validation_evidence_digest": "861ec9dcb539e59fb721d4da0a621287da10c367ee9ac5b811d0a3d35741449e"
+  },
+  "status": "verified",
   "suspected_modules": [
     "local_data"
   ],
@@ -194,6 +240,12 @@
     "fingerprint": "e8cf2b78012a7f311affdbe4",
     "source_event_id": "FE-20261212-e8cf2b78012a"
   },
+  "validation_evidence": [
+    "validation-receipt: id=67d26c78c29e1808 commit=d2a8fb92596d42e5c8f0d6529569c8ab01c06340 kind=nox plan=l0 status=passed command=`rtk nox -s l0` result=`passed; 0 blocking findings`",
+    "validation-receipt: id=5ddb93be3260bf20 commit=d2a8fb92596d42e5c8f0d6529569c8ab01c06340 kind=pytest plan=direct status=passed command=`rtk pytest backend/tests/test_sw_industry_history_store.py backend/tests/test_tushare_sync_engine.py backend/tests/test_daily_data_integrity.py -q` result=`504 passed, 2 skipped`",
+    "GitHub CI verdict on #7611 passed; 504 focused tests passed; aistock_dev native replay and rollback verified.",
+    "Production native job e4d84a07-73b0-4bc9-8e6d-145f265c398d passed 134/134, 7557 matching keys, revision 2 VALID. 688691.SH official handoff read back and Dec 9–11 sector_data remains VALID. Receipt X:/AIstock_temp/DATA_PREPARATION/20261213-daily-gap/BUG-2324-production-readback.json SHA256 cf44d8143444f3decdc8479816a8141b2af4672d2d2348ac8ab052655fba9386. Dec 11 historical capture separately remains UNVERIFIED."
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
