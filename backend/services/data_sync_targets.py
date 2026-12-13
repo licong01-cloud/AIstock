@@ -14,8 +14,9 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
-from psycopg2.extras import Json
+from psycopg2.extras import Json, RealDictCursor
 
 from backend.db.pg_pool import get_conn
 
@@ -24,6 +25,21 @@ ConnectionProvider = Callable[[], Any]
 TARGET_STATUSES = {"pending", "retry", "final_blocked", "reconciled"}
 ATTEMPT_STATUSES = {"started", "failed", "retry", "final_blocked", "reconciled"}
 JSON_COLUMNS = {"target_scope", "metadata", "context_json"}
+SW_REFERENCE_RETRY_DATASETS = frozenset({"sw_index_member", "sw_index_classify"})
+SW_REFERENCE_HISTORY_PENDING = "sw_reference_historical_evidence_pending"
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def sw_reference_retry_dataset(dataset: str, source: str | None, metadata: Any) -> str | None:
+    if dataset != "sw_sector" or source != "integrity_repair":
+        return None
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return None
+    reference = metadata.get("integrity_dataset") if isinstance(metadata, Mapping) else None
+    return reference if isinstance(reference, str) and reference in SW_REFERENCE_RETRY_DATASETS else None
 
 # A single publication policy for fetch, health expectations and retry windows.
 PUBLICATION_LAG_DAYS = {"margin_detail": 1, "etf_share_size": 1}
@@ -97,6 +113,14 @@ class DataSyncTargetRepository:
             record = DataSyncTargetRecord(**dict(record))
         self._validate_target_status(record.target_status)
         target_scope = _normalize_mapping(record.target_scope)
+        reference = sw_reference_retry_dataset(
+            record.dataset, record.data_source, record.metadata,
+        )
+        if reference and target_scope.get("operation") == "FETCH":
+            if record.target_date != datetime.now(_SHANGHAI).date():
+                # A validation of old evidence cannot submit a new mutable-master scan.
+                return {}
+            target_scope["reference_dataset"] = reference
         target_key_sha256 = make_target_key_sha256(
             dataset=record.dataset,
             data_source=record.data_source,
@@ -197,6 +221,55 @@ class DataSyncTargetRepository:
                 AND t.target_status IN ('pending','retry')""",
                 (target_id, validation_id, reason, validation_id, reason, target_id))
             return cur.rowcount == 1
+
+    def settle_sw_reference_retry(
+        self, conn, *, target_id: str, reference: str, day: date, today: date,
+    ) -> bool:
+        """Settle an exact reference retry against its own dated validation."""
+        from .data_integrity.catalog import RULE_VERSION, SCOPE_VERSION
+        from .data_integrity.contracts import effective_partition
+
+        if reference not in SW_REFERENCE_RETRY_DATASETS or conn.autocommit:
+            raise ValueError("Shenwan reference settlement requires a scoped transaction")
+        if day > today:
+            return True
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            # Canonical partition first, in the same lock order as integrity publication.
+            cur.execute("""SELECT * FROM market.dataset_date_refresh_audit
+                WHERE dataset=%s AND trade_date=%s AND data_source='canonical_db' FOR SHARE""",
+                (reference, day))
+            partition = effective_partition(cur.fetchone(), scope_version=SCOPE_VERSION, rule_version=RULE_VERSION)
+            verified = partition["source_complete"] and partition["state"] == "VALID"
+            if not verified and day == today:
+                return False
+            # The live endpoints observe today's master and cannot recapture an earlier reference date.
+            status = "reconciled" if verified else "final_blocked"
+            reason = None if verified else SW_REFERENCE_HISTORY_PENDING
+            metadata = {
+                "integrity_reference_state": "validated" if verified else "awaiting_dated_evidence",
+                "canonical_validation_id": partition.get("validation_id"),
+                "canonical_data_revision": partition.get("data_revision"),
+            }
+            if reason:
+                metadata["failure_category"] = reason
+            cur.execute("""UPDATE market.data_sync_targets
+                SET target_status=%s,next_retry_at=NULL,last_error_message=%s,
+                    metadata=(metadata-'failure_category') || %s::jsonb,updated_at=clock_timestamp(),
+                    reconciled_at=CASE WHEN %s='reconciled' THEN clock_timestamp() ELSE NULL END,
+                    blocked_at=CASE WHEN %s='final_blocked' THEN clock_timestamp() ELSE NULL END
+                WHERE target_id=%s AND target_date=%s AND dataset='sw_sector'
+                  AND data_source='integrity_repair' AND metadata->>'integrity_dataset'=%s
+                  AND target_scope->>'operation'='FETCH'
+                  AND (target_status IN ('pending','retry')
+                       OR (target_status='final_blocked' AND %s='reconciled'))""",
+                (status, reason, Json(metadata), status, status, target_id, day, reference, status))
+            if cur.rowcount:
+                cur.execute("""UPDATE market.data_alerts SET acknowledged=TRUE,ack_at=clock_timestamp()
+                    WHERE dataset='sw_sector' AND NOT acknowledged AND details->>'target_id'=%s
+                      AND (alert_type IN ('retry_pending','retry_exhausted')
+                           OR (alert_type='gap' AND details->>'alert_gate'='data_sync_targets_final_state'
+                               AND details->>'retry_result'='pending'))""", (target_id,))
+        return True
 
     def get_target(self, target_id: str) -> dict[str, Any] | None:
         with self._connection_provider() as conn:

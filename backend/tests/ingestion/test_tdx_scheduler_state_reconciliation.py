@@ -1214,6 +1214,89 @@ def test_recent_submission_can_exclude_current_delayed_job():
     assert seen["params"][2:4] == (str(job_id), str(job_id))
 
 
+def test_shenwan_reference_targets_use_own_verdict_and_keep_current_fetch(monkeypatch):
+    from unittest.mock import Mock
+
+    scheduler = TDXScheduler.__new__(TDXScheduler)
+    repo = Mock()
+    day = dt.date(2026, 12, 14)
+    reference_targets = [
+        {"target_id": key, "dataset": "sw_sector", "data_source": "integrity_repair",
+         "target_date": fact_date, "metadata": {"integrity_dataset": "sw_index_member"}}
+        for key, fact_date in [
+            ("current-gap", day), ("verified", dt.date(2026, 12, 13)), ("historical", dt.date(2026, 12, 11)),
+        ]
+    ]
+    repo.list_fillable_targets.return_value = reference_targets
+    repo.claim_fillable_target.return_value = True
+    monkeypatch.setattr(scheduler_module, "DataSyncTargetRepository", lambda: repo)
+    monkeypatch.setattr(scheduler_module, "_now", lambda: dt.datetime(2026, 12, 14, 12, tzinfo=dt.timezone.utc))
+    scheduler._settle_sw_reference_retry = Mock(side_effect=[False, True, True])
+    scheduler._defer_completed_event_fetch = Mock(return_value=False)
+    scheduler._defer_obsolete_integrity_fetch = Mock(return_value=False)
+    scheduler._check_dataset_recovered = Mock(side_effect=AssertionError("sw_daily cannot prove member recovery"))
+    scheduler._final_deadline_for_target = Mock(return_value=None)
+    scheduler._recent_dataset_submission_exists = Mock(return_value=False)
+    scheduler._target_retry_window_open = Mock(return_value=True)
+    scheduler._enqueue_target_retry = Mock(return_value=uuid.uuid4())
+
+    assert scheduler._reconcile_due_data_sync_targets({"sw_sector": {"mode": "incremental"}}) == ["sw_sector"]
+    assert [call.kwargs["target_id"] for call in scheduler._settle_sw_reference_retry.call_args_list] == [
+        "current-gap", "verified", "historical",
+    ]
+    assert all(call.kwargs["reference"] == "sw_index_member"
+               for call in scheduler._settle_sw_reference_retry.call_args_list)
+    assert repo.claim_fillable_target.call_args.args == ("current-gap",)
+    assert scheduler._enqueue_target_retry.call_args.kwargs["target"] == reference_targets[0]
+    scheduler._check_dataset_recovered.assert_not_called()
+
+
+def test_shenwan_reference_retry_finalizer_does_not_consume_sw_daily_verdict(monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    scheduler = TDXScheduler.__new__(TDXScheduler)
+    repo = Mock()
+    monkeypatch.setattr(scheduler_module, "DataSyncTargetRepository", lambda: repo)
+    day = dt.date(2026, 12, 13)
+    scheduler._target_date_for_retry = Mock(return_value=day)
+    scheduler._check_dataset_recovered = Mock(side_effect=AssertionError("parent verdict is unrelated"))
+    scheduler._settle_sw_reference_retry = Mock(return_value=True)
+    future = Future()
+    future.set_result(None)
+    options = {"data_sync_target_dataset": "sw_sector", "data_sync_target_source": "integrity_repair",
+               "integrity_dataset": "sw_index_member"}
+
+    scheduler._finalize_data_sync_target_retry(
+        future, target_id="member-retry", dataset="sw_sector", mode="incremental", options=options,
+    )
+
+    assert scheduler._settle_sw_reference_retry.call_args.kwargs["reference"] == "sw_index_member"
+    assert scheduler._settle_sw_reference_retry.call_args.kwargs["day"] == day
+    scheduler._check_dataset_recovered.assert_not_called()
+    repo.mark_retry.assert_not_called()
+
+
+def test_parked_shenwan_target_can_be_reconciled_by_later_dated_proof(monkeypatch):
+    from unittest.mock import Mock
+
+    scheduler = TDXScheduler.__new__(TDXScheduler)
+    target = {"target_id": "member", "dataset": "sw_sector", "target_date": dt.date(2026, 12, 11),
+              "data_source": "integrity_repair", "metadata": {"integrity_dataset": "sw_index_member"},
+              "target_status": "final_blocked"}
+    scheduler._fetchall = Mock(return_value=[target])
+    scheduler._reconcile_recovered_schedule_states = Mock()
+    scheduler._settle_sw_reference_retry = Mock(return_value=True)
+    scheduler._flush_final_data_sync_alerts = Mock()
+    monkeypatch.setattr(scheduler_module, "DataSyncTargetRepository", Mock())
+
+    scheduler._reconcile_recovered_final_targets()
+
+    assert scheduler._settle_sw_reference_retry.call_args.kwargs["target_id"] == "member"
+    assert scheduler._settle_sw_reference_retry.call_args.kwargs["reference"] == "sw_index_member"
+    scheduler._flush_final_data_sync_alerts.assert_not_called()
+
+
 def test_due_target_already_covered_is_reconciled_without_job(monkeypatch):
     scheduler = TDXScheduler.__new__(TDXScheduler)
     calls = []

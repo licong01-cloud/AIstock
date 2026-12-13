@@ -172,6 +172,26 @@ def test_unproven_source_scan_creates_exact_fetch_instead_of_endless_validation(
     assert record.target_scope == {"operation": "FETCH", "scope": "exact_fact_date"}
 
 
+def test_historical_shenwan_reference_revalidation_does_not_create_or_reopen_fetch():
+    from unittest.mock import Mock
+    from backend.services.data_integrity.catalog import CN
+    from backend.services.data_sync_targets import DataSyncTargetRecord, DataSyncTargetRepository
+
+    from datetime import timedelta
+    day = datetime.now(CN).date() - timedelta(days=1)
+    provider = Mock(side_effect=AssertionError("historical reference must not queue a live source scan"))
+    repo = DataSyncTargetRepository(provider)
+    record = DataSyncTargetRecord(
+        dataset="sw_sector", data_source="integrity_repair", target_date=day,
+        target_scope={"operation": "FETCH", "scope": "exact_fact_date"},
+        next_retry_at=datetime(2026, 12, 14, 4, tzinfo=CN),
+        metadata={"integrity_dataset": "sw_index_member"},
+    )
+
+    assert repo.upsert_target(record) == {}
+    provider.assert_not_called()
+
+
 @pytest.mark.parametrize("dataset,expected", [("stk_alert", True), ("idx_anns", True), ("daily_basic", False)])
 def test_missing_event_query_proof_requeues_source_not_a_false_valid(monkeypatch, dataset, expected):
     from contextlib import nullcontext
