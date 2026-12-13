@@ -27,19 +27,27 @@
     }
   ],
   "evidence_uris": [
-    "X:/AIstock_temp/DATA_PREPARATION/20261213-daily-gap/BUG-2324-production-readback.json"
+    "X:/AIstock_temp/DATA_PREPARATION/20261213-daily-gap/BUG-2324-production-readback.json",
+    "X:/AIstock_temp/DATA_PREPARATION/20261213-daily-gap/BUG-2325-dev-reference-retry.json"
   ],
   "expected": "已验收的成员目标结束，非可回采的历史证据缺口停在待证据状态并保留 UNVERIFIED，真实可回采缺口继续自动重试。",
   "file_scope_contract": {
-    "added_files": [],
-    "changed_files": [
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261213_BUG-2325-issue.json",
       "backend/ingestion/tdx_scheduler.py",
       "backend/services/data_sync_targets.py",
-      "backend/services/data_integrity/worker.py",
       "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
       "backend/tests/test_daily_data_integrity.py"
     ],
-    "changed_files_source": "planned_intake",
+    "added_files": [],
+    "changed_files": [
+      "tests/aistock_validation/bugs/20261213_BUG-2325-issue.json",
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/services/data_sync_targets.py",
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "backend/tests/test_daily_data_integrity.py"
+    ],
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/ingestion/tdx_scheduler.py",
@@ -154,7 +162,7 @@
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
   "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
-  "reproduce_command": "n/a",
+  "reproduce_command": "rtk pytest backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py backend/tests/test_daily_data_integrity.py backend/tests/test_data_sync_targets.py -q",
   "required_verification": [
     "l0",
     "data_sync_autonomy_backend"
@@ -162,17 +170,28 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "business_smoke_contract_id": "local_data_freshness",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/local-data/overview",
+    "fresh_process_evidence": [
+      "Isolated worktree Python loaded the scheduler and target repository on existing aistock_dev. Exact staged production targets reconciled or parked, distinct current reference gaps stayed retryable, stale proof was rejected, and dated proof reopened recovery. Verified rollback. X:/AIstock_temp/DATA_PREPARATION/20261213-daily-gap/BUG-2325-dev-reference-retry.json SHA256 007940bd1f30e641f6e60afcc0cf3afc67feacd02a5c623df7c8e58cc6511548."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
-    "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
-    "runtime_impact": "worker_scheduler",
-    "schema_version": "aistock_bug_runtime_contract_v1",
-    "target_id": null,
-    "target_ids": [
+    "planned_target_ids": [
       "backend-main",
       "worker-scheduler"
+    ],
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": false,
+    "runtime_identity_match": "pending",
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
     ]
   },
   "schema_version": "aistock_validation_bug_v1",

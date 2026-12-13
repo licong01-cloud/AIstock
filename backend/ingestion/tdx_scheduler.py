@@ -52,7 +52,7 @@ from ..services.data_health_alerter import DataHealthAlerter, classify_retry_ale
 from ..services.data_sync_targets import (
     DataSyncAttemptRecord, DataSyncTargetRecord, DataSyncTargetRepository,
     PUBLICATION_LAG_DAYS, PUBLICATION_READY_AT, publication_target_date,
-    LATE_PUBLICATION_TAIL_DAYS,
+    LATE_PUBLICATION_TAIL_DAYS, sw_reference_retry_dataset,
 )
 from ..services.suspend_d_coverage import (
     SCHEMA_VERSION as SUSPEND_D_COVERAGE_SCHEMA_VERSION,
@@ -1344,8 +1344,12 @@ class TDXScheduler:
                           AND e.details->>'target_id'=t.target_id) AS alarm_priority
                  FROM market.data_sync_targets AS t
                  LEFT JOIN market.dataset_date_refresh_audit p
-                   ON p.dataset=CASE t.dataset WHEN 'stock_moneyflow_ts' THEN 'moneyflow_ts'
-                       WHEN 'sw_sector' THEN 'sw_daily' ELSE t.dataset END
+                   ON p.dataset=CASE
+                       WHEN t.dataset='sw_sector' AND t.data_source='integrity_repair'
+                            AND t.metadata->>'integrity_dataset' IN ('sw_index_member','sw_index_classify')
+                       THEN t.metadata->>'integrity_dataset'
+                       WHEN t.dataset='stock_moneyflow_ts' THEN 'moneyflow_ts'
+                       WHEN t.dataset='sw_sector' THEN 'sw_daily' ELSE t.dataset END
                   AND p.trade_date=t.target_date AND p.data_source='canonical_db'
                 WHERE (target_status = 'final_blocked'
                     OR ((target_status = 'reconciled' OR (t.dataset='adj_factor'
@@ -1365,6 +1369,8 @@ class TDXScheduler:
                           AND NOT e.acknowledged AND e.details->>'target_id'=t.target_id)
                       AND NOT COALESCE(p.validation_status IN ('VALID','NOT_APPLICABLE')
                           AND p.data_revision=p.validated_revision,FALSE))
+                  AND (t.last_error_message IS DISTINCT FROM 'sw_reference_historical_evidence_pending'
+                       OR COALESCE(p.validation_status='VALID' AND p.data_revision=p.validated_revision,FALSE))
                   AND target_date IS NOT NULL
                 ORDER BY t.dataset, target_date DESC, t.updated_at DESC)
                 SELECT * FROM candidates
@@ -1382,6 +1388,14 @@ class TDXScheduler:
             if not dataset or not target_id or target_date is None:
                 continue
             try:
+                reference = sw_reference_retry_dataset(
+                    dataset, target.get("data_source"), target.get("metadata"),
+                )
+                if reference:
+                    self._settle_sw_reference_retry(
+                        repo=DataSyncTargetRepository(), target_id=target_id, reference=reference, day=target_date, now=now,
+                    )
+                    continue
                 if (target.get("data_source", "readiness_gate") != "readiness_gate"
                         or dataset in {"bak_basic", "cyq_perf"}):
                     self._flush_final_data_sync_alerts([target])
@@ -1546,6 +1560,12 @@ class TDXScheduler:
             context={"source_query_complete": True, "physical_validation_pending": True})
         return True
 
+    def _settle_sw_reference_retry(self, *, repo, target_id, reference, day, now) -> bool:
+        with get_conn(autocommit=False, manage_transaction=True) as conn:
+            return repo.settle_sw_reference_retry(
+                conn, target_id=target_id, reference=reference, day=day, today=now.astimezone(_CN_TZ).date(),
+            )
+
     def _reconcile_due_data_sync_targets(self, schedule_map: Optional[Dict[str, Dict[str, Any]]] = None) -> list[str]:
         """Resume persisted retry targets that survived scheduler restart."""
 
@@ -1572,25 +1592,33 @@ class TDXScheduler:
             if (
                 not health_dataset
                 or not schedule_dataset
-                or schedule_dataset in seen
                 or _is_auto_retry_excluded_dataset(schedule_dataset)
             ):
                 continue
-            seen.add(schedule_dataset)
-            sched = schedule_map.get(schedule_dataset)
-            retry_mode = (sched or {}).get("mode") or "incremental"
             target_id = str(target.get("target_id") or "").strip()
             target_date = self._coerce_target_date(target.get("target_date"))
-
+            reference = sw_reference_retry_dataset(
+                health_dataset, target.get("data_source"), target.get("metadata"),
+            )
             try:
+                # Settle reference targets even if another target already owns the next fetch.
+                if reference and target_date is not None and self._settle_sw_reference_retry(
+                    repo=repo, target_id=target_id, reference=reference, day=target_date, now=now,
+                ):
+                    continue
+                if schedule_dataset in seen:
+                    continue
+                seen.add(schedule_dataset)
                 if self._defer_completed_event_fetch(target) or self._defer_obsolete_integrity_fetch(target):
                     continue
             except Exception as exc:
                 _logger.warning("integrity repair revalidation failed for %s/%s: %s", health_dataset, target_date, exc)
                 continue
 
+            sched = schedule_map.get(schedule_dataset)
+            retry_mode = (sched or {}).get("mode") or "incremental"
             try:
-                readiness = self._check_dataset_recovered(health_dataset, target_date)
+                readiness = None if reference else self._check_dataset_recovered(health_dataset, target_date)
             except Exception as exc:  # noqa: BLE001
                 readiness = None
                 _logger.warning("target retry: precheck failed for %s/%s: %s", health_dataset, target_date, exc)
@@ -2658,6 +2686,11 @@ class TDXScheduler:
             "historical_event_retry": self._historical_event_retry(target),
             "data_sync_target_source": target.get("data_source"),
         }
+        reference = sw_reference_retry_dataset(
+            health_dataset, target.get("data_source"), target.get("metadata"),
+        )
+        if reference:
+            retry_opts["integrity_dataset"] = reference
         if health_dataset == "adj_factor" and retry_opts["integrity_repair"]:
             symbols = (target.get("metadata") or {}).get("history_reconcile_symbols")
             if not isinstance(symbols, list) or not symbols:
@@ -2772,8 +2805,15 @@ class TDXScheduler:
                 history_failed = True
                 error_message = error_message or str(exc)
                 failure_category = "adj_factor_history_outcome_unavailable"
+        reference = sw_reference_retry_dataset(
+            health_dataset, options.get("data_sync_target_source"), options,
+        )
         try:
-            readiness = None if history_failed else self._check_dataset_recovered(health_dataset, target_date)
+            if reference and target_date is not None and self._settle_sw_reference_retry(
+                repo=repo, target_id=target_id, reference=reference, day=target_date, now=now,
+            ):
+                return
+            readiness = None if history_failed or reference else self._check_dataset_recovered(health_dataset, target_date)
             if readiness is not None and getattr(readiness, "status", None) == "ok":
                 recovered = True
             elif readiness is not None and getattr(readiness, "failure_category", None):
