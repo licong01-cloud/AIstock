@@ -33,19 +33,19 @@
   "expected": "已验收的成员目标结束，非可回采的历史证据缺口停在待证据状态并保留 UNVERIFIED，真实可回采缺口继续自动重试。",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261213_BUG-2325-issue.json",
       "backend/ingestion/tdx_scheduler.py",
       "backend/services/data_sync_targets.py",
       "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
-      "backend/tests/test_daily_data_integrity.py"
+      "backend/tests/test_daily_data_integrity.py",
+      "tests/aistock_validation/bugs/20261213_BUG-2325-issue.json"
     ],
     "added_files": [],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261213_BUG-2325-issue.json",
       "backend/ingestion/tdx_scheduler.py",
       "backend/services/data_sync_targets.py",
       "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
-      "backend/tests/test_daily_data_integrity.py"
+      "backend/tests/test_daily_data_integrity.py",
+      "tests/aistock_validation/bugs/20261213_BUG-2325-issue.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -149,8 +149,8 @@
   },
   "first_seen_at": "2026-12-13T16:04:11.107083Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "1fdbcd3190862e9ec090736a4428e43f11fb6d8b",
+  "fixed_at": "2026-12-13T16:20:31Z",
   "github_issue_number": 7613,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7613",
   "last_seen_at": "2026-12-13T16:04:11.107083Z",
@@ -158,6 +158,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7614",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -185,6 +186,7 @@
       "worker-scheduler"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -196,7 +198,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2325",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "82bf1d629069b191",
+    "recorded_at": "2026-12-13T16:21:38.349316Z",
+    "runtime_contract_digest": "559d144bb2757f7df8a8a3dce716fc8e0c8f82b85dd1115eedf3cbd6a0c43784",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "df7cb273a84b2c20987ff1b450343344f46be386",
+    "source_merge_commit": "1fdbcd3190862e9ec090736a4428e43f11fb6d8b",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7614",
+    "validation_evidence": [
+      "validation-receipt: id=994b5040f416aebc commit=df7cb273a84b2c20987ff1b450343344f46be386 kind=nox plan=l0 status=passed command=`rtk nox -s l0` result=`passed with zero blockers`",
+      "validation-receipt: id=c8021ff10b970c36 commit=df7cb273a84b2c20987ff1b450343344f46be386 kind=pytest plan=direct status=passed command=`rtk pytest backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py backend/tests/test_daily_data_integrity.py backend/tests/test_data_sync_targets.py -q` result=`466 passed, 3 skipped`"
+    ],
+    "validation_evidence_digest": "98e871d2a4c86d32f1c5fe454ae8b4829b45e99934d4e75a536bdca357aa8269"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "local_data"
   ],
@@ -205,6 +229,10 @@
     "fingerprint": "96ceba0594b7f34b055139e9",
     "source_event_id": "FE-20261213-96ceba0594b7"
   },
+  "validation_evidence": [
+    "validation-receipt: id=994b5040f416aebc commit=df7cb273a84b2c20987ff1b450343344f46be386 kind=nox plan=l0 status=passed command=`rtk nox -s l0` result=`passed with zero blockers`",
+    "validation-receipt: id=c8021ff10b970c36 commit=df7cb273a84b2c20987ff1b450343344f46be386 kind=pytest plan=direct status=passed command=`rtk pytest backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py backend/tests/test_daily_data_integrity.py backend/tests/test_data_sync_targets.py -q` result=`466 passed, 3 skipped`"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
