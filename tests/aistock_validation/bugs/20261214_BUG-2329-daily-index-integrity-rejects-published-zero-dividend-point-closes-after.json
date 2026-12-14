@@ -36,17 +36,17 @@
   "expected": "Accept genuine finite zero closes as valid observations only for the exact documented dividend point series at reset or continued zero, not as missing data. Preserve original fields, source scan and revision proof, positive ordinary index prices, optional field validation, HK holiday rules, PIT, QE and all downstream business logic. No DDL, no quote rewrite, no service control.",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261214_BUG-2329-daily-index-integrity-rejects-published-zero-dividend-point-closes-after.json",
       "backend/services/data_integrity/index_quote_calendar.py",
       "backend/services/data_integrity/validation.py",
-      "backend/tests/test_daily_data_integrity.py"
+      "backend/tests/test_daily_data_integrity.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2329-daily-index-integrity-rejects-published-zero-dividend-point-closes-after.json"
     ],
     "added_files": [],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261214_BUG-2329-daily-index-integrity-rejects-published-zero-dividend-point-closes-after.json",
       "backend/services/data_integrity/index_quote_calendar.py",
       "backend/services/data_integrity/validation.py",
-      "backend/tests/test_daily_data_integrity.py"
+      "backend/tests/test_daily_data_integrity.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2329-daily-index-integrity-rejects-published-zero-dividend-point-closes-after.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
