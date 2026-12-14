@@ -117,7 +117,8 @@
     "backend_restart_owner": "user",
     "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
     "fresh_process_evidence": [
-      "Fresh Python/WSL dry-run of original package 80d2e782 using 59 frozen assets -> planned_freeze bd52f286131a5caa4ec2c84dc33f8f11060ed79c353a448b3c8c31f413a05109; Hub REV_BUGS_ADVISORY_9C5BE2"
+      "Fresh Python/WSL dry-run of original package 80d2e782 using 59 frozen assets -> planned_freeze bd52f286131a5caa4ec2c84dc33f8f11060ed79c353a448b3c8c31f413a05109; Hub REV_BUGS_ADVISORY_9C5BE2",
+      "R2 supersedes the R1 dry run (REV_BUGS_ADVISORY_9C5BE2). Manifest 80d2e782 has neither an archived fitted processor nor its original conf.yaml. Read-only dry run returned unrecoverable (strategy_package_conf_yaml_missing), zero applicable plans and no writes. Real WSL probe with a two-factor fixture admitted width 2 once in memory, then skipped. Width 3 and unknown width were rejected."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "actual_changed_files",

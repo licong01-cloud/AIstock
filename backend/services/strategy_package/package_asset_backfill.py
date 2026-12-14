@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from numbers import Integral
 from typing import Any, Iterable, Mapping, Sequence
 
 from backend.services.trading_core.errors import (
@@ -15,10 +16,12 @@ from backend.services.trading_core.errors import (
 
 from .manifest import freeze_manifest
 from .frozen_runtime_self_check import (
+    FrozenRuntimeSelfCheckResult,
     FrozenRuntimeSelfCheckService,
     attach_runtime_asset_admission,
     runtime_asset_admission_status,
 )
+from .live_inference import _single_model_asset_for_runtime
 from .models import AlphaMode, FactorAsset, ModelAsset, StrategyPackageComponentRecord, StrategyPackageManifest
 from .package_asset import StrategyPackageAssetRecord, StrategyPackageAssetType
 from .package_asset_freeze import (
@@ -28,6 +31,7 @@ from .package_asset_freeze import (
     pickled_model_code_references_from_params_bytes,
 )
 from .repository import StrategyPackageRecord, StrategyPackageRepository, manifest_asset_keys, manifest_asset_ledger_covers
+from .runtime_schema import load_conf_yaml_bytes
 
 
 STATUS_SKIPPED_ALREADY_FROZEN = "skipped_already_frozen"
@@ -460,14 +464,17 @@ class PackageAssetBackfillService:
                     asset_count=len(_manifest_asset_keys(frozen_candidate)),
                     frozen_manifest=frozen_candidate,
                 )
-            if (reusable_assets and frozen_candidate.alpha_mode == AlphaMode.SINGLE_ALPHA
-                    and "runtime_asset_admission" not in frozen_candidate.source_evidence):
-                # A legacy package may outlive its originating QE workspace.
-                # Run the same admission probe against its original protected assets.
-                frozen_assets = PackageAssetFreezeResult(frozen_candidate, reusable_assets)
+            legacy_single = (
+                bool(reusable_assets) and frozen_candidate.alpha_mode == AlphaMode.SINGLE_ALPHA
+                and "runtime_asset_admission" not in frozen_candidate.source_evidence
+            )
+            if legacy_single:
+                frozen_assets = self._legacy_single_assets(frozen_candidate, reusable_assets)
             else:
                 frozen_assets = self.asset_freezer.freeze_manifest_assets(desired)
             self_check_result = self.frozen_runtime_self_check.assert_manifest_self_contained(frozen_assets.manifest)
+            if legacy_single:
+                self_check_result = self._verify_legacy_width(frozen_assets.manifest, self_check_result)
             admitted_manifest = attach_runtime_asset_admission(frozen_assets.manifest, self_check_result)
             if (
                 admitted_manifest.manifest_sha256 == record.manifest_sha256
@@ -508,6 +515,70 @@ class PackageAssetBackfillService:
                 "model_code_repair": _model_code_repair_payload(desired, admitted_manifest),
             },
         )
+
+    def _legacy_single_assets(
+        self, manifest: StrategyPackageManifest, assets: list[StrategyPackageAssetRecord],
+    ) -> PackageAssetFreezeResult:
+        model = _single_model_asset_for_runtime(manifest)
+        if model.preprocessor_asset is not None:
+            # The protected dataset will be materialized and probed with its model.
+            return PackageAssetFreezeResult(manifest, assets)
+
+        # Older freezers did not record whether a missing dataset was intentional.
+        source = self.asset_freezer._conf_yaml_bytes(manifest)
+        config = load_conf_yaml_bytes(source.data, source_uri=source.source_uri)
+        processors = config
+        for key in ("task", "dataset", "kwargs", "handler", "kwargs", "infer_processors"):
+            processors = processors.get(key) if isinstance(processors, Mapping) else None
+        if not isinstance(processors, list):
+            raise StrategyPackageValidationError(
+                "original inference processor contract is unknown",
+                context={"reason_code": "strategy_package_preprocessor_contract_unknown"},
+            )
+        if not processors:
+            return PackageAssetFreezeResult(manifest, assets)
+
+        # Preserve normal recovery of the fitted dataset paired to this exact weight.
+        recovered = self.asset_freezer.freeze_manifest_assets(manifest)
+        recovered_model = _single_model_asset_for_runtime(recovered.manifest)
+        if recovered_model.preprocessor_asset is None or recovered_model.sha256 != model.sha256:
+            raise StrategyPackageValidationError(
+                "original fitted dataset is missing for the frozen model",
+                context={"reason_code": "strategy_package_preprocessor_missing"},
+            )
+        return recovered
+
+    def _verify_legacy_width(
+        self, manifest: StrategyPackageManifest, result: FrozenRuntimeSelfCheckResult,
+    ) -> FrozenRuntimeSelfCheckResult:
+        width = result.model_expected_features
+        if width == 0:
+            # The generic probe reports zero even for fitted sklearn estimators.
+            # Its temporary workspace has expired. Resolve the same protected bytes
+            # again without consulting the originating QE workspace.
+            from backend.inference_engine import load_model_from_pkl
+
+            resolver = self.frozen_runtime_self_check.runtime_asset_resolver
+            source = resolver.load_frozen_source_for_strategy_package(manifest=manifest, package_id=manifest.package_id)
+            prepared = resolver.prepare_workspace(
+                package_id=manifest.package_id, manifest_sha256=manifest.manifest_sha256, source=source,
+            )
+            model, _, inner, _ = load_model_from_pkl(prepared.model_params_path)
+            width = getattr(model, "n_features_in_", getattr(inner, "n_features_in_", None))
+        if isinstance(width, bool) or not isinstance(width, Integral) or width <= 0:
+            raise StrategyPackageValidationError(
+                "frozen model has no verifiable input width",
+                context={"reason_code": "strategy_package_frozen_self_check_feature_count_unknown"},
+            )
+        delta = int(width) - result.factor_order_count
+        if delta:
+            raise StrategyPackageValidationError(
+                "frozen model input width differs from the prepared feature order",
+                context={"reason_code": "strategy_package_frozen_self_check_feature_count_mismatch",
+                         "model_expected_features": int(width), "factor_order_count": result.factor_order_count,
+                         "feature_count_delta": delta},
+            )
+        return replace(result, model_expected_features=int(width), feature_count_delta=delta)
 
     def _manifest_missing_pickled_model_code_assets(self, manifest: StrategyPackageManifest) -> bool:
         model_asset = manifest.model_asset if isinstance(manifest.model_asset, list) else [manifest.model_asset]
