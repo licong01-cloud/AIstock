@@ -126,7 +126,8 @@ def _start_existing_job(conn, job_id: uuid.UUID, summary: Dict[str, Any]) -> Non
         cur.execute(
             """
             UPDATE market.ingestion_jobs
-               SET status='running', started_at=COALESCE(started_at, NOW()), summary=%s
+               SET status='running', started_at=COALESCE(started_at, NOW()),
+                   summary=COALESCE(summary, '{}'::jsonb) || %s::jsonb
              WHERE job_id=%s
             """,
             (json.dumps(summary, ensure_ascii=False), job_id),
