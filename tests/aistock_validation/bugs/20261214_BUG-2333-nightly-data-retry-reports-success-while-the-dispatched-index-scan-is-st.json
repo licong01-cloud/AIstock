@@ -28,12 +28,18 @@
   ],
   "expected": "Report actual submitted retry datasets and job identifiers even when a later attempt is skipped. Pending or unproven retries should never produce an all-clear result. Do not treat a wait timeout as completed failure of active work. Preserve existing cooldown, waiting budgets, eligibility, alerts, real success and failure checks, funding and strategy logic. No new dispatch, DDL or service control.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2333-nightly-data-retry-reports-success-while-the-dispatched-index-scan-is-st.json"
+    ],
     "added_files": [],
     "changed_files": [
       "backend/ingestion/tdx_scheduler.py",
-      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py"
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2333-nightly-data-retry-reports-success-while-the-dispatched-index-scan-is-st.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/ingestion/tdx_scheduler.py",
@@ -111,11 +117,22 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "business_smoke_contract_id": "local_data_freshness",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/local-data/overview",
+    "fresh_process_evidence": [
+      "Fresh process PID 49740 imported persistent BUG-2333 backend/ingestion/tdx_scheduler.py SHA256 9e1383398b7181338f64257228b43d57a0bc1f836d90b06e67916adc6ad997d6. Real DEV aistock_dev:5433 parent and child job persistence and duplicate checks with isolated worker execution, synthetic wait expiry. Parent partial lists index_daily and the single real child job ID while child is running. Requested wait 600s and backoff 60s unchanged. Both DEV jobs rolled back and absent. Production only read, user restart pending. Hub REV_BUGS_DATA_PIPELINE_F560A4."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
