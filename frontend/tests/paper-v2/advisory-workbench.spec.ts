@@ -130,6 +130,37 @@ async function setup(page: Page, state: State) {
 }
 const main = (page: Page) => page.getByTestId("advisory-workbench");
 
+test("independent replay shows partial coverage, common days and missing archive", async ({ page }) => {
+  await setup(page, { seen: [] });
+  const runs = [223, 1].map((count, i) => ({
+    name: "回放包" + i, package_id: "package" + i, range_run_id: "run" + i, batch_id: "batch" + i,
+    group_id: snapshot, dataset_sha256: snapshot, start_trade_date: "2026-01-05", end_trade_date: "2026-12-04",
+    status: i ? "PARTIAL" : "COMPLETED", completed_day_count: count, trade_date_count: 223, has_archived_summary: false,
+  }));
+  await page.route("**/comparison/historical-ranges", route => json(route, runs));
+  await page.route("**/comparison/historical-ranges/returns?*", route => {
+    const ids = new URL(route.request().url()).searchParams.get("run_ids")?.split(",");
+    const metrics = { net: { sample_count: 1, avg_return_bps: 25 }, excess: { avg_return_bps: null }, status_counts: { EVALUABLE: 1 } };
+    return json(route, { cutoff: "2026-12-14", common_days: 0, cost: { buy_cost_bps: .95, sell_cost_bps: 5.95 },
+      items: runs.filter(r => ids?.includes(r.range_run_id)).map(r => ({ ...r, own: metrics, common: {
+        ...metrics, net: { sample_count: 0, avg_return_bps: null },
+      } })) });
+  });
+  await page.goto("/paper-v2/advisory");
+  await page.getByRole("button", { name: "独立回放对比" }).click();
+  const panel = page.getByRole("region", { name: "独立回放收益对比" });
+  await expect(panel.getByText("共同可评价 0 日", { exact: false })).toBeVisible();
+  const partial = panel.getByRole("row", { name: /回放包1/ });
+  await expect(partial).toContainText("1/223");
+  await expect(partial).toContainText("0.25%");
+  await expect(partial).toContainText("无记录");
+  await expect(partial.getByRole("cell", { name: "未知", exact: true })).toHaveCount(2);
+  await panel.getByText("选择回放运行及查看批次").click();
+  await panel.getByRole("checkbox", { name: /回放包1/ }).uncheck();
+  await expect(partial).toHaveCount(0);
+  await expect(panel.getByRole("row", { name: /回放包0/ })).toBeVisible();
+});
+
 // Only the observation payload is real archived evidence. Program shell metadata
 // is test transport and does not assert that this Program existed in 2025.
 async function historicalSetup(page: Page, mode: keyof typeof historicalReplay.cases, invalid = false) {

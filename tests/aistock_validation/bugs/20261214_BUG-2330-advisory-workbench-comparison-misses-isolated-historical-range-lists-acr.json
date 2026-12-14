@@ -6,7 +6,9 @@
     "backend/services/advisory_workbench/range_comparison.py",
     "backend/tests/advisory_workbench/test_range_comparison.py",
     "frontend/src/components/advisory/workbench/RangeComparison.tsx",
-    "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json"
+    "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json",
+    "backend/tests/advisory_workbench/test_api.py",
+    "frontend/tests/paper-v2/advisory-workbench.spec.ts"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2330",
@@ -36,7 +38,9 @@
     ],
     "changed_files": [
       "backend/routers/advisory_workbench.py",
-      "frontend/src/components/advisory/workbench/Comparison.tsx"
+      "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "backend/tests/advisory_workbench/test_api.py",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts"
     ],
     "changed_files_source": "planned_intake",
     "ownership": {
@@ -45,7 +49,9 @@
         "frontend/src/components/advisory/workbench/Comparison.tsx",
         "backend/services/advisory_workbench/range_comparison.py",
         "backend/tests/advisory_workbench/test_range_comparison.py",
-        "frontend/src/components/advisory/workbench/RangeComparison.tsx"
+        "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+        "backend/tests/advisory_workbench/test_api.py",
+        "frontend/tests/paper-v2/advisory-workbench.spec.ts"
       ],
       "impacted_modules": [
         "advisory.workbench",
@@ -86,6 +92,13 @@
           "primary_module": "advisory.ui",
           "risk_level": "medium",
           "rule_id": "advisory_mocked_ui"
+        },
+        {
+          "file": "backend/tests/advisory_workbench/test_api.py",
+          "impact_modules": [],
+          "primary_module": "advisory.workbench",
+          "risk_level": "medium",
+          "rule_id": "advisory_workbench_read_contracts"
         }
       ],
       "risk_levels": [
@@ -96,7 +109,9 @@
         "frontend/src/components/advisory/workbench/Comparison.tsx",
         "backend/services/advisory_workbench/range_comparison.py",
         "backend/tests/advisory_workbench/test_range_comparison.py",
-        "frontend/src/components/advisory/workbench/RangeComparison.tsx"
+        "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+        "backend/tests/advisory_workbench/test_api.py",
+        "frontend/tests/paper-v2/advisory-workbench.spec.ts"
       ],
       "unmatched_files": []
     },
@@ -105,7 +120,9 @@
       "frontend/src/components/advisory/workbench/Comparison.tsx",
       "backend/services/advisory_workbench/range_comparison.py",
       "backend/tests/advisory_workbench/test_range_comparison.py",
-      "frontend/src/components/advisory/workbench/RangeComparison.tsx"
+      "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+      "backend/tests/advisory_workbench/test_api.py",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
@@ -113,7 +130,9 @@
       "frontend/src/components/advisory/workbench/Comparison.tsx",
       "backend/services/advisory_workbench/range_comparison.py",
       "backend/tests/advisory_workbench/test_range_comparison.py",
-      "frontend/src/components/advisory/workbench/RangeComparison.tsx"
+      "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+      "backend/tests/advisory_workbench/test_api.py",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts"
     ]
   },
   "first_seen_at": "2026-12-14T10:44:57.801183Z",
@@ -142,8 +161,13 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/workbench/comparison/historical-ranges",
+    "fresh_process_evidence": [
+      "Shared f003224d seven-run readback in isolated worktree, 1 common date, own evaluable 211/208/195 and four 1-day runs; Hub REV_BUGS_ADVISORY_874DC5."
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "planned_scope",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
     "provisional": true,
@@ -177,9 +201,8 @@
     ],
     "reproduce_required": true,
     "reproduce_template": [
-      "Open the affected AIstock page/route.",
-      "Perform the visible user action that currently fails or looks wrong.",
-      "Verify the expected visible state, table, dialog, or form behavior."
+      "Open /paper-v2/advisory and choose independent replay comparison.",
+      "Select the shared dataset and trade-date grid. Verify 223-day and 1-day coverage, archived summary presence, and shared evaluable days."
     ],
     "schema_version": "aistock_ui_issue_intake_hints_v1",
     "scope_source": "inferred_from_module_route_and_changed_files",
@@ -191,9 +214,9 @@
       "frontend/src/components/advisory/workbench/RangeComparison.tsx"
     ],
     "ui_issue": true,
-    "ui_route": "/5.95",
+    "ui_route": "/paper-v2/advisory",
     "ui_routes": [
-      "/5.95"
+      "/paper-v2/advisory"
     ],
     "visual_acceptance_required": true
   },
