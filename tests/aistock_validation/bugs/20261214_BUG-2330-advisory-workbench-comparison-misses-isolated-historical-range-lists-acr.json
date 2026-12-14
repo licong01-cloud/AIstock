@@ -33,6 +33,16 @@
   ],
   "expected": "Read selected isolated batches, validate dataset and date-grid lineage, derive fixed-five-session metrics from immutable list membership, compare only common evaluable dates, expose missing and partial evidence in the workbench.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/routers/advisory_workbench.py",
+      "backend/services/advisory_workbench/range_comparison.py",
+      "backend/tests/advisory_workbench/test_api.py",
+      "backend/tests/advisory_workbench/test_range_comparison.py",
+      "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+      "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json"
+    ],
     "added_files": [
       "backend/services/advisory_workbench/range_comparison.py",
       "backend/tests/advisory_workbench/test_range_comparison.py",
@@ -40,11 +50,15 @@
     ],
     "changed_files": [
       "backend/routers/advisory_workbench.py",
-      "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "backend/services/advisory_workbench/range_comparison.py",
       "backend/tests/advisory_workbench/test_api.py",
-      "frontend/tests/paper-v2/advisory-workbench.spec.ts"
+      "backend/tests/advisory_workbench/test_range_comparison.py",
+      "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+      "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/routers/advisory_workbench.py",
@@ -169,11 +183,15 @@
       "Isolated TestClient GET /api/v1/advisory/workbench/comparison/historical-ranges and /returns returned HTTP 200, 1.44s; 7 rows, 673 lists, 0 archived summaries. Browser contract passed."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
-    "inference_basis": "planned_scope",
+    "inference_basis": "actual_changed_files",
     "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
