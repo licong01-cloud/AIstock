@@ -28,7 +28,9 @@
       "timestamp": "2026-12-14T10:44:57.801167Z"
     }
   ],
-  "evidence_uris": [],
+  "evidence_uris": [
+    "http://127.0.0.1:8765/api/v1/nodes/BUGS_ADVISORY"
+  ],
   "expected": "Read selected isolated batches, validate dataset and date-grid lineage, derive fixed-five-session metrics from immutable list membership, compare only common evaluable dates, expose missing and partial evidence in the workbench.",
   "file_scope_contract": {
     "added_files": [
@@ -161,9 +163,10 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/workbench/comparison/historical-ranges",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
     "fresh_process_evidence": [
-      "Shared f003224d seven-run readback in isolated worktree, 1 common date, own evaluable 211/208/195 and four 1-day runs; Hub REV_BUGS_ADVISORY_874DC5."
+      "Shared f003224d seven-run readback in isolated worktree, 1 common date, own evaluable 211/208/195 and four 1-day runs; Hub REV_BUGS_ADVISORY_874DC5.",
+      "Isolated TestClient GET /api/v1/advisory/workbench/comparison/historical-ranges and /returns returned HTTP 200, 1.44s; 7 rows, 673 lists, 0 archived summaries. Browser contract passed."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "planned_scope",
