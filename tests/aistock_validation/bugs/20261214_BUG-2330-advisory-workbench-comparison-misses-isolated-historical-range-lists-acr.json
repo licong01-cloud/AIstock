@@ -1,0 +1,379 @@
+{
+  "actual": "Seven native runs invisible on comparison page.",
+  "allowed_write_scope": [
+    "backend/routers/advisory_workbench.py",
+    "frontend/src/components/advisory/workbench/Comparison.tsx",
+    "frontend/src/components/advisory/workbench/Overview.tsx",
+    "backend/services/advisory_workbench/range_comparison.py",
+    "backend/tests/advisory_workbench/test_range_comparison.py",
+    "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+    "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json",
+    "backend/tests/advisory_workbench/test_api.py",
+    "frontend/tests/paper-v2/advisory-workbench.spec.ts"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2330",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-14T10:44:57.801183Z",
+  "description": "Seven native runs invisible on comparison page.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261214-09a1a76c026f",
+      "timestamp": "2026-12-14T10:44:57.801167Z"
+    }
+  ],
+  "evidence_uris": [
+    "http://127.0.0.1:8765/api/v1/nodes/BUGS_ADVISORY"
+  ],
+  "expected": "Read selected isolated batches, validate dataset and date-grid lineage, derive fixed-five-session metrics from immutable list membership, compare only common evaluable dates, expose missing and partial evidence in the workbench.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/routers/advisory_workbench.py",
+      "backend/services/advisory_workbench/range_comparison.py",
+      "backend/tests/advisory_workbench/test_api.py",
+      "backend/tests/advisory_workbench/test_range_comparison.py",
+      "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+      "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json",
+      "frontend/src/components/advisory/workbench/Overview.tsx"
+    ],
+    "added_files": [
+      "backend/services/advisory_workbench/range_comparison.py",
+      "backend/tests/advisory_workbench/test_range_comparison.py",
+      "frontend/src/components/advisory/workbench/RangeComparison.tsx"
+    ],
+    "changed_files": [
+      "backend/routers/advisory_workbench.py",
+      "backend/services/advisory_workbench/range_comparison.py",
+      "backend/tests/advisory_workbench/test_api.py",
+      "backend/tests/advisory_workbench/test_range_comparison.py",
+      "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts",
+      "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json",
+      "frontend/src/components/advisory/workbench/Overview.tsx"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/routers/advisory_workbench.py",
+        "frontend/src/components/advisory/workbench/Comparison.tsx",
+        "frontend/src/components/advisory/workbench/Overview.tsx",
+        "backend/services/advisory_workbench/range_comparison.py",
+        "backend/tests/advisory_workbench/test_range_comparison.py",
+        "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+        "backend/tests/advisory_workbench/test_api.py",
+        "frontend/tests/paper-v2/advisory-workbench.spec.ts"
+      ],
+      "impacted_modules": [
+        "advisory.workbench",
+        "advisory.ui"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/routers/advisory_workbench.py",
+          "impact_modules": [],
+          "primary_module": "advisory.workbench",
+          "risk_level": "medium",
+          "rule_id": "advisory_workbench_read_contracts"
+        },
+        {
+          "file": "frontend/src/components/advisory/workbench/Comparison.tsx",
+          "impact_modules": [],
+          "primary_module": "advisory.ui",
+          "risk_level": "medium",
+          "rule_id": "advisory_mocked_ui"
+        },
+        {
+          "file": "frontend/src/components/advisory/workbench/Overview.tsx",
+          "impact_modules": [],
+          "primary_module": "advisory.ui",
+          "risk_level": "medium",
+          "rule_id": "advisory_mocked_ui"
+        },
+        {
+          "file": "backend/services/advisory_workbench/range_comparison.py",
+          "impact_modules": [],
+          "primary_module": "advisory.workbench",
+          "risk_level": "medium",
+          "rule_id": "advisory_workbench_read_contracts"
+        },
+        {
+          "file": "backend/tests/advisory_workbench/test_range_comparison.py",
+          "impact_modules": [],
+          "primary_module": "advisory.workbench",
+          "risk_level": "medium",
+          "rule_id": "advisory_workbench_read_contracts"
+        },
+        {
+          "file": "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+          "impact_modules": [],
+          "primary_module": "advisory.ui",
+          "risk_level": "medium",
+          "rule_id": "advisory_mocked_ui"
+        },
+        {
+          "file": "backend/tests/advisory_workbench/test_api.py",
+          "impact_modules": [],
+          "primary_module": "advisory.workbench",
+          "risk_level": "medium",
+          "rule_id": "advisory_workbench_read_contracts"
+        }
+      ],
+      "risk_levels": [
+        "medium"
+      ],
+      "suggested_scope": [
+        "backend/routers/advisory_workbench.py",
+        "frontend/src/components/advisory/workbench/Comparison.tsx",
+        "frontend/src/components/advisory/workbench/Overview.tsx",
+        "backend/services/advisory_workbench/range_comparison.py",
+        "backend/tests/advisory_workbench/test_range_comparison.py",
+        "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+        "backend/tests/advisory_workbench/test_api.py",
+        "frontend/tests/paper-v2/advisory-workbench.spec.ts"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/routers/advisory_workbench.py",
+      "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/Overview.tsx",
+      "backend/services/advisory_workbench/range_comparison.py",
+      "backend/tests/advisory_workbench/test_range_comparison.py",
+      "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+      "backend/tests/advisory_workbench/test_api.py",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/routers/advisory_workbench.py",
+      "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/Overview.tsx",
+      "backend/services/advisory_workbench/range_comparison.py",
+      "backend/tests/advisory_workbench/test_range_comparison.py",
+      "frontend/src/components/advisory/workbench/RangeComparison.tsx",
+      "backend/tests/advisory_workbench/test_api.py",
+      "frontend/tests/paper-v2/advisory-workbench.spec.ts"
+    ]
+  },
+  "first_seen_at": "2026-12-14T10:44:57.801183Z",
+  "fix_branch": null,
+  "fix_commit": null,
+  "fixed_at": null,
+  "github_issue_number": 7622,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7622",
+  "last_seen_at": "2026-12-14T10:44:57.801183Z",
+  "module": "watchlist",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "advisory_workbench_backend",
+    "advisory_mocked_ui",
+    "advisory_workbench_ui",
+    "advisory_historical_range_ui",
+    "l0"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
+    "fresh_process_evidence": [
+      "Shared f003224d seven-run readback in isolated worktree, 1 common date, own evaluable 211/208/195 and four 1-day runs; Hub REV_BUGS_ADVISORY_874DC5.",
+      "Isolated TestClient GET /api/v1/advisory/workbench/comparison/historical-ranges and /returns returned HTTP 200, 1.44s; 7 rows, 673 lists, 0 archived summaries. Browser contract passed.",
+      "R2 isolated TestClient GET options and returns both HTTP 200. Seven f003224d runs remained in one verified group with 673 lists, 1 common day and 0 archived summaries. DEV read-only PostgreSQL CTE verified 222 COMPLETE and 1 VALID_NO_CANDIDATE as 223 successful days, 222 evaluable. Chromium verified research-only selection and clearing of empty results."
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": false,
+    "runtime_identity_match": "pending",
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "status": "open",
+  "suspected_modules": [
+    "watchlist"
+  ],
+  "title": "Advisory workbench comparison misses isolated historical range lists across frozen batches",
+  "trigger_condition": {
+    "fingerprint": "09a1a76c026ffa545252e7d7",
+    "source_event_id": "FE-20261214-09a1a76c026f"
+  },
+  "ui_intake_hints": {
+    "labels": [
+      "bug",
+      "ui",
+      "module:watchlist",
+      "type:bug"
+    ],
+    "recommended_verification": [
+      "l0"
+    ],
+    "reproduce_required": true,
+    "reproduce_template": [
+      "Open /paper-v2/advisory and choose independent replay comparison.",
+      "Select the shared dataset and trade-date grid. Verify 223-day and 1-day coverage, archived summary presence, and shared evaluable days."
+    ],
+    "schema_version": "aistock_ui_issue_intake_hints_v1",
+    "scope_source": "inferred_from_module_route_and_changed_files",
+    "ui_component_scope": [
+      "backend/routers/advisory_workbench.py",
+      "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/Overview.tsx",
+      "backend/services/advisory_workbench/range_comparison.py",
+      "backend/tests/advisory_workbench/test_range_comparison.py",
+      "frontend/src/components/advisory/workbench/RangeComparison.tsx"
+    ],
+    "ui_issue": true,
+    "ui_route": "/paper-v2/advisory",
+    "ui_routes": [
+      "/paper-v2/advisory"
+    ],
+    "visual_acceptance_required": true
+  },
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "watchlist",
+        "advisory_workbench",
+        "advisory_mocked",
+        "advisory_historical_range"
+      ],
+      "plans": [
+        "advisory_workbench_backend",
+        "advisory_mocked_ui",
+        "advisory_workbench_ui",
+        "advisory_historical_range_ui"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Use inferred UI route/scope to avoid broad repo scans; validate with frontend tsc and focused E2E when available.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "watchlist",
+          "advisory_workbench",
+          "advisory_mocked",
+          "advisory_historical_range"
+        ],
+        "plans": [
+          "advisory_workbench_backend",
+          "advisory_mocked_ui",
+          "advisory_workbench_ui",
+          "advisory_historical_range_ui"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

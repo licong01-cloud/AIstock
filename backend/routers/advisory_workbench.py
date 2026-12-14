@@ -12,6 +12,7 @@ from backend.services.advisory_workbench.quotes import quote_service
 from backend.services.advisory_workbench.recommendations import RecommendationReturns
 from backend.services.advisory_workbench.brief import BriefService
 from backend.services.advisory_workbench.comparison_service import ComparisonService
+from backend.services.advisory_workbench.range_comparison import RangeComparison
 from backend.services.advisory_workbench.history import HistoryService
 
 router = APIRouter(prefix="/workbench", tags=["advisory-workbench"])
@@ -62,6 +63,16 @@ def comparison(force_refresh: bool = False, filters=Depends(comparison_args), se
 @router.get('/comparison/series')
 def comparison_series(force_refresh: bool = False, filters=Depends(comparison_args), service=Depends(get_comparison)):
     return invoke(service.get, series=True, force_refresh=force_refresh, **filters)
+
+
+@router.get('/comparison/historical-ranges')
+def historical_range_options():
+    return invoke(RangeComparison().options)
+
+
+@router.get('/comparison/historical-ranges/returns')
+def historical_range_returns(run_ids: str = Query(..., min_length=1, max_length=3400)):
+    return invoke(RangeComparison().get, run_ids)
 
 
 @router.get('/programs/{program_id}/returns')

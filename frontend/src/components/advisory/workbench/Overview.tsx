@@ -41,6 +41,6 @@ export default function Overview({ refresh, onRefresh }: { refresh: number; onRe
         <footer><span>推荐与持续跟踪</span><Link href={`/paper-v2/advisory?program_id=${encodeURIComponent(card.program.program_id)}`}>查看详情 →</Link></footer>
       </article>)}
     </section>
-    {!!data?.items.length && <Comparison key={status} programs={data.items.map(c => c.program)} status={status} refresh={refresh} />}
+    <Comparison key={status} programs={data?.items.map(c => c.program) ?? []} status={status} refresh={refresh} />
   </>;
 }
