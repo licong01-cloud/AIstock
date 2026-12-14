@@ -61,10 +61,18 @@ def previous_signal_episodes(previous_list, previous_items, financial_episodes):
             raise ValueError("saved recommendation state hash changed")
         return restore_episodes(state["episodes"])
     financial = {e.symbol: e for e in financial_episodes if e.status == "ACTIVE"}
+    members = [item for item in previous_items if membership(asdict(item)) == "IN_SCOPE"]
+    if previous_list is not None and len(members) > previous_list.target_count:
+        # Legacy lists published every entry candidate before the target open.
+        # Keep occupied seats and admit pending names in their published order of rank.
+        held = [item for item in members if item.action != "WATCH"]
+        pending = [item for item in members if item.action == "WATCH"]
+        vacancies = previous_list.target_count - len(held)
+        if vacancies < 0 or any(item.rank is None for item in pending):
+            raise ValueError("legacy list cannot resolve occupied seats and ranked pending entries")
+        members = held + sorted(pending, key=lambda item: (item.rank, item.symbol))[:vacancies]
     result = []
-    for item in previous_items:
-        if membership(asdict(item)) != "IN_SCOPE":
-            continue
+    for item in members:
         old = financial.get(item.symbol)
         result.append(AdvisoryTransitionEpisodeV1(
             episode_id=old.episode_id if old else "sigep_" + canonical_json_sha256(
