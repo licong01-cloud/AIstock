@@ -28,12 +28,18 @@
   ],
   "expected": "Reconcile the latest eligible successful Go completion per dataset and trading day with deterministic ties. Skip already proven dates, keep uncovered dates of older ranges, preserve completeness proof and existing cadence, and never use an older completion to overwrite a later failure. No quote or schedule changes outside the existing audit repair contract, DDL or process control.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2332-go-refresh-reconciliation-rewrites-the-same-day-for-overlapping-successf.json"
+    ],
     "added_files": [],
     "changed_files": [
       "backend/ingestion/tdx_scheduler.py",
-      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py"
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2332-go-refresh-reconciliation-rewrites-the-same-day-for-overlapping-successf.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/ingestion/tdx_scheduler.py",
@@ -111,11 +117,22 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "business_smoke_contract_id": "local_data_freshness",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/local-data/overview",
+    "fresh_process_evidence": [
+      "Fresh PID 51696 loaded the persistent BUG-2332 backend/ingestion/tdx_scheduler.py SHA256 a2d27babf1a1b18b9e722d8335546bc73cecffe5f377fc93d12d5fe6ff3eed4e. Production read-only observed 5223 rows with 5219 expected trading symbols and zero incomplete. Real DEV aistock_dev:5433 reconciliation and audit SQL, 2 sweeps with one resulting proof and stable ctid on repeat. A separate later failed receipt was preserved. Three job IDs, two audit records and one target rolled back to zero. Read-only production preview selects the 16:10 job only. No backend restart. Hub REV_BUGS_DATA_PIPELINE_328FC4."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
