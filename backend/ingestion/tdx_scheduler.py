@@ -2476,6 +2476,8 @@ class TDXScheduler:
         mode: str,
         triggered_by: str,
         options: Dict[str, Any],
+        *,
+        on_duplicate: Optional[Callable[[], None]] = None,
     ) -> uuid.UUID:
         run_id = uuid.uuid4()
         ds_lower = (dataset or "").strip().lower()
@@ -2489,6 +2491,8 @@ class TDXScheduler:
                 mode,
                 "duplicate_running",
             )
+            if on_duplicate is not None:
+                on_duplicate()
             return run_id
 
         # Composite dataset: sw_sector = sw_index_classify + sw_index_member + sw_daily
@@ -5091,7 +5095,19 @@ class TDXScheduler:
 
                         # Recovery must not advance the canonical schedule's
                         # last_run_at and suppress the next nominal fire.
-                        self._submit_ingestion(None, ds, retry_mode, "auto_retry", retry_opts)
+                        self._submit_ingestion(
+                            None, ds, retry_mode, "auto_retry", retry_opts,
+                            on_duplicate=lambda item=entry: item.update(retry_status="skipped_duplicate_recent"),
+                        )
+                        if entry.get("retry_status") == "skipped_duplicate_recent":
+                            break
+                        # Count submissions when accepted, independently of later
+                        # recovery, timeouts or duplicate suppression on the next pass.
+                        if ds not in retried:
+                            retried.append(ds)
+                        entry["retry_attempts"] = attempt + 1
+                        if retry_opts.get("job_id"):
+                            entry.setdefault("retry_job_ids", []).append(retry_opts["job_id"])
 
                         # Wait for this job to complete (10 min timeout)
                         key = f"ingestion:{ds}:{retry_mode}"
@@ -5102,11 +5118,14 @@ class TDXScheduler:
                                 _log.info("auto-retry L%d: %s attempt %d completed",
                                           layer_idx, ds, attempt + 1)
                             except TimeoutError as wait_exc:
-                                if ds == "adj_factor" and not fut.done():
-                                    entry["retry_status"] = "waiting_active"
-                                    _log.info("adj_factor history owner remains active; preserve it without duplicate retry")
-                                    break
-                                _log.warning("auto-retry L%d: %s failed: %s", layer_idx, ds, wait_exc)
+                                if not fut.done():
+                                    entry["wait_timed_out"] = True
+                                    _log.info("auto-retry L%d: %s still active after wait timeout", layer_idx, ds)
+                                    if ds == "adj_factor":
+                                        entry["retry_status"] = "waiting_active"
+                                        break
+                                else:
+                                    _log.warning("auto-retry L%d: %s wait failed: %s", layer_idx, ds, wait_exc)
                             except Exception as wait_exc:
                                 _log.warning("auto-retry L%d: %s attempt %d wait failed: %s",
                                             layer_idx, ds, attempt + 1, wait_exc)
@@ -5152,7 +5171,6 @@ class TDXScheduler:
                                         )
                                         break
                                     recovered = True
-                                    retried.append(ds)
                                     entry["retry_status"] = "recovered"
                                     entry["retry_attempts"] = attempt + 1
                                     break
@@ -5170,7 +5188,6 @@ class TDXScheduler:
                                         entry["retry_status"] = "delayed_no_update"
                                         entry["retry_attempts"] = attempt + 1
                                         entry["retry_after_minutes"] = _AUTO_RETRY_DELAY_MINUTES
-                                        retried.append(ds)
                                         delayed.append(ds)
                                         _log.info(
                                             "auto-retry L%d: %s produced no rows; delayed next retry by %dmin",
@@ -5256,7 +5273,6 @@ class TDXScheduler:
                         })
                         entry["retry_status"] = "exhausted"
                         entry["retry_attempts"] = _MAX_RETRY_ATTEMPTS
-                        retried.append(ds)
 
                         # Schedule one-shot delayed retry for datasets with
                         # known API late-publish patterns (T+1 delay).
@@ -5283,7 +5299,13 @@ class TDXScheduler:
             errors.append({"dataset": "_scan", "error": str(exc)})
 
         # ── 写入报告 ────────────────────────────────────────────────
-        overall = "ok" if not errors and not retried and not delayed else ("partial" if (retried or delayed) else "failed")
+        unresolved = any(not item["is_fresh"] or item["action"] == "retry" for item in report_rows)
+        if errors and not (retried or delayed):
+            overall = "failed"
+        elif retried or delayed or unresolved:
+            overall = "partial"
+        else:
+            overall = "ok"
         summary = {
             "dataset": "_auto_retry_stale",
             "mode": "check_and_retry",
