@@ -339,6 +339,172 @@ def test_fixed_time_schedules_use_authoritative_china_timezone(
     assert next_run_cn.time().replace(tzinfo=None) == expected_time
 
 
+@pytest.fixture
+def next_run_scheduler(monkeypatch, tmp_path):
+    monkeypatch.setattr(scheduler_module, "DEFAULT_TEST_OUTPUT_DIR", tmp_path)
+    scheduler = TDXScheduler()
+    updates = []
+    submissions = []
+    scheduler._execute = lambda *_a, **_kw: None
+    scheduler._recent_dataset_submission_exists = lambda *_: False
+    scheduler._is_trading_day = lambda _: True
+    scheduler._compute_auto_range = lambda _: (dt.date(2026, 12, 14),) * 2
+    scheduler._submit_ingestion = scheduler._submit_testing = lambda *args: submissions.append(args)
+    scheduler._update_ingestion_schedule = lambda sid, **kw: updates.append(("ingestion", sid, kw))
+    scheduler._update_testing_schedule = lambda sid, **kw: updates.append(("testing", sid, kw))
+    monkeypatch.setattr(scheduler_module.time, "sleep", lambda _: scheduler._stop_event.set())
+
+    def tick():
+        scheduler._stop_event.clear()
+        scheduler._run_loop()
+
+    yield scheduler, updates, submissions, tick
+    scheduler.shutdown()
+
+
+def _next_run_row(frequency="1h", **options):
+    return dict(schedule_id="a", dataset="stock_basic", mode="incremental", frequency=frequency, options=options)
+
+
+@pytest.mark.parametrize(
+    ("kind", "row"),
+    [
+        ("ingestion", _next_run_row()),
+        ("ingestion", _next_run_row("daily", at="18:31")),
+        ("ingestion", _next_run_row("weekly", day_of_week="saturday", at="10:00")),
+        ("testing", _next_run_row("15m")),
+    ],
+)
+def test_next_run_written_after_real_job_advances(next_run_scheduler, kind, row):
+    scheduler, updates, submissions, tick = next_run_scheduler
+    schedules = ([row], []) if kind == "testing" else ([], [row])
+    scheduler._update_jobs(*schedules)
+    job = scheduler._jobs["a"]
+    updates.clear()
+    job.next_run = dt.datetime.now() - dt.timedelta(seconds=5)
+    tick()
+    expected = scheduler_module._coerce_datetime(job.next_run)
+    assert expected > scheduler_module._now()
+    assert [u for u in updates if "next_run" in u[2]] == [(kind, "a", {"next_run": expected})]
+    assert updates[0][2]["last_status"] == "queued"
+    updates.clear()
+    scheduler._update_jobs(*schedules)
+    tick()
+    assert not updates
+    assert len(submissions) == 1
+
+
+@pytest.mark.parametrize("result", ["duplicate_running", "duplicate_recent", "not_saturday", "failed"])
+def test_next_run_preserves_skipped_or_failed_submission(next_run_scheduler, result):
+    scheduler, updates, submissions, tick = next_run_scheduler
+    row = _next_run_row()
+    if result == "not_saturday":
+        row["dataset"] = "_weekend_compensation"
+        scheduler._weekend_compensation_due = lambda: False
+    elif result == "failed":
+        def fail(*_args, **_kwargs):
+            raise ValueError("failed")
+
+        scheduler._submit_ingestion = fail
+    scheduler._tracker.is_running = lambda _: result == "duplicate_running"
+    scheduler._recent_dataset_submission_exists = lambda *_: result == "duplicate_recent"
+    scheduler._update_jobs([], [row])
+    updates.clear()
+    scheduler._jobs["a"].next_run = dt.datetime.now() - dt.timedelta(seconds=5)
+    tick()
+    assert not submissions
+    assert updates[0][2]["last_status"] == ("failed" if result == "failed" else "skipped")
+    assert updates[0][2]["last_error"] == result
+    assert "next_run" not in updates[0][2]
+    assert updates[1:] == [("ingestion", "a", {"next_run": scheduler._next_run_for("a")})]
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_next_run_does_not_publish_retired_job(next_run_scheduler, replace):
+    scheduler, updates, _, tick = next_run_scheduler
+    scheduler._update_jobs([], [_next_run_row()])
+    old = scheduler._jobs["a"]
+    old.next_run = dt.datetime.now() - dt.timedelta(seconds=5)
+    scheduler._submit_ingestion = lambda *_: scheduler._update_jobs([], [_next_run_row("4h")] if replace else [])
+    updates.clear()
+    tick()
+    projected = [u[2]["next_run"] for u in updates if "next_run" in u[2]]
+    assert projected == ([scheduler._next_run_for("a")] if replace else [])
+    assert old is not scheduler._jobs.get("a")
+
+
+def test_next_run_retries_projection_without_resubmission(next_run_scheduler, monkeypatch):
+    scheduler, updates, submissions, tick = next_run_scheduler
+    scheduler._update_jobs([], [_next_run_row(), dict(_next_run_row(), schedule_id="b")])
+    updates.clear()
+    for job in scheduler._jobs.values():
+        job.next_run = dt.datetime.now() - dt.timedelta(seconds=5)
+    write = scheduler._update_ingestion_schedule
+    failed = []
+
+    def fail_once(sid, **fields):
+        if sid == "a" and "next_run" in fields and not failed:
+            failed.append(sid)
+            raise RuntimeError("temporary write failure")
+        write(sid, **fields)
+
+    scheduler._update_ingestion_schedule = fail_once
+    monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: 100.0)
+    tick()
+    tick()
+    assert failed == ["a"]
+    assert [u[1] for u in updates if "next_run" in u[2]] == ["b"]
+    monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: 160.0)
+    tick()
+    tick()
+    assert [u[1] for u in updates if "next_run" in u[2]] == ["b", "a"]
+    assert updates[-1][2] == {"next_run": scheduler._next_run_for("a")}
+    assert len(submissions) == 2
+
+
+@pytest.mark.parametrize("kind", ["testing", "ingestion", "failed"])
+def test_manual_submission_does_not_republish_expired_next_run(next_run_scheduler, kind):
+    scheduler, updates, _, _ = next_run_scheduler
+    row = _next_run_row()
+    scheduler._update_jobs(*(([row], []) if kind == "testing" else ([], [row])))
+    scheduler._fetchall = lambda *_: []
+    job = scheduler._jobs["a"]
+    expired = job.next_run = dt.datetime.now() - dt.timedelta(seconds=5)
+    updates.clear()
+    if kind == "testing":
+        scheduler.run_testing_for_schedule("a")
+    elif kind == "ingestion":
+        scheduler.run_ingestion_for_schedule("a", "stock_basic", "incremental")
+    else:
+        def fail(*_):
+            raise ValueError("failed")
+
+        scheduler._submit_ingestion = fail
+        with pytest.raises(ValueError, match="failed"):
+            scheduler.run_ingestion_for_schedule("a", "stock_basic", "incremental")
+    assert job.next_run == expired
+    assert len(updates) == 1 and "next_run" not in updates[0][2]
+    assert updates[0][2]["last_status"] == ("failed" if kind == "failed" else "queued")
+
+
+def test_next_run_publishes_completed_jobs_when_later_callback_raises(next_run_scheduler):
+    scheduler, updates, _, tick = next_run_scheduler
+    scheduler._update_jobs([], [_next_run_row(), dict(_next_run_row(), schedule_id="b")])
+    updates.clear()
+    scheduler._jobs["a"].next_run = dt.datetime.now() - dt.timedelta(seconds=10)
+    scheduler._jobs["b"].next_run = dt.datetime.now() - dt.timedelta(seconds=5)
+
+    def fail():
+        raise RuntimeError("second callback failed")
+
+    scheduler._jobs["b"].job_func = fail
+    tick()
+    assert scheduler._jobs["b"].last_run is None
+    assert [u for u in updates if "next_run" in u[2]] == [
+        ("ingestion", "a", {"next_run": scheduler._next_run_for("a")})
+    ]
+
+
 def test_default_schedule_catalog_rejects_mode_insensitive_duplicate(monkeypatch):
     duplicate = dict(next(item for item in _DEFAULT_SCHEDULES if item["dataset"] == "stock_basic"))
     duplicate["mode"] = "incremental"

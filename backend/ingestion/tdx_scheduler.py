@@ -329,6 +329,8 @@ class TDXScheduler:
         self._stop_event = threading.Event()
         self._jobs: Dict[str, schedule.Job] = {}
         self._job_snapshots: Dict[str, str] = {}
+        self._published_next_runs: dict[str, dt.datetime] = {}
+        self._next_run_retry_at: dict[str, float] = {}
         self._lock = threading.RLock()
         self._tracker = _FutureTracker()
         self._delayed_retry_keys: set[str] = set()
@@ -497,7 +499,34 @@ class TDXScheduler:
                 self._scheduler.run_pending()
             except Exception as exc:  # noqa: BLE001
                 _logger.error("run_pending error: %s", exc)
+            finally:
+                self._publish_advanced_next_runs()
             time.sleep(1)
+
+    def _publish_advanced_next_runs(self) -> None:
+        # schedule.Job.run advances next_run only *after* the callback returns.
+        # Re-read live registrations under the refresh lock. A replaced job must
+        # never overwrite its successor's time, even if it fired in this tick.
+        with self._lock:
+            for schedule_id, job in self._jobs.items():
+                if job.last_run is None or self._published_next_runs.get(schedule_id) == job.next_run:
+                    continue
+                if time.monotonic() < self._next_run_retry_at.get(schedule_id, 0.0):
+                    continue
+                try:
+                    write = (
+                        self._update_testing_schedule
+                        if f"testing:{schedule_id}" in job.tags
+                        else self._update_ingestion_schedule
+                    )
+                    # A worker may already have completed. Only project the time.
+                    write(schedule_id, next_run=self._next_run_for(schedule_id))
+                except Exception:  # noqa: BLE001 - retry metadata, never the dispatch.
+                    self._next_run_retry_at[schedule_id] = time.monotonic() + 30
+                    _logger.exception("next_run_at update failed for schedule %s", schedule_id)
+                    continue
+                self._published_next_runs[schedule_id] = job.next_run
+                self._next_run_retry_at.pop(schedule_id, None)
 
     def _refresh_loop(self, interval: int) -> None:
         if int(interval) <= 0:
@@ -1932,6 +1961,8 @@ class TDXScheduler:
 
     def _cancel_job(self, schedule_id: str) -> None:
         job = self._jobs.pop(schedule_id, None)
+        self._published_next_runs.pop(schedule_id, None)
+        self._next_run_retry_at.pop(schedule_id, None)
         if job:
             try:
                 self._scheduler.cancel_job(job)
@@ -1971,7 +2002,9 @@ class TDXScheduler:
     def run_testing_for_schedule(self, schedule_id: uuid.UUID, triggered_by: str = "manual") -> uuid.UUID:
         sched_id = str(schedule_id)
         run_id = self._submit_testing(sched_id, triggered_by, {})
-        self._update_testing_schedule(sched_id, last_status="queued", next_run=self._next_run_for(sched_id))
+        # Manual submissions do not change cadence. A concurrent scheduled
+        # callback may still have the expired timestamp in memory.
+        self._update_testing_schedule(sched_id, last_status="queued")
         return run_id
 
     def run_ingestion_now(
@@ -2013,10 +2046,9 @@ class TDXScheduler:
                 sched_id,
                 last_status="failed",
                 last_error=str(exc),
-                next_run=self._next_run_for(sched_id),
             )
             raise
-        self._update_ingestion_schedule(sched_id, last_status="queued", next_run=self._next_run_for(sched_id))
+        self._update_ingestion_schedule(sched_id, last_status="queued")
         return run_id
 
 
@@ -2031,7 +2063,6 @@ class TDXScheduler:
                 schedule_id,
                 last_run=_now(),
                 last_status="queued",
-                next_run=self._next_run_for(schedule_id),
             )
 
     # ------------------------------------------------------------------
@@ -2314,7 +2345,6 @@ class TDXScheduler:
                     last_run=_now(),
                     last_status="skipped",
                     last_error="not_saturday",
-                    next_run=self._next_run_for(schedule_id),
                 )
             return
 
@@ -2335,7 +2365,6 @@ class TDXScheduler:
                     schedule_id,
                     last_status="skipped",
                     last_error="duplicate_running",
-                    next_run=self._next_run_for(schedule_id),
                 )
             return
         if self._recent_dataset_submission_exists(dataset, mode):
@@ -2344,7 +2373,6 @@ class TDXScheduler:
                     schedule_id,
                     last_status="skipped",
                     last_error="duplicate_recent",
-                    next_run=self._next_run_for(schedule_id),
                 )
             return
 
@@ -2366,7 +2394,6 @@ class TDXScheduler:
                                     schedule_id,
                                     last_run=_now(),
                                     last_status="skip_non_trade",
-                                    next_run=self._next_run_for(schedule_id),
                                 )
                             return
                         # else: data is stale → proceed with sync
@@ -2435,7 +2462,6 @@ class TDXScheduler:
                     last_run=_now(),
                     last_status="failed",
                     last_error=str(exc),
-                    next_run=self._next_run_for(schedule_id),
                 )
             return
         if schedule_id:
@@ -2443,7 +2469,6 @@ class TDXScheduler:
                 schedule_id,
                 last_run=_now(),
                 last_status="queued",
-                next_run=self._next_run_for(schedule_id),
             )
 
     def _submit_testing(
@@ -5349,7 +5374,6 @@ class TDXScheduler:
                     last_run=start_ts,
                     last_status="skipped",
                     last_error="not_saturday",
-                    next_run=self._next_run_for(schedule_id),
                 )
             return
 
