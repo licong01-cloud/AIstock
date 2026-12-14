@@ -650,12 +650,94 @@ def _go_audit_sweep_scheduler(job_rows, audit_max):
         if "FROM market.ingestion_jobs" in sql:
             return job_rows
         if "dataset_date_refresh_audit" in sql:
-            return [{"unproven_dates": 0 if audit_max is not None and audit_max >= params[1] else 1}]
+            day = params[1]
+            return [{"cal_date": day, "proven": audit_max is not None and audit_max >= day,
+                     "superseded": False}]
         raise AssertionError(f"unexpected SQL: {sql[:80]}")
 
     scheduler._fetchall = _fetchall
     scheduler._record_refresh_audit_from_table_range = lambda **kwargs: recorded.append(kwargs)
     return scheduler, recorded
+
+
+def _go_job(job_id, start, end, dataset="kline_daily_raw"):
+    return {"job_id": job_id, "summary": {
+        "dataset": dataset, "start_date": start.isoformat(), "end_date": end.isoformat(), "via": "go_init",
+    }}
+
+
+def _go_audit_history(jobs, evidence, *, incomplete=(), protected=()):
+    scheduler = TDXScheduler.__new__(TDXScheduler)
+    writes, cleared = [], []
+
+    def fetch(sql, params=()):
+        if "dataset_date_refresh_audit" not in sql:
+            return jobs
+        start, end, dataset, job_id = params
+        days = (start + dt.timedelta(days=i) for i in range((end - start).days + 1))
+        return [{"cal_date": day, "proven": evidence.get((dataset, day)) == job_id,
+                 "superseded": day in protected} for day in days if day.weekday() < 5]
+
+    def record(dataset, job_id, start_date, end_date, **_kwargs):
+        writes.append((job_id, start_date, end_date))
+        if job_id in incomplete:
+            return False
+        for i in range((end_date - start_date).days + 1):
+            evidence[dataset, start_date + dt.timedelta(days=i)] = job_id
+        return True
+
+    scheduler._fetchall = fetch
+    scheduler._record_refresh_audit_from_table_range = record
+    scheduler._execute = lambda _sql, params: cleared.append(params[1])
+    return scheduler, writes, cleared
+
+
+@pytest.mark.parametrize("existing", ["older", "latest", None])
+def test_go_audit_reconcile_overlapping_day_has_one_stable_owner(existing):
+    day = dt.date(2026, 12, 14)
+    key = ("kline_daily_raw", day)
+    jobs = [_go_job("latest", day, day), _go_job("older", day, day)]
+    jobs[0]["summary"] = json.dumps(dict(jobs[0]["summary"], dataset="", data_kind="kline_daily_raw_go"))
+    evidence = {key: existing}
+    scheduler, writes, _ = _go_audit_history(jobs, evidence)
+    for _ in range(2):
+        scheduler._last_go_audit_reconcile_sweep = None
+        scheduler._reconcile_go_job_refresh_audit()
+        assert evidence[key] == "latest"
+    assert writes == ([] if existing == "latest" else [("latest", day, day)])
+
+
+def test_go_audit_reconcile_keeps_uncovered_dates_and_separate_datasets():
+    first, second, third, fourth = (dt.date(2026, 12, n) for n in range(14, 18))
+    jobs = [_go_job("latest", second, second), _go_job("older", first, fourth),
+            _go_job("minute", second, second, "kline_minute_raw")]
+    evidence = {("kline_daily_raw", third): "older"}
+    scheduler, writes, cleared = _go_audit_history(jobs, evidence)
+    scheduler._reconcile_go_job_refresh_audit()
+    assert writes == [("latest", second, second), ("older", first, first), ("older", fourth, fourth),
+                      ("minute", second, second)]
+    assert "older" not in cleared
+    writes.clear()
+    scheduler._last_go_audit_reconcile_sweep = None
+    scheduler._reconcile_go_job_refresh_audit()
+    assert not writes
+
+
+def test_go_audit_reconcile_does_not_fall_back_after_failed_validation():
+    day = dt.date(2026, 12, 14)
+    jobs = [_go_job("latest", day, day), _go_job("older", day, day)]
+    scheduler, writes, cleared = _go_audit_history(jobs, {}, incomplete={"latest"})
+    scheduler._reconcile_go_job_refresh_audit()
+    assert writes == [("latest", day, day)]
+    assert not cleared
+
+
+def test_go_audit_reconcile_preserves_newer_failure_and_batches_adjacent_dates():
+    first, second, third = (dt.date(2026, 12, n) for n in range(14, 17))
+    scheduler, writes, cleared = _go_audit_history([_go_job("older", first, third)], {}, protected={third})
+    scheduler._reconcile_go_job_refresh_audit()
+    assert writes == [("older", first, second)]
+    assert not cleared
 
 
 def test_go_audit_reconcile_backfills_when_audit_lags():

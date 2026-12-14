@@ -1253,10 +1253,14 @@ class TDXScheduler:
              WHERE status = 'success'
                AND finished_at >= NOW() - INTERVAL '3 days'
                AND summary->>'via' = 'go_init'
-             ORDER BY finished_at DESC
+             ORDER BY finished_at DESC, created_at DESC, job_id DESC
              LIMIT 50
             """
         )
+        # There is only one tdx_api receipt per dataset and trading day.
+        # Reserve a day's latest completion even when its proof is already
+        # valid or its physical check fails. Older jobs may fill other dates.
+        covered: Dict[str, set[dt.date]] = {}
         for row in rows:
             summary = row.get("summary") or {}
             if isinstance(summary, str):
@@ -1275,29 +1279,65 @@ class TDXScheduler:
                 continue
             start_d = self._parse_cmd_date(summary.get("start_date"))
             end_d = self._parse_cmd_date(summary.get("end_date"))
-            if start_d is None or end_d is None:
+            if start_d is None or end_d is None or start_d > end_d:
                 continue
+            owned_days = covered.setdefault(dataset, set())
             audit_rows = self._fetchall(
-                """SELECT COUNT(*) AS unproven_dates FROM market.trading_calendar c
-                    WHERE c.is_trading=TRUE AND c.cal_date BETWEEN %s AND %s
-                      AND NOT EXISTS (SELECT 1 FROM market.dataset_date_refresh_audit a
-                          WHERE a.dataset=%s AND a.trade_date=c.cal_date
-                            AND a.status='success' AND a.quality_status='ok'
-                            AND a.metadata ? 'raw_date_completeness' AND a.job_id=%s)""",
+                """WITH days AS (
+                       SELECT cal_date FROM market.trading_calendar
+                        WHERE is_trading AND cal_date BETWEEN %s AND %s
+                   )
+                   SELECT d.cal_date,
+                          a.job_id=j.job_id AND a.status='success' AND a.quality_status='ok'
+                            AND a.metadata ? 'raw_date_completeness' AS proven,
+                          a.job_id<>j.job_id AND (
+                              (prior.finished_at, prior.created_at, prior.job_id)
+                                > (j.finished_at, j.created_at, j.job_id)
+                              OR (a.status='failed' AND prior.created_at>j.created_at)
+                          ) AS superseded
+                     FROM days d
+                     LEFT JOIN market.dataset_date_refresh_audit a
+                       ON a.dataset=%s AND a.trade_date=d.cal_date AND a.data_source='tdx_api'
+                     JOIN market.ingestion_jobs j ON j.job_id=%s
+                     LEFT JOIN market.ingestion_jobs prior ON prior.job_id=a.job_id
+                    ORDER BY d.cal_date""",
                 (start_d, end_d, dataset, row.get("job_id")),
             )
-            if audit_rows and audit_rows[0].get("unproven_dates") == 0:
+            ranges: List[Tuple[dt.date, dt.date]] = []
+            owns_full_range = True
+            for audit in audit_rows:
+                day = audit["cal_date"]
+                superseded = day in owned_days or audit["superseded"]
+                owned_days.add(day)
+                if superseded:
+                    owns_full_range = False
+                    continue
+                if audit["proven"]:
+                    continue
+                if ranges and (day - ranges[-1][1]).days == 1:
+                    ranges[-1] = (ranges[-1][0], day)
+                else:
+                    ranges.append((day, day))
+            if not ranges:
                 continue
             try:
-                audit_ready = self._record_refresh_audit_from_table_range(
-                    dataset=dataset,
-                    job_id=row.get("job_id"),
-                    start_date=start_d,
-                    end_date=end_d,
-                    data_source="tdx_api",
-                    metadata={"mode": "incremental", "via": "go_init", "audit_reconcile": True},
-                )
-                if audit_ready:
+                audit_ready = True
+                for first, last in ranges:
+                    ready = self._record_refresh_audit_from_table_range(
+                        dataset=dataset,
+                        job_id=row.get("job_id"),
+                        start_date=first,
+                        end_date=last,
+                        data_source="tdx_api",
+                        metadata={"mode": "incremental", "via": "go_init", "audit_reconcile": True},
+                    )
+                    if not ready:
+                        audit_ready = False
+                    _logger.info(
+                        "go audit reconcile: %s %s %s→%s (job %s)",
+                        "verified" if ready else "not ready", dataset, first, last, row.get("job_id"),
+                    )
+                if audit_ready and owns_full_range:
                     # Never clear a newer job's failure with an older completion.
                     self._execute(
                         """UPDATE market.ingestion_schedules SET last_status='success', last_error=NULL,
@@ -1305,13 +1345,9 @@ class TDXScheduler:
                             WHERE enabled=TRUE AND dataset=%s
                               AND %s=(SELECT job_id FROM market.ingestion_jobs
                                       WHERE summary->>'dataset'=%s
-                                      ORDER BY created_at DESC LIMIT 1)""",
+                                      ORDER BY created_at DESC, job_id DESC LIMIT 1)""",
                         (dataset, row.get("job_id"), dataset),
                     )
-                _logger.info(
-                    "go audit reconcile: backfilled refresh audit for %s %s→%s (job %s)",
-                    dataset, start_d, end_d, row.get("job_id"),
-                )
             except Exception as exc:  # noqa: BLE001 - one job must not block the sweep.
                 _logger.warning(
                     "go audit reconcile failed for %s (job %s): %s",
