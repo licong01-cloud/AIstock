@@ -79,6 +79,14 @@
 5. 源码交付不授权服务启停、生产 DDL/DML、依赖安装、运行激活、训练、部署或删除；这些动作与结果继续独立处理。运行态 BUG 保留 `fixed_source_pending_user_restart` 等真实状态，源码合入不等于业务验收。
 6. 各轮问题、处理结果、最终版本和验证引用只写已有任务记录或 PR；不生成逐轮审核、修复、通过或交付报告。
 
+<a id="rule-independent-code-audit-001"></a>
+### 2.4.2 [INDEPENDENT-CODE-AUDIT-001] 无状态异构独立代码审核与两轮收敛
+
+1. **分级触发与无状态实例**：T0 与无跨模块/交易语义影响的低风险 T1 沿用 `2.4.1` R0 执行方自审与最小本地门禁直通交付；涉及交易清算、回测评分、跨时点数据语义、共享底层模块或并发状态的 T1 以及全部 T2/T3 变更，在 R0 自审绿灯后、源码合入前，必须经由无状态只读独立审核官 `CODE_AUDITOR` 穿透审核（Codex 侧固定拉起全新 `--ephemeral --sandbox read-only` 会话，默认 `gpt-6.3-astra` `high` + `aistock-validation` 最小只读 MCP，或由跨模型 Antigravity 执行独立只读审查；严禁跨任务复用长历史审核窗口）。
+2. **四必审（专抓 CI/CD 盲区）**：① 量化金融与跨时点可变状态语义（未来函数、事后删失分母、涨跌停/停牌/复权/席位/时区与单位边界）；② 状态机、并发竞态、幂等与错误可见性（先调外部副作用后落库、TOCTOU、异常静默吞错或假默认值）；③ 跨模块真实契约（核对 Mock 之外的真实上下游字段、`None/NaN/0/空集` 及共享消费方兼容性）；④ 测试真伪与 `DESIGN-COMPLIANCE-001` 四红线（删掉修复代码测试仍绿判为无效测试）。
+3. **四不审（明确禁区）**：① CI/Linter 已覆盖的格式/import/静态报错；② 主观代码审美、命名偏好与等价重构；③ 本次 Diff 未触及且未恶化的存量历史债（仅可单列为 `FOLLOW_UP_IDEA`）；④ 无具体触发路径反例的纯臆测担忧。
+4. **反例举证三要素与两轮硬收敛**：所有阻断项（`P0` 或确定性 `P1`）必须附带精确 `file:line`、具体触发输入或并发时序反例及明确验收标准；缺具体反例仅记 `NON_BLOCKING_NOTE`，禁止阻断合入。R1 一次性穷尽全部阻断项并冻结清单；R2 仅核验 R1 冻结清单闭合与 R1→R2 增量改动本身是否引入新 `P0/P1`，严禁移动球门翻旧账。若 R2 仍未通过，立即触发 `AUDIT_ESCALATED` 转交总控/用户仲裁——**既严禁自动进入 R3+ 多轮拉扯，也严禁放行带病代码合入 `main`**。
+
 <a id="rule-worktree-cleanup-evidence-001"></a>
 ### 2.5 [WORKTREE-CLEANUP-EVIDENCE-001] worktree 临时证据终结与清理
 
@@ -94,7 +102,7 @@
 10. 同一次 merge finalizer 内，source 与 close-sync cleanup 可复用已成功完成且没有中间 main 变更的 `fetch origin --prune` receipt，以及各自前序步骤已验证的精确 PR/HEAD receipt；branch remote SHA、目标 worktree、ignored-artifact、活动进程和删除后四态仍逐目标重新验证。root-sync 因 canonical root 脏而 deferred 时，直接复用首次完整阻断 payload 生成提示并执行一次 `sync_root=false` 安全重试，禁止为生成相同提示插入第二次完整 dry-run 预检。
 11. 未合入但已被权威替代或用户明确批准废弃的旧分支只能通过独立 `cleanup-superseded` 合同清理，禁止用普通 `cleanup-after-merge`、手工 `git branch -D` 或放宽 merged 判定绕过。命令必须绑定精确 worktree、完整 expected HEAD、授权引用和处置原因，确认没有开放 PR，并且只接受四种权威之一：canonical BUG 的 `fixed`/`verified` 记录与另一已合入 PR/fix commit 完全一致；仓库 `OWNER`/`MEMBER`/`COLLABORATOR` 在绑定同一 branch/HEAD 的关闭未合入 PR 上明确标注 superseded/obsolete/do-not-merge；所有非 merge commit 均与 `origin/main` patch 等价且未合入 merge commit 引入的路径也与主线一致；或按下项合同验证通过的 `reviewed_disposal`。删除前先在 worktree 外持久化 `aistock_superseded_cleanup_receipt_v1`，随后仍执行 clean、ignored/protected/unknown artifact、活动进程、remote SHA lease、manifest 漂移和四态读回；dirty、unknown/protected artifact、HEAD 漂移、开放 PR 或权威读取失败继续 fail closed。独有提交仅能在显式 `reviewed_disposal` 全部验证通过时废弃，绝不伪称已合入。
 12. `reviewed_disposal` 用于已有明确后继实现、经用户批准停止交付的旧源码，必须传 `--disposal-manifest` 及 `--disposal-manifest-sha256`。外置 `aistock_reviewed_disposal_v1` 清单绑定 repository、branch、完整 HEAD、实际注册工作树，以及带 SHA256 的授权、引用评审、恢复 bundle 和恢复回执。`aistock_cleanup_authorization_v1` 必须记录真实用户指令、`discard_reviewed_unmerged_branch` 动作和精确目标；`review` 必须为 `DISCARD_AFTER_ARCHIVE`、说明理由并列出已包含于 `origin/main` 的后继 commit。`aistock_disposal_reference_review_v1` 必须记录检查范围、受保护文件哈希及空的剩余依赖，冻结模型动态读取或未知引用仍阻断；仅作来源记录的历史训练路径须保留原件并记录恢复方法。归档必须为无外部 prerequisite 的 v2 Git bundle，包含精确 branch/HEAD；`aistock_bundle_restore_receipt_v1` 绑定该 bundle 哈希、独立对象库恢复后的 HEAD/tree 和完整 fsck PASS。清单、授权及恢复材料须位于目标和 canonical 源码根之外，路径及祖先不得为 reparse/symlink。删除前再次验证 HEAD、开放 PR、清单和全部证据哈希；保留前置回执与恢复材料，继续原有脏文件、资产、进程、远端 lease 和四态保护，不以归档授权修改模型、冻结合同或研究结果。
-12. ignored-artifact 预检必须先折叠语义上整根可删除的固有 transient 目录（例如 `node_modules`、Python/测试缓存和 `.next*`），禁止为生成 manifest 逐个列举这些根内的全部文件；只有不能按根安全分类或需要内容约束验证的目录才做定向展开。折叠 inventory 仍须记录根级 manifest digest，并在 purge 前后使用相同范围重新读取；tracked file、protected/unknown artifact、symlink/junction/reparse point、内容上限与 schema 校验不得因折叠而放宽。
+13. ignored-artifact 预检必须先折叠语义上整根可删除的固有 transient 目录（例如 `node_modules`、Python/测试缓存和 `.next*`），禁止为生成 manifest 逐个列举这些根内的全部文件；只有不能按根安全分类或需要内容约束验证的目录才做定向展开。折叠 inventory 仍须记录根级 manifest digest，并在 purge 前后使用相同范围重新读取；tracked file、protected/unknown artifact、symlink/junction/reparse point、内容上限与 schema 校验不得因折叠而放宽。
 
 ## 3. 风险与工作量分级
 
@@ -371,6 +379,7 @@ Nightly 研发验证不消费 DR 备份产物时，nightly-l3 只依赖 runner/r
 - 命令输出采用 compact receipt；完整 JSON 只用于失败诊断、状态恢复或持久证据。
 - 精确搜索无结果时记录 scoped miss reason，再扩大搜索范围。
 - 分支 changed-file 范围以 merge base（如 `origin/main...HEAD`）为准，再合并当前 worktree、index 与未跟踪文件；禁止用会把主线新增文件反向计入任务范围的 two-dot stale-branch diff。
+- 模型域策略与窗口换新：`RESEARCH` 研究专家窗口固定使用 `gpt-6.3-astra`（`persistent`）；`ENGINEERING` 工程开发窗口固定使用 `gpt-6.2-sol`（`high`）；`CODE_AUDITOR` 独立审核固定无状态只读 `gpt-6.3-astra`（`high`）或跨模型 Gemini 4；各窗口仅启用职责所需最小 MCP 白名单；当单窗上下文占用 `>= 85%` 或压缩 `>= 3` 次时，通过 Research Hub 胶囊演进并轮换新窗无损续跑。
 
 <a id="rule-issue-batch-context-001"></a>
 ### 7.2 [ISSUE-BATCH-CONTEXT-001] 同模块批处理
@@ -405,7 +414,7 @@ Nightly `full-summary` 在所属 Actions run 结束前，只消费 `needs.*.resu
 1. Markdown 中每个机器规则保留稳定 anchor；YAML 的 `standard_ref` 指向该 anchor。
 2. YAML 解析、rule ID/reference 一致性和 changed-file guardrail 在规范 PR 中运行。
 3. `scripts/issue_flow.py` 的 Context Pack 只注入本文的任务相关 anchor。
-4. Codex 与 Claude Code 的仓库入口引用本文和同一 workflow CLI，不复制规范正文。
+4. Codex、Claude Code 与 Antigravity（Gemini）的仓库入口共用本文和同一 workflow CLI，不复制规范正文；AIstock Research Hub 仅承担双树编排、角色胶囊与无状态独立审核调度，主仓源码、Issue、PR 与 CI 仍以本规范为唯一权威。
 
 ### 8.2 客户端同步
 
