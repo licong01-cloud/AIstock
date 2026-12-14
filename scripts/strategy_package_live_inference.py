@@ -444,10 +444,17 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
         from backend.services.advisory_historical_range.frozen_qlib_bridge import replay_native_workspaces
         native_workspaces = replay_native_workspaces(file_workspaces, replay_policy)
     native_qe = legacy_native or bool(native_workspaces)
+    calendar_features = bool(file_workspaces - native_workspaces) and not args.performance_reference
+    store_mib = getattr(args, "feature_store_mib", 32 * 1024)
+    use_file_cache = not args.performance_reference and (store_mib > 0 or bool(native_workspaces)) and (
+        binding_value is not None or (source_plan is not None and source_plan["file_source"] is not None)
+    )
 
     def plan_binding(identities=None):
+        # Pin the bridge for non-projecting readers of the same Alpha158 panels too.
         return _plan_binding(plan, parsed, args.consumer_scope, run_id, source_revision, args.performance_reference,
-                             workspace_identities=identities if portable else None, native_workspaces=native_workspaces)
+                             workspace_identities=identities if portable else None, native_workspaces=native_workspaces,
+                             calendar_features=calendar_features or use_file_cache)
 
     def verify_plan_binding():
         identities = _portable_plan_workspaces(parsed) if portable else None
@@ -503,10 +510,7 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
             inputs = _input_session(args, run_id=run_id, source_identity=source_revision, max_bytes=input_budget)
             stack.callback(inputs.close)
         panel_store = None
-        store_mib = getattr(args, "feature_store_mib", 32 * 1024)
-        if not args.performance_reference and (store_mib > 0 or native_workspaces) and (
-            binding_value is not None or (source_plan is not None and source_plan["file_source"] is not None)
-        ):
+        if use_file_cache:
             x_drive = (Path("X:/") if os.name == "nt" else Path("/mnt/x")).resolve()
             store_root = (getattr(args, "feature_store_root", None)
                           or x_drive / "AIstock_temp" / "historical_feature_panels_v1").resolve()
@@ -534,7 +538,13 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
                 from backend.services.advisory_historical_range.replay_factor_panel import ReplayFactorPanels
                 replay_panels = ReplayFactorPanels(root=store_root, scratch=root, max_bytes=store_mib * 1024**2, stack=stack)
             native_bridge = FrozenQlibBridge(source_plan, panel_store, replay_panels)
-        features = InferenceFeatureSession(
+        feature_type = InferenceFeatureSession
+        if calendar_features or panel_store is not None:
+            from backend.services.advisory_historical_range.frozen_qlib_bridge import (
+                FrozenCalendarFeatureSession, FrozenPanelFeatureSession,
+            )
+            feature_type = FrozenCalendarFeatureSession if calendar_features else FrozenPanelFeatureSession
+        features = feature_type(
             max_bytes=0 if args.performance_reference else args.feature_cache_mib * 1024**2,
             panel_store=panel_store,
             keep_rolling_rows=(source_plan is not None and source_plan["file_source"] is not None
@@ -752,6 +762,13 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
             }
         if not verify_plan_binding():
             raise ValueError("inference code or assets changed during the batch")
+        if calendar_features:
+            index["alpha158_calendar_reuse"] = {
+                "projected_instrument_days": features.reused_instrument_days,
+                "evaluated_instrument_days": features.evaluated_instrument_days,
+                "whole_day_hits": features.rolling_hits,
+                "retained_proof_bytes": features.rolling_projection_bytes,
+            }
         index.update(ok=True, status="COMPLETE", total_seconds=time.perf_counter() - started,
                      resource_loads=session.loads, resource_hits=session.hits, resource_retained_bytes=session.cache_bytes)
         _atomic_json(output, index)
@@ -840,7 +857,7 @@ def _portable_plan_workspaces(parsed):
 
 
 def _plan_binding(plan, parsed, consumer_scope, run_id, source_revision, reference, *, workspace_identities=None,
-                  native_workspaces=()):
+                  native_workspaces=(), calendar_features=False):
     files = [Path(__file__), Path(inference_engine_module.__file__)]
     files.append(REPO_ROOT / "backend/services/strategy_package/live_inference.py")
     files.extend(REPO_ROOT / "backend/data_service" / name for name in (
@@ -852,6 +869,8 @@ def _plan_binding(plan, parsed, consumer_scope, run_id, source_revision, referen
         "factor_input_materialization", "input_source_plan", "feature_panel_store", "feature_panel_lifecycle", "historical_feature_batch",
         "frozen_prediction_prefix", "source_evidence", "quarterly_factor_history")]
     assets = {}
+    if calendar_features:
+        files.append(leaf / "frozen_qlib_bridge.py")
     if native_workspaces:
         from backend.services.advisory_historical_range.frozen_qlib_batch import native_workspace_conf
 

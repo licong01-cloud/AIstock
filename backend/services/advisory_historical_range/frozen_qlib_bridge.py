@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import copy
 from datetime import datetime, timezone
 from functools import cached_property
+from hashlib import sha256
 from importlib.metadata import version
 import json
 import os
@@ -23,7 +25,10 @@ from backend.services.strategy_package.advisory_input_projection import get_stra
 from backend.services.strategy_package.runtime_schema import find_alpha158_node, load_conf_yaml_file
 
 from . import input_source_plan as sources
+from .alpha158_batch import Alpha158BatchEvaluator
 from .frozen_qlib_batch import FrozenQlibBatch, native_workspace_conf
+from .inference_features import InferenceFeatureSession
+from .inference_inputs import frame_identity
 from .inference_session import frozen_code_identity, generated_factor_sources
 
 
@@ -151,6 +156,173 @@ def verify_prefetched_panel_generation(plan, dataset):
         identities.append((path, before))
     dataset.assert_unchanged()
     return tuple(identities)
+
+
+class FrozenPanelFeatureSession(InferenceFeatureSession):
+    """Share corrected Alpha158 panels without reading pre-fix projections."""
+
+    def evaluate_alpha158_panel(self, *, history, dates, columns, calculate, history_identity=None):
+        # The base environment does not include this bridge. Version only
+        # Alpha158, including readers with rolling projections disabled.
+        identity = history_identity or frame_identity(history)
+        return super().evaluate_alpha158_panel(
+            history=history, dates=dates, columns=columns, calculate=calculate,
+            history_identity="calendar-precision-v2:" + identity,
+        )
+
+
+class FrozenCalendarFeatureSession(FrozenPanelFeatureSession):
+    """Reuse proven Alpha158 rows when the next PIT universe gains or loses members.
+
+    Only the dense, calendar-aligned evaluator is separable by instrument here.
+    All dynamic factors, sparse histories and cross-sectional processing keep
+    their existing population and computation path.
+    """
+
+    _calendar_tail = None
+    reused_instrument_days = 0
+    evaluated_instrument_days = 0
+
+    def bind_source(self, scope, *, frozen_feature_scope=None):
+        with self._lock:
+            if self.source_scope != scope:
+                self._calendar_tail = None
+            super().bind_source(scope, frozen_feature_scope=frozen_feature_scope)
+
+    def close(self):
+        with self._lock:
+            self._calendar_tail = None
+            super().close()
+
+    @staticmethod
+    def _basis(evaluator, dates, columns):
+        # The longest admitted expression reads 60 bars plus its predecessor.
+        # Bind the actual intermediate arrays too: even identically named
+        # instruments can have different floating-point input bytes.
+        calendar = evaluator._calendar
+        start = max(0, calendar.get_loc(dates[0]) - 60)
+        stop = calendar.get_loc(dates[-1]) + 1
+        history = evaluator._history
+        arrays = [history[name].to_numpy() for name in ("open", "high", "low", "close")]
+        arrays.extend((evaluator._volume, evaluator._volume_log, evaluator._volume_log_return,
+                       evaluator._close_return, evaluator._weighted_move))
+        key = (tuple(dates), tuple(columns), tuple(calendar[start:stop]), tuple(a.dtype.str for a in arrays))
+        width = len(evaluator._instruments)
+        views = [a.reshape(-1, width)[start:stop].T for a in arrays]
+        return key, {symbol: sha256(b"".join(v[i].tobytes() for v in views)).digest()
+                     for i, symbol in enumerate(evaluator._instruments)}
+
+    @staticmethod
+    def _projectable_keys(evaluator, keys, columns):
+        # _basis binds the input dtypes. OHLC operations are elementwise,
+        # ROC has a common calendar length, and correlations/regressions
+        # use double precision. Decline unproven input precisions.
+        dtypes = [evaluator._history[name].dtype for name in ("open", "high", "low", "close")]
+        if any(dtype not in (np.float32, np.float64) for dtype in (*dtypes, evaluator._volume.dtype)):
+            return {}
+        # These reductions mix native scalars and Python NaN when a member
+        # has <2 finite observations. Pandas may then promote the whole
+        # Series *before* division. Require native scalars across the full
+        # pool for both windows, which also covers any changed-only subset.
+        width = len(evaluator._instruments)
+        checks = [(raw.reshape(-1, width), window) for name, raw, window in (
+            ("STD5", evaluator._close, 5), ("VSTD5", evaluator._volume, 5),
+            ("WVMA5", evaluator._weighted_move, 5), ("WVMA60", evaluator._weighted_move, 60),
+        ) if name in columns and raw.dtype != np.float64]
+        if not checks:
+            return keys
+        safe = {}
+        for day, key in keys.items():
+            end = evaluator._calendar.get_loc(day) + 1
+            if all((np.isfinite(raw[max(0, end - window):end]).sum(axis=0) >= 2).all()
+                   for raw, window in checks):
+                safe[day] = key
+        return safe
+
+    @staticmethod
+    def _changed_view(evaluator, changed, dates):
+        # Keep the original aligned arrays and their positional indices. The
+        # view limits the evaluator's instrument loop and day-local OHLC reads,
+        # never re-fits or re-creates a return series on a different population.
+        view = copy(evaluator)
+        view._groups = {s: pos for s, pos in evaluator._groups.items() if s in changed}
+        positions = evaluator._instruments.get_indexer(list(view._groups))
+        days = evaluator._calendar.get_indexer(dates)
+        rows = days[:, None] * len(evaluator._instruments) + positions
+        view._history = evaluator._history.iloc[rows.ravel()]
+        return view
+
+    def evaluate_alpha158_rows(self, evaluator, dates, columns, *, history_identity_for, project_population=False):
+        with self._lock:
+            if (type(evaluator) is not Alpha158BatchEvaluator or evaluator._calendar is None
+                    or len(dates) < 2 or not self._rolling_budget):
+                if self._calendar_tail is not None:
+                    self._calendar_tail = None
+                    self.rolling_projection_bytes = 0
+                return super().evaluate_alpha158_rows(
+                    evaluator, dates, columns, history_identity_for=history_identity_for,
+                    project_population=project_population,
+                )
+            previous = self._calendar_tail
+            self._calendar_tail = self._alpha_projection = None
+            self.rolling_projection_bytes = 0
+            reuse = set()
+            if previous is not None and previous[0][0] == tuple(dates[:-1]):
+                key, current = self._basis(evaluator, dates[:-1], columns)
+                if key == previous[0]:
+                    reuse = {s for s, digest_ in current.items() if previous[1].get(s) == digest_}
+            members = set(evaluator._groups)
+            changed = members - reuse
+            delta = self._changed_view(evaluator, changed, dates[:-1]) if changed and reuse else None
+            keys = {day: evaluator.daily_identity(day, columns) for day in dates}
+            projectable = self._projectable_keys(evaluator, keys, columns)
+            rows = []
+            for day in dates:
+                def project(day=day):
+                    if not reuse or day not in projectable or day not in previous[2]:
+                        return None
+                    saved = self._rolling_entries.get(previous[2][day])
+                    if saved is None:
+                        return None
+                    old = saved[0]
+                    kept = old.loc[old.index.get_level_values("instrument").isin(reuse)]
+                    if len(kept) != len(reuse):
+                        return None
+                    if delta is not None:
+                        addition = delta.for_dates([day], columns)
+                        if not addition.dtypes.equals(kept.dtypes):
+                            return None
+                        kept = pd.concat([kept, addition]).sort_index()
+                    self.reused_instrument_days += len(reuse)
+                    self.evaluated_instrument_days += len(changed)
+                    return kept
+
+                def calculate(day=day):
+                    self.evaluated_instrument_days += len(members)
+                    return evaluator.for_dates([day], columns)
+
+                rows.append(self.evaluate_rolling_row(identity=keys[day], calculate=calculate, project=project))
+
+            if not projectable:
+                return pd.concat(rows)
+            # Retain one compact proof only, charged to the existing rolling
+            # row budget. Score frames stay in the original bounded LRU.
+            size = 256 * len(members) + sum(len(key) + 512 for key in keys.values())
+            # A full LRU must not crowd out the proof for the next session.
+            # Retain the just-read window and evict only older row identities.
+            if size + self.rolling_bytes > self._rolling_budget:
+                active = set(keys.values())
+                window_bytes = sum(entry[1] for key, entry in self._rolling_entries.items() if key in active)
+                if size + window_bytes <= self._rolling_budget:
+                    for key in list(self._rolling_entries):
+                        if key not in active:
+                            self.rolling_bytes -= self._rolling_entries.pop(key)[1]
+                            if size + self.rolling_bytes <= self._rolling_budget:
+                                break
+            if size + self.rolling_bytes <= self._rolling_budget:
+                self._calendar_tail = (*self._basis(evaluator, dates[1:], columns), projectable)
+                self.rolling_projection_bytes = size
+            return pd.concat(rows)
 
 
 class FrozenQlibBridge:
