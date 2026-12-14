@@ -28,12 +28,18 @@
   ],
   "expected": "Keep active work nonterminal before and after cutoff. Distinguish existing active retry IDs from new submissions, avoid duplicate jobs and allow genuine completion to settle. Preserve wait and backoff budgets.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2335-nightly-retry-treats-active-last-or-prior-round-children-as-terminal.json"
+    ],
     "added_files": [],
     "changed_files": [
       "backend/ingestion/tdx_scheduler.py",
-      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py"
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2335-nightly-retry-treats-active-last-or-prior-round-children-as-terminal.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/ingestion/tdx_scheduler.py",
@@ -111,11 +117,22 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "business_smoke_contract_id": "local_data_freshness",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/local-data/overview",
+    "fresh_process_evidence": [
+      "Fresh process PID 52360 loaded tracked BUG-2335 backend/ingestion/tdx_scheduler.py SHA256 10a83b80f4a060d0ab09599cd9252cfbefa789282cba7b954b572c5acf74ff0c. In aistock_dev:5433 six real SQL scenarios with isolated provider, clock and alert sends confirmed active third children kept partial before, across and after the Shanghai 02:00 cutoff, reentry dispatched zero extra jobs, and callbacks settled success and failure once. PID 46920 also verified eight lease fixtures. Jobs, targets, attempts and alerts restored to initial counts via rollback. Hub REV_BUGS_DATA_PIPELINE_B7E79D. User restart pending."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
