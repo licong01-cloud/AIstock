@@ -26,12 +26,18 @@
   "evidence_uris": [],
   "expected": "Recover missing admission using only the same verified frozen asset closure, retaining CAS guards and idempotency.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/strategy_package/package_asset_backfill.py",
+      "backend/tests/strategy_package/test_package_asset_backfill_batch3.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2327-frozen-singlealpha-admission-unnecessarily-reopens-retired-qe-source-dur.json"
+    ],
     "added_files": [],
     "changed_files": [
       "backend/services/strategy_package/package_asset_backfill.py",
-      "backend/tests/strategy_package/test_package_asset_backfill_batch3.py"
+      "backend/tests/strategy_package/test_package_asset_backfill_batch3.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2327-frozen-singlealpha-admission-unnecessarily-reopens-retired-qe-source-dur.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/strategy_package/package_asset_backfill.py",
@@ -114,11 +120,15 @@
       "Fresh Python/WSL dry-run of original package 80d2e782 using 59 frozen assets -> planned_freeze bd52f286131a5caa4ec2c84dc33f8f11060ed79c353a448b3c8c31f413a05109; Hub REV_BUGS_ADVISORY_9C5BE2"
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
-    "inference_basis": "planned_scope",
+    "inference_basis": "actual_changed_files",
     "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
