@@ -1,0 +1,313 @@
+{
+  "actual": "Two Python3.11-only datetime.UTC import closures break five daily Advisory workers: simulation runtime via annotation import, then selection domain models via existing multi-alpha artifact reader.",
+  "allowed_write_scope": [
+    "backend/services/strategy_package/asset_eligibility.py",
+    "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py",
+    "tests/aistock_validation/bugs/20261214_BUG-2326-advisory-daily-asset-verification-imports-python-3-11-only-simulation-ru.json",
+    "backend/services/selection_center/models.py"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2326",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-14T02:21:58.721389Z",
+  "description": "Five daily programs remain DATA_UNAVAILABLE with datetime.UTC ImportError.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261214-a4a7293e0509",
+      "timestamp": "2026-12-14T02:21:58.721389Z"
+    }
+  ],
+  "evidence_uris": [
+    "X:/AIstock_temp/ADVISORY/global-f003-rerun-20261210/post-restart-20261214/verification-20261214T021504.json"
+  ],
+  "expected": "Asset verification imports and runs under Python3.10 without loading simulation runtime; real blockers remain fail closed.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261214_BUG-2326-advisory-daily-asset-verification-imports-python-3-11-only-simulation-ru.json",
+      "backend/services/selection_center/models.py",
+      "backend/services/strategy_package/asset_eligibility.py",
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
+    ],
+    "added_files": [
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
+    ],
+    "changed_files": [
+      "tests/aistock_validation/bugs/20261214_BUG-2326-advisory-daily-asset-verification-imports-python-3-11-only-simulation-ru.json",
+      "backend/services/selection_center/models.py",
+      "backend/services/strategy_package/asset_eligibility.py",
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/strategy_package/asset_eligibility.py",
+        "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
+      ],
+      "impacted_modules": [
+        "strategy_package",
+        "paper_v2",
+        "selection_center",
+        "qe.single_experiment"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/strategy_package/asset_eligibility.py",
+          "impact_modules": [
+            "paper_v2",
+            "selection_center",
+            "qe.single_experiment"
+          ],
+          "primary_module": "strategy_package",
+          "risk_level": "high",
+          "rule_id": "strategy_package_services"
+        },
+        {
+          "file": "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py",
+          "impact_modules": [
+            "paper_v2",
+            "selection_center",
+            "qe.single_experiment"
+          ],
+          "primary_module": "strategy_package",
+          "risk_level": "high",
+          "rule_id": "strategy_package_services"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/strategy_package/asset_eligibility.py",
+        "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/strategy_package/asset_eligibility.py",
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py",
+      "backend/services/selection_center/models.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/strategy_package/asset_eligibility.py",
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py",
+      "backend/services/selection_center/models.py"
+    ]
+  },
+  "first_seen_at": "2026-12-14T02:21:58.721389Z",
+  "fix_branch": null,
+  "fix_commit": null,
+  "fixed_at": null,
+  "github_issue_number": 7616,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7616",
+  "last_seen_at": "2026-12-14T02:21:58.721389Z",
+  "module": "strategy_package",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "paper_v2_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
+    "fresh_process_evidence": [
+      "X:/AIstock_temp/ADVISORY/wrapup-20261214/bug-2326-wsl-fresh-process.json"
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": false,
+    "runtime_identity_match": "pending",
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "scope_expansion_reason": "Real WSL Python3.10 probe revealed a second datetime.UTC import through multi-alpha asset eligibility -> selection_artifact -> prospective_evidence -> selection_center.models. Make only the equivalent timezone.utc compatibility change; no LocalSIM/shared replay files.",
+  "severity": "P1",
+  "status": "open",
+  "suspected_modules": [
+    "strategy_package"
+  ],
+  "title": "Advisory daily asset verification imports Python 3.11-only simulation runtime on WSL Python 3.10",
+  "trigger_condition": {
+    "fingerprint": "a4a7293e050987142301013d",
+    "source_event_id": "FE-20261214-a4a7293e0509"
+  },
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "strategy_package",
+        "paper_v2"
+      ],
+      "plans": [
+        "paper_v2_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "strategy_package",
+          "paper_v2"
+        ],
+        "plans": [
+          "paper_v2_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  },
+  "implementation_summary": "Use TYPE_CHECKING for annotation-only BrokerBackendId; retain all runtime admission/PIT checks. Use equivalent timezone.utc in Selection domain model timestamp defaults, allowing multi-alpha artifact readback on Python3.10. No shared replay/LocalSIM source changes.",
+  "review": {
+    "actor": "active_agent",
+    "independent_review": false,
+    "rounds": [
+      {
+        "kind": "correctness",
+        "finding": "WSL real-manifest probe found second UTC import via multi-alpha artifact reader after first type-only edge was removed.",
+        "resolution": "Equivalent timezone.utc in selection_center.models, scoped before editing."
+      },
+      {
+        "kind": "completeness_and_regression",
+        "result": "134 targeted tests; real Python3.10 fresh process with sealed manifests and existing artifacts: six admitted, SingleAlpha correctly blocked; source hashes and snapshot digest retained."
+      }
+    ],
+    "design_compliance_001": {
+      "no_partial_success_claim": "PASS; source compatibility only, publication/cache throughput pending",
+      "no_silent_errors": "PASS; missing admission, retired and changed-manifest remain blocked",
+      "no_unapproved_business_change": "PASS; same UTC timestamps and original eligibility/PIT checks",
+      "no_new_gates": "PASS; no new gate/RBAC/manual approval"
+    },
+    "source_sha256": {
+      "backend/services/strategy_package/asset_eligibility.py": "91d3d373fe2c3871ff330dc4304441249d00010972d070741f03f87d89f9f76a",
+      "backend/services/selection_center/models.py": "02a2a113cc1011f2728fa45667776aed42b4914d262ca52b8c83f5911e9540b8",
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py": "f645fd8f2ad98374ca29102f45b6eee76ef31aa7e07f64dd4a9ff048e8101d70"
+    }
+  },
+  "related_diagnostics": {
+    "singlealpha": {
+      "package_id": "pkg_378eb9c91e104c64935404e257e932ee",
+      "manifest_sha256": "80d2e782e43aae5cb2687df2197ef4d443e0b434376350310a7a82ceaf736318",
+      "reason_code": "strategy_package_runtime_asset_admission_missing",
+      "owner": "strategy_package asset admission",
+      "pit_resolution_reached": false,
+      "production_fix_applied": false,
+      "receipt": "X:/AIstock_temp/ADVISORY/wrapup-20261214/package-readonly-snapshot.json"
+    },
+    "cache": {
+      "inventory": "X:/AIstock_temp/ADVISORY/wrapup-20261214/cache-inventory.json",
+      "acceptance": "X:/AIstock_temp/ADVISORY/wrapup-20261214/cache-isolated-acceptance.json",
+      "plan": "X:/AIstock_temp/ADVISORY/wrapup-20261214/cache-cleanup-and-acceptance-plan.json",
+      "production_deleted_files": 0,
+      "production_speedup": "UNVERIFIED"
+    }
+  }
+}

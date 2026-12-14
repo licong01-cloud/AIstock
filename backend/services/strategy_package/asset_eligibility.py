@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from backend.services.simulation_execution.broker import BrokerBackendId
 from backend.services.trading_core.errors import PackageAssetInvalidError, StrategyPackageValidationError
 
 from .account_decision_contract import account_decision_roles, uses_account_decision
@@ -14,6 +13,11 @@ from .frozen_runtime_self_check import runtime_asset_admission_status
 from .manifest import compute_manifest_sha256
 from .models import PackageStatus, SelectionScoreArtifactStatus
 from .validators import StrategyPackageValidator
+
+if TYPE_CHECKING:
+    # Eligibility also runs in the Python 3.10 Advisory inference worker.
+    # A type annotation must not load the simulation execution runtime.
+    from backend.services.simulation_execution.broker import BrokerBackendId
 
 MULTI_ALPHA_PAPER_ADMISSION_BLOCKER = "multi_alpha_runtime_not_validated_until_dry_run"
 MULTI_ALPHA_LOCALSIM_DRY_RUN_NOT_REQUIRED = "multi_alpha_localsim_dry_run_not_required"
