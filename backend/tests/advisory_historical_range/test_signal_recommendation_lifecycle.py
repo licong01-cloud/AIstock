@@ -12,6 +12,27 @@ from backend.services.advisory_signal_policy import TRACKING_KEY
 DAY = date(2026, 2, 5)
 
 
+def test_first_signal_state_preserves_holds_and_fills_only_vacant_legacy_seats():
+    from types import SimpleNamespace
+
+    from backend.services.advisory_program import AdvisoryRecommendationListItem
+    from backend.services.advisory_signal_policy import previous_signal_episodes
+
+    previous = SimpleNamespace(summary_json={}, trade_date=DAY, target_count=2)
+    def item(symbol, rank, pending):
+        return AdvisoryRecommendationListItem(
+            list_item_id=symbol, list_version_id="v1", program_id="p", binding_version_id="b",
+            symbol=symbol, rank=rank, item_state="WATCH" if pending else "ACTIVE",
+            action="WATCH" if pending else "HOLD",
+            reason_code="PENDING_TARGET_OPEN_ENTRY" if pending else "PENDING_TARGET_OPEN_REVIEW",
+        )
+
+    items = [item("B", 2, True), item("H", 8, False), item("A", 1, True)]
+    recovered = previous_signal_episodes(previous, items, [])
+    assert [(row.symbol, row.current_rank) for row in recovered] == [("H", 8), ("A", 1)]
+    assert len(items) == 3
+
+
 def policy(**overrides):
     return Policy(**dict(dict(target_count=10, rank_enter_threshold=10, rank_exit_threshold=20,
                              rank_exit_confirm_days=2, daily_replacement_budget=5,
