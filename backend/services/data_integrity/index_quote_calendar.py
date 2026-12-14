@@ -6,7 +6,7 @@ The producer captures hk_tradecal once per needed year, not once per index.
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import logging
 
 from .contracts import digest, finite_number
@@ -28,6 +28,53 @@ HK_EQUITY_INDICES = frozenset({
 IDENTITY_SOURCE = 'https://tushare.pro/document/2?doc_id=94'
 HKEX_CALENDAR_SOURCE = (
     'https://www.hkex.com.hk/Services/Trading/Securities/Overview/Trading-Calendar?sc_lang=en')
+
+
+# CSI's dividend point series accumulate cash distributions, starting at zero
+# after the final trading session of the second week of December (section 3).
+# https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/H30402_Index_Methodology_cn.pdf
+# The same section applies to H30401, H50059, H50060 and 931997. Do not infer
+# this rule from a name, a prefix or the underlying price index.
+DIVIDEND_POINT_INDICES = frozenset({
+    'H30401.CSI', 'H30402.CSI', 'H50059.CSI', 'H50060.CSI', '931997.CSI',
+})
+
+
+def dividend_point_zero_closes(expected, facts, *, trade_date, read_calendar):
+    """Distinguish an observed zero from a missing quote or an unexpected drop."""
+    if type(trade_date) is not date:
+        return {}
+    accepted = {}
+    transitions = []
+    for code in sorted(expected & facts.keys() & DIVIDEND_POINT_INDICES):
+        row = facts[code]
+        close, previous = row.get('close'), row.get('pre_close')
+        if (row.get('trade_date') != trade_date or not finite_number(close) or close != 0
+                or not finite_number(previous) or previous < 0
+                or any(row.get(field) is not None for field in ('open', 'high', 'low'))):
+            continue
+        if previous == 0:
+            accepted[code] = 'continued_zero'
+        else:
+            transitions.append(code)
+
+    if not transitions or trade_date.month != 12 or read_calendar is None:
+        return accepted
+    # A positive-to-zero transition is possible only on the first session
+    # after reset. Use the domestic calendar, including holidays, once per day.
+    eighth = date(trade_date.year, 12, 8)
+    friday = eighth + timedelta(days=(4 - eighth.weekday()) % 7)
+    if trade_date <= friday:
+        return accepted
+    monday = friday - timedelta(days=4)
+    calendar = read_calendar(monday, trade_date)
+    dates = [monday + timedelta(days=i) for i in range((trade_date - monday).days + 1)]
+    if (all(type(calendar.get(day)) is bool for day in dates)
+            and any(calendar[day] for day in dates[:5])
+            and not any(calendar[day] for day in dates[5:-1])
+            and calendar[trade_date]):
+        accepted.update(dict.fromkeys(transitions, 'annual_reset'))
+    return accepted
 
 
 def capture_index_sessions(rows_by_day, query_calendar):

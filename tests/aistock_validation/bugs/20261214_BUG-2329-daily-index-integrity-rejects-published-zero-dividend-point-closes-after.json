@@ -25,17 +25,30 @@
     }
   ],
   "evidence_uris": [
-    "REV_BUGS_DATA_PIPELINE_EF5072"
+    "REV_BUGS_DATA_PIPELINE_EF5072",
+    "REV_BUGS_DATA_PIPELINE_24989E",
+    "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/H30402_Index_Methodology_cn.pdf",
+    "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/H50060_Index_Methodology_cn.pdf",
+    "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/H30401_Index_Methodology_cn.pdf",
+    "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/H50059_Index_Methodology_cn.pdf",
+    "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/931997_Index_Methodology_cn.pdf"
   ],
   "expected": "Accept genuine finite zero closes as valid observations only for the exact documented dividend point series at reset or continued zero, not as missing data. Preserve original fields, source scan and revision proof, positive ordinary index prices, optional field validation, HK holiday rules, PIT, QE and all downstream business logic. No DDL, no quote rewrite, no service control.",
   "file_scope_contract": {
-    "added_files": [],
-    "changed_files": [
-      "backend/services/data_integrity/validation.py",
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261214_BUG-2329-daily-index-integrity-rejects-published-zero-dividend-point-closes-after.json",
       "backend/services/data_integrity/index_quote_calendar.py",
+      "backend/services/data_integrity/validation.py",
       "backend/tests/test_daily_data_integrity.py"
     ],
-    "changed_files_source": "planned_intake",
+    "added_files": [],
+    "changed_files": [
+      "tests/aistock_validation/bugs/20261214_BUG-2329-daily-index-integrity-rejects-published-zero-dividend-point-closes-after.json",
+      "backend/services/data_integrity/index_quote_calendar.py",
+      "backend/services/data_integrity/validation.py",
+      "backend/tests/test_daily_data_integrity.py"
+    ],
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/data_integrity/validation.py",
@@ -128,11 +141,19 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "business_smoke_contract_id": "local_data_freshness",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/local-data/overview",
+    "fresh_process_evidence": [
+      "Fresh worktree Python PID 12248 imported the tracked PhysicalValidator and index_quote_calendar for BUG-2329. Existing aistock_dev:5433 exact 2026-12-14 replay of 1262 index rows and scan 298e9a8871d248c06e48904d1cef8562f57a5f4696210ed67128e08f6bdb0b58: VALID 1262 vs 1260 before, no edits to source facts, stale revision rejected, ordinary zero rejected, second pass identical. DEV transaction rolled back to 0 probe rows and 0 audits. Production comparison read only, 8001 not restarted. Hub REV_BUGS_DATA_PIPELINE_24989E."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
