@@ -1,0 +1,283 @@
+{
+  "actual": "2026-12-14 index_daily canonical_db INCOMPLETE, 1260 valid plus two invalid, no missing keys. Tushare job 48c19169-75c5-44b7-a4a1-63df195b9317 succeeded. Existing target retries the same facts.",
+  "allowed_write_scope": [
+    "backend/services/data_integrity/validation.py",
+    "backend/services/data_integrity/index_quote_calendar.py",
+    "backend/tests/test_daily_data_integrity.py",
+    "tests/aistock_validation/bugs/20261214_BUG-2329-daily-index-integrity-rejects-published-zero-dividend-point-closes-after.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2329",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-14T10:40:52.955746Z",
+  "description": "2026-12-14 index_daily canonical_db INCOMPLETE, 1260 valid plus two invalid, no missing keys. Tushare job 48c19169-75c5-44b7-a4a1-63df195b9317 succeeded. Existing target retries the same facts.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261214-dd3870113471",
+      "timestamp": "2026-12-14T10:40:52.955731Z"
+    }
+  ],
+  "evidence_uris": [
+    "REV_BUGS_DATA_PIPELINE_EF5072",
+    "REV_BUGS_DATA_PIPELINE_24989E",
+    "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/H30402_Index_Methodology_cn.pdf",
+    "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/H50060_Index_Methodology_cn.pdf",
+    "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/H30401_Index_Methodology_cn.pdf",
+    "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/H50059_Index_Methodology_cn.pdf",
+    "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/931997_Index_Methodology_cn.pdf"
+  ],
+  "expected": "Accept genuine finite zero closes as valid observations only for the exact documented dividend point series at reset or continued zero, not as missing data. Preserve original fields, source scan and revision proof, positive ordinary index prices, optional field validation, HK holiday rules, PIT, QE and all downstream business logic. No DDL, no quote rewrite, no service control.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/data_integrity/index_quote_calendar.py",
+      "backend/services/data_integrity/validation.py",
+      "backend/tests/test_daily_data_integrity.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2329-daily-index-integrity-rejects-published-zero-dividend-point-closes-after.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/services/data_integrity/index_quote_calendar.py",
+      "backend/services/data_integrity/validation.py",
+      "backend/tests/test_daily_data_integrity.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2329-daily-index-integrity-rejects-published-zero-dividend-point-closes-after.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/data_integrity/validation.py",
+        "backend/services/data_integrity/index_quote_calendar.py",
+        "backend/tests/test_daily_data_integrity.py"
+      ],
+      "impacted_modules": [
+        "local_data",
+        "qlib_data",
+        "qe.core",
+        "paper_v2"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/data_integrity/validation.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/services/data_integrity/index_quote_calendar.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/tests/test_daily_data_integrity.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/data_integrity/validation.py",
+        "backend/services/data_integrity/index_quote_calendar.py",
+        "backend/tests/test_daily_data_integrity.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/data_integrity/validation.py",
+      "backend/services/data_integrity/index_quote_calendar.py",
+      "backend/tests/test_daily_data_integrity.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/data_integrity/validation.py",
+      "backend/services/data_integrity/index_quote_calendar.py",
+      "backend/tests/test_daily_data_integrity.py"
+    ]
+  },
+  "first_seen_at": "2026-12-14T10:40:52.955746Z",
+  "fix_branch": null,
+  "fix_commit": null,
+  "fixed_at": null,
+  "github_issue_number": 7621,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7621",
+  "last_seen_at": "2026-12-14T10:40:52.955746Z",
+  "module": "local_data",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "python -m pytest backend/tests/test_daily_data_integrity.py -k dividend_point -q",
+  "required_verification": [
+    "l0",
+    "data_sync_autonomy_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_contract_id": "local_data_freshness",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/local-data/overview",
+    "fresh_process_evidence": [
+      "Fresh worktree Python PID 12248 imported the tracked PhysicalValidator and index_quote_calendar for BUG-2329. Existing aistock_dev:5433 exact 2026-12-14 replay of 1262 index rows and scan 298e9a8871d248c06e48904d1cef8562f57a5f4696210ed67128e08f6bdb0b58: VALID 1262 vs 1260 before, no edits to source facts, stale revision rejected, ordinary zero rejected, second pass identical. DEV transaction rolled back to 0 probe rows and 0 audits. Production comparison read only, 8001 not restarted. Hub REV_BUGS_DATA_PIPELINE_24989E."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": false,
+    "runtime_identity_match": "pending",
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P1",
+  "status": "open",
+  "suspected_modules": [
+    "local_data"
+  ],
+  "title": "Daily index integrity rejects published zero dividend point closes after annual reset",
+  "trigger_condition": {
+    "fingerprint": "dd387011347192811654daa8",
+    "source_event_id": "FE-20261214-dd3870113471"
+  },
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "local_data",
+        "data_sync_autonomy"
+      ],
+      "plans": [
+        "data_sync_autonomy_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "local_data",
+          "data_sync_autonomy"
+        ],
+        "plans": [
+          "data_sync_autonomy_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

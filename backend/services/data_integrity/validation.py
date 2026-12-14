@@ -47,7 +47,7 @@ def key_result(expected, facts, *, required_fields=(), positive_fields=(), check
                             (counts,), {**(checks or {}), "physical_rows": len(facts)}, gaps)
 
 
-def index_quote_result(expected, facts, *, session=None, trade_date=None):
+def index_quote_result(expected, facts, *, session=None, trade_date=None, read_calendar=None):
     """A published index needs close; close-only currency/return variants have no OHLC.
 
     Keep source NULLs explicit. Any provided quote must still be finite and
@@ -57,17 +57,23 @@ def index_quote_result(expected, facts, *, session=None, trade_date=None):
     base = key_result(expected, facts, required_fields=("close",), positive_fields=("close",),
         checks={"required_fields": ["close"], "nullable_fields": ["open", "high", "low", "vol", "amount"],
                 "schema_version": "published_index_quote_fields_v1"})
-    from .index_quote_calendar import closed_placeholder_codes
+    from .index_quote_calendar import closed_placeholder_codes, dividend_point_zero_closes
     closed = closed_placeholder_codes(expected, facts, session=session, trade_date=trade_date)
-    if closed:
+    zeros = dividend_point_zero_closes(expected, facts, trade_date=trade_date, read_calendar=read_calendar)
+    if closed or zeros:
+        resolved = closed | zeros.keys()
         before = base.counts[0]
-        counts = CheckCounts(before.unit, before.expected, before.valid, len(closed),
-                             before.missing, before.invalid-len(closed), before.unverified)
-        gaps = tuple({**gap, 'symbols': sorted(set(gap['symbols'])-closed)} for gap in base.gaps
-                     if set(gap['symbols'])-closed)
+        counts = CheckCounts(before.unit, before.expected, before.valid + len(zeros), len(closed),
+                             before.missing, before.invalid - len(resolved), before.unverified)
+        gaps = tuple({**gap, 'symbols': sorted(set(gap['symbols']) - resolved)} for gap in base.gaps
+                     if set(gap['symbols']) - resolved)
+        checks = dict(base.checks)
+        if closed:
+            checks.update(closed_session_legal_na=sorted(closed), market_session=session)
+        if zeros:
+            checks['dividend_point_zero_closes'] = zeros
         base = ValidationResult(PartitionState.VALID if counts.complete else PartitionState.INCOMPLETE,
-            (counts,), {**base.checks, 'closed_session_legal_na': sorted(closed),
-                       'market_session': session}, gaps)
+                                (counts,), checks, gaps)
     legal, invalid, gaps = 0, 0, list(base.gaps)
     for field in ("open", "high", "low", "vol", "amount"):
         bad = []
@@ -518,9 +524,14 @@ class PhysicalValidator:
                     checks["session_calendar_completeness"] = "NOT_EVALUATED"
                     checks["scope"] = "completed_provider_query_returned_facts_only"
             if dataset == "index_daily":
+                def read_calendar(start, end):
+                    return {r["cal_date"]: r["is_trading"] for r in rows(conn, """
+                        SELECT cal_date, is_trading FROM market.trading_calendar
+                        WHERE cal_date BETWEEN %s AND %s""", (start, end))}
+
                 quotes = index_quote_result({entry["key"][0] for entry in scan["entries"]},
                     {str(r["ts_code"]).strip(): r for r in actual},
-                    session=metadata.get('index_market_session'), trade_date=day)
+                    session=metadata.get('index_market_session'), trade_date=day, read_calendar=read_calendar)
                 checks.update(coverage_basis="complete_query_returned_keys_not_catalogue_availability",
                               quote_field_contract=quotes.checks)
                 gaps = tuple({"classification": kind, "keys": keys} for kind, keys in

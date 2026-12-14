@@ -1356,6 +1356,126 @@ def test_index_native_provider_scan_receives_dated_session_contract(monkeypatch)
         Obligation('index_daily','daily_series','16:50'), day, 7).state == PartitionState.INCOMPLETE
 
 
+def test_dividend_point_reset_closes_are_real_quotes_in_the_bound_scan(monkeypatch):
+    from backend.services.data_integrity import validation
+    from backend.services.data_integrity.catalog import Obligation
+    from backend.services.tushare_dataset_specs import INDEX_DAILY
+
+    day = date(2026, 12, 14)
+    facts = [
+        dict(ts_code='H30402.CSI', trade_date=day, close=Decimal('0.0000'), pre_close=Decimal('103.1688')),
+        dict(ts_code='H50060.CSI', trade_date=day, close=Decimal('0.0000'), pre_close=Decimal('87.0877')),
+        dict(ts_code='000300.SH', trade_date=day, close=Decimal('3998.2548')),
+    ]
+    scan = provider_scan(INDEX_DAILY, facts, parameters={'trade_date': str(day)})
+    metadata = dict(integrity_observed_revision=7, provider_query_scope_complete=True, provider_scan=scan)
+    source = dict(status='success', quality_status='ok', data_source='tushare', metadata=metadata)
+    calendar_calls = []
+
+    def read(_conn, sql, params):
+        if 'dataset_date_refresh_audit' in str(sql):
+            return [source]
+        if 'trading_calendar' in str(sql):
+            calendar_calls.append(params)
+            return [dict(cal_date=date(2026, 12, d), is_trading=d not in (12, 13)) for d in range(7, 15)]
+        return facts
+
+    monkeypatch.setattr(validation, 'rows', read)
+    validator = validation.PhysicalValidator()
+    obligation = Obligation('index_daily', 'daily_series', '16:50')
+    result = validator.validate(None, obligation, day, 7)
+    assert result.state == PartitionState.VALID and not result.gaps
+    assert result.counts[2] == CheckCounts('security_date', 3, 3, 0, 0, 0, 0)
+    assert result.checks['quote_field_contract']['dividend_point_zero_closes'] == {
+        'H30402.CSI': 'annual_reset', 'H50060.CSI': 'annual_reset',
+    }
+    assert calendar_calls == [(date(2026, 12, 7), day)]
+    assert facts[0]['close'] == facts[1]['close'] == Decimal('0.0000')
+    metadata['provider_query_scope_complete'] = False
+    assert validator.validate(None, obligation, day, 7).state == PartitionState.UNVERIFIED
+    metadata['provider_query_scope_complete'] = True
+    metadata['integrity_observed_revision'] = 6
+    assert validator.validate(None, obligation, day, 7).state == PartitionState.UNVERIFIED
+    metadata['integrity_observed_revision'] = 7
+    facts.pop(0)
+    missing = validator.validate(None, obligation, day, 7)
+    assert missing.state == PartitionState.INCOMPLETE
+    assert missing.counts[0].missing == missing.counts[2].missing == 1
+    assert missing.counts[2].valid == 2
+
+
+@pytest.mark.parametrize('code', ['H30401.CSI', 'H30402.CSI', 'H50059.CSI', 'H50060.CSI', '931997.CSI'])
+def test_dividend_point_zero_can_continue_into_next_year_without_a_new_reset(code):
+    from backend.services.data_integrity.validation import index_quote_result
+
+    day = date(2024, 1, 2)
+    row = dict(ts_code=code, trade_date=day, close=0, pre_close=Decimal('0'))
+    result = index_quote_result({code}, {code: row}, trade_date=day,
+                                read_calendar=lambda *_: pytest.fail('unexpected calendar query'))
+    assert result.state == PartitionState.VALID
+    assert result.counts[0].valid == 1 and result.counts[0].legal_na == 0
+    assert result.checks['dividend_point_zero_closes'] == {code: 'continued_zero'}
+
+
+@pytest.mark.parametrize('field,value', [
+    ('close', None), ('close', False), ('close', '0'), ('close', -1), ('close', Decimal('NaN')),
+    ('pre_close', None), ('pre_close', False), ('pre_close', '0'), ('pre_close', -1),
+    ('pre_close', float('inf')), ('trade_date', date(2026, 12, 11)), ('open', 1),
+    ('high', 0), ('low', -1), ('amount', -1), ('vol', float('nan')),
+])
+def test_dividend_point_zero_does_not_hide_invalid_fields(field, value):
+    from backend.services.data_integrity.validation import index_quote_result
+
+    code, day = 'H30402.CSI', date(2026, 12, 14)
+    row = dict(ts_code=code, trade_date=day, close=0, pre_close=0)
+    row[field] = value
+    result = index_quote_result({code}, {code: row}, trade_date=day)
+    assert result.state == PartitionState.INCOMPLETE and result.gaps
+
+
+@pytest.mark.parametrize('day,closed_days,missing,valid', [
+    (date(2026, 12, 11), (), None, False),  # the closing quote precedes the reset
+    (date(2026, 12, 14), (12, 13), 11, False),
+    (date(2026, 12, 14), (12, 13, 14), None, False),
+    (date(2026, 12, 15), (12, 13), None, False),  # already traded on Monday
+    (date(2026, 12, 15), (11, 12, 13, 14), None, True),
+    (date(2026, 12, 14), (7, 8, 9, 10, 11, 12, 13), None, False),
+    (date(2024, 12, 16), (14, 15), None, True),
+    (date(2024, 1, 2), (), None, False),
+])
+def test_dividend_point_drop_needs_the_first_session_after_reset(day, closed_days, missing, valid):
+    from backend.services.data_integrity.validation import index_quote_result
+
+    code = 'H50060.CSI'
+    row = dict(ts_code=code, trade_date=day, close=0, pre_close=87.0877)
+
+    def calendar(start, end):
+        return {date(day.year, 12, d): d not in closed_days
+                for d in range(start.day, end.day + 1) if d != missing}
+
+    result = index_quote_result({code}, {code: row}, trade_date=day, read_calendar=calendar)
+    assert result.state == (PartitionState.VALID if valid else PartitionState.INCOMPLETE)
+    assert index_quote_result({code}, {code: row}, trade_date=day).state == PartitionState.INCOMPLETE
+
+
+def test_dividend_point_and_hk_holiday_do_not_excuse_other_zero_or_missing_indices():
+    from backend.services.data_integrity.validation import index_quote_result
+
+    day = date(2026, 10, 19)
+    facts = {code: dict(ts_code=code, trade_date=day, close=0, pre_close=0)
+             for code in ('H30402.CSI', '000300.SH', 'H30402.SH', 'H30403.CSI')}
+    facts['H11100.CSI'] = dict(close=None, vol=0, amount=0)
+    result = index_quote_result(set(facts) | {'H50060.CSI'}, facts, session=_hk_session(), trade_date=day)
+    assert result.state == PartitionState.INCOMPLETE
+    assert result.counts[0] == CheckCounts('security_date', 6, 1, 1, 1, 3, 0)
+    assert result.checks['closed_session_legal_na'] == ['H11100.CSI']
+    assert result.checks['dividend_point_zero_closes'] == {'H30402.CSI': 'continued_zero'}
+    assert result.gaps == (
+        {'classification': 'MISSING', 'symbols': ['H50060.CSI']},
+        {'classification': 'INVALID', 'symbols': ['000300.SH', 'H30402.SH', 'H30403.CSI']},
+    )
+
+
 def test_index_calendar_backfill_queries_are_year_bounded_and_reuse_each_response():
     from backend.services.data_integrity.index_quote_calendar import capture_index_sessions
     days = [date(2024, 1, 2), date(2024, 12, 30), date(2025, 1, 2)]
