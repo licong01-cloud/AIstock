@@ -645,6 +645,8 @@ def test_scheduled_fire_proceeds_without_any_cooldown_gate():
 def _go_audit_sweep_scheduler(job_rows, audit_max):
     scheduler = TDXScheduler.__new__(TDXScheduler)
     recorded = []
+    for row in job_rows:
+        row.setdefault("finished_at", dt.datetime(2026, 8, 3, 18, tzinfo=dt.timezone.utc))
 
     def _fetchall(sql, params=()):
         if "FROM market.ingestion_jobs" in sql:
@@ -661,7 +663,7 @@ def _go_audit_sweep_scheduler(job_rows, audit_max):
 
 
 def _go_job(job_id, start, end, dataset="kline_daily_raw"):
-    return {"job_id": job_id, "summary": {
+    return {"job_id": job_id, "finished_at": dt.datetime.combine(end, dt.time(18), tzinfo=dt.timezone.utc), "summary": {
         "dataset": dataset, "start_date": start.isoformat(), "end_date": end.isoformat(), "via": "go_init",
     }}
 
@@ -673,7 +675,8 @@ def _go_audit_history(jobs, evidence, *, incomplete=(), protected=()):
     def fetch(sql, params=()):
         if "dataset_date_refresh_audit" not in sql:
             return jobs
-        start, end, dataset, job_id = params
+        start, end, dataset, job_id, finished_at = params
+        assert finished_at == next(j["finished_at"] for j in jobs if j["job_id"] == job_id)
         days = (start + dt.timedelta(days=i) for i in range((end - start).days + 1))
         return [{"cal_date": day, "proven": evidence.get((dataset, day)) == job_id,
                  "superseded": day in protected} for day in days if day.weekday() < 5]
@@ -738,6 +741,177 @@ def test_go_audit_reconcile_preserves_newer_failure_and_batches_adjacent_dates()
     scheduler._reconcile_go_job_refresh_audit()
     assert writes == [("older", first, second)]
     assert not cleared
+
+
+@pytest.mark.parametrize("dataset", ["kline_daily_raw", "kline_minute_raw"])
+def test_go_audit_rejection_precedes_enqueue_and_does_not_claim_ownership(monkeypatch, dataset):
+    day = dt.date(2026, 12, 14)
+    job = _go_job(uuid.uuid4(), day, day, dataset)
+    scheduler = TDXScheduler.__new__(TDXScheduler)
+    scheduler._db_cfg = {}
+    scheduler._fetchall = lambda *_: [{"cal_date": day}]
+    scheduler._recent_trading_floor = lambda _: day
+    scheduler._raw_date_observation = lambda *_: (1, None, {"expected_symbols": 1, "incomplete_symbols": 0})
+    calls = []
+    cursor = SimpleNamespace(execute=lambda sql, args: calls.append((sql, args)), fetchone=lambda: None)
+    conn = SimpleNamespace(autocommit=True, cursor=lambda: nullcontext(cursor),
+                           rollback=lambda: calls.append("rollback"), commit=lambda: pytest.fail("stale commit"))
+    monkeypatch.setattr(scheduler_module, "_get_conn", lambda _: nullcontext(conn))
+    args = dict(dataset=dataset, job_id=job["job_id"], start_date=day, end_date=day, data_source="tdx_api")
+    stamp = job["finished_at"].isoformat()
+    assert scheduler._record_refresh_audit_from_table_range(
+        **args, metadata={"audit_reconcile": True, "go_finished_at": stamp},
+    ) is False
+    lock, owner, end = calls
+    assert "pg_advisory_xact_lock" in lock[0] and lock[1] == (dataset, day)
+    assert "FOR SHARE OF j" in owner[0] and stamp in owner[1]
+    assert end == "rollback" and conn.autocommit is True
+    with pytest.raises(scheduler_module.GoAuditSuperseded):
+        scheduler._record_refresh_audit_from_table_range(**args, metadata={"go_task_id": "live"})
+
+
+def test_go_audit_late_watcher_preserves_newer_schedule(monkeypatch):
+    scheduler = TDXScheduler.__new__(TDXScheduler)
+    day = dt.date(2026, 12, 14)
+    scheduler._latest_completed_trading_day = lambda: day
+    changes = []
+    scheduler._execute = lambda sql, *_: changes.append(sql)
+    scheduler._log_ingestion_run = lambda *_, **_kw: None
+    scheduler._update_ingestion_schedule = lambda *_, **_kw: pytest.fail("late schedule overwrite")
+
+    def superseded(**_):
+        changes.append("rejected")
+        raise scheduler_module.GoAuditSuperseded("newer receipt")
+
+    scheduler._record_refresh_audit_from_table_range = superseded
+    monkeypatch.setattr(scheduler_module.time, "sleep", lambda _: None)
+    for method, payload in (("post", {"task_id": "accepted"}), ("get", {"status": "success"})):
+        monkeypatch.setattr(scheduler_module.requests, method, lambda *_, data=payload, **_kw: SimpleNamespace(
+            raise_for_status=lambda: None, json=lambda: {"code": 0, "data": data}))
+    scheduler._run_go_incremental(uuid.uuid4(), "schedule", "kline_daily_raw", "schedule", {
+        "start_date": str(day), "end_date": str(day), "codes": ["000001.SZ"]})
+    assert changes[-1] == "rejected"
+    assert not any("status='failed'" in sql for sql in changes)
+
+
+@pytest.mark.parametrize("interleave", [
+    "later_success", "later_failure", "before_eligibility", "before_receipt",
+    "before_schedule", "changed_completion", "changed_before_receipt", "unchanged",
+])
+def test_go_audit_dev_interleaving_retains_current_owner(monkeypatch, interleave):
+    """Use the real PostgreSQL statements. Keep all writes inside a rolled-back DEV transaction."""
+    if os.getenv("AISTOCK_RUN_BUG2334_DEV_DB") != "1":
+        pytest.skip("requires the existing local DEV database")
+    from dotenv import dotenv_values
+    from backend.services.data_refresh_audit import DataRefreshAuditRepository
+
+    settings = dotenv_values(_runtime_repo_root() / ".env")
+    dsn = {k: settings[f"TDX_DB_DEV_{v}"] for k, v in (
+        ("host", "HOST"), ("port", "PORT"), ("dbname", "NAME"), ("user", "USER"), ("password", "PASSWORD"),
+    )}
+    assert (dsn["host"], str(dsn["port"]), dsn["dbname"]) == ("127.0.0.1", "5433", "aistock_dev")
+    conn = psycopg2.connect(**dsn, connect_timeout=5, options="-c statement_timeout=10000 -c lock_timeout=1500")
+    try:
+        scheduler = TDXScheduler.__new__(TDXScheduler)
+        scheduler._db_cfg = {}
+        monkeypatch.setattr(scheduler_module, "_get_conn", lambda _: nullcontext(conn))
+        cur = conn.cursor()
+        cur.execute("SELECT current_database()")
+        assert cur.fetchone() == ("aistock_dev",)
+        day = dt.date(2026, 12, 14)
+        ds = "kline_daily_raw"
+        first, second, schedule_id = (uuid.uuid4() for _ in range(3))
+        summary = json.dumps(_go_job(first, day, day)["summary"])
+        cur.execute("""INSERT INTO market.ingestion_schedules
+            (schedule_id, dataset, mode, frequency, enabled, last_status, last_error)
+            VALUES (%s, %s, 'incremental', 'daily', TRUE, 'failed', 'watcher error')""", (schedule_id, ds))
+        cur.execute("""INSERT INTO market.ingestion_jobs (job_id, job_type, status, created_at, finished_at, summary)
+            VALUES (%s, 'incremental', 'success', NOW()-interval '5 min', NOW()-interval '3 min', %s)""",
+                    (first, summary))
+
+        def receipt():
+            cur.execute("""SELECT job_id::text, status, metadata, row_count, error_message, ctid
+                FROM market.dataset_date_refresh_audit WHERE dataset=%s AND trade_date=%s AND data_source='tdx_api'""",
+                        (ds, day))
+            return cur.fetchone()
+
+        def invalidate():
+            cur.execute("""UPDATE market.ingestion_jobs SET status=%s, finished_at=NOW() WHERE job_id=%s""",
+                        ("success" if interleave.startswith("changed_") else "failed", first))
+
+        snapshot, checks, accepted = [], [], []
+        original_fetch = scheduler._fetchall
+        original_write = scheduler._record_refresh_audit_from_table_range
+
+        def fetch(sql, params=()):
+            if "summary->>'via' = 'go_init'" in sql:
+                rows = original_fetch(sql, params)
+                return [r for r in rows if str(r["job_id"]) in {str(first), str(second)}]
+            if "WITH days AS" in sql and interleave == "before_eligibility":
+                invalidate()
+            return original_fetch(sql, params)
+
+        def observe(*_):
+            checks.append(day)
+            return 5223, None, {"expected_symbols": 5223, "incomplete_symbols": 0}
+
+        def write(**kw):
+            result = original_write(**kw)
+            accepted.append(result)
+            return result
+
+        record_success = DataRefreshAuditRepository.record_success
+
+        def publish(repo, **kw):
+            if interleave in {"before_receipt", "changed_before_receipt"}:
+                invalidate()
+            if interleave.startswith("later_") and not snapshot:
+                state = "success" if interleave == "later_success" else "failed"
+                cur.execute("""INSERT INTO market.ingestion_jobs
+                    (job_id, job_type, status, created_at, finished_at, summary)
+                    VALUES (%s, 'incremental', %s, NOW()-interval '2 min', NOW(), %s)""", (second, state, summary))
+                args = dict(dataset=ds, trade_date=day, data_source="tdx_api", job_id=str(second), conn=conn,
+                            metadata={"raw_date_completeness": {"expected_symbols": 5223}, "writer": "watcher"})
+                if state == "success":
+                    record_success(repo, row_count=5223, **args)
+                else:
+                    repo.record_failure(error_message="newer failure", **args)
+                snapshot.append(receipt())
+            return record_success(repo, **kw)
+
+        def update(sql, params):
+            assert "UPDATE market.ingestion_schedules" in sql
+            if interleave in {"before_schedule", "changed_completion"}:
+                invalidate()
+            cur.execute(sql + " AND schedule_id=%s", (*params, schedule_id))
+
+        monkeypatch.setattr(DataRefreshAuditRepository, "record_success", publish)
+        scheduler._fetchall, scheduler._execute = fetch, update
+        scheduler._raw_date_observation = observe
+        scheduler._record_refresh_audit_from_table_range = write
+        scheduler._reconcile_go_job_refresh_audit()
+        if interleave.startswith("later_"):
+            assert len(snapshot) == 1 and receipt() == snapshot[0]
+            assert receipt()[:2] == (str(second), "success" if interleave == "later_success" else "failed")
+            assert receipt()[2]["writer"] == "watcher"
+            assert accepted == [False]
+            scheduler._last_go_audit_reconcile_sweep = None
+            scheduler._reconcile_go_job_refresh_audit()
+            assert receipt() == snapshot[0] and checks == [day]
+        elif interleave in {"before_eligibility", "before_receipt", "changed_before_receipt"}:
+            assert receipt() is None
+            assert checks == ([] if interleave == "before_eligibility" else [day])
+            assert accepted == ([] if interleave == "before_eligibility" else [False])
+        else:
+            assert accepted == [True] and receipt()[:2] == (str(first), "success")
+        cur.execute("SELECT last_status, last_error FROM market.ingestion_schedules WHERE schedule_id=%s", (schedule_id,))
+        expected = ("success", None) if interleave == "unchanged" else ("failed", "watcher error")
+        assert cur.fetchone() == expected
+        cur.execute("SELECT status FROM market.ingestion_jobs WHERE job_id=%s", (first,))
+        assert cur.fetchone() == ("failed" if interleave.startswith("before_") else "success",)
+    finally:
+        conn.rollback()
+        conn.close()
 
 
 def test_go_audit_reconcile_backfills_when_audit_lags():

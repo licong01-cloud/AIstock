@@ -47,7 +47,7 @@ from ..services.tushare_sync_engine import SyncResult, TushareSyncEngine
 from ..services.trading_calendar_status import TradingCalendarStatusService
 from ..services.audit_backed_data_health import AuditBackedDataHealthChecker
 from ..services.data_completeness import DATASET_TABLE_MAP
-from ..services.data_refresh_audit import DataRefreshAuditRepository
+from ..services.data_refresh_audit import DataRefreshAuditRepository, GoAuditSuperseded
 from ..services.data_health_alerter import DataHealthAlerter, classify_retry_alert
 from ..services.data_sync_targets import (
     DataSyncAttemptRecord, DataSyncTargetRecord, DataSyncTargetRepository,
@@ -1248,7 +1248,7 @@ class TDXScheduler:
         self._last_go_audit_reconcile_sweep = now
         rows = self._fetchall(
             """
-            SELECT job_id, summary, status
+            SELECT job_id, summary, status, finished_at
               FROM market.ingestion_jobs
              WHERE status = 'success'
                AND finished_at >= NOW() - INTERVAL '3 days'
@@ -1298,10 +1298,10 @@ class TDXScheduler:
                      FROM days d
                      LEFT JOIN market.dataset_date_refresh_audit a
                        ON a.dataset=%s AND a.trade_date=d.cal_date AND a.data_source='tdx_api'
-                     JOIN market.ingestion_jobs j ON j.job_id=%s
+                     JOIN market.ingestion_jobs j ON j.job_id=%s AND j.status='success' AND j.finished_at=%s
                      LEFT JOIN market.ingestion_jobs prior ON prior.job_id=a.job_id
                     ORDER BY d.cal_date""",
-                (start_d, end_d, dataset, row.get("job_id")),
+                (start_d, end_d, dataset, row["job_id"], row["finished_at"]),
             )
             ranges: List[Tuple[dt.date, dt.date]] = []
             owns_full_range = True
@@ -1329,7 +1329,8 @@ class TDXScheduler:
                         start_date=first,
                         end_date=last,
                         data_source="tdx_api",
-                        metadata={"mode": "incremental", "via": "go_init", "audit_reconcile": True},
+                        metadata={"mode": "incremental", "via": "go_init", "audit_reconcile": True,
+                                  "go_finished_at": row["finished_at"].isoformat()},
                     )
                     if not ready:
                         audit_ready = False
@@ -1343,10 +1344,15 @@ class TDXScheduler:
                         """UPDATE market.ingestion_schedules SET last_status='success', last_error=NULL,
                                   updated_at=NOW()
                             WHERE enabled=TRUE AND dataset=%s
-                              AND %s=(SELECT job_id FROM market.ingestion_jobs
-                                      WHERE summary->>'dataset'=%s
-                                      ORDER BY created_at DESC, job_id DESC LIMIT 1)""",
-                        (dataset, row.get("job_id"), dataset),
+                              AND EXISTS (
+                                  SELECT 1 FROM market.ingestion_jobs j
+                                   WHERE j.job_id=%s AND j.status='success' AND j.finished_at=%s
+                                     AND j.job_id=(SELECT job_id FROM market.ingestion_jobs
+                                                   WHERE summary->>'dataset'=%s
+                                                   ORDER BY created_at DESC, job_id DESC LIMIT 1)
+                                   FOR SHARE OF j
+                              )""",
+                        (dataset, row["job_id"], row["finished_at"], dataset),
                     )
             except Exception as exc:  # noqa: BLE001 - one job must not block the sweep.
                 _logger.warning(
@@ -4501,6 +4507,7 @@ class TDXScheduler:
         base_metadata = dict(metadata or {})
         base_metadata.update({"audit_from_target_table": True, "table": table_name})
         all_ready = bool(target_dates)
+        superseded = False
         with _get_conn(self._db_cfg) as conn:
             for row in target_dates:
                 trade_date = row.get("cal_date")
@@ -4549,20 +4556,9 @@ class TDXScheduler:
                         quality_status = "low_coverage"
                         failure_category = "required_field_low_coverage"
                 if row_count > 0 and quality_status == "ok":
-                    repo.record_success(
-                        dataset=dataset,
-                        trade_date=trade_date,
-                        row_count=row_count,
-                        job_id=str(job_id) if job_id else None,
-                        data_source=data_source,
-                        metadata=row_metadata,
-                        data_max_at=data_max_at,
-                        written_rows=row_count,
-                        quality_status=quality_status,
-                        conn=conn,
-                    )
+                    write = repo.record_success
+                    details = {"row_count": row_count, "data_max_at": data_max_at}
                 else:
-                    all_ready = False
                     error_message = f"{dataset} has 0 rows in {table_name} for {trade_date}"
                     if row_count > 0 and dataset in _GO_INCREMENTAL_DATASETS:
                         error_message = f"{dataset}/{trade_date}: {row_metadata['raw_date_completeness']}"
@@ -4582,19 +4578,22 @@ class TDXScheduler:
                             "daily_basic required field coverage is below contract: "
                             f"trade_date={trade_date} {coverage_text}"
                         )
-                    repo.record_failure(
-                        dataset=dataset,
-                        trade_date=trade_date,
-                        error_message=error_message,
-                        job_id=str(job_id) if job_id else None,
-                        data_source=data_source,
-                        metadata=row_metadata,
-                        written_rows=row_count,
-                        quality_status=quality_status if row_count > 0 else "empty_invalid",
-                        failure_category=failure_category or "empty_invalid",
-                        conn=conn,
-                    )
-        return all_ready
+                    write = repo.record_failure
+                    details = {"error_message": error_message, "failure_category": failure_category or "empty_invalid"}
+                try:
+                    write(dataset=dataset, trade_date=trade_date, job_id=str(job_id) if job_id else None,
+                          data_source=data_source, metadata=row_metadata, written_rows=row_count,
+                          quality_status=quality_status if row_count > 0 else "empty_invalid", conn=conn, **details)
+                except GoAuditSuperseded as exc:
+                    # Finish uncovered dates, but never signal ownership of this range.
+                    _logger.info("%s", exc)
+                    superseded = True
+                else:
+                    if row_count <= 0 or quality_status != "ok":
+                        all_ready = False
+        if superseded and all_ready and not base_metadata.get("audit_reconcile"):
+            raise GoAuditSuperseded(f"{dataset}: newer evidence takes precedence over {job_id}")
+        return all_ready and not superseded
 
     def _raw_date_completeness(self, dataset: str, trade_date: dt.date) -> Dict[str, int]:
         """Bounded cross-provider key/bar evidence; never a full-history scan."""
@@ -6124,6 +6123,12 @@ class TDXScheduler:
                 )
                 if not audit_ready:
                     raise RuntimeError("raw traded-date completeness audit is not ready")
+            except GoAuditSuperseded as exc:
+                # Losing an overlapping day must not reclassify the Go job or
+                # overwrite the newer watcher's schedule in the finally block.
+                _logger.info("%s", exc)
+                schedule_id = None
+                return
             except Exception as audit_exc:
                 raise RuntimeError(f"{dataset} Go completion audit failed: {audit_exc}") from audit_exc
 

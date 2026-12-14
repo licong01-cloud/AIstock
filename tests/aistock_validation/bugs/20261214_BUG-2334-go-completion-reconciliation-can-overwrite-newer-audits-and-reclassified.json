@@ -29,13 +29,20 @@
   ],
   "expected": "Atomically preserve newer successful and failed tdx_api receipts and reject superseded ownership. Revalidate success and completion identity at eligibility, audit write and schedule publication. Preserve other sources.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/services/data_refresh_audit.py",
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2334-go-completion-reconciliation-can-overwrite-newer-audits-and-reclassified.json"
+    ],
     "added_files": [],
     "changed_files": [
       "backend/ingestion/tdx_scheduler.py",
       "backend/services/data_refresh_audit.py",
-      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py"
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2334-go-completion-reconciliation-can-overwrite-newer-audits-and-reclassified.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/ingestion/tdx_scheduler.py",
@@ -128,11 +135,22 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "business_smoke_contract_id": "local_data_freshness",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/local-data/overview",
+    "fresh_process_evidence": [
+      "Fresh process PID 57596 loaded BUG-2334 tracked backend/ingestion/tdx_scheduler.py SHA256 7d6d22e79af67a85e46c318f7e7ac8f03405f8a174aafdcbfaec0e816f456478 and backend/services/data_refresh_audit.py SHA256 e507ff6aa19007e8d3a3389ac293db1ddc9ada8de424a6d253080fe2ae2ae861. Guarded aistock_dev:5433 concurrent connections 4411 and 4412 proved same-day serialization before writes with SQLSTATE 55P03 and independent access for adjacent days and minute data. Successful retry after release. Test jobs, receipts, targets and schedules restored to zero via rollback. Hub REV_BUGS_DATA_PIPELINE_C03AE6. User restart and runtime verification pending."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
