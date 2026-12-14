@@ -1,9 +1,10 @@
 {
-  "actual": "Five daily programs remain DATA_UNAVAILABLE with datetime.UTC ImportError.",
+  "actual": "Two Python3.11-only datetime.UTC import closures break five daily Advisory workers: simulation runtime via annotation import, then selection domain models via existing multi-alpha artifact reader.",
   "allowed_write_scope": [
     "backend/services/strategy_package/asset_eligibility.py",
     "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py",
-    "tests/aistock_validation/bugs/20261214_BUG-2326-advisory-daily-asset-verification-imports-python-3-11-only-simulation-ru.json"
+    "tests/aistock_validation/bugs/20261214_BUG-2326-advisory-daily-asset-verification-imports-python-3-11-only-simulation-ru.json",
+    "backend/services/selection_center/models.py"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2326",
@@ -28,13 +29,22 @@
   ],
   "expected": "Asset verification imports and runs under Python3.10 without loading simulation runtime; real blockers remain fail closed.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "tests/aistock_validation/bugs/20261214_BUG-2326-advisory-daily-asset-verification-imports-python-3-11-only-simulation-ru.json",
+      "backend/services/selection_center/models.py",
+      "backend/services/strategy_package/asset_eligibility.py",
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
+    ],
     "added_files": [
       "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
     ],
     "changed_files": [
-      "backend/services/strategy_package/asset_eligibility.py"
+      "tests/aistock_validation/bugs/20261214_BUG-2326-advisory-daily-asset-verification-imports-python-3-11-only-simulation-ru.json",
+      "backend/services/selection_center/models.py",
+      "backend/services/strategy_package/asset_eligibility.py",
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/strategy_package/asset_eligibility.py",
@@ -81,12 +91,14 @@
     },
     "planned_files": [
       "backend/services/strategy_package/asset_eligibility.py",
-      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py",
+      "backend/services/selection_center/models.py"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
       "backend/services/strategy_package/asset_eligibility.py",
-      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py",
+      "backend/services/selection_center/models.py"
     ]
   },
   "first_seen_at": "2026-12-14T02:21:58.721389Z",
@@ -112,11 +124,20 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
-    "inference_basis": "planned_scope",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
+    "fresh_process_evidence": [
+      "X:/AIstock_temp/ADVISORY/wrapup-20261214/bug-2326-wsl-fresh-process.json"
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -125,6 +146,7 @@
     ]
   },
   "schema_version": "aistock_validation_bug_v1",
+  "scope_expansion_reason": "Real WSL Python3.10 probe revealed a second datetime.UTC import through multi-alpha asset eligibility -> selection_artifact -> prospective_evidence -> selection_center.models. Make only the equivalent timezone.utc compatibility change; no LocalSIM/shared replay files.",
   "severity": "P1",
   "status": "open",
   "suspected_modules": [
@@ -241,6 +263,51 @@
       ],
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-45%"
+    }
+  },
+  "implementation_summary": "Use TYPE_CHECKING for annotation-only BrokerBackendId; retain all runtime admission/PIT checks. Use equivalent timezone.utc in Selection domain model timestamp defaults, allowing multi-alpha artifact readback on Python3.10. No shared replay/LocalSIM source changes.",
+  "review": {
+    "actor": "active_agent",
+    "independent_review": false,
+    "rounds": [
+      {
+        "kind": "correctness",
+        "finding": "WSL real-manifest probe found second UTC import via multi-alpha artifact reader after first type-only edge was removed.",
+        "resolution": "Equivalent timezone.utc in selection_center.models, scoped before editing."
+      },
+      {
+        "kind": "completeness_and_regression",
+        "result": "134 targeted tests; real Python3.10 fresh process with sealed manifests and existing artifacts: six admitted, SingleAlpha correctly blocked; source hashes and snapshot digest retained."
+      }
+    ],
+    "design_compliance_001": {
+      "no_partial_success_claim": "PASS; source compatibility only, publication/cache throughput pending",
+      "no_silent_errors": "PASS; missing admission, retired and changed-manifest remain blocked",
+      "no_unapproved_business_change": "PASS; same UTC timestamps and original eligibility/PIT checks",
+      "no_new_gates": "PASS; no new gate/RBAC/manual approval"
+    },
+    "source_sha256": {
+      "backend/services/strategy_package/asset_eligibility.py": "91d3d373fe2c3871ff330dc4304441249d00010972d070741f03f87d89f9f76a",
+      "backend/services/selection_center/models.py": "02a2a113cc1011f2728fa45667776aed42b4914d262ca52b8c83f5911e9540b8",
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py": "f645fd8f2ad98374ca29102f45b6eee76ef31aa7e07f64dd4a9ff048e8101d70"
+    }
+  },
+  "related_diagnostics": {
+    "singlealpha": {
+      "package_id": "pkg_378eb9c91e104c64935404e257e932ee",
+      "manifest_sha256": "80d2e782e43aae5cb2687df2197ef4d443e0b434376350310a7a82ceaf736318",
+      "reason_code": "strategy_package_runtime_asset_admission_missing",
+      "owner": "strategy_package asset admission",
+      "pit_resolution_reached": false,
+      "production_fix_applied": false,
+      "receipt": "X:/AIstock_temp/ADVISORY/wrapup-20261214/package-readonly-snapshot.json"
+    },
+    "cache": {
+      "inventory": "X:/AIstock_temp/ADVISORY/wrapup-20261214/cache-inventory.json",
+      "acceptance": "X:/AIstock_temp/ADVISORY/wrapup-20261214/cache-isolated-acceptance.json",
+      "plan": "X:/AIstock_temp/ADVISORY/wrapup-20261214/cache-cleanup-and-acceptance-plan.json",
+      "production_deleted_files": 0,
+      "production_speedup": "UNVERIFIED"
     }
   }
 }

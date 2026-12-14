@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Any
 from uuid import uuid4
@@ -98,7 +98,7 @@ class SignalSnapshot(BaseModel):
     runtime_config: dict[str, Any] = Field(default_factory=dict)
     valid_no_candidate: bool = False
     no_candidate_reason: str | None = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     @model_validator(mode="after")
     def _candidate_rules(self) -> "SignalSnapshot":
@@ -165,7 +165,7 @@ class SelectionRun(BaseModel):
     valid_no_candidate: bool = False
     no_candidate_reason: str | None = None
     error: dict[str, Any] | None = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     completed_at: datetime | None = None
 
 
@@ -182,4 +182,4 @@ class SelectionSimulationAccountLink(BaseModel):
     start_date: date
     initial_cash: float
     runtime_config: dict[str, Any] = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
