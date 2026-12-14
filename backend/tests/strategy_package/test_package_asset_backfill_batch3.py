@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-import hashlib
 import importlib
+import io
 import pickle
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,6 +41,8 @@ from backend.services.strategy_package.package_asset_backfill import (
 from backend.services.strategy_package.package_asset_freeze import (
     PackageAssetBytes,
     PackageAssetFreezeService,
+    QERuntimeAssetLocator,
+    _fitted_dataset_from_mlruns_archive,
     manifest_has_frozen_runtime_assets,
 )
 from backend.services.strategy_package.package_asset_store import LocalPackageAssetStore
@@ -306,36 +309,58 @@ class _FittedProcessor:
         return frame
 
 
-def _legacy_package(tmp_path, *, width=2, columns=None, config=_NO_PROCESSORS, frozen_processor=True):
+def _legacy_package(
+    tmp_path, *, width=2, columns=None, config=_NO_PROCESSORS, frozen_processor=True,
+    outer_width=None, recorder_dataset=True, recorder_weights_match=True,
+):
     # Supply original recorder bytes to the real freezer, resolver and model probe.
     store = LocalPackageAssetStore(tmp_path / "assets")
     model = LinearRegression().fit(np.eye(width or 2), np.arange(width or 2))
     if width is None:
         del model.n_features_in_
+    if outer_width is not None:
+        model = SimpleNamespace(n_features_in_=outer_width, model=model)
     weights = pickle.dumps(model)
+    processors = [_FittedProcessor(columns)] if columns else []
+    rows = {"params.pkl": weights if recorder_weights_match else b"another training run"}
+    if recorder_dataset:
+        rows["dataset"] = pickle.dumps(SimpleNamespace(handler=SimpleNamespace(infer_processors=processors)))
+    recorder = io.BytesIO()
+    with tarfile.open(fileobj=recorder, mode="w:gz") as archive:
+        for name, data in rows.items():
+            member = tarfile.TarInfo(f"mlruns/experiment/run/artifacts/{name}")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
 
     def no_workspace(*args):
         raise DataUnavailableError("QE workspace retired", context={"reason_code": "strategy_package_conf_yaml_missing"})
 
     def dataset(manifest, *, model_weight_sha256):
-        assert model_weight_sha256 == hashlib.sha256(weights).hexdigest()
-        if columns is None:
-            raise DataUnavailableError("missing dataset", context={"reason_code": "strategy_package_preprocessor_missing"})
-        processor = _FittedProcessor(columns)
-        return PackageAssetBytes(pickle.dumps(SimpleNamespace(handler=SimpleNamespace(infer_processors=[processor]))))
+        data = _fitted_dataset_from_mlruns_archive(
+            recorder.getvalue(), locator=QERuntimeAssetLocator(node_id="test"), model_weight_sha256=model_weight_sha256,
+        )
+        return PackageAssetBytes(data)
 
     source = SimpleNamespace(workspace_file_bytes=no_workspace, fitted_preprocessor_bytes=dataset,
                              conf_yaml_bytes=no_workspace)
     original = PackageAssetFreezeService(
         asset_store=store, source=source, factor_code_reader=lambda *_: PackageAssetBytes(b"VALUE = 1\n"),
         model_params_reader=lambda _: PackageAssetBytes(weights),
-        conf_yaml_reader=lambda _: PackageAssetBytes(_NEEDS_PROCESSORS if columns and frozen_processor else _NO_PROCESSORS),
+        conf_yaml_reader=lambda _: PackageAssetBytes(_NEEDS_PROCESSORS if columns else _NO_PROCESSORS),
     ).freeze_manifest_assets(make_manifest())
+    manifest, assets = original.manifest, original.assets
+    if columns and not frozen_processor:
+        model = manifest.model_asset.model_copy(update={"preprocessor_asset": None})
+        manifest = freeze_manifest(manifest.model_copy(update={"model_asset": model}))
+        assets = [row for row in assets if row.asset_type != StrategyPackageAssetType.PREPROCESSOR]
     repo = InMemoryStrategyPackageRepository()
-    record = repo.save_manifest_with_assets(original.manifest, original.assets)
+    record = repo.save_manifest_with_assets(manifest, assets)
+    workspace_config = tmp_path / "conf.yaml"
+    if config is not None:
+        workspace_config.write_bytes(config)
     freezer = PackageAssetFreezeService(
         asset_store=store, source=source,
-        conf_yaml_reader=(lambda _: PackageAssetBytes(config)) if config is not None else None,
+        conf_yaml_reader=(lambda _: PackageAssetBytes(workspace_config.read_bytes())) if config is not None else None,
     )
     service = PackageAssetBackfillService(
         repository=repo, asset_freezer=freezer,
@@ -346,14 +371,14 @@ def _legacy_package(tmp_path, *, width=2, columns=None, config=_NO_PROCESSORS, f
     return service, record
 
 
-@pytest.mark.parametrize(("columns", "config"), [(None, _NO_PROCESSORS), (["factor_a", "factor_b"], None)])
-def test_legacy_real_probe_admits_matching_model_once_without_workspace(tmp_path, columns, config):
-    service, record = _legacy_package(tmp_path, columns=columns, config=config)
+@pytest.mark.parametrize(("columns", "outer_width"), [(None, None), (["factor_a", "factor_b"], None), (None, 2)])
+def test_legacy_real_probe_admits_matching_model_once_without_workspace(tmp_path, columns, outer_width):
+    service, record = _legacy_package(tmp_path, columns=columns, config=None, outer_width=outer_width)
     plan = service.build_plan(package_ids=[record.package_id])
     item = plan.items[0]
     assert item.status == STATUS_PLANNED_FREEZE, item.to_report()
     receipt = item.frozen_manifest.source_evidence["runtime_asset_admission"]["self_check_summary"]
-    assert receipt["model_kind"] == "qlib_generic"
+    assert receipt["model_kind"] == ("lgb" if outer_width is not None else "qlib_generic")
     assert receipt["model_expected_features"] == receipt["factor_order_count"] == 2
     assert receipt["feature_count_delta"] == 0
     assert item.asset_count == (4 if columns else 3)
@@ -374,15 +399,24 @@ def test_legacy_real_probe_recovers_required_dataset_only_for_original_weight(tm
     assert recovered.sha256 == original.sha256 and recovered.preprocessor_asset is not None
     assert any(row.asset_sha256 == recovered.preprocessor_asset.sha256 for row in item.assets)
     assert runtime_asset_admission_status(item.frozen_manifest)[0]
+    plan = service.build_plan(package_ids=[record.package_id])
+    assert service.apply_plan(plan, operator="unit_test").items[0].status == STATUS_APPLIED
+    assert service.build_plan(package_ids=[record.package_id]).items[0].status == STATUS_SKIPPED_ALREADY_FROZEN
 
 
 @pytest.mark.parametrize(("kwargs", "reason"), [
-    (dict(config=_NEEDS_PROCESSORS), "strategy_package_preprocessor_missing"),
-    (dict(config=None), "strategy_package_conf_yaml_missing"),
-    (dict(config=b"task: {}"), "strategy_package_preprocessor_contract_unknown"),
+    (dict(config=_NEEDS_PROCESSORS, recorder_dataset=False), "strategy_package_preprocessor_missing"),
+    (dict(config=None, recorder_dataset=False), "strategy_package_preprocessor_missing"),
+    (dict(config=b"task: {}", recorder_dataset=False), "strategy_package_preprocessor_missing"),
+    (dict(columns=["factor_a", "factor_b"], config=_NO_PROCESSORS, frozen_processor=False),
+     "strategy_package_preprocessor_contract_unknown"),
+    (dict(recorder_weights_match=False), "strategy_package_preprocessor_weight_mismatch"),
     (dict(columns=["factor_a", "wrong"], config=None), "strategy_package_fitted_feature_schema_mismatch"),
     (dict(width=3), "strategy_package_frozen_self_check_feature_count_mismatch"),
     (dict(width=None), "strategy_package_frozen_self_check_feature_count_unknown"),
+    (dict(width=3, outer_width=2), "strategy_package_frozen_self_check_feature_count_mismatch"),
+    (dict(width=2, outer_width=3), "strategy_package_frozen_self_check_feature_count_mismatch"),
+    (dict(width=None, outer_width=2), "strategy_package_frozen_self_check_feature_count_unknown"),
 ])
 def test_legacy_real_probe_rejects_unproven_contract_without_writes(tmp_path, kwargs, reason):
     service, record = _legacy_package(tmp_path, **kwargs)
