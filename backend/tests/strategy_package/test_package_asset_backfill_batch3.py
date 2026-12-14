@@ -279,11 +279,16 @@ def test_frozen_manifest_with_missing_ledger_rebuilds_package_asset_rows(tmp_pat
     assert len(repo.list_package_assets(record.package_id)) == 2
 
 
-def test_frozen_manifest_without_admission_receipt_is_admitted_once_then_skipped(tmp_path: Path) -> None:
+def test_frozen_manifest_without_admission_receipt_is_admitted_once_then_skipped(tmp_path: Path, monkeypatch) -> None:
     repo = InMemoryStrategyPackageRepository()
     frozen_assets = _freezer(tmp_path).freeze_manifest_assets(_single_manifest("done"))
     record = repo.save_manifest_with_assets(frozen_assets.manifest, frozen_assets.assets)
     service = PackageAssetBackfillService(repository=repo, asset_freezer=_freezer(tmp_path))
+
+    def cannot_refreeze(_manifest):
+        raise AssertionError("the original QE workspace is no longer available")
+
+    monkeypatch.setattr(service.asset_freezer, "freeze_manifest_assets", cannot_refreeze)
 
     plan = service.build_plan(package_ids=[record.package_id])
 

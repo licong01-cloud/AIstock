@@ -22,11 +22,12 @@ from .frozen_runtime_self_check import (
 from .models import AlphaMode, FactorAsset, ModelAsset, StrategyPackageComponentRecord, StrategyPackageManifest
 from .package_asset import StrategyPackageAssetRecord, StrategyPackageAssetType
 from .package_asset_freeze import (
+    PackageAssetFreezeResult,
     PackageAssetFreezeService,
     manifest_has_frozen_runtime_assets,
     pickled_model_code_references_from_params_bytes,
 )
-from .repository import StrategyPackageRecord, StrategyPackageRepository, manifest_asset_keys
+from .repository import StrategyPackageRecord, StrategyPackageRepository, manifest_asset_keys, manifest_asset_ledger_covers
 
 
 STATUS_SKIPPED_ALREADY_FROZEN = "skipped_already_frozen"
@@ -439,13 +440,16 @@ class PackageAssetBackfillService:
                 _parent_leg_runtime_slices(desired, evidence=_multi_alpha_evidence(desired), package_id=record.package_id)
             frozen_candidate = freeze_manifest(desired)
             admission_passed, _admission_context = runtime_asset_admission_status(frozen_candidate)
+            reusable_assets = None
             if (
                 manifest_has_frozen_runtime_assets(frozen_candidate)
                 and frozen_candidate.manifest_sha256 == record.manifest_sha256
-                and self._ledger_covers(frozen_candidate)
-                and not self._manifest_missing_pickled_model_code_assets(frozen_candidate)
-                and admission_passed
             ):
+                rows = self.repository.list_package_assets(record.package_id)
+                if manifest_asset_ledger_covers(frozen_candidate, rows) and not self._manifest_missing_pickled_model_code_assets(frozen_candidate):
+                    required = manifest_asset_keys(frozen_candidate)
+                    reusable_assets = [row for row in rows if (row.asset_type, row.asset_ref, row.asset_sha256) in required]
+            if reusable_assets and admission_passed:
                 return PackageAssetBackfillItem(
                     package_id=record.package_id,
                     package_name=record.package_name,
@@ -456,7 +460,13 @@ class PackageAssetBackfillService:
                     asset_count=len(_manifest_asset_keys(frozen_candidate)),
                     frozen_manifest=frozen_candidate,
                 )
-            frozen_assets = self.asset_freezer.freeze_manifest_assets(desired)
+            if (reusable_assets and frozen_candidate.alpha_mode == AlphaMode.SINGLE_ALPHA
+                    and "runtime_asset_admission" not in frozen_candidate.source_evidence):
+                # A legacy package may outlive its originating QE workspace.
+                # Run the same admission probe against its original protected assets.
+                frozen_assets = PackageAssetFreezeResult(frozen_candidate, reusable_assets)
+            else:
+                frozen_assets = self.asset_freezer.freeze_manifest_assets(desired)
             self_check_result = self.frozen_runtime_self_check.assert_manifest_self_contained(frozen_assets.manifest)
             admitted_manifest = attach_runtime_asset_admission(frozen_assets.manifest, self_check_result)
             if (
