@@ -96,8 +96,8 @@
   },
   "first_seen_at": "2026-12-14T10:58:01.455858Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "2f171b52df33363bd3d46ed1a31a429ae791c4a4",
+  "fixed_at": "2026-12-14T16:24:49Z",
   "github_issue_number": 7627,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7627",
   "last_seen_at": "2026-12-14T10:58:01.455858Z",
@@ -105,6 +105,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7628",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -131,6 +132,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -142,7 +144,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P2",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2331",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "3c77c31a76420652",
+    "recorded_at": "2026-12-14T16:25:32.501070Z",
+    "runtime_contract_digest": "559d144bb2757f7df8a8a3dce716fc8e0c8f82b85dd1115eedf3cbd6a0c43784",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "ac7604733e6407798b0184851f96c9ca726232a5",
+    "source_merge_commit": "2f171b52df33363bd3d46ed1a31a429ae791c4a4",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7628",
+    "validation_evidence": [
+      "python -m nox -s l0 -> passed",
+      "rtk pytest backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py -q -> 222 passed, 1 unrelated opt-in BUG-1106 DEV migration skipped. Regression 12 red, then 15 green with manual trigger cases. Ruff, git diff check and Python compilation passed. All 23 nonblocking P2 findings are on unchanged lines. Daily, weekly, hourly schedules, skips, failures, concurrency, no-op second poll and bounded metadata retry covered. No runtime or production writes."
+    ],
+    "validation_evidence_digest": "0bec48aadbfcc35fe3be4c6135833c78d76510d0bfa949c98cb50c7c28aa57a2"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "local_data"
   ],
@@ -151,6 +175,10 @@
     "fingerprint": "2a848f1908adaf21772f6687",
     "source_event_id": "FE-20261214-2a848f1908ad"
   },
+  "validation_evidence": [
+    "python -m nox -s l0 -> passed",
+    "rtk pytest backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py -q -> 222 passed, 1 unrelated opt-in BUG-1106 DEV migration skipped. Regression 12 red, then 15 green with manual trigger cases. Ruff, git diff check and Python compilation passed. All 23 nonblocking P2 findings are on unchanged lines. Daily, weekly, hourly schedules, skips, failures, concurrency, no-op second poll and bounded metadata retry covered. No runtime or production writes."
+  ],
   "verification_budget": {
     "budget": "light",
     "ci_premerge_plans": [],
