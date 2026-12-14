@@ -15,6 +15,43 @@ from backend.services.trading_core.errors import DataUnavailableError
 ConnFactory = Callable[[], Iterator[Any]]
 
 
+class GoAuditSuperseded(RuntimeError):
+    """The Go completion no longer owns this date's refresh receipt."""
+
+
+def _lock_go_receipt(
+    conn: Any, dataset: str, trade_date: date, job_id: str, status: str, metadata: dict[str, Any],
+) -> None:
+    """Serialize watcher and sweep writes even when there is no receipt yet."""
+    with conn.cursor() as cur:
+        # Use a separate statement so READ COMMITTED observes the previous
+        # writer's commit after waiting for this dataset/day transaction lock.
+        cur.execute("""SELECT pg_advisory_xact_lock(hashtext('tdx_api:' || %s), %s::date - DATE '2000-01-01')""",
+                    (dataset, trade_date))
+        # Hold the candidate through the upsert. A watcher changing success
+        # to failed must either commit first or publish its failure afterwards.
+        cur.execute("""
+            SELECT 1 FROM market.ingestion_jobs j
+             WHERE j.job_id=%s
+               AND (%s <> 'success' OR (j.status='success' AND j.finished_at IS NOT NULL))
+               AND (NOT %s OR (j.status='success' AND j.finished_at=%s::timestamptz))
+               AND NOT EXISTS (
+                   SELECT 1 FROM market.dataset_date_refresh_audit a
+                   JOIN market.ingestion_jobs prior ON prior.job_id=a.job_id
+                   WHERE a.dataset=%s AND a.trade_date=%s AND a.data_source='tdx_api'
+                     AND prior.job_id<>j.job_id AND (
+                         (prior.finished_at, prior.created_at, prior.job_id)
+                           > (j.finished_at, j.created_at, j.job_id)
+                         OR (a.status='failed' AND prior.created_at>j.created_at)
+                     )
+               )
+             FOR SHARE OF j
+        """, (job_id, status, bool(metadata.get("audit_reconcile")), metadata.get("go_finished_at"),
+              dataset, trade_date))
+        if cur.fetchone() is None:
+            raise GoAuditSuperseded(f"{dataset}/{trade_date}: stale Go completion {job_id}")
+
+
 @dataclass(frozen=True)
 class DatasetRefreshStatus:
     dataset: str
@@ -333,6 +370,9 @@ class DataRefreshAuditRepository:
     ) -> None:
         from .data_integrity.catalog import canonical_dataset
         from .data_integrity.repository import enqueue_validation, schema_installed
+
+        if data_source == "tdx_api" and job_id and dataset in {"kline_daily_raw", "kline_minute_raw"}:
+            _lock_go_receipt(conn, dataset, trade_date, job_id, status, metadata)
 
         # A successful empty US-date query is NOT a proven closed session.
         # Keep its source observation, but do not seed an endless daily-coverage
