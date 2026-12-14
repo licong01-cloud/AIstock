@@ -224,15 +224,41 @@ def test_catalog_references_current_human_readable_standard() -> None:
         assert control.get("failure_policy")
 
     controls = _unified_controls(catalog)
-    assert len(controls) == 32
+    assert len(controls) == 33
     assert set(item["control_id"] for item in catalog["manual_review_controls"]) == {
         "DESIGN-COMPLIANCE-001",
         "ISSUE-GITHUB-SYNC-001",
         "DESIGN-MAIN-001",
         "STD-SYNC-001",
+        "INDEPENDENT-CODE-AUDIT-001",
     }
     effect_counts = {effect: sum(item["effect"] == effect for item in controls.values()) for effect in effects}
-    assert effect_counts == {"block": 22, "warn": 8, "advisory": 2}
+    assert effect_counts == {"block": 23, "warn": 8, "advisory": 2}
+
+
+def test_independent_code_audit_control_is_bounded_and_fail_closed() -> None:
+    scanner = _load_module()
+
+    catalog = scanner.load_catalog(CATALOG_PATH)
+    controls = _unified_controls(catalog)
+    control = controls["INDEPENDENT-CODE-AUDIT-001"]
+
+    assert control["failure_policy"] == "block_unreviewed_t2_t3_merge_and_escalate_after_round_2"
+    assert {
+        "ephemeral_zero_history_readonly_auditor_session",
+        "four_ci_blindspot_checks_verified",
+        "blocking_findings_include_file_line_counterexample_and_acceptance",
+        "r1_exhaustive_freeze_and_r2_delta_only_scope",
+        "hard_two_round_cap_escalates_without_sick_merge",
+    } <= set(control["required_evidence"])
+    auditor_cfg = catalog["agent_execution_defaults"]["independent_code_auditor"]
+    assert auditor_cfg["stateless_ephemeral_only"] is True
+    assert auditor_cfg["max_auto_rounds"] == 2
+    assert auditor_cfg["escalation_state"] == "AUDIT_ESCALATED"
+    model_policy = catalog["agent_execution_defaults"]["domain_model_policy"]
+    assert model_policy["RESEARCH"] == {"model": "gpt-6.3-astra", "reasoning_effort": "persistent"}
+    assert model_policy["ENGINEERING"] == {"model": "gpt-6.2-sol", "reasoning_effort": "high"}
+    assert model_policy["AUDIT"] == {"model": "gpt-6.3-astra", "reasoning_effort": "high"}
 
 
 def test_rdagent_release_identity_control_is_fail_closed() -> None:

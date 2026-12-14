@@ -1,9 +1,9 @@
 schema_version: aistock_development_guardrails_v1
 source_standard: docs/standards/aistock_development_standard_v1.5_20260523.md
-source_sha256: a718c1a7e948077a3cfdf50c0d5ec79e726dbfe2b2633a2103eeb742241192ff
+source_sha256: 62a81d2131144c679ba9d0f70639e68f17603066fb274777621fd43f54da4bf5
 source_digest_normalization: utf8_lf
 source_version: "1.5"
-updated_at: "2026-10-08"
+updated_at: "2026-12-14"
 rule_sync_policy:
   authority: human_markdown_standard
   catalog_role: machine_enforcement_metadata_only
@@ -14,8 +14,24 @@ agent_execution_defaults:
   standard_refs:
     - docs/standards/aistock_development_standard_v1.5_20260523.md#rule-doc-minimum-001
     - docs/standards/aistock_development_standard_v1.5_20260523.md#rule-auto-review-delivery-001
+    - docs/standards/aistock_development_standard_v1.5_20260523.md#rule-independent-code-audit-001
   extra_narrative_files: 0
   review_executor: active_agent
+  independent_code_auditor:
+    role_key: CODE_AUDITOR
+    stateless_ephemeral_only: true
+    max_auto_rounds: 2
+    escalation_state: AUDIT_ESCALATED
+  domain_model_policy:
+    RESEARCH:
+      model: gpt-6.3-astra
+      reasoning_effort: persistent
+    ENGINEERING:
+      model: gpt-6.2-sol
+      reasoning_effort: high
+    AUDIT:
+      model: gpt-6.3-astra
+      reasoning_effort: high
   source_delivery:
     enabled: true
     authorization_ref: "用户批准统一实施计划：最小文档、自动多轮审核修复和授权源码交付（2026-11-06）"
@@ -897,3 +913,16 @@ manual_review_controls:
       - idempotent_lock_protected_staged_client_sync
       - restart_only_when_recommended_or_client_ui_stale
     failure_policy: block_standard_pr_merge_and_client_current_claims
+  - control_id: INDEPENDENT-CODE-AUDIT-001
+    standard_ref: docs/standards/aistock_development_standard_v1.5_20260523.md#rule-independent-code-audit-001
+    severity: P1
+    title: T2/T3 and core trading/replay changes require stateless zero-history read-only CODE_AUDITOR review with counterexample proof and a hard 2-round escalation cap (zero ping-pong, zero sick merge).
+    effect: block
+    enforcement_phase: pr_readiness
+    required_evidence:
+      - ephemeral_zero_history_readonly_auditor_session
+      - four_ci_blindspot_checks_verified
+      - blocking_findings_include_file_line_counterexample_and_acceptance
+      - r1_exhaustive_freeze_and_r2_delta_only_scope
+      - hard_two_round_cap_escalates_without_sick_merge
+    failure_policy: block_unreviewed_t2_t3_merge_and_escalate_after_round_2
