@@ -40,7 +40,7 @@ export default function RangeComparison({ refresh }: { refresh: number }) {
     { run_ids: included.map(r => r.range_run_id).join(",") }) : null;
   const report = useRead<Report>(query, refresh + retry);
   const data = report?.data;
-  return <section id="strategy-comparison" className={styles.panel} aria-label="独立回放收益对比">
+  return <section className={styles.panel} aria-label="独立回放收益对比">
     <header className={styles.panelHeader}><h2>独立回放收益对比</h2><button onClick={() => setRetry(v => v + 1)}>重新读取</button></header>
     <ErrorNotice error={options?.error ?? report?.error ?? null} stale={!!(options.error && options.data || report.error && report.data)} />
     {options.loading && !options.data && <Empty>正在读取回放批次…</Empty>}

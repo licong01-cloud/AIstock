@@ -1,33 +1,126 @@
+from contextlib import closing
 from datetime import date, timedelta
+import json
+import os
 from types import SimpleNamespace
 
+import psycopg2
+from psycopg2.extras import RealDictCursor
 import pytest
 
+from backend.services.advisory_historical_range import input_source_plan
+from backend.services.advisory_historical_range.canonical import canonical_json_sha256
 from backend.services.advisory_workbench.projection import WorkbenchError
-from backend.services.advisory_workbench.range_comparison import build_report, selection
+from backend.services.advisory_workbench.range_comparison import build_report, group_key, selection
+from backend.services.canonical_equity_pit import CANONICAL_PIT_AUTHORITY_ID, canonical_rule_parameters_digest
+from backend.tests.advisory_historical_range.test_input_source_plan import CALENDAR, _canonical_policy, _snapshot
+from backend.tests.paper_trading_v2.fixtures_dev_db import _dev_dsn
+
+
+GRID = ["2026-01-09", "2026-01-12"]
 
 
 def run(rid, **overrides):
     return dict(dict(range_run_id=rid, package_id=rid, source_program_id=None,
                      research_program_id='research-' + rid, source_binding_version_id=None,
-                     dataset_sha256='s', ordered_trade_dates_hash='grid', list_semantics_hash='list',
+                     dataset_sha256='s', ordered_trade_dates_hash=canonical_json_sha256(GRID), list_semantics_hash='list',
                      selection_semantics_hash='selection', start_trade_date=date(2026, 1, 9),
                      end_trade_date=date(2026, 1, 12), trade_date_count=2, completed_day_count=1), **overrides)
 
 
+@pytest.fixture
+def planned_run(tmp_path):
+    policy = _canonical_policy()
+    _snapshot(tmp_path, policy=policy)
+    profile_path = tmp_path / "active.json"
+    profile = json.loads(profile_path.read_bytes())
+    dataset = profile["components"]["dataset_manifest_file_sha256"]
+    profile["components"]["dataset_manifest_sha256"] = dataset
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    snapshot = input_source_plan.freeze_file_source(profile_path=profile_path)
+    pit = dict(mode="canonical_v2_rolling_runtime", authority_id=CANONICAL_PIT_AUTHORITY_ID,
+               universe_key=policy["universe_key"], rule_version=policy["rule_version"],
+               rule_parameters_digest=canonical_rule_parameters_digest(), activation_generation=1,
+               activation_envelope_digest="a" * 64, state_source_digest="b" * 64,
+               expected_source_commit="commit", coverage_start=CALENDAR[0], coverage_end=CALENDAR[-1])
+
+    def create(rid, *, file_only=False, last_cutoff=None, **pit_override):
+        dates = CALENDAR[1:3] if file_only else CALENDAR[1:]
+        days = [dict(decision_date=d, data_cutoff=d, target_trade_date=d, history_start=CALENDAR[0]) for d in dates]
+        if last_cutoff:
+            days[-1]["data_cutoff"] = last_cutoff
+        plan = input_source_plan.build_source_plan(
+            consumer_scope="ADVISORY", run_id=rid, trading_calendar=CALENDAR, native_policy=policy,
+            days=days, file_source=snapshot, mode="FILE_ONLY" if file_only else "FILE_THEN_DATABASE",
+            runtime_pit_identity={**pit, **pit_override}, package_identity=(rid, "c" * 64),
+        )
+        return run(rid, dataset_sha256=dataset, source_plan=plan,
+                   start_trade_date=date.fromisoformat(dates[0]), end_trade_date=date.fromisoformat(dates[-1]),
+                   trade_date_count=len(dates), ordered_trade_dates_hash=canonical_json_sha256(dates))
+
+    return create
+
+
 @pytest.mark.parametrize('override', [dict(dataset_sha256=None), dict(dataset_sha256='different'),
                                      dict(ordered_trade_dates_hash='different'), dict(list_semantics_hash='old'),
-                                     dict(package_id='a')])
-def test_rejects_incompatible_or_duplicate_runs(override):
+                                     dict(package_id='a'), dict(source_plan=None)])
+def test_rejects_incompatible_or_duplicate_runs(planned_run, override):
     with pytest.raises(WorkbenchError):
-        selection([run('a'), run('b', **override)], ['a', 'b'])
+        selection([planned_run('a'), {**planned_run('b'), **override}], ['a', 'b'])
 
 
-def report(*, bad_count=False, missing_quote=False):
+@pytest.mark.parametrize("file_only", [True, False])
+def test_common_source_is_independent_of_package_and_plan_id(planned_run, file_only):
+    runs = [planned_run(rid, file_only=file_only) for rid in ("a", "b")]
+    assert runs[0]["source_plan"]["plan_hash"] != runs[1]["source_plan"]["plan_hash"]
+    assert group_key(runs[0]) == group_key(runs[1]) and group_key(runs[0])
+    selection(runs, ["a", "b"])
+
+
+@pytest.mark.parametrize("override", [dict(state_source_digest="d" * 64), dict(activation_generation=2)])
+def test_mixed_source_requires_the_same_database_pit(planned_run, override):
+    a, b = planned_run("a"), planned_run("b", **override)
+    assert a["dataset_sha256"] == b["dataset_sha256"]
+    assert group_key(a) != group_key(b)
+    with pytest.raises(WorkbenchError, match="数据版本"):
+        selection([a, b], ["a", "b"])
+
+
+def test_same_execution_and_pit_but_different_prediction_source_is_not_comparable(planned_run):
+    a, b = planned_run("a"), planned_run("b", last_cutoff=CALENDAR[-2])
+    left, right = a["source_plan"], b["source_plan"]
+    assert left["runtime_pit_identity"] == right["runtime_pit_identity"]
+    assert left["routes"][-1]["source"] == right["routes"][-1]["source"] == "DATABASE"
+    assert left["routes"][-1]["prediction_input"]["source"] == "DATABASE"
+    assert right["routes"][-1]["prediction_input"]["source"] == "DATASET_FILES"
+    assert group_key(a) and group_key(b) and group_key(a) != group_key(b)
+    with pytest.raises(WorkbenchError, match="数据版本"):
+        selection([a, b], ["a", "b"])
+
+
+@pytest.mark.parametrize("field", ["runtime_pit_identity", "routes", "component_coverage", "plan_hash"])
+def test_missing_or_inconsistent_frozen_source_is_not_comparable(planned_run, field):
+    row = planned_run("a")
+    plan = row["source_plan"]
+    plan.pop(field)
+    if field != "plan_hash":
+        plan.pop("plan_hash")
+        plan["plan_hash"] = input_source_plan.digest(plan)
+    assert group_key(row) is None
+    with pytest.raises(WorkbenchError, match="数据版本"):
+        selection([row], ["a"])
+
+
+def report(*, bad_count=False, missing_quote=False, calendar_change=None, grid=GRID):
     runs = [run('a', completed_day_count=2), run('b')]
     friday = runs[0]['start_trade_date']
     dates = [friday + timedelta(days=i) for i in range(12)]
     calendar = [dict(cal_date=d, is_trading=d.weekday() < 5) for d in dates]
+    for row in runs:
+        row.update(end_trade_date=date.fromisoformat(grid[-1]), trade_date_count=len(grid),
+                   ordered_trade_dates_hash=canonical_json_sha256(grid))
+    if calendar_change:
+        calendar_change(calendar)
     lists = [dict(range_run_id=rid, decision_trade_date=dates[n], list_version_id=rid + str(n),
                   entered_count=1, held_count=0, active_count=2 if bad_count else 1)
              for rid, n in [('a', 0), ('a', 3), ('b', 0)]]
@@ -68,3 +161,74 @@ def test_missing_quote_preserves_unknown_and_excludes_common_date():
 def test_short_list_fails_checked_header_count():
     with pytest.raises(WorkbenchError, match='计数'):
         report(bad_count=True)
+
+
+@pytest.mark.parametrize("change", [
+    lambda calendar: calendar[3].update(is_trading=False),
+    lambda calendar: calendar.pop(3),
+    lambda calendar: calendar.pop(1),
+    lambda calendar: (calendar[3].update(is_trading=False), calendar[2].update(is_trading=True)),
+])
+def test_calendar_drift_cannot_shift_entry_or_maturity(change):
+    grid = [*GRID, "2026-01-13", "2026-01-14", "2026-01-15", "2026-01-16", "2026-01-19"]
+    with pytest.raises(WorkbenchError, match="日历"):
+        report(calendar_change=change, grid=grid)
+
+
+def test_post_range_calendar_extends_maturity_only():
+    assert report()["items"][0]["own"]["net"]["sample_count"] == 2
+    result = report(calendar_change=lambda cal: cal.pop(5))
+    assert result["common_days"] == 0
+    assert result["items"][0]["own"]["status_counts"] == {"CALENDAR_UNKNOWN": 2}
+
+
+_LEDGER = """
+    WITH advisory_historical_range_day_run
+        (range_run_id, day_run_id, ordinal, decision_trade_date, status, list_version_id, list_version_hash) AS (
+        VALUES ('mixed','d1',1,DATE '2026-01-09','COMPLETE','v1','h1'),
+               ('mixed','d2',2,DATE '2026-01-12','VALID_NO_CANDIDATE','v2','h2'),
+               ('mixed','d3',3,DATE '2026-01-13','FAILED','v3','h3'),
+               ('empty','d4',1,DATE '2026-01-09','VALID_NO_CANDIDATE','v4','h4'),
+               ('empty','d5',2,DATE '2026-01-12','VALID_NO_CANDIDATE','v5','h5'),
+               ('blank','d6',1,DATE '2026-01-09','COMPLETE','v6','h6'),
+               ('missing','d7',1,DATE '2026-01-09','VALID_NO_CANDIDATE','v7','h7'),
+               ('drift','d8',1,DATE '2026-01-09','VALID_NO_CANDIDATE','v8','h8'),
+               ('held','d9',1,DATE '2026-01-09','VALID_NO_CANDIDATE','v9','h9')
+    ), advisory_historical_range_list_version AS (
+        SELECT range_run_id,day_run_id,list_version_id,
+               CASE WHEN day_run_id='d8' THEN 'changed' ELSE list_version_hash END AS list_content_hash,
+               (day_run_id IN ('d1','d9'))::int AS active_count,(day_run_id='d1')::int AS enter_count,
+               (day_run_id='d9')::int AS hold_count
+        FROM advisory_historical_range_day_run WHERE day_run_id<>'d7'
+    ), advisory_historical_range_list_item(list_version_id,symbol,action) AS (
+        VALUES ('v1','a','ENTER'), ('v6','b','WATCH'), ('v9','a','HOLD')
+    )
+"""
+
+
+@pytest.mark.skipif(os.getenv("AISTOCK_DEV_DB_E2E") != "1", reason="requires the existing DEV PostgreSQL instance")
+def test_successful_day_sql_preserves_empty_lists_and_rejects_broken_chain():
+    # Execute the production joins, status filter and ANY parameters against read-only CTEs.
+    with closing(psycopg2.connect(**_dev_dsn())) as conn:
+        conn.set_session(readonly=True)
+
+        def rows(sql, params):
+            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute(_LEDGER + sql.replace("app.", ""), params)
+                return [dict(row) for row in cursor.fetchall()]
+
+        calendar = [dict(cal_date=date(2026, 1, n), is_trading=n not in (10, 11, 17, 18)) for n in range(9, 20)]
+        repo = SimpleNamespace(rows=rows, calendar=lambda start, end: calendar)
+        reader = SimpleNamespace(load=lambda **kw: dict(calendar=calendar, prices=[], suspended=[], benchmark=[]))
+        result = build_report(repo, reader, [run("mixed", completed_day_count=2),
+                              run("empty", completed_day_count=2), run("blank"), run("held")], date(2026, 1, 19))
+        mixed, empty, blank, held = [r["own"] for r in result["items"]]
+        assert mixed["status_counts"] == {"UNKNOWN": 1, "NOT_EVALUATED_EMPTY_SCOPE": 1}
+        assert empty["status_counts"] == {"NOT_EVALUATED_EMPTY_SCOPE": 2}
+        assert blank["status_counts"] == {"NOT_EVALUATED_EMPTY_SCOPE": 1}
+        assert held["status_counts"] == {"UNKNOWN": 1}
+        assert result["common_days"] == 0 and empty["net"]["avg_return_bps"] is None
+        for rid in ("missing", "drift"):
+            with pytest.raises(WorkbenchError) as error:
+                build_report(repo, reader, [run(rid)], date(2026, 1, 19))
+            assert error.value.code == "RANGE_LIST_CHAIN_INCOMPLETE"

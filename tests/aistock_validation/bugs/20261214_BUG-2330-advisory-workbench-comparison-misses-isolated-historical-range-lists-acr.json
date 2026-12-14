@@ -3,6 +3,7 @@
   "allowed_write_scope": [
     "backend/routers/advisory_workbench.py",
     "frontend/src/components/advisory/workbench/Comparison.tsx",
+    "frontend/src/components/advisory/workbench/Overview.tsx",
     "backend/services/advisory_workbench/range_comparison.py",
     "backend/tests/advisory_workbench/test_range_comparison.py",
     "frontend/src/components/advisory/workbench/RangeComparison.tsx",
@@ -41,7 +42,8 @@
       "frontend/src/components/advisory/workbench/Comparison.tsx",
       "frontend/src/components/advisory/workbench/RangeComparison.tsx",
       "frontend/tests/paper-v2/advisory-workbench.spec.ts",
-      "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json"
+      "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json",
+      "frontend/src/components/advisory/workbench/Overview.tsx"
     ],
     "added_files": [
       "backend/services/advisory_workbench/range_comparison.py",
@@ -56,13 +58,15 @@
       "frontend/src/components/advisory/workbench/Comparison.tsx",
       "frontend/src/components/advisory/workbench/RangeComparison.tsx",
       "frontend/tests/paper-v2/advisory-workbench.spec.ts",
-      "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json"
+      "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json",
+      "frontend/src/components/advisory/workbench/Overview.tsx"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/routers/advisory_workbench.py",
         "frontend/src/components/advisory/workbench/Comparison.tsx",
+        "frontend/src/components/advisory/workbench/Overview.tsx",
         "backend/services/advisory_workbench/range_comparison.py",
         "backend/tests/advisory_workbench/test_range_comparison.py",
         "frontend/src/components/advisory/workbench/RangeComparison.tsx",
@@ -83,6 +87,13 @@
         },
         {
           "file": "frontend/src/components/advisory/workbench/Comparison.tsx",
+          "impact_modules": [],
+          "primary_module": "advisory.ui",
+          "risk_level": "medium",
+          "rule_id": "advisory_mocked_ui"
+        },
+        {
+          "file": "frontend/src/components/advisory/workbench/Overview.tsx",
           "impact_modules": [],
           "primary_module": "advisory.ui",
           "risk_level": "medium",
@@ -123,6 +134,7 @@
       "suggested_scope": [
         "backend/routers/advisory_workbench.py",
         "frontend/src/components/advisory/workbench/Comparison.tsx",
+        "frontend/src/components/advisory/workbench/Overview.tsx",
         "backend/services/advisory_workbench/range_comparison.py",
         "backend/tests/advisory_workbench/test_range_comparison.py",
         "frontend/src/components/advisory/workbench/RangeComparison.tsx",
@@ -134,6 +146,7 @@
     "planned_files": [
       "backend/routers/advisory_workbench.py",
       "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/Overview.tsx",
       "backend/services/advisory_workbench/range_comparison.py",
       "backend/tests/advisory_workbench/test_range_comparison.py",
       "frontend/src/components/advisory/workbench/RangeComparison.tsx",
@@ -144,6 +157,7 @@
     "scope_files": [
       "backend/routers/advisory_workbench.py",
       "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/Overview.tsx",
       "backend/services/advisory_workbench/range_comparison.py",
       "backend/tests/advisory_workbench/test_range_comparison.py",
       "frontend/src/components/advisory/workbench/RangeComparison.tsx",
@@ -180,7 +194,8 @@
     "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
     "fresh_process_evidence": [
       "Shared f003224d seven-run readback in isolated worktree, 1 common date, own evaluable 211/208/195 and four 1-day runs; Hub REV_BUGS_ADVISORY_874DC5.",
-      "Isolated TestClient GET /api/v1/advisory/workbench/comparison/historical-ranges and /returns returned HTTP 200, 1.44s; 7 rows, 673 lists, 0 archived summaries. Browser contract passed."
+      "Isolated TestClient GET /api/v1/advisory/workbench/comparison/historical-ranges and /returns returned HTTP 200, 1.44s; 7 rows, 673 lists, 0 archived summaries. Browser contract passed.",
+      "R2 isolated TestClient GET options and returns both HTTP 200. Seven f003224d runs remained in one verified group with 673 lists, 1 common day and 0 archived summaries. DEV read-only PostgreSQL CTE verified 222 COMPLETE and 1 VALID_NO_CANDIDATE as 223 successful days, 222 evaluable. Chromium verified research-only selection and clearing of empty results."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "actual_changed_files",
@@ -230,6 +245,7 @@
     "ui_component_scope": [
       "backend/routers/advisory_workbench.py",
       "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/Overview.tsx",
       "backend/services/advisory_workbench/range_comparison.py",
       "backend/tests/advisory_workbench/test_range_comparison.py",
       "frontend/src/components/advisory/workbench/RangeComparison.tsx"

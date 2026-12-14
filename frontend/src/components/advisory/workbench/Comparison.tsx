@@ -35,11 +35,12 @@ function useComparison(url: string, refresh: number, forceToken: number) {
 export default function Comparison({ programs, status, refresh }: { programs: Program[]; status: string; refresh: number }) {
   const [historical, setHistorical] = useState(false);
   return <>
-    <div className={styles.toolbar} role="group" aria-label="收益对比数据源">
+    <div id="strategy-comparison" className={styles.toolbar} role="group" aria-label="收益对比数据源">
       <button aria-pressed={!historical} onClick={() => setHistorical(false)}>发布名单对比</button>
       <button aria-pressed={historical} onClick={() => setHistorical(true)}>独立回放对比</button>
     </div>
-    {historical ? <RangeComparison refresh={refresh} /> : <PublishedComparison programs={programs} status={status} refresh={refresh} />}
+    {historical && <RangeComparison refresh={refresh} />}
+    {!historical && programs.length > 0 && <PublishedComparison programs={programs} status={status} refresh={refresh} />}
   </>;
 }
 
@@ -48,7 +49,7 @@ function PublishedComparison({ programs, status, refresh }: { programs: Program[
   const result = useComparison(path("/comparison", { ...options, status }), refresh, generation);
   const data = result.data;
   const apply = (next: ComparisonOptions) => { setOptions(next); setCharts(false); setGeneration(0); };
-  return <ComparisonMetricHelpProvider><section id="strategy-comparison" className={`${styles.panel} ${styles.comparisonSection}`} aria-label="策略包收益横向对比">
+  return <ComparisonMetricHelpProvider><section className={`${styles.panel} ${styles.comparisonSection}`} aria-label="策略包收益横向对比">
     <header className={styles.panelHeader}><div><h2>策略包收益对比</h2><p className={styles.muted}>从净收益、相对市场表现和风险判断策略效果 · 点击指标旁 ? 查看中文说明</p></div><div className={styles.actions}><MetricGuideButton /><button disabled={result.loading} onClick={() => { setGeneration(v => v + 1); setCharts(false); }}>重新读取数据</button></div></header>
     <ComparisonFilters programs={programs} loading={result.loading} onApply={apply} />
     <ErrorNotice error={result.error} stale={!!data} />

@@ -3,7 +3,12 @@ from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime
 
+from backend.data_service import frozen_dataset
+from backend.services.advisory_historical_range.canonical import canonical_json_sha256
+from backend.services.advisory_historical_range.input_source_plan import validate_source_plan
+from backend.services.advisory_historical_range.models import require_sha256
 from backend.services.advisory_historical_range.program_performance import cost_contract, reporting_cutoff
+from backend.services.canonical_equity_pit import CANONICAL_PIT_UNIVERSE_KEY
 from .comparison_market import ComparisonMarketReader, Market, observation_keys
 from .comparison_metrics import cohort, summarize
 from .projection import WorkbenchError, identity
@@ -16,6 +21,7 @@ RUN_SQL = """SELECT r.range_run_id,r.batch_id,r.package_id,r.package_version,r.m
     coalesce(p.program_name,r.package_id) AS name,r.status,r.completed_day_count,
     b.start_trade_date,b.end_trade_date,b.trade_date_count,b.ordered_trade_dates_hash,
     b.selection_semantics_hash,b.list_semantics_hash,
+    r.frozen_program_json->'selection_input_source_plan' AS source_plan,
     r.frozen_program_json#>>'{selection_input_source_plan,file_source,binding,profile,components,dataset_manifest_sha256}'
         AS dataset_sha256,
     EXISTS (SELECT 1 FROM app.advisory_historical_range_summary s WHERE s.range_run_id=r.range_run_id)
@@ -31,13 +37,65 @@ LIST_SQL = """SELECT d.decision_trade_date,l.range_run_id,l.list_version_id,l.li
     FROM app.advisory_historical_range_day_run d JOIN app.advisory_historical_range_list_version l
       ON l.day_run_id=d.day_run_id AND l.range_run_id=d.range_run_id AND l.list_version_id=d.list_version_id
       AND l.list_content_hash=d.list_version_hash
-    WHERE d.range_run_id=ANY(%s) AND d.status='COMPLETE' ORDER BY d.range_run_id,d.ordinal"""
+    WHERE d.range_run_id=ANY(%s) AND d.status IN ('COMPLETE','VALID_NO_CANDIDATE')
+    ORDER BY d.range_run_id,d.ordinal"""
+
+
+def _matches_grid(run, dates):
+    return (bool(dates) and len(dates) == run['trade_date_count']
+            and dates[0] == str(run['start_trade_date']) and dates[-1] == str(run['end_trade_date'])
+            and canonical_json_sha256(dates) == run['ordered_trade_dates_hash'])
+
+
+def _source_identity(run):
+    """Verify each frozen plan, comparing data inputs independently of model and warmup."""
+    saved = run['source_plan']
+    if not isinstance(saved, dict) or not saved.get('run_id'):
+        return None
+    plan = validate_source_plan(saved, consumer_scope='ADVISORY', run_id=saved['run_id'])
+    if not _matches_grid(run, [row['decision_date'] for row in plan['routes']]):
+        return None
+    binding = plan['file_source']['binding']
+    dataset = binding['profile']['components']['dataset_manifest_sha256']
+    if (require_sha256(dataset, field_name='dataset_manifest_sha256') != run['dataset_sha256']
+            or binding['schema_version'] != frozen_dataset.SCHEMA
+            or frozen_dataset.digest({k: v for k, v in binding.items() if k != 'binding_hash'}) != binding['binding_hash']):
+        return None
+    membership = require_sha256(binding['files']['day_selection_universe']['sha256'], field_name='file_pit')
+    policy = plan['native_policy']
+    coverage = plan['component_coverage']
+    # An optional model-specific component matters when it changes an effective cutoff.
+    file_end = min(end for _, end in coverage.values())
+    prediction_end = min(bounds[1] for k, bounds in coverage.items() if k not in {'minute', 'suspend'})
+    routes = []
+    uses_db = False
+    for row in plan['routes']:
+        prediction = row.get('prediction_input', row)
+        uses_db |= 'DATABASE' in (row['source'], prediction['source'])
+        routes.append((row['decision_date'], row['data_cutoff'], row['target_trade_date'], row['source'],
+                       prediction['source'], prediction.get('frozen_prefix_cutoff'), prediction.get('database_suffix_start')))
+    # Only canonical DB routes have a verified runtime identity in validate_source_plan.
+    if uses_db and policy['universe_key'] != CANONICAL_PIT_UNIVERSE_KEY:
+        return None
+    return (plan['mode'], policy['universe_key'], policy['rule_version'], membership,
+            file_end, prediction_end, routes, plan['runtime_pit_identity'] if uses_db else None)
 
 
 def group_key(run):
     keys = ('dataset_sha256', 'ordered_trade_dates_hash', 'list_semantics_hash', 'selection_semantics_hash',
             'start_trade_date', 'end_trade_date', 'trade_date_count')
-    return identity([run[k] for k in keys]) if all(run[k] for k in keys) else None
+    if not all(run.get(k) for k in keys):
+        return None
+    try:
+        source = _source_identity(run)
+    except (KeyError, TypeError, ValueError, AttributeError, StopIteration):
+        # Keep unverifiable archives visible, but never group them together.
+        return None
+    return identity(([run[k] for k in keys], source)) if source else None
+
+
+def _public_run(run):
+    return {key: value for key, value in run.items() if key != 'source_plan'}
 
 
 def selection(runs, requested):
@@ -54,8 +112,13 @@ def build_report(repo, reader, runs, cutoff):
     runs_by_id = {r['range_run_id']: r for r in runs}
     first = runs[0]
     calendar = repo.calendar(first['start_trade_date'], first['end_trade_date'])
-    days = sorted(str(r['cal_date']) for r in calendar if r['is_trading'])
     calendar_by_day = Market(dict(calendar=calendar, prices=[], suspended=[], benchmark=[]))
+    days = calendar_by_day.days
+    start, end = str(first['start_trade_date']), str(first['end_trade_date'])
+    # Extra sessions after the frozen grid are only for entry and maturity.
+    interval = [day for day in days if start <= day <= end]
+    if not calendar_by_day.covers(start, end) or not _matches_grid(first, interval):
+        raise WorkbenchError('RANGE_CALENDAR_MISMATCH', '当前交易日历与回放冻结日期不一致，无法计算收益。', 503)
     versions = repo.rows(LIST_SQL, (list(runs_by_id),))
     by_list = {v['list_version_id']: v for v in versions}
     members = repo.rows("""SELECT list_version_id,symbol,action FROM app.advisory_historical_range_list_item
@@ -64,9 +127,11 @@ def build_report(repo, reader, runs, cutoff):
     grouped = defaultdict(list)
     for version in versions:
         decision = str(version['decision_trade_date'])
+        if not start <= decision <= end or decision not in calendar_by_day.positions:
+            raise WorkbenchError('RANGE_CALENDAR_MISMATCH', '名单决策日不在回放冻结交易日历内。', 503)
         idx = bisect_right(days, decision)
         target = days[idx] if idx < len(days) else None
-        if decision not in calendar_by_day.positions or not target or not calendar_by_day.covers(decision, target):
+        if not target or not calendar_by_day.covers(decision, target):
             target = None
         run = runs_by_id[version['range_run_id']]
         version.update(trade_date=target, program_id=run['research_program_id'] or run['source_program_id'],
@@ -100,7 +165,7 @@ def build_report(repo, reader, runs, cutoff):
         decisions = outcomes[rid]
         if len(decisions) != run['completed_day_count']:
             raise WorkbenchError('RANGE_LIST_CHAIN_INCOMPLETE', '完成日数与可核验的名单哈希数量不符。', 503)
-        result.append(dict(**run, own=summarize(decisions.values()),
+        result.append(dict(**_public_run(run), own=summarize(decisions.values()),
                            common=summarize([decisions[d] for d in sorted(common)])))
     return dict(items=result, common_days=len(common), cost=costs, cutoff=cutoff, benchmark='000300.SH')
 
@@ -109,7 +174,7 @@ class RangeComparison:
     def options(self):
         with ReadRepository().transaction() as repo:
             runs = repo.rows(RUN_SQL + ' ORDER BY b.end_trade_date DESC,b.created_at DESC,r.range_run_id')
-        return [dict(**run, group_id=group_key(run)) for run in runs]
+        return [dict(**_public_run(run), group_id=group_key(run)) for run in runs]
 
     def get(self, run_ids):
         ids = run_ids.split(',')
