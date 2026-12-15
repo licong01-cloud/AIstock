@@ -1,15 +1,23 @@
 from __future__ import annotations
 
 import importlib
+import io
 import pickle
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from sklearn.linear_model import LinearRegression
+from sklearn.preprocessing import StandardScaler
 
 from backend.services.strategy_package.manifest import freeze_manifest
 from backend.services.strategy_package import package_asset_backfill as backfill_module
 from backend.services.strategy_package.frozen_runtime_self_check import (
     FrozenRuntimeSelfCheckResult,
+    FrozenRuntimeSelfCheckService,
     runtime_asset_admission_status,
 )
 from backend.services.strategy_package.models import (
@@ -33,6 +41,8 @@ from backend.services.strategy_package.package_asset_backfill import (
 from backend.services.strategy_package.package_asset_freeze import (
     PackageAssetBytes,
     PackageAssetFreezeService,
+    QERuntimeAssetLocator,
+    _fitted_dataset_from_mlruns_archive,
     manifest_has_frozen_runtime_assets,
 )
 from backend.services.strategy_package.package_asset_store import LocalPackageAssetStore
@@ -279,22 +289,145 @@ def test_frozen_manifest_with_missing_ledger_rebuilds_package_asset_rows(tmp_pat
     assert len(repo.list_package_assets(record.package_id)) == 2
 
 
-def test_frozen_manifest_without_admission_receipt_is_admitted_once_then_skipped(tmp_path: Path) -> None:
+_NO_PROCESSORS = b"task: {dataset: {kwargs: {handler: {kwargs: {infer_processors: []}}}}}"
+_NEEDS_PROCESSORS = b"""task:
+  dataset:
+    kwargs:
+      handler:
+        kwargs:
+          infer_processors: [{class: RobustZScoreNorm}, {class: Fillna}]
+"""
+
+
+class _FittedProcessor:
+    def __init__(self, columns):
+        self.cols = [("feature", name) for name in columns]
+        self.scaler = StandardScaler().fit([[1.0, 3.0], [5.0, 7.0]])
+
+    def __call__(self, frame):
+        frame.loc[:, self.cols] = self.scaler.transform(frame[self.cols])
+        return frame
+
+
+def _legacy_package(
+    tmp_path, *, width=2, columns=None, config=_NO_PROCESSORS, frozen_processor=True,
+    outer_width=None, recorder_dataset=True, recorder_weights_match=True,
+):
+    # Supply original recorder bytes to the real freezer, resolver and model probe.
+    store = LocalPackageAssetStore(tmp_path / "assets")
+    model = LinearRegression().fit(np.eye(width or 2), np.arange(width or 2))
+    if width is None:
+        del model.n_features_in_
+    if outer_width is not None:
+        model = SimpleNamespace(n_features_in_=outer_width, model=model)
+    weights = pickle.dumps(model)
+    processors = [_FittedProcessor(columns)] if columns else []
+    rows = {"params.pkl": weights if recorder_weights_match else b"another training run"}
+    if recorder_dataset:
+        rows["dataset"] = pickle.dumps(SimpleNamespace(handler=SimpleNamespace(infer_processors=processors)))
+    recorder = io.BytesIO()
+    with tarfile.open(fileobj=recorder, mode="w:gz") as archive:
+        for name, data in rows.items():
+            member = tarfile.TarInfo(f"mlruns/experiment/run/artifacts/{name}")
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+
+    def no_workspace(*args):
+        raise DataUnavailableError("QE workspace retired", context={"reason_code": "strategy_package_conf_yaml_missing"})
+
+    def dataset(manifest, *, model_weight_sha256):
+        data = _fitted_dataset_from_mlruns_archive(
+            recorder.getvalue(), locator=QERuntimeAssetLocator(node_id="test"), model_weight_sha256=model_weight_sha256,
+        )
+        return PackageAssetBytes(data)
+
+    source = SimpleNamespace(workspace_file_bytes=no_workspace, fitted_preprocessor_bytes=dataset,
+                             conf_yaml_bytes=no_workspace)
+    original = PackageAssetFreezeService(
+        asset_store=store, source=source, factor_code_reader=lambda *_: PackageAssetBytes(b"VALUE = 1\n"),
+        model_params_reader=lambda _: PackageAssetBytes(weights),
+        conf_yaml_reader=lambda _: PackageAssetBytes(_NEEDS_PROCESSORS if columns else _NO_PROCESSORS),
+    ).freeze_manifest_assets(make_manifest())
+    manifest, assets = original.manifest, original.assets
+    if columns and not frozen_processor:
+        model = manifest.model_asset.model_copy(update={"preprocessor_asset": None})
+        manifest = freeze_manifest(manifest.model_copy(update={"model_asset": model}))
+        assets = [row for row in assets if row.asset_type != StrategyPackageAssetType.PREPROCESSOR]
     repo = InMemoryStrategyPackageRepository()
-    frozen_assets = _freezer(tmp_path).freeze_manifest_assets(_single_manifest("done"))
-    record = repo.save_manifest_with_assets(frozen_assets.manifest, frozen_assets.assets)
-    service = PackageAssetBackfillService(repository=repo, asset_freezer=_freezer(tmp_path))
+    record = repo.save_manifest_with_assets(manifest, assets)
+    workspace_config = tmp_path / "conf.yaml"
+    if config is not None:
+        workspace_config.write_bytes(config)
+    freezer = PackageAssetFreezeService(
+        asset_store=store, source=source,
+        conf_yaml_reader=(lambda _: PackageAssetBytes(workspace_config.read_bytes())) if config is not None else None,
+    )
+    service = PackageAssetBackfillService(
+        repository=repo, asset_freezer=freezer,
+        frozen_runtime_self_check=FrozenRuntimeSelfCheckService(
+            asset_store=store, cache_root=tmp_path / "runtime", model_probe_backend="local",
+        ),
+    )
+    return service, record
 
+
+@pytest.mark.parametrize(("columns", "outer_width"), [(None, None), (["factor_a", "factor_b"], None), (None, 2)])
+def test_legacy_real_probe_admits_matching_model_once_without_workspace(tmp_path, columns, outer_width):
+    service, record = _legacy_package(tmp_path, columns=columns, config=None, outer_width=outer_width)
     plan = service.build_plan(package_ids=[record.package_id])
+    item = plan.items[0]
+    assert item.status == STATUS_PLANNED_FREEZE, item.to_report()
+    receipt = item.frozen_manifest.source_evidence["runtime_asset_admission"]["self_check_summary"]
+    assert receipt["model_kind"] == ("lgb" if outer_width is not None else "qlib_generic")
+    assert receipt["model_expected_features"] == receipt["factor_order_count"] == 2
+    assert receipt["feature_count_delta"] == 0
+    assert item.asset_count == (4 if columns else 3)
+    assert service.apply_plan(plan, operator="unit_test").items[0].status == STATUS_APPLIED
+    updated = service.repository.get(record.package_id)
+    assert runtime_asset_admission_status(updated.current_manifest())[0]
+    assert service.build_plan(package_ids=[record.package_id]).items[0].status == STATUS_SKIPPED_ALREADY_FROZEN
 
-    assert plan.items[0].status == STATUS_PLANNED_FREEZE
-    applied = service.apply_plan(plan, operator="unit_test")
-    assert applied.items[0].status == STATUS_APPLIED
-    assert runtime_asset_admission_status(repo.get(record.package_id).current_manifest())[0] is True
 
-    rerun = service.build_plan(package_ids=[record.package_id])
-    assert rerun.items[0].status == STATUS_SKIPPED_ALREADY_FROZEN
-    assert rerun.items[0].asset_count == 2
+def test_legacy_real_probe_recovers_required_dataset_only_for_original_weight(tmp_path):
+    service, record = _legacy_package(tmp_path, columns=["factor_a", "factor_b"],
+                                      config=_NEEDS_PROCESSORS, frozen_processor=False)
+    original = record.current_manifest().model_asset
+    assert original.preprocessor_asset is None
+    item = service.build_plan(package_ids=[record.package_id]).items[0]
+    assert item.status == STATUS_PLANNED_FREEZE, item.to_report()
+    recovered = item.frozen_manifest.model_asset
+    assert recovered.sha256 == original.sha256 and recovered.preprocessor_asset is not None
+    assert any(row.asset_sha256 == recovered.preprocessor_asset.sha256 for row in item.assets)
+    assert runtime_asset_admission_status(item.frozen_manifest)[0]
+    plan = service.build_plan(package_ids=[record.package_id])
+    assert service.apply_plan(plan, operator="unit_test").items[0].status == STATUS_APPLIED
+    assert service.build_plan(package_ids=[record.package_id]).items[0].status == STATUS_SKIPPED_ALREADY_FROZEN
+
+
+@pytest.mark.parametrize(("kwargs", "reason"), [
+    (dict(config=_NEEDS_PROCESSORS, recorder_dataset=False), "strategy_package_preprocessor_missing"),
+    (dict(config=None, recorder_dataset=False), "strategy_package_preprocessor_missing"),
+    (dict(config=b"task: {}", recorder_dataset=False), "strategy_package_preprocessor_missing"),
+    (dict(columns=["factor_a", "factor_b"], config=_NO_PROCESSORS, frozen_processor=False),
+     "strategy_package_preprocessor_contract_unknown"),
+    (dict(recorder_weights_match=False), "strategy_package_preprocessor_weight_mismatch"),
+    (dict(columns=["factor_a", "wrong"], config=None), "strategy_package_fitted_feature_schema_mismatch"),
+    (dict(width=3), "strategy_package_frozen_self_check_feature_count_mismatch"),
+    (dict(width=None), "strategy_package_frozen_self_check_feature_count_unknown"),
+    (dict(width=3, outer_width=2), "strategy_package_frozen_self_check_feature_count_mismatch"),
+    (dict(width=2, outer_width=3), "strategy_package_frozen_self_check_feature_count_mismatch"),
+    (dict(width=None, outer_width=2), "strategy_package_frozen_self_check_feature_count_unknown"),
+])
+def test_legacy_real_probe_rejects_unproven_contract_without_writes(tmp_path, kwargs, reason):
+    service, record = _legacy_package(tmp_path, **kwargs)
+    plan = service.build_plan(package_ids=[record.package_id])
+    item = plan.items[0]
+    assert item.status == STATUS_UNRECOVERABLE and item.reason_code == reason, item.to_report()
+    assert item.frozen_manifest is None and not item.assets and item.new_manifest_sha256 is None
+    assert service.apply_plan(plan, operator="unit_test").items[0].status == STATUS_UNRECOVERABLE
+    current = service.repository.get(record.package_id)
+    assert current.manifest_sha256 == record.manifest_sha256
+    assert "runtime_asset_admission" not in current.current_manifest().source_evidence
 
 
 def test_already_frozen_manifest_with_pickled_model_but_missing_code_is_repaired(tmp_path: Path) -> None:
