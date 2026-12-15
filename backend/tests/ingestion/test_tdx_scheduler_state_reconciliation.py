@@ -2113,28 +2113,42 @@ def test_unpublished_raw_target_does_not_create_failed_collector_job(monkeypatch
     assert dispatched == []
 
 
-def test_expired_due_target_is_final_blocked_without_job(monkeypatch):
+@pytest.mark.parametrize("ownership", ["available", "changed", "leased", "active"])
+def test_expired_due_target_only_blocks_when_it_owns_terminal_state(monkeypatch, ownership):
     scheduler = TDXScheduler.__new__(TDXScheduler)
     calls = []
     target_date = dt.date(2026, 7, 13)
     deadline = dt.datetime(2026, 7, 13, 15, 30, tzinfo=dt.timezone.utc)
 
+    snapshot = {
+        "target_id": "target-1", "target_key_sha256": "key", "dataset": "index_daily",
+        "target_date": target_date, "required_before": deadline, "attempt_count": 9,
+        "updated_at": deadline, "next_retry_at": None, "metadata": {},
+    }
+    conn = object()
+
     class _Repo:
         def list_fillable_targets(self, **_kwargs):
-            return [
-                {
-                    "target_id": "target-1",
-                    "dataset": "index_daily",
-                    "target_date": target_date,
-                    "required_before": deadline,
-                    "attempt_count": 9,
-                }
-            ]
+            return [snapshot]
+
+        def lock_retry_target(self, transaction, target_id):
+            assert transaction is conn and target_id == snapshot["target_id"]
+            current = dict(snapshot)
+            if ownership == "changed":
+                current["updated_at"] += dt.timedelta(seconds=1)
+            if ownership == "leased":
+                current["next_retry_at"] = deadline + dt.timedelta(days=1)
+            return current
+
+        def has_active_retry_job(self, transaction, **_kwargs):
+            assert transaction is conn
+            return ownership == "active"
 
         def mark_final_blocked(self, target_id, **kwargs):
+            assert kwargs["conn"] is conn
             calls.append(("final", target_id, kwargs))
 
-        def record_attempt(self, record):
+        def record_attempt(self, record, *, conn):
             calls.append(("attempt", record.status, record.target_id, record.trigger_source))
             return {"attempt_id": "attempt-1"}
 
@@ -2142,6 +2156,7 @@ def test_expired_due_target_is_final_blocked_without_job(monkeypatch):
             raise AssertionError("expired target must not be leased")
 
     monkeypatch.setattr(scheduler_module, "DataSyncTargetRepository", lambda: _Repo())
+    monkeypatch.setattr(scheduler_module, "get_conn", lambda **_kw: nullcontext(conn))
     monkeypatch.setattr(
         scheduler_module,
         "_now",
@@ -2161,6 +2176,9 @@ def test_expired_due_target_is_final_blocked_without_job(monkeypatch):
     submitted = scheduler._reconcile_due_data_sync_targets()
 
     assert submitted == []
+    if ownership != "available":
+        assert calls == []
+        return
     assert calls[0][0:2] == ("final", "target-1")
     assert calls[1] == ("attempt", "final_blocked", "target-1", "data_sync_target_precheck")
     assert calls[2][0] == "alert"
@@ -3290,29 +3308,41 @@ def test_freshness_target_persists_schedule_owner_retry_time_and_t_plus_one_dead
     assert record.metadata["raw_expected_date"] == "2026-07-13"
 
 
-def _nightly_retry_report(monkeypatch, scenario):
+def _nightly_retry_report(monkeypatch, scenario, *, jobs=()):
     day = dt.date(2026, 12, 14)
+    dataset = "kline_daily_raw" if scenario == "unverified" else "index_daily"
     scheduler = TDXScheduler.__new__(TDXScheduler)
     scheduler._db_cfg = {}
     parent = uuid.uuid4()
     writes, dispatched, waits, sleeps = [], [], [], []
-    check = SimpleNamespace(dataset="index_daily", expected_date=day, max_date=day,
+    check = SimpleNamespace(dataset=dataset, expected_date=day, max_date=day,
                             status="ok" if scenario == "healthy" else "gap", coverage_pct=0, gaps=[])
     monkeypatch.setattr(scheduler_module, "AuditBackedDataHealthChecker",
                         lambda _: SimpleNamespace(check_all=lambda: [check]))
     monkeypatch.setattr(scheduler_module.time, "sleep", sleeps.append)
     scheduler._reconcile_stale_running_ingestion_jobs = lambda **_: 0
-    scheduler._reconcile_due_data_sync_targets = lambda _: []
-    scheduler._fetchall = lambda *_: []
+    scheduler._reconcile_due_data_sync_targets = lambda *_, **_kw: []
+    def fetch(sql, *_):
+        if "summary->>'triggered_by' = 'auto_retry'" in sql:
+            assert "finished_at IS NULL" in sql and "CURRENT_DATE" not in sql
+            return [row for row in jobs if row["triggered_by"] == "auto_retry"
+                    and row["status"] in {"queued", "pending", "running"}]
+        return list(jobs)
+
+    scheduler._fetchall = fetch
     scheduler._schedule_map_for_enabled_datasets = lambda: (
-        {} if scenario == "no_schedule" else {"index_daily": {"mode": "incremental"}}
+        {} if scenario == "no_schedule" else {dataset: {"mode": "incremental"}}
     )
     scheduler._target_date_for_retry = lambda _: day
     scheduler._final_deadline_for_target = lambda *_: None
     scheduler._record_retry_target = lambda *_, **_kw: "target"
     scheduler._retry_range_for_health_failure = lambda *_, **_kw: (day, day)
     scheduler._reconcile_recovered_target_state = lambda **_: None
-    scheduler._job_update_outcome = lambda _: {"status": "running"}
+    scheduler._finalize_data_sync_target_retry = lambda *_, **_kw: None
+    scheduler._job_update_outcome = lambda _: (
+        {} if scenario == "unverified" else
+        {"status": "running" if scenario in {"timeout", "native_running"} else "success"}
+    )
     scheduler._check_dataset_recovered = lambda _: SimpleNamespace(
         status="ok" if scenario in ("recovered", "no_job_id") or len(dispatched) > 1 else "gap", coverage_pct=0,
     )
@@ -3320,9 +3350,14 @@ def _nightly_retry_report(monkeypatch, scenario):
         scenario == "already_running" or (scenario != "recovered_on_second" and bool(dispatched))
     )
 
-    def execute(sql, params=()):
-        if "INSERT INTO market.ingestion_jobs" in sql and scenario == "no_job_id":
+    def queue(*_):
+        if scenario == "no_job_id":
             raise RuntimeError("no job row")
+        return uuid.uuid4()
+
+    scheduler._queue_nightly_retry_job = queue
+
+    def execute(sql, params=()):
         if "finished_at=NOW(), summary=%s" in sql and params[-1] == parent:
             writes.append((params[0], json.loads(params[1])))
 
@@ -3340,11 +3375,371 @@ def _nightly_retry_report(monkeypatch, scenario):
     future = SimpleNamespace(result=result, done=lambda: scenario != "timeout", add_done_callback=lambda _: None)
     scheduler._executor = SimpleNamespace(submit=submit)
     scheduler._tracker = SimpleNamespace(is_running=lambda _: scenario == "local_duplicate",
-                                         add=lambda *_: None, get_future=lambda _: future)
+                                         add=lambda *_: None,
+                                         get_future=lambda _: None if scenario == "unverified" else future)
     scheduler._execute = execute
     scheduler._run_auto_retry_stale(uuid.uuid4(), None, "schedule", {"job_id": str(parent)})
     assert len(writes) == 1
     return (*writes[0], dispatched, waits, sleeps)
+
+
+@pytest.mark.parametrize("timing", ["before", "crossing", "after"])
+@pytest.mark.parametrize("completion", ["success", "failed", "completed_failure"])
+def test_nightly_retry_last_timeout_defers_to_actual_completion(monkeypatch, timing, completion):
+    from concurrent.futures import Future
+
+    day = dt.date(2026, 12, 14)
+    deadline = dt.datetime(2026, 12, 15, 2, tzinfo=scheduler_module._CN_TZ)
+    after_deadline = timing != "before"
+    now = deadline + dt.timedelta(minutes=1 if timing == "after" else -18)
+    scheduler = TDXScheduler.__new__(TDXScheduler)
+    scheduler._db_cfg = {}
+    parent = uuid.uuid4()
+    reports, jobs, waits, sleeps, events = [], [], [], [], []
+    health = SimpleNamespace(dataset="index_daily", expected_date=day, max_date=day, status="gap",
+                             coverage_pct=0, gaps=[], failure_category="missing_index")
+    repo = SimpleNamespace(
+        mark_retry=lambda *a, **kw: events.append(("retry", kw["reason"])),
+        mark_final_blocked=lambda *a, **kw: events.append(("blocked", kw["reason"])),
+        lock_retry_target=lambda *_: {"dataset": "index_daily", "metadata": {}},
+        has_active_retry_job=lambda *a, **kw: False,
+        record_attempt=lambda record, **kw: events.append(("attempt", record.status)),
+    )
+    monkeypatch.setattr(scheduler_module, "DataSyncTargetRepository", lambda: repo)
+    monkeypatch.setattr(scheduler_module, "get_conn", lambda **_: nullcontext(object()))
+    monkeypatch.setattr(scheduler_module, "AuditBackedDataHealthChecker",
+                        lambda _: SimpleNamespace(check_all=lambda: [health]))
+    monkeypatch.setattr(scheduler_module, "_now", lambda: now)
+    monkeypatch.setattr(scheduler_module.time, "sleep", sleeps.append)
+    scheduler._reconcile_stale_running_ingestion_jobs = lambda **_: 0
+    scheduler._reconcile_due_data_sync_targets = lambda *_, **_kw: []
+    scheduler._schedule_map_for_enabled_datasets = lambda: {"index_daily": {"mode": "incremental"}}
+    scheduler._fetchall = lambda *_: []
+    scheduler._target_date_for_retry = lambda *_: day
+    scheduler._final_deadline_for_target = lambda *_: deadline
+    scheduler._record_retry_target = lambda *_, **_kw: "target"
+    scheduler._queue_nightly_retry_job = lambda *_: uuid.uuid4()
+    scheduler._retry_range_for_health_failure = lambda *_, **_kw: (day, day)
+    scheduler._check_dataset_recovered = lambda *_: health
+    scheduler._recent_dataset_submission_exists = lambda *_: False
+    scheduler._reconcile_recovered_target_state = lambda **kw: events.append(("recovered", kw["job_id"]))
+    scheduler._flush_final_data_sync_alerts = lambda rows: events.append(("alert", rows[0]["target_id"]))
+
+    class Child(Future):
+        def result(self, timeout=None):
+            nonlocal now
+            waits.append(timeout)
+            if not self.done():
+                now = deadline + dt.timedelta(seconds=1080 if timing == "after" else (1 if after_deadline else -1))
+                raise TimeoutError()
+            return super().result(timeout=0)
+
+    def submit(*args):
+        child = Child()
+        jobs.append((args[-1]["job_id"], child))
+        if len(jobs) < 3:
+            child.set_exception(RuntimeError("source failed"))
+        elif completion == "completed_failure":
+            child.set_exception(RuntimeError("last attempt failed"))
+        return child
+
+    def outcome(job):
+        fut = next(f for key, f in jobs if key == str(job))
+        return {"status": ("failed" if fut.exception() else "success") if fut.done() else "running"}
+
+    def execute(sql, params):
+        if "finished_at=NOW(), summary=%s" in sql and params[-1] == parent:
+            reports.append((params[0], json.loads(params[1])))
+
+    scheduler._execute = execute
+    scheduler._job_update_outcome = outcome
+    scheduler._executor = SimpleNamespace(submit=submit)
+    scheduler._tracker = SimpleNamespace(is_running=lambda _: False, add=lambda *_: None, remove=lambda _: None,
+                                         get_future=lambda _: jobs[-1][1])
+    scheduler._run_auto_retry_stale(uuid.uuid4(), None, "schedule", {"job_id": str(parent)})
+    assert len(reports) == 1 and waits == [600, 600, 600] and sleeps == [60, 180]
+    status, report = reports[0]
+    entry = report["datasets"][0]
+    if completion == "completed_failure":
+        expired = timing == "after"
+        assert entry["retry_status"] == ("exhausted" if expired else "retry_waiting_deadline")
+        assert len([e for e in events if e[0] == "alert"]) == int(expired)
+        assert len([e for e in events if e[0] == "blocked"]) == int(expired)
+        assert [e[1] for e in events if e[0] == "attempt"] == [
+            "retry", "retry", "final_blocked" if expired else "retry",
+        ]
+        return
+    assert entry["retry_status"] == "waiting_active" and entry["wait_timed_out"]
+    assert status == report["overall"] == "partial" and not report["retry_errors"]
+    assert entry["retry_attempts"] == 3 and entry["retry_job_ids"] == [key for key, _ in jobs]
+    assert report["retried_datasets"] == ["index_daily"] and not report["delayed_retry_datasets"]
+    assert [key for key, _ in events] == ["retry", "attempt"] * 2
+    events.clear()
+    job_id, active = jobs[-1]
+    if completion == "success":
+        health.status = "ok"
+        active.set_result(None)
+        assert events == [("recovered", job_id)]
+    else:
+        active.set_exception(RuntimeError("late failure"))
+        if after_deadline:
+            assert events == [("blocked", "late failure"), ("attempt", "final_blocked"), ("alert", "target")]
+        else:
+            assert events == [("retry", "late failure"), ("attempt", "retry")]
+
+
+@pytest.mark.parametrize("active_status", ["queued", "pending", "running"])
+@pytest.mark.parametrize("fresh", [True, False])
+def test_nightly_retry_reentry_waits_for_previous_child(monkeypatch, active_status, fresh):
+    child = str(uuid.uuid4())
+    previous = {"dataset": "index_daily", "status": active_status, "job_id": child,
+                "triggered_by": "auto_retry", "inserted_rows": None, "start_date": None, "end_date": None,
+                "skipped": None, "message": None}
+    latest = dict(previous, job_id=str(uuid.uuid4()), triggered_by="schedule", status="success", inserted_rows=4207)
+    rows = [latest, previous]
+    status, report, submissions, waits, _ = _nightly_retry_report(
+        monkeypatch, "healthy" if fresh else "already_running", jobs=rows,
+    )
+    entry = report["datasets"][0]
+    assert status == report["overall"] == "partial"
+    assert entry["retry_status"] == "waiting_active" and entry["active_retry_job_ids"] == [child]
+    assert not submissions and not waits and not report["retried_datasets"] and not entry.get("retry_job_ids")
+    assert entry["is_fresh"] == fresh
+    previous["status"] = "success"
+    status, report, submissions, _, _ = _nightly_retry_report(monkeypatch, "healthy", jobs=rows)
+    assert status == "success" and report["overall"] == "ok"
+    assert not submissions and not report["datasets"][0].get("active_retry_job_ids")
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("unverified", "completion_unverified"), ("native_running", "waiting_active"),
+])
+def test_nightly_retry_waits_for_job_evidence(monkeypatch, case, expected):
+    status, report, submissions, _, _ = _nightly_retry_report(monkeypatch, case)
+    assert len(submissions) == 1 and status == report["overall"] == "partial"
+    entry = report["datasets"][0]
+    assert entry["retry_job_ids"] == [submissions[0]["job_id"]]
+    assert entry["retry_status"] == expected
+    assert bool(report["retry_errors"]) == (case == "unverified")
+
+
+@pytest.mark.parametrize("preloaded", [True, False])
+def test_nightly_retry_active_target_survives_due_sweep(monkeypatch, preloaded):
+    scheduler = TDXScheduler.__new__(TDXScheduler)
+    targets = [{"dataset": "index_daily", "target_scope": {"stage": "auto_retry"}, "target_id": "accepted",
+                "target_date": dt.date(2026, 12, 14), "required_before": dt.datetime(2026, 12, 14, 18, tzinfo=dt.timezone.utc)}]
+    monkeypatch.setattr(scheduler_module, "DataSyncTargetRepository",
+                        lambda: SimpleNamespace(list_fillable_targets=lambda **_: targets))
+    monkeypatch.setattr(scheduler_module, "_now", lambda: dt.datetime(2026, 12, 14, 19, tzinfo=dt.timezone.utc))
+    active = {"index_daily": [str(uuid.uuid4())]}
+    scheduler._active_auto_retry_jobs = lambda: active
+    scheduler._check_dataset_recovered = lambda *_: pytest.fail("active target must wait for completion")
+    assert not scheduler._reconcile_due_data_sync_targets(
+        {"index_daily": {"mode": "incremental"}}, active_retries=active if preloaded else None,
+    )
+
+
+@pytest.fixture
+def nightly_retry_dev_conn(monkeypatch):
+    """Run the production SQL against the existing DEV schema, with rollback."""
+    if os.getenv("AISTOCK_RUN_BUG2335_DEV_DB") != "1":
+        pytest.skip("requires the existing local DEV database")
+    from dotenv import dotenv_values
+
+    settings = dotenv_values(_runtime_repo_root() / ".env")
+    dsn = {k: settings[f"TDX_DB_DEV_{v}"] for k, v in (
+        ("host", "HOST"), ("port", "PORT"), ("dbname", "NAME"), ("user", "USER"), ("password", "PASSWORD"),
+    )}
+    assert (dsn["host"], str(dsn["port"]), dsn["dbname"]) == ("127.0.0.1", "5433", "aistock_dev")
+    conn = psycopg2.connect(**dsn, connect_timeout=5, options="-c statement_timeout=10000 -c lock_timeout=1500")
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database()")
+            assert cur.fetchone() == ("aistock_dev",)
+        monkeypatch.setattr(scheduler_module, "get_conn", lambda **_: nullcontext(conn))
+        yield conn
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def _nightly_retry_dev_scheduler(monkeypatch, conn, dataset, health):
+    from backend.services.data_sync_targets import DataSyncTargetRepository
+
+    repo = DataSyncTargetRepository(lambda: nullcontext(conn))
+    monkeypatch.setattr(scheduler_module, "DataSyncTargetRepository", lambda: repo)
+    monkeypatch.setattr(scheduler_module, "AuditBackedDataHealthChecker",
+                        lambda _: SimpleNamespace(check_all=lambda: [health]))
+    monkeypatch.setattr(scheduler_module.time, "sleep", lambda _: None)
+    scheduler = TDXScheduler.__new__(TDXScheduler)
+    scheduler._db_cfg = {}
+    scheduler._reconcile_stale_running_ingestion_jobs = lambda **_: 0
+    scheduler._reconcile_due_data_sync_targets = lambda *_, **_kw: []
+    scheduler._schedule_map_for_enabled_datasets = lambda: {dataset: {"mode": "incremental"}}
+    scheduler._target_date_for_retry = lambda *_: health.expected_date
+    scheduler._check_dataset_recovered = lambda *_: health
+    scheduler._recent_dataset_submission_exists = lambda *_: False
+    scheduler._retry_range_for_health_failure = lambda *_, **_kw: (health.expected_date, health.expected_date)
+    fetch = scheduler._fetchall
+
+    def fetch_dataset(sql, params=()):
+        rows = fetch(sql, params)
+        if "CURRENT_DATE" in sql or "summary->>'triggered_by' = 'auto_retry'" in sql:
+            return [row for row in rows if row["dataset"] == dataset]
+        return rows
+
+    scheduler._fetchall = fetch_dataset
+    return scheduler, repo
+
+
+def _run_dev_nightly_parent(scheduler):
+    parent = uuid.uuid4()
+    scheduler._execute(
+        """INSERT INTO market.ingestion_jobs (job_id, job_type, status, created_at)
+           VALUES (%s, 'incremental', 'queued', NOW())""",
+        (parent,),
+    )
+    scheduler._run_auto_retry_stale(uuid.uuid4(), None, "schedule", {"job_id": str(parent)})
+    row, = scheduler._fetchall("SELECT status, summary FROM market.ingestion_jobs WHERE job_id=%s", (parent,))
+    entry, = row["summary"]["datasets"]
+    return row["status"], row["summary"]["overall"], entry
+
+
+@pytest.mark.parametrize("completion", ["success", "failed"])
+def test_nightly_retry_dev_expired_sweep_rechecks_third_admission(monkeypatch, nightly_retry_dev_conn, completion):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from threading import Event
+
+    conn = nightly_retry_dev_conn
+    dataset, day = "index_daily", dt.date(2001, 1, 3)
+    deadline = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(2), scheduler_module._CN_TZ)
+    monkeypatch.setattr(scheduler_module, "_now", lambda: deadline + dt.timedelta(minutes=1))
+    health = SimpleNamespace(dataset=dataset, expected_date=day, max_date=day, status="gap",
+                             coverage_pct=0, gaps=[], failure_category="missing_index")
+    scheduler, repo = _nightly_retry_dev_scheduler(monkeypatch, conn, dataset, health)
+    scheduler._final_deadline_for_target = lambda *_: deadline
+    jobs, alerts = [], []
+    scheduler._flush_final_data_sync_alerts = alerts.extend
+
+    class Child(Future):
+        def result(self, timeout=None):
+            return super().result(timeout=0)
+
+    def set_job(job, status):
+        scheduler._execute(
+            """UPDATE market.ingestion_jobs SET status=%s, started_at=COALESCE(started_at, NOW()),
+               finished_at=CASE WHEN %s='running' THEN NULL ELSE NOW() END WHERE job_id=%s""",
+            (status, status, job),
+        )
+
+    def submit(_schedule, _dataset, _mode, _trigger, opts, *, on_retry_submitted, **_):
+        job_id = uuid.UUID(opts["job_id"])
+        child = Child()
+        jobs.append((job_id, child))
+        set_job(job_id, "running")
+        if len(jobs) < 3:
+            set_job(job_id, "failed")
+            child.set_exception(RuntimeError("source failed"))
+        on_retry_submitted(child)
+
+    scheduler._submit_ingestion = submit
+    snapshot_taken, resume = Event(), Event()
+    sweeper = TDXScheduler.__new__(TDXScheduler)
+    sweeper._check_dataset_recovered = lambda *_: health
+    sweeper._flush_final_data_sync_alerts = alerts.extend
+    selected_target = None
+    read_targets = repo.list_fillable_targets
+    monkeypatch.setattr(repo, "list_fillable_targets", lambda **kw: [
+        row for row in read_targets(**{**kw, "dataset": dataset, "due_at": deadline + dt.timedelta(minutes=1)})
+        if row["target_id"] == selected_target
+    ])
+
+    def take_active_snapshot():
+        snapshot = scheduler._active_auto_retry_jobs()
+        assert dataset not in snapshot
+        snapshot_taken.set()
+        assert resume.wait(10)
+        return snapshot
+
+    sweeper._active_auto_retry_jobs = take_active_snapshot
+    queue = scheduler._queue_nightly_retry_job
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sweep = None
+
+        def interleave(target_id, day, dataset, mode, attempt):
+            nonlocal sweep, selected_target
+            if attempt == 3:
+                selected_target = target_id
+                sweep = pool.submit(sweeper._reconcile_due_data_sync_targets,
+                                    scheduler._schedule_map_for_enabled_datasets())
+                assert snapshot_taken.wait(10)
+            return queue(target_id, day, dataset, mode, attempt)
+
+        scheduler._queue_nightly_retry_job = interleave
+        try:
+            status, overall, entry = _run_dev_nightly_parent(scheduler)
+            assert status == overall == "partial" and entry["retry_status"] == "waiting_active"
+            job_ids = [str(job) for job, _ in jobs]
+            assert entry["retry_job_ids"] == job_ids and len(set(job_ids)) == 3
+            assert scheduler._active_auto_retry_jobs()[dataset] == job_ids[-1:]
+        finally:
+            resume.set()
+        assert sweep.result(timeout=10) == []
+
+    assert repo.get_target(selected_target)["target_status"] == "retry"
+    assert [row["status"] for row in repo.list_attempts(selected_target)] == ["retry", "retry"]
+    assert not alerts
+    job_id, child = jobs[-1]
+    set_job(job_id, completion)
+    if completion == "success":
+        health.status = "ok"
+        child.set_result(None)
+    else:
+        child.set_exception(RuntimeError("last source failure"))
+    scheduler._finalize_data_sync_target_retry(
+        child, target_id=selected_target, dataset=dataset, mode="incremental",
+        options={"triggered_by": "auto_retry", "job_id": str(job_id)},
+    )
+    terminal = "reconciled" if completion == "success" else "final_blocked"
+    assert repo.get_target(selected_target)["target_status"] == terminal
+    attempts = repo.list_attempts(selected_target)
+    assert [row["status"] for row in attempts] == [terminal, "retry", "retry"]
+    assert {str(row["job_id"]) for row in attempts} == set(job_ids)
+    assert len(alerts) == int(completion == "failed")
+
+
+@pytest.mark.parametrize("trigger", ["auto_retry", "schedule", "manual"])
+def test_nightly_retry_dev_moneyflow_start_preserves_round_identity(monkeypatch, nightly_retry_dev_conn, trigger):
+    from scripts.ingest_tushare_moneyflow_ts import _finish_job, _start_existing_job
+
+    conn = nightly_retry_dev_conn
+    dataset, day = "stock_moneyflow_ts", dt.date(2001, 1, 3)
+    health = SimpleNamespace(dataset=dataset, expected_date=day, max_date=day, status="ok",
+                             coverage_pct=100, gaps=[])
+    scheduler, _ = _nightly_retry_dev_scheduler(monkeypatch, conn, dataset, health)
+    scheduler._submit_ingestion = lambda *_, **_kw: pytest.fail("healthy reentry must not dispatch a job")
+    job_id = uuid.uuid4()
+    queued = {"dataset": dataset, "mode": "incremental", "triggered_by": trigger}
+    if trigger == "auto_retry":
+        queued.update(attempt=1, data_sync_target_id="test-retry-owner")
+    scheduler._execute(
+        """INSERT INTO market.ingestion_jobs (job_id, job_type, status, created_at, summary)
+           VALUES (%s, 'incremental', 'queued', NOW(), %s)""",
+        (job_id, json.dumps(queued)),
+    )
+    started = {"dataset": dataset, "mode": "incremental", "start_date": str(day), "end_date": str(day)}
+    _start_existing_job(conn, job_id, started)
+    row, = scheduler._fetchall("SELECT status, finished_at, summary FROM market.ingestion_jobs WHERE job_id=%s", (job_id,))
+    assert row == {"status": "running", "finished_at": None, "summary": {**queued, **started}}
+    status, overall, entry = _run_dev_nightly_parent(scheduler)
+    if trigger == "auto_retry":
+        assert status == overall == "partial"
+        assert entry["retry_status"] == "waiting_active" and entry["active_retry_job_ids"] == [str(job_id)]
+    else:
+        assert (status, overall) == ("success", "ok") and not entry.get("active_retry_job_ids")
+    _finish_job(conn, job_id, "success", {"inserted_rows": 1})
+    status, overall, entry = _run_dev_nightly_parent(scheduler)
+    assert (status, overall) == ("success", "ok") and not entry.get("active_retry_job_ids")
 
 
 def test_auto_retry_timeout_then_duplicate_keeps_real_submission(monkeypatch, caplog):
@@ -3367,14 +3762,20 @@ def test_auto_retry_unresolved_duplicate_never_claims_success_or_submission(monk
     assert not report["datasets"][0].get("retry_job_ids")
 
 
-@pytest.mark.parametrize("scenario", ["recovered", "no_job_id"])
-def test_auto_retry_recovery_only_reports_persisted_job_ids(monkeypatch, scenario):
-    _, report, dispatches, waits, _ = _nightly_retry_report(monkeypatch, scenario)
+def test_auto_retry_recovery_only_reports_persisted_job_ids(monkeypatch):
+    _, report, dispatches, waits, _ = _nightly_retry_report(monkeypatch, "recovered")
     assert len(dispatches) == 1 and waits == [600]
     assert report["retried_datasets"] == ["index_daily"]
     entry = report["datasets"][0]
     assert entry["retry_status"] == "recovered"
-    assert entry.get("retry_job_ids", []) == ([dispatches[0]["job_id"]] if scenario == "recovered" else [])
+    assert entry["retry_job_ids"] == [dispatches[0]["job_id"]]
+
+
+def test_auto_retry_does_not_dispatch_without_persisted_job(monkeypatch):
+    status, report, dispatches, waits, _ = _nightly_retry_report(monkeypatch, "no_job_id")
+    assert status == "partial" and report["overall"] == "failed"
+    assert report["datasets"][0]["retry_status"] == "admission_unverified"
+    assert report["retry_errors"] and not dispatches and not waits and not report["retried_datasets"]
 
 
 def test_auto_retry_lists_dataset_once_with_each_accepted_job(monkeypatch):
@@ -3393,7 +3794,11 @@ def test_auto_retry_no_gap_keeps_clean_summary(monkeypatch):
 
 
 def test_auto_retry_dispatch_error_is_not_a_submission(monkeypatch):
+    failed = []
+    monkeypatch.setattr(TDXScheduler, "_mark_job_failed_before_start",
+                        lambda self, job, ds, mode, reason: failed.append((job, ds, reason)))
     status, report, dispatches, waits, _ = _nightly_retry_report(monkeypatch, "dispatch_failed")
+    assert len(failed) == 1 and failed[0][0] and failed[0][1:] == ("index_daily", "executor refused dispatch")
     assert status != "success" and report["overall"] == "failed" and report["retry_errors"]
     assert not dispatches and not waits and not report["retried_datasets"]
 
@@ -3434,6 +3839,7 @@ def test_auto_retry_exhaustion_before_final_deadline_marks_retry_not_alert(monke
         "cyq_perf": {"schedule_id": "schedule-1", "mode": "incremental"}
     }
     scheduler._record_retry_target = lambda *args, **kwargs: "target-1"
+    scheduler._queue_nightly_retry_job = lambda *_: uuid.uuid4()
     scheduler._execute = lambda sql, params=(): None
     scheduler._tracker = SimpleNamespace(get_future=lambda key: None)
 
@@ -3500,6 +3906,7 @@ def test_auto_retry_recovery_reconciles_target_family_before_reporting_success(m
         "cyq_perf": {"schedule_id": "schedule-1", "mode": "incremental"}
     }
     scheduler._record_retry_target = lambda *args, **kwargs: "target-1"
+    scheduler._queue_nightly_retry_job = lambda *_: uuid.uuid4()
     scheduler._reconcile_recovered_target_state = lambda **kwargs: calls.append(("reconcile_state", kwargs))
     scheduler._flush_final_data_sync_alerts = lambda targets: calls.append(("alert", targets))
     scheduler._execute = lambda sql, params=(): None

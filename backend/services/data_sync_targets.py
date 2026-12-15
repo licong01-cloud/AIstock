@@ -278,12 +278,44 @@ class DataSyncTargetRepository:
                 rows = self._rows(cur)
                 return rows[0] if rows else None
 
-    def record_attempt(self, record: DataSyncAttemptRecord | Mapping[str, Any]) -> dict[str, Any]:
+    def lock_retry_target(self, conn, target_id: str) -> dict[str, Any] | None:
+        """Serialize retry admission and exhaustion on the persisted target."""
+        if conn.autocommit:
+            raise ValueError("target lock requires a transaction")
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT * FROM market.data_sync_targets
+                    WHERE target_id=%s AND target_status IN ('pending', 'retry')
+                      AND COALESCE(target_scope->>'operation', 'FETCH') <> 'VALIDATE_ONLY'
+                    FOR UPDATE""",
+                (target_id,),
+            )
+            rows = self._rows(cur)
+            return rows[0] if rows else None
+
+    def has_active_retry_job(self, conn, *, target_id: str, dataset: str, lease_minutes: int) -> bool:
+        """Check the live job lease after locking the target, including legacy unlinked retries."""
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT EXISTS (
+                    SELECT 1 FROM market.ingestion_jobs
+                    WHERE status IN ('queued', 'pending', 'running') AND finished_at IS NULL
+                      AND (summary->>'via' = 'go_init' OR COALESCE(started_at, created_at) >=
+                           clock_timestamp() - make_interval(mins => %s))
+                      AND (summary->>'data_sync_target_id' = %s
+                           OR (summary->>'triggered_by' = 'auto_retry'
+                               AND lower(summary->>'dataset') = %s))
+                )""",
+                (lease_minutes, target_id, dataset),
+            )
+            return bool(cur.fetchone()[0])
+
+    def record_attempt(self, record: DataSyncAttemptRecord | Mapping[str, Any], *, conn=None) -> dict[str, Any]:
         if isinstance(record, Mapping):
             record = DataSyncAttemptRecord(**dict(record))
         self._validate_attempt_status(record.status)
         attempt_id = record.attempt_id or f"dsa_{uuid4().hex}"
-        with self._connection_provider() as conn:
+        with (self._connection_provider() if conn is None else nullcontext(conn)) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -348,8 +380,9 @@ class DataSyncTargetRepository:
         *,
         reason: str,
         context: Mapping[str, Any] | None = None,
+        conn=None,
     ) -> dict[str, Any]:
-        return self._mark_target(target_id, status="final_blocked", error_message=reason, context=context)
+        return self._mark_target(target_id, status="final_blocked", error_message=reason, context=context, conn=conn)
 
     def mark_reconciled(
         self,
@@ -518,10 +551,11 @@ class DataSyncTargetRepository:
         observed_rows: int | None = None,
         data_max_at: datetime | None = None,
         context: Mapping[str, Any] | None = None,
+        conn=None,
     ) -> dict[str, Any]:
         self._validate_target_status(status)
         metadata_patch = _normalize_mapping(context or {})
-        with self._connection_provider() as conn:
+        with (self._connection_provider() if conn is None else nullcontext(conn)) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
