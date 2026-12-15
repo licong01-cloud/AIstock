@@ -7,7 +7,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2327",
-  "closed_at": null,
+  "closed_at": "2026-12-15T16:48:31.367890Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -94,8 +94,8 @@
   },
   "first_seen_at": "2026-12-14T10:37:37.729467Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "40bf0099037f64a69376ab36a1f8f4a5162a284a",
+  "fixed_at": "2026-12-15T16:00:00Z",
   "github_issue_number": 7619,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7619",
   "last_seen_at": "2026-12-14T10:37:37.729467Z",
@@ -103,6 +103,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7623",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -127,9 +128,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "tmp/issue_workflow/BUG-2327/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2327",
+      "business_smoke_semantic": {
+        "contract_id": "object_liveness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "c594789ce35850ed8ca366064f1630e63f981411e6078695c4c55ebf332ae93e",
+      "contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+      "expected_identity": "40bf0099037f64a69376ab36a1f8f4a5162a284a",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-15T16:46:32.993757Z",
+      "mode": "read_only",
+      "observed_identity": "216b985623758602953de4b0fb28506431c1d383",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "20e619083ef6b293a2dca5755a24c32c86d0453b81f137aaba70ab8c7505a41b",
+      "receipt_sha256": "405c6cc64d759d3748bfd64752ef382be155bbf1df925cd4490a1f6578495eee",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "c628416ac700d593bb4b67966f74e84a3d53e2d492a701182d0b125417e85605",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -139,7 +163,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2327",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "804ea8bbbbeada64",
+    "recorded_at": "2026-12-15T16:01:19.642012Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "af0272d1857726dae1ebf46e38c8c9b73ccaec54",
+    "source_merge_commit": "40bf0099037f64a69376ab36a1f8f4a5162a284a",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7623",
+    "validation_evidence": [
+      "AIstock CI attempt 3 HEAD af0272d1857726dae1ebf46e38c8c9b73ccaec54 -> passed https://github.com/licong01-cloud/AIstock/actions/runs/49359848756/job/152668920437",
+      "Gemini Pro independent terminal review REV_BUGS_ADVISORY_F75BDA HEAD af0272d1857726dae1ebf46e38c8c9b73ccaec54 -> passed"
+    ],
+    "validation_evidence_digest": "1948757012f50cae7c6c7615b9ef4e9d10b0230df68466d20f1c3a3ddd218c5e"
+  },
+  "status": "verified",
   "suspected_modules": [
     "strategy_package"
   ],
@@ -148,6 +194,11 @@
     "fingerprint": "b67f6a9b863606e9634377ac",
     "source_event_id": "FE-20261214-b67f6a9b8636"
   },
+  "validation_evidence": [
+    "AIstock CI attempt 3 HEAD af0272d1857726dae1ebf46e38c8c9b73ccaec54 -> passed https://github.com/licong01-cloud/AIstock/actions/runs/49359848756/job/152668920437",
+    "Gemini Pro independent terminal review REV_BUGS_ADVISORY_F75BDA HEAD af0272d1857726dae1ebf46e38c8c9b73ccaec54 -> passed",
+    "BUG-2327 post-restart-verify backend-main -> passed: identity 216b985623758602953de4b0fb28506431c1d383, health and advisory historical-range-options HTTP 200, evidence SHA256 20e619083ef6b293a2dca5755a24c32c86d0453b81f137aaba70ab8c7505a41b"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
