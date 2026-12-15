@@ -7,7 +7,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2335",
-  "closed_at": null,
+  "closed_at": "2026-12-15T16:48:38.936054Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -135,10 +135,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
-    "post_restart_receipt_ref": null,
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock/tmp/issue_workflow/BUG-2335/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2335",
+      "business_smoke_semantic": {
+        "contract_id": "local_data_freshness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "c594789ce35850ed8ca366064f1630e63f981411e6078695c4c55ebf332ae93e",
+      "contract_digest": "559d144bb2757f7df8a8a3dce716fc8e0c8f82b85dd1115eedf3cbd6a0c43784",
+      "expected_identity": "216b985623758602953de4b0fb28506431c1d383",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-15T16:46:51.063852Z",
+      "mode": "read_only",
+      "observed_identity": "216b985623758602953de4b0fb28506431c1d383",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "22b936dda11b06af47f83395144fb0864b80ec4c078a7cd4a14949f0dc592d4b",
+      "receipt_sha256": "79a0f9252b40b30242dd8e37a93d25f14a27384b6cf3d6df2dc506ca5bbbc733",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "f02d184849a7181d9de9b7e9621bd4f0339b0b1c9a72a83d5698c073516657d5",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -170,7 +192,7 @@
     ],
     "validation_evidence_digest": "2e89182078035dd522c370690d756da077da49c017e171217445ec9b468291ec"
   },
-  "status": "fixed_source_pending_user_restart",
+  "status": "verified",
   "suspected_modules": [
     "local_data"
   ],
@@ -181,7 +203,9 @@
   },
   "validation_evidence": [
     "python -m nox -s l0 -> passed in CI 49360351919 attempt 3",
-    "python -m nox -s data_sync_autonomy_backend -> 1868 passed, 34 skipped in CI 49360351919 attempt 3"
+    "python -m nox -s data_sync_autonomy_backend -> 1868 passed, 34 skipped in CI 49360351919 attempt 3",
+    "python -m nox -s l0 -> passed in source CI 49360351919 attempt 3",
+    "python -m nox -s data_sync_autonomy_backend -> 1868 passed, 34 skipped in source CI 49360351919 attempt 3"
   ],
   "verification_budget": {
     "budget": "standard",
