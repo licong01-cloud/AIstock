@@ -31,6 +31,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, Future
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
@@ -70,6 +71,7 @@ _AUTO_RETRY_DELAY_MINUTES = 60
 _AUTO_RETRY_DEDUP_SECONDS = 60
 _AUTO_RETRY_LEASE_MINUTES = 120
 _ACTIVE_JOB_LEASE_MINUTES = 120
+_ACTIVE_JOB_STATUSES = frozenset({"queued", "pending", "running"})
 _POST_CLOSE_RETRY_READY_AT = {
     # The canonical 16:50 daily schedule gets first chance. Persisted recovery
     # targets are considered only after a short post-schedule grace period.
@@ -1637,7 +1639,51 @@ class TDXScheduler:
                 conn, target_id=target_id, reference=reference, day=day, today=now.astimezone(_CN_TZ).date(),
             )
 
-    def _reconcile_due_data_sync_targets(self, schedule_map: Optional[Dict[str, Dict[str, Any]]] = None) -> list[str]:
+    def _active_auto_retry_jobs(self) -> Dict[str, List[str]]:
+        """Keep in-flight retries separate from today's latest job, including across midnight."""
+        rows = self._fetchall("""
+            SELECT job_id::text AS job_id, lower(summary->>'dataset') AS dataset
+              FROM market.ingestion_jobs
+             WHERE status IN ('queued', 'pending', 'running') AND finished_at IS NULL
+               AND summary->>'triggered_by' = 'auto_retry'
+               AND (summary->>'via' = 'go_init'
+                    OR COALESCE(started_at, created_at) >= NOW() - (%s || ' minutes')::interval)
+             ORDER BY created_at DESC, job_id DESC
+        """, (str(_ACTIVE_JOB_LEASE_MINUTES),))
+        active: Dict[str, List[str]] = {}
+        for row in rows:
+            dataset = (row["dataset"] or "").strip()
+            if dataset and not _is_auto_retry_excluded_dataset(dataset):
+                active.setdefault(dataset, []).append(str(row["job_id"]))
+        return active
+
+    def _block_expired_retry_target(
+        self, repo: DataSyncTargetRepository, record: DataSyncAttemptRecord, schedule_dataset: str,
+        *, reason: str, metadata: Dict[str, Any], snapshot: Dict[str, Any] | None = None,
+    ) -> bool:
+        target_id = record.target_id
+        with get_conn(autocommit=False, manage_transaction=True) as conn:
+            current = repo.lock_retry_target(conn, target_id)
+            if current is None or self._retry_schedule_dataset(current["dataset"], current["metadata"]) != schedule_dataset:
+                return False
+            if snapshot is not None and (
+                current["target_key_sha256"] != snapshot["target_key_sha256"]
+                or current["updated_at"] != snapshot["updated_at"]
+                or (current["next_retry_at"] is not None and current["next_retry_at"] > record.finished_at)
+            ):
+                return False
+            if repo.has_active_retry_job(
+                conn, target_id=target_id, dataset=schedule_dataset, lease_minutes=_ACTIVE_JOB_LEASE_MINUTES,
+            ):
+                return False
+            repo.mark_final_blocked(target_id, reason=reason, context=metadata, conn=conn)
+            repo.record_attempt(record, conn=conn)
+        return True
+
+    def _reconcile_due_data_sync_targets(
+        self, schedule_map: Optional[Dict[str, Dict[str, Any]]] = None, *,
+        active_retries: Optional[Dict[str, List[str]]] = None,
+    ) -> list[str]:
         """Resume persisted retry targets that survived scheduler restart."""
 
         repo = DataSyncTargetRepository()
@@ -1652,6 +1698,12 @@ class TDXScheduler:
             return []
         if schedule_map is None:
             schedule_map = self._schedule_map_for_enabled_datasets()
+        # The independent timer may run after the parent timed out. Take one
+        # snapshot for the batch before considering readiness or a deadline.
+        if active_retries is None and any(
+            (target.get("target_scope") or {}).get("stage") == "auto_retry" for target in due_targets
+        ):
+            active_retries = self._active_auto_retry_jobs()
         submitted: list[str] = []
         seen: Set[str] = set()
         now = _now()
@@ -1668,6 +1720,8 @@ class TDXScheduler:
                 continue
             target_id = str(target.get("target_id") or "").strip()
             target_date = self._coerce_target_date(target.get("target_date"))
+            if active_retries and schedule_dataset in active_retries:
+                continue
             reference = sw_reference_retry_dataset(
                 health_dataset, target.get("data_source"), target.get("metadata"),
             )
@@ -1722,17 +1776,13 @@ class TDXScheduler:
                     "expected_date": target_date.isoformat() if target_date else None,
                     "failure_category": failure_category,
                 }
-                repo.mark_final_blocked(target_id, reason=failure_category, context=metadata)
-                repo.record_attempt(
-                    DataSyncAttemptRecord(
-                        target_id=target_id,
-                        status="final_blocked",
-                        trigger_source="data_sync_target_precheck",
-                        finished_at=now,
-                        error_message=failure_category,
-                        context_json=metadata,
-                    )
+                record = DataSyncAttemptRecord(
+                    target_id=target_id, status="final_blocked", trigger_source="data_sync_target_precheck",
+                    finished_at=now, error_message=failure_category, context_json=metadata,
                 )
+                if not self._block_expired_retry_target(repo, record, schedule_dataset, reason=failure_category,
+                                                        metadata=metadata, snapshot=target):
+                    continue
                 self._flush_final_data_sync_alerts(
                     [
                         {
@@ -2545,6 +2595,7 @@ class TDXScheduler:
         options: Dict[str, Any],
         *,
         on_duplicate: Optional[Callable[[], None]] = None,
+        on_retry_submitted: Optional[Callable[[Future], None]] = None,
     ) -> uuid.UUID:
         run_id = uuid.uuid4()
         ds_lower = (dataset or "").strip().lower()
@@ -2671,7 +2722,11 @@ class TDXScheduler:
 
         future.add_done_callback(_cleanup)
         target_id = str(options.get("data_sync_target_id") or "").strip()
-        if target_id:
+        if on_retry_submitted is not None:
+            # The nightly parent owns the retry budget. Give it the exact
+            # Future even if cleanup has already removed it from the tracker.
+            on_retry_submitted(future)
+        elif target_id:
             future.add_done_callback(
                 lambda done: self._finalize_data_sync_target_retry(
                     done,
@@ -2839,7 +2894,8 @@ class TDXScheduler:
         dataset: str,
         mode: str,
         options: Dict[str, Any],
-    ) -> None:
+        defer_deadline: bool = False,
+    ) -> str | None:
         repo = DataSyncTargetRepository()
         now = _now()
         error_message: str | None = None
@@ -2852,6 +2908,14 @@ class TDXScheduler:
 
         health_dataset = str(options.get("data_sync_target_dataset") or dataset).strip().lower()
         target_date = self._target_date_for_retry(health_dataset, options)
+        if options.get("triggered_by") == "auto_retry" and dataset in _GO_INCREMENTAL_DATASETS:
+            # The Python watcher may finish while Go is still writing. A
+            # later due sweep will settle the target after native completion.
+            native_id = options.get("job_id")
+            native = self._job_update_outcome(uuid.UUID(str(native_id))) if native_id else {}
+            if not native.get("status") or native["status"] in _ACTIVE_JOB_STATUSES:
+                _logger.info("auto-retry: Go completion still pending for %s/%s", dataset, native_id)
+                return
         recovered = False
         failure_category = "not_ready_after_retry"
         history_failed = False
@@ -2952,19 +3016,19 @@ class TDXScheduler:
             continued_upstream_retry = (health_dataset in LATE_PUBLICATION_TAIL_DAYS
                 or options.get("integrity_repair") is True
                 or options.get("historical_event_retry") is True)
-            if after_deadline and not continued_upstream_retry:
-                repo.mark_final_blocked(target_id, reason=error_message or failure_category, context=metadata)
-                repo.record_attempt(
-                    DataSyncAttemptRecord(
-                        target_id=target_id,
-                        status="final_blocked",
-                        trigger_source="data_sync_target_retry",
-                        job_id=options.get("job_id"),
-                        finished_at=now,
-                        error_message=error_message,
-                        context_json={**metadata, "failure_category": failure_category},
-                    )
+            if after_deadline and not continued_upstream_retry and not defer_deadline:
+                record = DataSyncAttemptRecord(
+                    target_id=target_id, status="final_blocked", trigger_source="data_sync_target_retry",
+                    job_id=options.get("job_id"), finished_at=now, error_message=error_message,
+                    context_json={**metadata, "failure_category": failure_category},
                 )
+                reason = error_message or failure_category
+                if options.get("triggered_by") == "auto_retry":
+                    if not self._block_expired_retry_target(repo, record, dataset, reason=reason, metadata=metadata):
+                        return "terminal_claim_lost"
+                else:
+                    repo.mark_final_blocked(target_id, reason=reason, context=metadata)
+                    repo.record_attempt(record)
                 self._flush_final_data_sync_alerts(
                     [
                         {
@@ -2978,7 +3042,7 @@ class TDXScheduler:
                         }
                     ]
                 )
-                return
+                return "final_blocked"
 
             retry_minutes = 360 if after_deadline else _AUTO_RETRY_DELAY_MINUTES
             if (options.get("integrity_repair") is True and target_date is not None
@@ -4881,6 +4945,35 @@ class TDXScheduler:
 
 
     # ------------------------------------------------------------------
+    def _queue_nightly_retry_job(
+        self, target_id: str, target_date: dt.date, dataset: str, mode: str, attempt: int,
+    ) -> uuid.UUID | None:
+        repo = DataSyncTargetRepository()
+        job_id = uuid.uuid4()
+        with get_conn(autocommit=False, manage_transaction=True) as conn:
+            target = repo.lock_retry_target(conn, target_id)
+            if (target is None or target["dataset"] != dataset or target["target_date"] != target_date
+                    or target["data_source"] != "readiness_gate"
+                    or target["target_scope"].get("stage") != "auto_retry"
+                    or target["target_scope"].get("mode") != mode
+                    or (target["next_retry_at"] is not None and target["next_retry_at"] > _now())
+                    or repo.has_active_retry_job(
+                        conn, target_id=target_id, dataset=dataset, lease_minutes=_ACTIVE_JOB_LEASE_MINUTES,
+                    )):
+                return None
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO market.ingestion_jobs (job_id, job_type, status, created_at, summary)
+                       VALUES (%s, %s, 'queued', NOW(), %s)""",
+                    (job_id, mode, _json_dump({"dataset": dataset, "mode": mode, "triggered_by": "auto_retry",
+                                              "attempt": attempt, "data_sync_target_id": target_id})),
+                )
+                # Invalidate a due scan that started before admission, even if the child finishes
+                # before the scan gets the target lock.
+                cur.execute("UPDATE market.data_sync_targets SET updated_at=clock_timestamp() WHERE target_id=%s",
+                            (target_id,))
+        return job_id
+
     def _run_auto_retry_stale(
         self,
         run_id: uuid.UUID,
@@ -4980,6 +5073,7 @@ class TDXScheduler:
                 ORDER BY COALESCE(started_at, created_at) DESC
             """)
 
+            active_retries = self._active_auto_retry_jobs()
             job_map: Dict[str, Dict[str, Any]] = {}
             for r in today_jobs:
                 ds = (r["dataset"] or "").strip().lower()
@@ -4998,10 +5092,10 @@ class TDXScheduler:
             # Phase 3: report only real datasets. Internal schedules are excluded
             # so they never create fake stale rows or retry_exhausted alerts.
             schedule_map = self._schedule_map_for_enabled_datasets()
-            resumed_targets = self._reconcile_due_data_sync_targets(schedule_map)
+            resumed_targets = self._reconcile_due_data_sync_targets(schedule_map, active_retries=active_retries)
             if resumed_targets:
                 delayed.extend(resumed_targets)
-            all_report_datasets = sorted(set(check_map.keys()) | set(job_map.keys()) | set(schedule_map.keys()))
+            all_report_datasets = sorted(set(check_map) | set(job_map) | set(schedule_map) | set(active_retries))
 
             for ds in all_report_datasets:
                 if _is_auto_retry_excluded_dataset(ds):
@@ -5023,7 +5117,11 @@ class TDXScheduler:
                     entry["source_dataset"] = check_info["source_dataset"]
 
                 action = "none"
-                if check_info is None:
+                if ds in active_retries:
+                    action = "wait_active"
+                    entry["retry_status"] = "waiting_active"
+                    entry["active_retry_job_ids"] = active_retries[ds]
+                elif check_info is None:
                     entry["note"] = "no health-check rule"
                 elif _is_zero_update_success(entry["today_job_status"], entry.get("inserted_rows")) and not entry["is_fresh"]:
                     action = "delay_retry"
@@ -5119,6 +5217,10 @@ class TDXScheduler:
                                     retry_opts["data_sync_target_id"] = target_id
                         except Exception as target_exc:
                             _log.warning("auto-retry L%d: failed to persist target for %s: %s", layer_idx, ds, target_exc)
+                        if not target_id:
+                            entry["retry_status"] = "admission_unverified"
+                            errors.append({"dataset": ds, "error": "retry target could not be persisted"})
+                            break
                         if self._recent_dataset_submission_exists(ds, retry_mode):
                             _log.info("auto-retry L%d: skip %s because a recent job already exists", layer_idx, ds)
                             entry["retry_status"] = "skipped_duplicate_recent"
@@ -5136,29 +5238,32 @@ class TDXScheduler:
                             _log.warning("auto-retry L%d: auto-range failed for %s: %s",
                                         layer_idx, ds, ar_exc)
 
-                        # Create job record
-                        retry_job_id = uuid.uuid4()
                         try:
-                            self._execute(
-                                """INSERT INTO market.ingestion_jobs
-                                       (job_id, job_type, status, created_at, summary)
-                                   VALUES (%s, %s, 'queued', NOW(), %s)""",
-                                (retry_job_id, retry_mode,
-                                 _json_dump({"dataset": ds, "mode": retry_mode,
-                                             "triggered_by": "auto_retry",
-                                             "attempt": attempt + 1})),
-                            )
-                            retry_opts["job_id"] = str(retry_job_id)
+                            retry_job_id = self._queue_nightly_retry_job(target_id, target_date, ds, retry_mode, attempt + 1)
                         except Exception as jr_exc:
                             _log.warning("auto-retry L%d: failed to create job record for %s: %s",
                                         layer_idx, ds, jr_exc)
+                            entry["retry_status"] = "admission_unverified"
+                            errors.append({"dataset": ds, "error": f"retry job could not be persisted: {jr_exc}"})
+                            break
+                        if retry_job_id is None:
+                            entry["retry_status"] = "target_unavailable"
+                            break
+                        retry_opts["job_id"] = str(retry_job_id)
 
                         # Recovery must not advance the canonical schedule's
                         # last_run_at and suppress the next nominal fire.
-                        self._submit_ingestion(
-                            None, ds, retry_mode, "auto_retry", retry_opts,
-                            on_duplicate=lambda item=entry: item.update(retry_status="skipped_duplicate_recent"),
-                        )
+                        submitted: List[Future] = []
+                        try:
+                            self._submit_ingestion(
+                                None, ds, retry_mode, "auto_retry", retry_opts,
+                                on_duplicate=lambda item=entry: item.update(retry_status="skipped_duplicate_recent"),
+                                on_retry_submitted=submitted.append,
+                            )
+                        except Exception as exc:
+                            # A refused submission must not look like a live child on reentry.
+                            self._mark_job_failed_before_start(retry_opts.get("job_id"), ds, retry_mode, str(exc))
+                            raise
                         if entry.get("retry_status") == "skipped_duplicate_recent":
                             break
                         # Count submissions when accepted, independently of later
@@ -5171,7 +5276,15 @@ class TDXScheduler:
 
                         # Wait for this job to complete (10 min timeout)
                         key = f"ingestion:{ds}:{retry_mode}"
-                        fut = self._tracker.get_future(key)
+                        fut = submitted[0] if submitted else self._tracker.get_future(key)
+                        finalize = None
+                        if submitted and target_id:
+                            finalize = partial(
+                                self._finalize_data_sync_target_retry, target_id=target_id,
+                                dataset=ds, mode=retry_mode, options=dict(retry_opts),
+                            )
+                        settlement = None
+                        backed_off = False
                         if fut is not None:
                             try:
                                 fut.result(timeout=600)
@@ -5181,18 +5294,39 @@ class TDXScheduler:
                                 if not fut.done():
                                     entry["wait_timed_out"] = True
                                     _log.info("auto-retry L%d: %s still active after wait timeout", layer_idx, ds)
-                                    if ds == "adj_factor":
+                                    if ds == "adj_factor" or attempt + 1 == _MAX_RETRY_ATTEMPTS:
                                         entry["retry_status"] = "waiting_active"
+                                        break
+                                    # Preserve the normal retry interval, then check the
+                                    # accepted child before judging health or resubmitting.
+                                    time.sleep(_RETRY_BACKOFF_MINUTES[attempt] * 60)
+                                    backed_off = True
+                                    if not fut.done():
+                                        entry["retry_status"] = "skipped_duplicate_recent"
                                         break
                                 else:
                                     _log.warning("auto-retry L%d: %s wait failed: %s", layer_idx, ds, wait_exc)
                             except Exception as wait_exc:
                                 _log.warning("auto-retry L%d: %s attempt %d wait failed: %s",
                                             layer_idx, ds, attempt + 1, wait_exc)
+                            finally:
+                                if finalize and entry.get("retry_status") in {"waiting_active", "skipped_duplicate_recent"}:
+                                    # This also handles completion between checking
+                                    # the timeout and registering the callback.
+                                    fut.add_done_callback(finalize)
 
                         # Re-check freshness after retry
+                        completion_confirmed = fut is not None and fut.done() and ds not in _GO_INCREMENTAL_DATASETS
                         try:
-                            outcome = self._job_update_outcome(retry_job_id) if ds == "adj_factor" else {}
+                            outcome = self._job_update_outcome(retry_job_id) if retry_opts.get("job_id") else {}
+                            if outcome.get("status") in _ACTIVE_JOB_STATUSES:
+                                entry["retry_status"] = "waiting_active"
+                                break
+                            completion_confirmed = completion_confirmed or bool(outcome.get("status"))
+                            if submitted and not completion_confirmed:
+                                raise RuntimeError("retry completion could not be confirmed")
+                            if finalize:
+                                settlement = finalize(fut, defer_deadline=attempt + 1 < _MAX_RETRY_ATTEMPTS)
                             if ds == "adj_factor" and _terminal_adj_factor_history(outcome):
                                 entry["retry_status"] = "blocked_history_conflict"
                                 entry["failure_category"] = "adj_factor_history_conflict"
@@ -5235,7 +5369,6 @@ class TDXScheduler:
                                     entry["retry_attempts"] = attempt + 1
                                     break
                                 else:
-                                    outcome = self._job_update_outcome(retry_job_id)
                                     if _is_zero_update_success(outcome.get("status", ""), outcome.get("inserted_rows")):
                                         delayed_no_update = True
                                         self._schedule_delayed_retry(
@@ -5261,10 +5394,14 @@ class TDXScheduler:
                             _log.warning("auto-retry L%d: %s re-check failed: %s",
                                         layer_idx, ds, check_exc)
 
+                        if not completion_confirmed:
+                            entry["retry_status"] = "completion_unverified"
+                            errors.append({"dataset": ds, "error": "retry completion could not be confirmed"})
+                            break
                         attempt += 1
 
                         # Backoff before next attempt (if not last)
-                        if attempt < _MAX_RETRY_ATTEMPTS and not recovered and not delayed_no_update:
+                        if attempt < _MAX_RETRY_ATTEMPTS and not recovered and not delayed_no_update and not backed_off:
                             backoff_min = _RETRY_BACKOFF_MINUTES[attempt - 1]
                             _log.info("auto-retry L%d: %s backoff %dmin before attempt %d",
                                       layer_idx, ds, backoff_min, attempt + 1)
@@ -5273,7 +5410,10 @@ class TDXScheduler:
                     # After all attempts: check if exhausted
                     if delayed_no_update:
                         continue
-                    if entry.get("retry_status") in {"skipped_duplicate_recent", "waiting_active", "blocked_history_conflict"}:
+                    if entry.get("retry_status") in {
+                        "skipped_duplicate_recent", "waiting_active", "completion_unverified", "blocked_history_conflict",
+                        "admission_unverified", "target_unavailable",
+                    }:
                         continue
                     if not recovered:
                         _log.error("auto-retry L%d: %s EXHAUSTED after %d attempts",
@@ -5306,25 +5446,26 @@ class TDXScheduler:
                                     final_deadline_at,
                                 )
                                 continue
-                            # Final alerting is gated through data_sync_targets final state.
-                            if target_id:
-                                DataSyncTargetRepository().mark_final_blocked(
-                                    target_id,
-                                    reason=entry.get("failure_category") or "retry_exhausted",
-                                    context={"triggered_by": "auto_retry", "attempts": _MAX_RETRY_ATTEMPTS},
+                            # A fallback must acquire the same terminal ownership as the callback.
+                            if target_id and settlement not in {"final_blocked", "terminal_claim_lost"}:
+                                reason = entry.get("failure_category") or "retry_exhausted"
+                                metadata = {"triggered_by": "auto_retry", "attempts": _MAX_RETRY_ATTEMPTS}
+                                record = DataSyncAttemptRecord(
+                                    target_id=target_id, status="final_blocked", trigger_source="data_sync_target_auto_retry",
+                                    job_id=retry_opts["job_id"], finished_at=_now(), error_message=reason,
+                                    context_json=metadata,
                                 )
-                            self._flush_final_data_sync_alerts(
-                                [
-                                    {
+                                if self._block_expired_retry_target(
+                                    DataSyncTargetRepository(), record, ds, reason=reason, metadata=metadata,
+                                ):
+                                    self._flush_final_data_sync_alerts([{
                                         "target_id": target_id,
                                         "dataset": ds,
                                         "target_date": target_date,
                                         "target_status": "final_blocked",
-                                        "failure_category": entry.get("failure_category") or "retry_exhausted",
+                                        "failure_category": reason,
                                         "required_before": final_deadline_at,
-                                    }
-                                ]
-                            )
+                                    }])
                         except Exception as alert_exc:
                             _log.error("auto-retry: final alert failed: %s", alert_exc)
                         errors.append({
@@ -5359,7 +5500,7 @@ class TDXScheduler:
             errors.append({"dataset": "_scan", "error": str(exc)})
 
         # ── 写入报告 ────────────────────────────────────────────────
-        unresolved = any(not item["is_fresh"] or item["action"] == "retry" for item in report_rows)
+        unresolved = any(not item["is_fresh"] or item["action"] in {"retry", "wait_active"} for item in report_rows)
         if errors and not (retried or delayed):
             overall = "failed"
         elif retried or delayed or unresolved:
@@ -5931,6 +6072,8 @@ class TDXScheduler:
         spec = _GO_INCREMENTAL_DATASETS[dataset]
         status = "failed"
         summary: Dict[str, Any] = {"dataset": dataset, "mode": "incremental", "via": "go_init"}
+        if triggered_by == "auto_retry":
+            summary["triggered_by"] = triggered_by
         # Reuse job_id created by _scheduled_ingestion_run if available
         existing_job_id = options.get("job_id")
         job_id: Optional[uuid.UUID] = None
