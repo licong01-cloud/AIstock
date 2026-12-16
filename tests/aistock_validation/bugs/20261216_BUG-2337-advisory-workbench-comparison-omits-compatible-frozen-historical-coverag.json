@@ -233,10 +233,11 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/workbench/comparison?period=60&source=STITCHED",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
     "fresh_process_evidence": [
       "Read-only fresh Python from task worktree against committed Advisory lists and market facts, cutoff 2026-12-16: 60-session stitched view READY, 7 arms and 9 common evaluable dates; summary and series source versions equal. R2719 53 HISTORICAL_RANGE + 7 FORWARD; TCN 12 HISTORICAL_RANGE + 48 FORWARD. SingleAlpha has seven actual missing publications.",
-      "Related workbench regression matrix: 70 passed, 1 skipped. Seven-arm fixtures validate 5/10/20/60 and custom windows, exclusive source counts, forward overlap priority and real gaps."
+      "Related workbench regression matrix: 70 passed, 1 skipped. Seven-arm fixtures validate 5/10/20/60 and custom windows, exclusive source counts, forward overlap priority and real gaps.",
+      "Deployment readback also checks /api/v1/advisory/workbench/comparison?period=60&source=STITCHED and its series endpoint against the same snapshot; the catalog health probe is the supported Advisory options route."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "planned_scope",
