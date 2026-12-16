@@ -270,7 +270,8 @@
     "fresh_process_evidence": [
       "2026-12-17 CST: fresh AIstock-CI Python process loaded isolated tracked overview source SHA-256 6d24b0c08f4f4161bfd323a39f95490faf0fad2b7ef94e0299613ccab53c3701 and passed the read-only production business smoke in 0.687 seconds. It observed green for 2026-12-16, 9540 historical blocks, 1 other reference block, zero recent blockers, zero stale stats and two T+1 datasets still within their publication windows. DEV rollback proved bounded physical stats with an unchanged aggregate count. Production 2026-12-16 minute partition matched canonical audit at 1252080 rows.",
       "Local frontend node_modules/typescript/bin/tsc --noEmit --incremental false and node_modules/next/dist/bin/next build both passed with lockfile-matched prebuilt dependencies.",
-      "After sharing the health rule with the local-data smoke, fresh process source SHA-256 9895c143e38db0ddb6e1c1eb0e85b5fca926f0289395baf653b48d6050cfef18 again returned green, zero stale stats and a passing production read-only smoke. Workflow validation budget threshold and local-data regression passed (34 tests)."
+      "After sharing the health rule with the local-data smoke, fresh process source SHA-256 9895c143e38db0ddb6e1c1eb0e85b5fca926f0289395baf653b48d6050cfef18 again returned green, zero stale stats and a passing production read-only smoke. Workflow validation budget threshold and local-data regression passed (34 tests).",
+      "R1 REV_ENG_DATA_OVERVIEW_RED_AND_STATS_FIX_C80090 fixed: DEV PostgreSQL rollback passed all four sw_sector operational/reference counter groups. Fresh source production read-only smoke remained green with zero recent operational blockers, and the semantic verifier passed."
     ],
     "health_ref": "http://127.0.0.1:8001/api/v1/health",
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",

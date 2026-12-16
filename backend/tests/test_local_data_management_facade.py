@@ -269,7 +269,9 @@ def test_recent_target_counts_follow_exact_calendar_partition(monkeypatch):
 
     connection = SimpleNamespace(cursor=lambda: Cursor())
     partitions = [
-        {"dataset": "daily_basic", "category": "daily_series", "state": "INCOMPLETE",
+        {"dataset": "sw_daily", "category": "daily_series", "state": "INCOMPLETE",
+         "overdue": True, "source_complete": False},
+        {"dataset": "sw_index_member", "category": "reference", "state": "INCOMPLETE",
          "overdue": True, "source_complete": False},
         {"dataset": "margin_detail", "category": "daily_series", "state": "NOT_DUE",
          "overdue": False, "source_complete": False},
@@ -287,15 +289,18 @@ def test_recent_target_counts_follow_exact_calendar_partition(monkeypatch):
     monkeypatch.setattr(local_service.DataSyncTargetRepository, "overview_target_counts", lambda *_: [
         {"dataset": "adj_factor", "recent_date": None, "target_status": "final_blocked",
          "target_count": 9541, "historical_count": 9541},
-        {"dataset": "daily_basic", "recent_date": latest, "target_status": "final_blocked",
+        {"dataset": "sw_daily", "recent_date": latest, "target_status": "final_blocked",
+         "target_count": 1, "historical_count": 0},
+        {"dataset": "sw_index_member", "recent_date": latest, "target_status": "final_blocked",
          "target_count": 1, "historical_count": 0},
         {"dataset": "margin_detail", "recent_date": latest, "target_status": "retry",
          "target_count": 1, "historical_count": 0},
     ])
     health = _read_daily_health()
     assert health["historical_audit_blocked_count"] == 9541
-    assert health["blocked_target_total"] == 9542
-    assert health["recent_operational_blocked_count"] == health["quality_blocked_count"] == 1
+    assert health["blocked_target_total"] == 9543
+    assert health["recent_operational_blocked_count"] == 1
+    assert health["quality_blocked_count"] == 2
     assert health["recent_operational_retry_count"] == 0
 
 

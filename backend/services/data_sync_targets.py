@@ -111,7 +111,14 @@ class DataSyncTargetRepository:
         """Keep historical totals without loading each row into the overview."""
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute("""
-                SELECT dataset, CASE WHEN target_date >= %s THEN target_date END AS recent_date,
+                SELECT CASE
+                           WHEN dataset = 'sw_sector' AND data_source = 'integrity_repair'
+                                AND metadata->>'integrity_dataset' IN ('sw_index_member','sw_index_classify')
+                               THEN metadata->>'integrity_dataset'
+                           WHEN dataset = 'sw_sector' THEN 'sw_daily'
+                           ELSE dataset
+                       END AS dataset,
+                       CASE WHEN target_date >= %s THEN target_date END AS recent_date,
                        target_status, COUNT(*) AS target_count,
                        COUNT(*) FILTER (WHERE target_date < %s) AS historical_count
                   FROM market.data_sync_targets
