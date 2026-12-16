@@ -15,7 +15,7 @@ from .comparison_repository import ComparisonRepository
 from .comparison_tracking import read_tracking, tracking_metrics
 from .projection import WorkbenchError, identity
 from .quotes import CN
-from .stitched_comparison import eligible_runs, project_history
+from .stitched_comparison import eligible_runs, project_history, resolve_handoff_collisions
 
 
 class ComparisonService:
@@ -96,9 +96,11 @@ class ComparisonService:
                     repo, runs, active, first_forward,
                     sorted(str(row['cal_date']) for row in calendar if row['is_trading']), start_day, end_day,
                 )
+                all_versions, historic = resolve_handoff_collisions(all_versions, historic)
+                chosen_ids = {row['list_version_id'] for row in historic}
                 versions.extend(historic)
                 all_versions.extend(historic)
-                raw_items.extend(historical_items)
+                raw_items.extend(row for row in historical_items if row['list_version_id'] in chosen_ids)
             episodes = read_tracking(repo, ids, start_day, end_day)
             if len(episodes) > 100000:
                 raise WorkbenchError('COMPARISON_EPISODE_LIMIT', '跟踪样本超过读取限额，请缩短时间。')
@@ -160,14 +162,16 @@ class ComparisonService:
             headers = [v for v in all_versions if v['program_id'] == arm['program_id'] and v['binding_version_id'] == arm['binding_version_id']]
             unknown_dates = {str(v['trade_date']) for v in headers if v['source'] == 'UNKNOWN' and source not in {'UNKNOWN', 'ALL'}}
             scoped_dates = {r['date'] for r in daily}
-            if stitched:
-                unknown_dates.update(d for d in market.days if nav_start <= d <= str(end_day) and d not in scoped_dates)
-            nav = reference_portfolio(native, items, market, nav_start, str(end_day), cost, unknown_dates=unknown_dates)
-            benchmark = reference_portfolio(native, items, market, nav_start, str(end_day), cost, benchmark=True, unknown_dates=unknown_dates)
+            missing_dates = {d for d in market.days if nav_start <= d <= str(end_day) and d not in scoped_dates} if stitched else ()
+            nav = reference_portfolio(native, items, market, nav_start, str(end_day), cost,
+                                      unknown_dates=unknown_dates, missing_dates=missing_dates)
+            benchmark = reference_portfolio(native, items, market, nav_start, str(end_day), cost, benchmark=True,
+                                            unknown_dates=unknown_dates, missing_dates=missing_dates)
             if not native:
                 for view in (nav, benchmark):
                     view.update(status='NOT_EVALUATED', reason='NO_PUBLICATIONS_IN_SCOPE', total_return_bps=None,
-                        max_drawdown_bps=None, final_nav=None, cash_fraction=None, invested_fraction=None, cost_drag_bps=None, series=[])
+                        max_drawdown_bps=None, final_nav=None, cash_fraction=None, invested_fraction=None,
+                        cost_drag_bps=None, unknown_from=None, series=[])
             original = summarize(daily)
             first_publication = arm.pop('publication_start')
             coverage_start = nav_start if stitched else max(nav_start, first_publication)

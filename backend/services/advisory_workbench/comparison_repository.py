@@ -25,7 +25,7 @@ class ComparisonRepository(ReadRepository):
             WHERE """ + ' AND '.join(where), params)[0]['first_date']
 
     def versions_many(self, program_ids, start, end):
-        rows = self.rows(f"""SELECT {HEADER_SQL}, {SOURCE_SQL} AS source
+        rows = self.rows(f"""SELECT {HEADER_SQL}, {SOURCE_SQL} AS source, r.data_source AS declared_data_source
             FROM app.advisory_recommendation_list_version v
             LEFT JOIN app.advisory_review_run r ON r.program_id=v.program_id AND r.review_run_id=v.review_run_id
             WHERE v.program_id=ANY(%s) AND v.trade_date BETWEEN %s AND %s

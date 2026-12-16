@@ -120,6 +120,34 @@ def eligible_runs(repo, programs, bindings, end):
     return result
 
 
+def publication_key(row):
+    return row['program_id'], row['binding_version_id'], str(row['trade_date'])
+
+
+def resolve_handoff_collisions(headers, historical):
+    """Replace only a verified handoff where an eligible archive supplies its date."""
+    unknown = defaultdict(list)
+    for row in headers:
+        if row['source'] == 'UNKNOWN':
+            unknown[publication_key(row)].append(row)
+
+    replaceable = set()
+    for key, rows in unknown.items():
+        row = rows[0]
+        prefixes = row.get('historical_prefixes')
+        if (len(rows) == 1 and row.get('version_status') == 'PUBLISHED'
+                and row.get('declared_data_source') == 'HISTORICAL_STATE_HANDOFF'
+                and isinstance(prefixes, dict) and prefixes
+                and row.get('historical_prefixes_sha256') == canonical_json_sha256(prefixes)):
+            replaceable.add(key)
+
+    chosen = [row for row in historical
+              if publication_key(row) not in unknown or publication_key(row) in replaceable]
+    replaced = {publication_key(row) for row in chosen} & replaceable
+    retained = [row for row in headers if row['source'] != 'UNKNOWN' or publication_key(row) not in replaced]
+    return retained, chosen
+
+
 def project_history(repo, runs, bindings, first_forward, calendar_days, start, end):
     """Return original members for verified pre-forward target dates only."""
     if not runs:

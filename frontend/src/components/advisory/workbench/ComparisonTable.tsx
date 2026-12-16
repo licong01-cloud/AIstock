@@ -8,7 +8,7 @@ import { bps, day, gain, number, percent, text } from "./shared";
 import styles from "./workbench.module.css";
 
 const numeric = (v: number | null) => v == null ? "—" : v.toFixed(2);
-const reasonText: Record<string, string> = { EVALUABLE: "可评价", IMMATURE: "未满5交易日", UNKNOWN: "行情待齐", DUPLICATE_PUBLICATION: "同日版本冲突", MEMBERSHIP_UNKNOWN: "成员身份待核验", LIST_IDENTITY_UNKNOWN: "名单身份待核验", CALENDAR_UNKNOWN: "日历不足", NOT_EVALUATED_EMPTY_SCOPE: "无推荐，不评价", PRICE_OR_ADJUSTMENT_MISSING: "缺少价格或调整因子", LIMIT_DATA_MISSING: "缺少涨跌停数据", EXIT_NOT_EXECUTABLE: "无法按期退出", SUSPENDED: "停牌估值待核验", PUBLICATION_SOURCE_UNKNOWN: "发布来源待核验", NO_PUBLICATIONS_IN_SCOPE: "所选范围没有发布记录", NO_TRADING_DAYS: "没有交易日" };
+const reasonText: Record<string, string> = { EVALUABLE: "可评价", IMMATURE: "未满5交易日", UNKNOWN: "行情待齐", DUPLICATE_PUBLICATION: "同日版本冲突", MEMBERSHIP_UNKNOWN: "成员身份待核验", LIST_IDENTITY_UNKNOWN: "名单身份待核验", CALENDAR_UNKNOWN: "日历不足", NOT_EVALUATED_EMPTY_SCOPE: "无推荐，不评价", PRICE_OR_ADJUSTMENT_MISSING: "缺少价格或调整因子", LIMIT_DATA_MISSING: "缺少涨跌停数据", EXIT_NOT_EXECUTABLE: "无法按期退出", SUSPENDED: "停牌估值待核验", PUBLICATION_SOURCE_UNKNOWN: "发布来源待核验", PUBLICATION_MISSING_IN_SCOPE: "该交易日缺少所选来源的名单", NO_PUBLICATIONS_IN_SCOPE: "所选范围没有发布记录", NO_TRADING_DAYS: "没有交易日" };
 const reason = (value: string) => reasonText[value] || "证据待核验";
 function ColumnLabel({ metric }: { metric: ComparisonMetric }) {
   const label = comparisonMetrics[metric].label;

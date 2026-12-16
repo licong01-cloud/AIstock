@@ -11,15 +11,10 @@
     "backend/tests/advisory_workbench/test_comparison_service.py",
     "backend/tests/advisory_workbench/test_range_comparison.py",
     "backend/services/advisory_workbench/stitched_comparison.py",
-    "frontend/src/app/paper-v2/advisory/page.tsx",
-    "frontend/src/lib/api/advisory.ts",
-    "frontend/tests/paper-v2/paper-v2-advisory-ui.spec.ts",
-    "backend/routers/advisory.py",
-    "backend/services/advisory_program.py",
-    "backend/tests/watchlist/test_advisory_api.py",
-    "backend/tests/watchlist/test_advisory_program.py",
     "tests/aistock_validation/bugs/20261216_BUG-2337-advisory-workbench-comparison-omits-compatible-frozen-historical-coverag.json",
-    "backend/tests/advisory_workbench/test_api.py"
+    "backend/tests/advisory_workbench/test_api.py",
+    "backend/services/advisory_workbench/comparison_portfolio.py",
+    "frontend/src/components/advisory/workbench/ComparisonTable.tsx"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2337",
@@ -44,6 +39,7 @@
   "file_scope_contract": {
     "actual_changed_files": [
       "backend/routers/advisory_workbench.py",
+      "backend/services/advisory_workbench/comparison_portfolio.py",
       "backend/services/advisory_workbench/comparison_repository.py",
       "backend/services/advisory_workbench/comparison_service.py",
       "backend/services/advisory_workbench/stitched_comparison.py",
@@ -52,6 +48,7 @@
       "backend/tests/advisory_workbench/test_range_comparison.py",
       "frontend/src/components/advisory/workbench/Comparison.tsx",
       "frontend/src/components/advisory/workbench/ComparisonFilters.tsx",
+      "frontend/src/components/advisory/workbench/ComparisonTable.tsx",
       "frontend/src/lib/api/advisoryComparison.ts",
       "tests/aistock_validation/bugs/20261216_BUG-2337-advisory-workbench-comparison-omits-compatible-frozen-historical-coverag.json"
     ],
@@ -60,6 +57,7 @@
     ],
     "changed_files": [
       "backend/routers/advisory_workbench.py",
+      "backend/services/advisory_workbench/comparison_portfolio.py",
       "backend/services/advisory_workbench/comparison_repository.py",
       "backend/services/advisory_workbench/comparison_service.py",
       "backend/services/advisory_workbench/stitched_comparison.py",
@@ -68,6 +66,7 @@
       "backend/tests/advisory_workbench/test_range_comparison.py",
       "frontend/src/components/advisory/workbench/Comparison.tsx",
       "frontend/src/components/advisory/workbench/ComparisonFilters.tsx",
+      "frontend/src/components/advisory/workbench/ComparisonTable.tsx",
       "frontend/src/lib/api/advisoryComparison.ts",
       "tests/aistock_validation/bugs/20261216_BUG-2337-advisory-workbench-comparison-omits-compatible-frozen-historical-coverag.json"
     ],
@@ -249,9 +248,10 @@
     "backend_restart_owner": "user",
     "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/historical-range-options",
     "fresh_process_evidence": [
-      "Read-only fresh Python from task worktree against committed Advisory lists and market facts, cutoff 2026-12-16: 60-session stitched view READY, 7 arms and 9 common evaluable dates; summary and series source versions equal. R2719 53 HISTORICAL_RANGE + 7 FORWARD; TCN 12 HISTORICAL_RANGE + 48 FORWARD. SingleAlpha has seven actual missing publications.",
-      "Related workbench regression matrix: 70 passed, 1 skipped. Seven-arm fixtures validate 5/10/20/60 and custom windows, exclusive source counts, forward overlap priority and real gaps.",
-      "Deployment readback also checks /api/v1/advisory/workbench/comparison?period=60&source=STITCHED and its series endpoint against the same snapshot; the catalog health probe is the supported Advisory options route."
+      "Read-only fresh Python from task worktree, cutoff 2026-12-16: seven arms, 60-session STITCHED view READY, 10 common evaluable dates including 2026-12-07. R2719 53 HISTORICAL_RANGE + 7 FORWARD. Summary and series source versions equal; SingleAlpha retains seven missing publications.",
+      "Gemini R1 regressions: verified handoff is replaced once by eligible history; tampered and ambiguous headers remain fail-closed. Live R2719 20-session reference portfolio is READY. SingleAlpha retains first EXIT_NOT_EXECUTABLE on 2026-11-25 and yields NOT_EVALUATED without an unknown date for the empty five-session view.",
+      "Deployment readback also checks /api/v1/advisory/workbench/comparison?period=60&source=STITCHED and its series endpoint against the same snapshot; the catalog health probe is the supported Advisory options route.",
+      "Read-only fresh process R2 evidence at X:/AIstock_temp/ADVISORY/rerun-4pkg-223d-20261217/comparison-r2-readonly-evidence.json: seven-arm 60-session and 20-session comparison have 10 common dates, including 2026-12-07; source versions equal for summary and series. R2719 20-session portfolio READY and SingleAlpha first exit failure preserved."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "actual_changed_files",

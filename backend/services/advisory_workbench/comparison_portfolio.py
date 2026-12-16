@@ -3,7 +3,7 @@ from .projection import membership
 from .comparison_metrics import known_empty_scope, list_identity_valid
 
 
-def reference_portfolio(versions, items, market, start, end, cost, *, benchmark=False, unknown_dates=()):
+def reference_portfolio(versions, items, market, start, end, cost, *, benchmark=False, unknown_dates=(), missing_dates=()):
     cash, pending, nav, fees = 1.0, 0.0, 1.0, 0.0
     positions, series, reasons = [], [], {}
     by_date = {}
@@ -16,10 +16,12 @@ def reference_portfolio(versions, items, market, start, end, cost, *, benchmark=
         cash += pending
         pending = 0.0
         published = by_date.get(day, [])
-        if day in unknown_dates:
-            unknown = 'PUBLICATION_SOURCE_UNKNOWN'
         if unknown is None:
-            if len(published) > 1:
+            if day in unknown_dates:
+                unknown = 'PUBLICATION_SOURCE_UNKNOWN'
+            elif day in missing_dates:
+                unknown = 'PUBLICATION_MISSING_IN_SCOPE'
+            elif len(published) > 1:
                 unknown = 'DUPLICATE_PUBLICATION'
             elif published:
                 version = published[0]
