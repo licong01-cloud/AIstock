@@ -2548,10 +2548,11 @@ def _validate_local_data_freshness(payload: Any, *, url: str) -> tuple[str, str 
                     or type(blocking_alerts) is not int or not 0 <= blocking_alerts <= data['active_alert_count']
                     or sum(a.get('severity') in {'error', 'critical'} for a in alerts if isinstance(a, dict)) > blocking_alerts):
                 return 'failed', 'local-data overview active alert evidence invalid', {}
-            operational_block = daily['recent_operational_blocked_count'] or daily['quality_blocked_count'] or blocking_alerts
-            expected_health = ('red' if operational_block else 'yellow' if (
-                daily['recent_operational_retry_count'] or daily['active_alert_count']
-                or not daily['publication_ready']) else 'green')
+            from backend.services.local_data_management import daily_sync_status
+
+            expected_health = daily_sync_status(
+                daily, active_alerts=data['active_alert_count'], blocking_alerts=blocking_alerts,
+            )
             if status != expected_health:
                 return 'failed', 'local-data overview health status contradicts daily evidence', {}
         facts.update({key: data[key] for key in fields})

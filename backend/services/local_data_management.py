@@ -32,6 +32,14 @@ from backend.services.data_sync_targets import DataSyncTargetRepository
 _logger = logging.getLogger(__name__)
 _RECENT_TRADING_DAYS = 30
 
+def daily_sync_status(health: dict[str, Any], *, active_alerts: int, blocking_alerts: int) -> str:
+    if health["recent_operational_blocked_count"] or health["quality_blocked_count"] or blocking_alerts:
+        return "red"
+    if health["recent_operational_retry_count"] or active_alerts or not health["publication_ready"]:
+        return "yellow"
+    return "green"
+
+
 LOCAL_DATA_CONFIRM_RUN = "RUN_LOCAL_DATA"
 LOCAL_DATA_CONFIRM_CHANGE = "APPLY_LOCAL_DATA_CHANGE"
 LOCAL_DATA_CONFIRM_DELETE = "DELETE_LOCAL_DATA_RESOURCE"
@@ -107,16 +115,11 @@ class LocalDataManagementService:
         historical = health["historical_audit_blocked_count"]
         recent_blocked = health["recent_operational_blocked_count"]
         recent_retry = health["recent_operational_retry_count"]
-        recent_quality = health["quality_blocked_count"]
         alert_count = int(alerts["data"].get("total_count", alerts["data"].get("count", len(active_alerts))))
         blocking_alerts = int(alerts["data"].get("blocking_count", sum(
             item.get("severity") in {"error", "critical"} for item in active_alerts
         )))
-        status = "green"
-        if recent_blocked or recent_quality or blocking_alerts:
-            status = "red"
-        elif recent_retry or alert_count or not health["publication_ready"]:
-            status = "yellow"
+        status = daily_sync_status(health, active_alerts=alert_count, blocking_alerts=blocking_alerts)
         label = {"green": "当日同步正常", "yellow": "同步待核验或重试", "red": "当日同步阻断"}[status]
         scopes = set(health.pop("obligation_datasets"))
         non_daily = []
