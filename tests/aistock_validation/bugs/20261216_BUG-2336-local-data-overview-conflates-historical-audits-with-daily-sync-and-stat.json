@@ -242,8 +242,8 @@
   },
   "first_seen_at": "2026-12-16T17:53:25.987421Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "3c9c4002b62ddf4ff41fbb1910e69dc6052bf8a6",
+  "fixed_at": "2026-12-16T20:03:29Z",
   "github_issue_number": 7649,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7649",
   "last_seen_at": "2026-12-16T17:53:25.987421Z",
@@ -251,6 +251,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7652",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -282,6 +283,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -293,7 +295,30 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P0",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2336",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "bac82aab9cc92f53",
+    "recorded_at": "2026-12-16T20:04:07.665381Z",
+    "runtime_contract_digest": "559d144bb2757f7df8a8a3dce716fc8e0c8f82b85dd1115eedf3cbd6a0c43784",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "1d201d8b1422df273c786c92f7622592dd888302",
+    "source_merge_commit": "3c9c4002b62ddf4ff41fbb1910e69dc6052bf8a6",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7652",
+    "validation_evidence": [
+      "python -m nox -s l0 -> passed",
+      "rtk pytest backend/tests/test_local_data_management_facade.py backend/tests/test_data_sync_targets.py backend/tests/test_ingestion_data_stats_readiness_api.py -q -p no:cacheprovider -> 40 passed",
+      "git diff --check -> passed"
+    ],
+    "validation_evidence_digest": "ad85b606d9eb34bd645967a8bec234cfdc0a5439a414ee6a8d8bc3d83ffae59f"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "local_data"
   ],
@@ -339,6 +364,11 @@
     ],
     "visual_acceptance_required": true
   },
+  "validation_evidence": [
+    "python -m nox -s l0 -> passed",
+    "rtk pytest backend/tests/test_local_data_management_facade.py backend/tests/test_data_sync_targets.py backend/tests/test_ingestion_data_stats_readiness_api.py -q -p no:cacheprovider -> 40 passed",
+    "git diff --check -> passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
