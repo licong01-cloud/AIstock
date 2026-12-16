@@ -56,6 +56,9 @@ function PublishedComparison({ programs, status, refresh }: { programs: Program[
     {result.loading && !data && <div className={styles.comparisonSkeleton} aria-busy="true"><Empty>正在读取发布名单并计算可比收益…</Empty></div>}
     {data && <><div className={styles.comparisonMeta}><span>{data.range.start} — {data.range.end}</span><MetricLabel metric="sample">{data.filters.sample === "COMMON" ? `共同可评价 ${data.common_count} 日` : "各自样本 · 样本不同，不作为公平排名"}</MetricLabel><span>买入 {data.cost.buy_cost_bps.toFixed(2)} / 卖出 {data.cost.sell_cost_bps.toFixed(2)} <MetricLabel metric="units">bps（含滑点）</MetricLabel></span><span>读取 {time(data.generated_at)}</span></div>
       {data.status === "NO_COMPARABLE_SAMPLE" && <div className={styles.notice}>当前选择没有可比较的完整成熟样本。请展开“选择策略与费用假设”调整参与策略，或改用各自样本查看已有记录。缺失数据保留未知。</div>}
+      {data.filters.source === "STITCHED" && <div className={styles.notice}>正式前向优先，首期发布前使用同口径已完成回放。空缺、价格未知和未成熟日期保留原状态。跟踪统计沿用正式发布记录。</div>}
+      {data.filters.sample === "COMMON" && !!data.common_excluded_arm_count && <div className={styles.notice}>{data.common_excluded_arm_count} 个策略在该窗口内暂无可评价日，保留覆盖记录。共同样本来自其余选中策略。</div>}
+      {!!data.common_dates?.length && <details><summary>查看共同可评价日期</summary><p className={styles.missingDates}>{data.common_dates.join("、")}</p></details>}
       {data.filters.source === "ALL" && <div className={styles.notice}>当前混合正式前向与历史回放；同日版本冲突不参与收益比较。</div>}
       {options.period === "CUSTOM" && options.end > data.range.end && <div className={styles.notice}>收益评价截至 {data.range.end}，此后的价格尚未纳入。</div>}
       <ComparisonTable data={data} />

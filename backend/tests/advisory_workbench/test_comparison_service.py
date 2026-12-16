@@ -1,10 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from threading import Event, Lock
 
 import pytest
 
+from backend.services.advisory_workbench import comparison_service, stitched_comparison
 from backend.services.advisory_workbench.comparison_cache import ComparisonCache
 from backend.services.advisory_workbench.comparison_service import ComparisonService
 from backend.services.advisory_workbench.comparison_tracking import tracking_metrics
@@ -96,6 +97,83 @@ def test_short_periods_count_market_sessions_and_keep_unmatured_targets(period, 
         assert row['coverage']['mature_count'] == published - 1
         assert row['coverage']['status_counts']['IMMATURE'] == 1
     assert svc.get(period=period, series=True)['source_version'] == summary['source_version']
+
+
+@pytest.mark.parametrize('period', ['5', '10', '20', '60', 'CUSTOM'])
+def test_stitched_seven_packages_use_one_cohort_per_target_and_report_real_gaps(monkeypatch, period):
+    fixture = build_market(80)
+    days = [str(row['cal_date']) for row in fixture['calendar']]
+    ids = [f'p{i}' for i in range(7)]
+    first_indices = dict(zip(ids, [25, 30, 32, 45, 55, 60, 78], strict=True))
+    cut = days[-1]
+    # Native overlap for each plan is intentional. One gap after activation
+    # stays missing although a historical list also exists for that date.
+    gap = days[74]
+
+    class StitchRepo(Repo):
+        def __init__(self):
+            self.versions = [
+                version(day, pid) for pid in ids for day in days[first_indices[pid]:]
+                if (pid, day) != (ids[0], gap)
+            ]
+            self.legacy = version(days[21], ids[0])
+            self.legacy.update(list_version_id='legacy', source='REPLAY')
+            self.versions.append(self.legacy)
+
+        def programs(self, _):
+            return [dict(program_id=pid, program_name=pid) for pid in ids]
+
+        def calendar(self, *_):
+            return fixture['calendar']
+
+        def first_forward_dates(self, _):
+            return {pid: days[idx] for pid, idx in first_indices.items()}
+
+        def rows(self, sql, params):
+            if sql == stitched_comparison.LIST_SQL:
+                return [
+                    dict(range_run_id=pid, decision_trade_date=day, list_version_id=f'{pid}-archive-{day}',
+                         active_count=2, entered_count=0, held_count=2, list_content_hash='archive-hash')
+                    for pid in params[0] for day in days[:-1]
+                ]
+            if sql == stitched_comparison.ACTIVITY_ITEMS_SQL:
+                return [dict(list_version_id=lid, symbol=symbol, action='HOLD', rank=i)
+                        for lid in params[0] for i, symbol in enumerate(('A', 'B'), 1)]
+            return super().rows(sql, params)
+
+    monkeypatch.setattr(comparison_service, 'eligible_runs', lambda *_: {
+        pid: [dict(range_run_id=pid, completed_day_count=len(days) - 1,
+                   source_plan={'routes': [dict(decision_date=day) for day in days[:-1]]})]
+        for pid in ids
+    })
+    reader = type('FixtureReader', (), {'load': lambda self, **kw: fixture})()
+    svc = ComparisonService(StitchRepo(), reader, ComparisonCache(),
+                            lambda: datetime.combine(date.fromisoformat(cut), datetime.min.time(), tzinfo=CN).replace(hour=16))
+    custom = dict(start=days[20], end=cut) if period == 'CUSTOM' else {}
+    reports = svc.get(period=period, source='STITCHED', **custom)
+    forward = svc.get(period=period, source='FORWARD', **custom)
+    series = svc.get(period=period, source='STITCHED', series=True, **custom)
+    assert forward['status'] == 'NO_COMPARABLE_SAMPLE'
+    assert reports['status'] == 'READY'
+    expected_days = [d for d in days if reports['range']['start'] <= d <= cut]
+    assert reports['common_dates'] == [d for d in expected_days if d <= days[-5] and d != gap]
+    assert reports['common_count'] == len(reports['common_dates'])
+    assert series['source_version'] == reports['source_version']
+    assert series['common_dates'] == reports['common_dates']
+    for row in reports['items']:
+        idx = first_indices[row['program_id']]
+        coverage = row['coverage']
+        n_hist = sum(day < days[idx] for day in expected_days)
+        assert coverage['source_counts'] == {
+            'HISTORICAL_RANGE': n_hist,
+            'FORWARD': len(expected_days) - n_hist - int(row['program_id'] == ids[0] and gap in expected_days),
+        }
+        assert coverage['compared_count'] == reports['common_count']
+        assert coverage['historical_run_ids'] == ([row['program_id']] if n_hist else [])
+    assert reports['items'][0]['coverage']['missing_publication_dates'] == ([gap] if gap in expected_days else [])
+    if gap in expected_days:
+        assert reports['items'][0]['portfolio']['unknown_from'] == gap
+    assert reports['common_excluded_arm_count'] == 0
 
 
 def test_empty_common_never_ranks_different_periods_and_own_is_explicit():

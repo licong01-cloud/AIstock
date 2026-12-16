@@ -15,6 +15,7 @@ from .comparison_repository import ComparisonRepository
 from .comparison_tracking import read_tracking, tracking_metrics
 from .projection import WorkbenchError, identity
 from .quotes import CN
+from .stitched_comparison import eligible_runs, project_history
 
 
 class ComparisonService:
@@ -29,7 +30,9 @@ class ComparisonService:
         key = identity((filters, reporting_cutoff(now), 'advisory_native_comparison_v1'))
         full = self.cache.get(key, lambda: self.build(now=now, **filters), force=force_refresh)
         if series:
-            return {k: full[k] for k in ('schema_version', 'source_version', 'generated_at', 'range', 'series')}
+            return {k: full[k] for k in (
+                'schema_version', 'source_version', 'generated_at', 'range', 'common_dates', 'common_excluded_arm_count', 'series',
+            )}
         return {k: v for k, v in full.items() if k != 'series'}
 
     def build(self, *, now, status='ENABLED', program_ids='', period='60', start=None, end=None,
@@ -54,16 +57,22 @@ class ComparisonService:
                 raise WorkbenchError('PROGRAM_SELECTION_REQUIRED', '请选择1至20个有效策略。')
             ids = [p['program_id'] for p in programs]
             active = {r['program_id']: r for r in repo.active_bindings(ids)}
+            stitched = source == 'STITCHED'
+            publication_source = 'FORWARD' if stitched else source
+            runs = eligible_runs(repo, programs, active, end_day) if stitched else {}
             earliest = end_day - timedelta(days=400)
             if period == 'ALL':
-                earliest = repo.first_date(ids, source, [b['binding_version_id'] for b in active.values()]
-                                          if binding == 'CURRENT' else None) or end_day
+                first_native = repo.first_date(ids, publication_source, [b['binding_version_id'] for b in active.values()]
+                                               if binding == 'CURRENT' else None)
+                history_starts = [run['start_trade_date'] for candidates in runs.values() for run in candidates]
+                earliest = min([first_native or end_day, *history_starts])
             if period == 'CUSTOM':
                 earliest = date.fromisoformat(start)
                 if earliest < date(1990, 1, 1):
                     raise WorkbenchError('INVALID_DATE_RANGE', '开始日期不能早于1990年。')
-            calendar = repo.calendar(earliest, end_day)
-            days = sorted(str(r['cal_date']) for r in calendar if r['is_trading'] and r['cal_date'] <= end_day)
+            calendar_start = max(date(1990, 1, 1), earliest - timedelta(days=30)) if stitched else earliest
+            calendar = repo.calendar(calendar_start, end_day)
+            days = sorted(str(r['cal_date']) for r in calendar if r['is_trading'] and earliest <= r['cal_date'] <= end_day)
             if period == 'CUSTOM':
                 start_day = date.fromisoformat(start)
             elif period == 'YTD':
@@ -78,9 +87,18 @@ class ComparisonService:
             if not earliest <= start_day <= end_day:
                 raise WorkbenchError('INVALID_DATE_RANGE', '开始日期不能晚于结束日期。')
             all_versions = repo.versions_many(ids, start_day, end_day)
-            versions = [v for v in all_versions if (source == 'ALL' or v['source'] == source)
+            versions = [v for v in all_versions if (source == 'ALL' or v['source'] == publication_source)
                 and (binding == 'ALL' or v['binding_version_id'] == active.get(v['program_id'], {}).get('binding_version_id'))]
             raw_items = repo.items_many([v['list_version_id'] for v in versions])
+            if runs:
+                first_forward = repo.first_forward_dates([row['binding_version_id'] for row in active.values()])
+                historic, historical_items = project_history(
+                    repo, runs, active, first_forward,
+                    sorted(str(row['cal_date']) for row in calendar if row['is_trading']), start_day, end_day,
+                )
+                versions.extend(historic)
+                all_versions.extend(historic)
+                raw_items.extend(historical_items)
             episodes = read_tracking(repo, ids, start_day, end_day)
             if len(episodes) > 100000:
                 raise WorkbenchError('COMPARISON_EPISODE_LIMIT', '跟踪样本超过读取限额，请缩短时间。')
@@ -123,7 +141,9 @@ class ComparisonService:
         if len(arms) > 50:
             raise WorkbenchError('COMPARISON_BINDING_LIMIT', '历史绑定过多，请减少参与策略或缩短时间。')
         sets = [{r['date'] for r in outcomes[a['arm_id']] if r['excess_bps'] is not None} for a in arms]
-        common = set.intersection(*sets) if sets else set()
+        comparable_sets = [days for days in sets if days] if stitched else sets
+        minimum_arms = 2 if stitched and len(arms) > 1 else 1
+        common = set.intersection(*comparable_sets) if len(comparable_sets) >= minimum_arms else set()
         result, charts = [], []
         for arm in arms:
             daily = outcomes[arm['arm_id']]
@@ -132,13 +152,16 @@ class ComparisonService:
             native = arm.pop('native')
             entered = [r for r in episodes if r['program_id'] == arm['program_id']
                        and r.get('binding_version_id') == arm['binding_version_id']
-                       and (source == 'ALL' or r['source'] == source)]
+                       and (source == 'ALL' or r['source'] == publication_source)]
             # ALL starts at first actual selected publication, avoiding years of empty chart points.
             nav_start = str(start_day)
             if period == 'ALL' and versions:
                 nav_start = min(str(v['trade_date']) for v in versions)
             headers = [v for v in all_versions if v['program_id'] == arm['program_id'] and v['binding_version_id'] == arm['binding_version_id']]
             unknown_dates = {str(v['trade_date']) for v in headers if v['source'] == 'UNKNOWN' and source not in {'UNKNOWN', 'ALL'}}
+            scoped_dates = {r['date'] for r in daily}
+            if stitched:
+                unknown_dates.update(d for d in market.days if nav_start <= d <= str(end_day) and d not in scoped_dates)
             nav = reference_portfolio(native, items, market, nav_start, str(end_day), cost, unknown_dates=unknown_dates)
             benchmark = reference_portfolio(native, items, market, nav_start, str(end_day), cost, benchmark=True, unknown_dates=unknown_dates)
             if not native:
@@ -147,17 +170,21 @@ class ComparisonService:
                         max_drawdown_bps=None, final_nav=None, cash_fraction=None, invested_fraction=None, cost_drag_bps=None, series=[])
             original = summarize(daily)
             first_publication = arm.pop('publication_start')
-            expected = [d for d in market.days if max(nav_start, first_publication) <= d <= str(end_day)]
-            scoped_dates = {r['date'] for r in daily}
+            coverage_start = nav_start if stitched else max(nav_start, first_publication)
+            expected = [d for d in market.days if coverage_start <= d <= str(end_day)]
             all_dates = {str(v['trade_date']) for v in headers}
             missing = sorted(set(expected) - all_dates)
+            source_counts = dict(Counter(v['source'] for v in native))
+            if stitched:
+                source_counts = {kind: source_counts.get(kind, 0) for kind in ('HISTORICAL_RANGE', 'FORWARD')}
             coverage = dict(published_count=len(native), mature_count=sum(bool(r['maturity']) and r['maturity'] <= str(end_day) for r in daily),
                 evaluable_count=sum(r['net_bps'] is not None for r in daily), compared_count=len(eligible),
                 common_count=len(common), missing_publication_dates=missing,
                 missing_publication_count=len(missing), original_slots=original['original_slots'],
                 unknown_slots=original['unknown_slots'], cash_slots=original['cash_slots'],
-                status_counts=original['status_counts'], source_counts=dict(Counter(v['source'] for v in native)),
+                status_counts=original['status_counts'], source_counts=source_counts,
                 source_excluded_date_count=len(set(expected) & (all_dates - scoped_dates)),
+                historical_run_ids=sorted({v['range_run_id'] for v in native if v['source'] == 'HISTORICAL_RANGE'}),
                 unverified_origin_episode_count=sum(r['program_id'] == arm['program_id'] and
                     (not r.get('binding_version_id') or r['source'] == 'UNKNOWN') for r in episodes))
             monthly = defaultdict(list)
@@ -181,7 +208,8 @@ class ComparisonService:
             benchmark='000300.SH', benchmark_basis='SAME_WINDOW_GROSS_PRICE_RETURN',
             metric_basis='FROZEN_PUBLISHED_ORIGINAL_SLOTS_T_OPEN_T4_CLOSE',
             status='READY' if any(r['coverage']['compared_count'] for r in result) else 'NO_COMPARABLE_SAMPLE',
-            common_count=len(common), items=result, series=charts))
+            common_count=len(common), common_dates=sorted(common),
+            common_excluded_arm_count=len(arms) - len(comparable_sets), items=result, series=charts))
 
     @staticmethod
     def downsample(rows, limit=800):

@@ -18,7 +18,8 @@
     "backend/services/advisory_program.py",
     "backend/tests/watchlist/test_advisory_api.py",
     "backend/tests/watchlist/test_advisory_program.py",
-    "tests/aistock_validation/bugs/20261216_BUG-2337-advisory-workbench-comparison-omits-compatible-frozen-historical-coverag.json"
+    "tests/aistock_validation/bugs/20261216_BUG-2337-advisory-workbench-comparison-omits-compatible-frozen-historical-coverag.json",
+    "backend/tests/advisory_workbench/test_api.py"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2337",
@@ -53,7 +54,8 @@
       "frontend/src/components/advisory/workbench/ComparisonFilters.tsx",
       "frontend/src/lib/api/advisoryComparison.ts",
       "backend/tests/advisory_workbench/test_comparison_service.py",
-      "backend/tests/advisory_workbench/test_range_comparison.py"
+      "backend/tests/advisory_workbench/test_range_comparison.py",
+      "backend/tests/advisory_workbench/test_api.py"
     ],
     "changed_files_source": "planned_intake",
     "ownership": {
@@ -67,7 +69,8 @@
         "frontend/src/lib/api/advisoryComparison.ts",
         "backend/tests/advisory_workbench/test_comparison_service.py",
         "backend/tests/advisory_workbench/test_range_comparison.py",
-        "backend/services/advisory_workbench/stitched_comparison.py"
+        "backend/services/advisory_workbench/stitched_comparison.py",
+        "backend/tests/advisory_workbench/test_api.py"
       ],
       "impacted_modules": [
         "advisory.workbench",
@@ -147,6 +150,13 @@
           "primary_module": "advisory.workbench",
           "risk_level": "medium",
           "rule_id": "advisory_workbench_read_contracts"
+        },
+        {
+          "file": "backend/tests/advisory_workbench/test_api.py",
+          "impact_modules": [],
+          "primary_module": "advisory.workbench",
+          "risk_level": "medium",
+          "rule_id": "advisory_workbench_read_contracts"
         }
       ],
       "risk_levels": [
@@ -162,7 +172,8 @@
         "frontend/src/lib/api/advisoryComparison.ts",
         "backend/tests/advisory_workbench/test_comparison_service.py",
         "backend/tests/advisory_workbench/test_range_comparison.py",
-        "backend/services/advisory_workbench/stitched_comparison.py"
+        "backend/services/advisory_workbench/stitched_comparison.py",
+        "backend/tests/advisory_workbench/test_api.py"
       ],
       "unmatched_files": []
     },
@@ -176,7 +187,8 @@
       "frontend/src/lib/api/advisoryComparison.ts",
       "backend/tests/advisory_workbench/test_comparison_service.py",
       "backend/tests/advisory_workbench/test_range_comparison.py",
-      "backend/services/advisory_workbench/stitched_comparison.py"
+      "backend/services/advisory_workbench/stitched_comparison.py",
+      "backend/tests/advisory_workbench/test_api.py"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
@@ -189,7 +201,8 @@
       "frontend/src/lib/api/advisoryComparison.ts",
       "backend/tests/advisory_workbench/test_comparison_service.py",
       "backend/tests/advisory_workbench/test_range_comparison.py",
-      "backend/services/advisory_workbench/stitched_comparison.py"
+      "backend/services/advisory_workbench/stitched_comparison.py",
+      "backend/tests/advisory_workbench/test_api.py"
     ]
   },
   "first_seen_at": "2026-12-16T17:55:43.129611Z",
@@ -220,8 +233,14 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/advisory/workbench/comparison?period=60&source=STITCHED",
+    "fresh_process_evidence": [
+      "Read-only fresh Python from task worktree against committed Advisory lists and market facts, cutoff 2026-12-16: 60-session stitched view READY, 7 arms and 9 common evaluable dates; summary and series source versions equal. R2719 53 HISTORICAL_RANGE + 7 FORWARD; TCN 12 HISTORICAL_RANGE + 48 FORWARD. SingleAlpha has seven actual missing publications.",
+      "Related workbench regression matrix: 70 passed, 1 skipped. Seven-arm fixtures validate 5/10/20/60 and custom windows, exclusive source counts, forward overlap priority and real gaps."
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "planned_scope",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
     "provisional": true,
