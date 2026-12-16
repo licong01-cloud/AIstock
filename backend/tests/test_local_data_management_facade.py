@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import uuid
+import datetime as dt
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -8,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from backend.db.init_tushare_schedules import get_default_schedule_catalog
 from backend.routers import ingestion, local_data
+from backend.services import local_data_management as local_service
 from backend.services.local_data_management import (
     LOCAL_DATA_CONFIRM_CHANGE,
     LOCAL_DATA_CONFIRM_REPAIR,
@@ -15,6 +19,7 @@ from backend.services.local_data_management import (
     LocalDataManagementService,
 )
 
+_read_daily_health = LocalDataManagementService._load_daily_sync_health
 
 class FakeSource:
     class IngestionRunRequest:
@@ -186,6 +191,20 @@ class EmptyConnection:
         return EmptyCursor()
 
 
+def healthy_day(**overrides):
+    return {
+        "fact_date": "2026-05-22", "state": "IN_PROGRESS", "publication_ready": True,
+        "obligation_datasets": ["daily_basic", "etf_share_size"], "next_session_pending_count": 1,
+        "historical_audit_blocked_count": 0, "recent_operational_blocked_count": 0,
+        "recent_operational_retry_count": 0, "quality_blocked_count": 0, "missing_readiness_count": 0, **overrides,
+    }
+
+
+@pytest.fixture(autouse=True)
+def daily_health_source(monkeypatch):
+    monkeypatch.setattr(LocalDataManagementService, "_load_daily_sync_health", staticmethod(healthy_day))
+
+
 def service_with_fake_source() -> LocalDataManagementService:
     return LocalDataManagementService(connection_provider=EmptyConnection, source=FakeSource())
 
@@ -201,7 +220,7 @@ def test_overview_returns_human_summary_and_business_impact() -> None:
     assert result["trace"]["source_endpoint"] == "local-data composite"
 
 
-def test_overview_separates_cache_staleness_unknown_readiness_and_quality():
+def test_overview_separates_cache_staleness_unknown_readiness_and_quality(monkeypatch):
     class Source(FakeSource):
         def list_data_stats(self):
             return {"items": [
@@ -214,9 +233,70 @@ def test_overview_separates_cache_staleness_unknown_readiness_and_quality():
     assert result["data"]["stale_stats_cache_count"] == 1
     assert result["data"]["readiness_unknown_count"] == 1
     assert result["data"]["quality_blocked_dataset_count"] == 1
-    assert result["data"]["status"] == "red"
-    assert "不等于真实数据缺失" in result["summary"]
+    assert result["data"]["daily_readiness_unknown_count"] == 0
+    assert result["data"]["non_daily_readiness_datasets"] == ["stock_basic"]
+    assert result["data"]["status"] == "yellow"  # Live warning, not historical stats quality.
     assert "仅缓存滞后时不要重新抓取" in result["data"]["next_actions"][0]
+    monkeypatch.setattr(LocalDataManagementService, "_load_daily_sync_health",
+                        staticmethod(lambda: healthy_day(quality_blocked_count=1)))
+    assert LocalDataManagementService(connection_provider=EmptyConnection, source=Source()).overview()["data"]["status"] == "red"
+
+
+def test_healthy_overview_keeps_historical_count_with_next_session_publication_pending(monkeypatch):
+    class NoAlerts(FakeSource):
+        def get_active_alerts(self, **kwargs):
+            return {"alerts": [], "count": 0}
+
+    monkeypatch.setattr(LocalDataManagementService, "_load_daily_sync_health", staticmethod(
+        lambda: healthy_day(historical_audit_blocked_count=9541, blocked_target_total=9541, retry_target_total=14),
+    ))
+    data = LocalDataManagementService(connection_provider=EmptyConnection, source=NoAlerts()).overview()["data"]
+    assert data["status"] == "green" and data["status_label"] == "当日同步正常"
+    assert data["daily_sync_health"]["next_session_pending_count"] == 1
+    assert data["historical_audit_blocked_count"] == data["blocked_target_count"] == 9541
+    assert data["recent_operational_blocked_count"] == 0 and data["retry_target_count"] == 14
+    assert data["stale_stats_cache_count"] == 1
+
+
+def test_recent_target_counts_follow_exact_calendar_partition(monkeypatch):
+    now = dt.datetime.now(local_service.CN)
+    latest = now.date() - dt.timedelta(days=now.time() < dt.time(15))
+    previous = latest - dt.timedelta(days=1)
+
+    class Cursor(EmptyCursor):
+        def fetchall(self):
+            return [(latest,), (previous,)]
+
+    connection = SimpleNamespace(cursor=lambda: Cursor())
+    partitions = [
+        {"dataset": "daily_basic", "category": "daily_series", "state": "INCOMPLETE",
+         "overdue": True, "source_complete": False},
+        {"dataset": "margin_detail", "category": "daily_series", "state": "NOT_DUE",
+         "overdue": False, "source_complete": False},
+    ]
+    day = {
+        "fact_date": latest.isoformat(), "state": "PARTIAL", "all_sync_complete": False,
+        "same_day_complete": False, "next_session_pending_count": 1, "partitions": partitions,
+    }
+    service = SimpleNamespace(
+        repository=SimpleNamespace(transaction=lambda **_: nullcontext(connection)),
+        _read=lambda *_: ({latest: True, previous: True}, {}, {}, {}),
+        _day=lambda *_: day,
+    )
+    monkeypatch.setattr(local_service, "DailyIntegrityService", lambda: service)
+    monkeypatch.setattr(local_service.DataSyncTargetRepository, "overview_target_counts", lambda *_: [
+        {"dataset": "adj_factor", "recent_date": None, "target_status": "final_blocked",
+         "target_count": 9541, "historical_count": 9541},
+        {"dataset": "daily_basic", "recent_date": latest, "target_status": "final_blocked",
+         "target_count": 1, "historical_count": 0},
+        {"dataset": "margin_detail", "recent_date": latest, "target_status": "retry",
+         "target_count": 1, "historical_count": 0},
+    ])
+    health = _read_daily_health()
+    assert health["historical_audit_blocked_count"] == 9541
+    assert health["blocked_target_total"] == 9542
+    assert health["recent_operational_blocked_count"] == health["quality_blocked_count"] == 1
+    assert health["recent_operational_retry_count"] == 0
 
 
 def test_overview_counts_active_jobs_and_targets_independently_from_preview_limits() -> None:

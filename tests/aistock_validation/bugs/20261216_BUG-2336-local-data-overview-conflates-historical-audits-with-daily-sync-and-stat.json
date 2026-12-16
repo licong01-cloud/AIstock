@@ -1,0 +1,437 @@
+{
+  "actual": "Live overview red with 9541 historical final_blocked, no active alerts, 30 stale stats snapshots.",
+  "allowed_write_scope": [
+    "backend/services/local_data_management.py",
+    "backend/services/data_sync_targets.py",
+    "backend/routers/ingestion.py",
+    "backend/ingestion/tdx_scheduler.py",
+    "frontend/src/app/local-data/page.tsx",
+    "backend/tests/test_local_data_management_facade.py",
+    "backend/tests/test_ingestion_data_stats_readiness_api.py",
+    "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+    "scripts/aistock_runtime_semantics.py",
+    "backend/tests/scripts/test_aistock_issue_workflow_fast.py",
+    "tests/aistock_validation/bugs/20261216_BUG-2336-local-data-overview-conflates-historical-audits-with-daily-sync-and-stat.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2336",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-16T17:53:25.987421Z",
+  "description": "Live overview red with 9541 historical final_blocked, no active alerts, 30 stale stats snapshots.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261216-1fc8636c05e5",
+      "timestamp": "2026-12-16T17:53:25.987397Z"
+    }
+  ],
+  "evidence_uris": [
+    "ENG_DATA_OVERVIEW_RED_AND_STATS_FIX"
+  ],
+  "expected": "Calendar-backed recent core sync status, visible historical and reference scope, bounded automatic cache refresh, and truthful statistics.",
+  "file_scope_contract": {
+    "added_files": [],
+    "changed_files": [
+      "backend/services/local_data_management.py",
+      "backend/services/data_sync_targets.py",
+      "backend/routers/ingestion.py",
+      "backend/ingestion/tdx_scheduler.py",
+      "frontend/src/app/local-data/page.tsx",
+      "backend/tests/test_local_data_management_facade.py",
+      "backend/tests/test_ingestion_data_stats_readiness_api.py",
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "scripts/aistock_runtime_semantics.py",
+      "backend/tests/scripts/test_aistock_issue_workflow_fast.py"
+    ],
+    "changed_files_source": "planned_intake",
+    "ownership": {
+      "changed_files": [
+        "backend/services/local_data_management.py",
+        "backend/services/data_sync_targets.py",
+        "backend/routers/ingestion.py",
+        "backend/ingestion/tdx_scheduler.py",
+        "frontend/src/app/local-data/page.tsx",
+        "backend/tests/test_local_data_management_facade.py",
+        "backend/tests/test_ingestion_data_stats_readiness_api.py",
+        "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+        "scripts/aistock_runtime_semantics.py",
+        "backend/tests/scripts/test_aistock_issue_workflow_fast.py"
+      ],
+      "impacted_modules": [
+        "local_data",
+        "qlib_data",
+        "qe.core",
+        "paper_v2",
+        "selection_center",
+        "platform.db",
+        "validation.workflow_automation",
+        "validation.runner",
+        "validation.guardrails"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/local_data_management.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/services/data_sync_targets.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/routers/ingestion.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2",
+            "selection_center"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_tushare_sync_engine"
+        },
+        {
+          "file": "backend/ingestion/tdx_scheduler.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "frontend/src/app/local-data/page.tsx",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/tests/test_local_data_management_facade.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2",
+            "selection_center"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_tushare_sync_engine"
+        },
+        {
+          "file": "backend/tests/test_ingestion_data_stats_readiness_api.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+          "impact_modules": [
+            "platform.db",
+            "qe.core"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_remaining_tests"
+        },
+        {
+          "file": "scripts/aistock_runtime_semantics.py",
+          "impact_modules": [
+            "validation.runner",
+            "validation.guardrails"
+          ],
+          "primary_module": "validation.workflow_automation",
+          "risk_level": "high",
+          "rule_id": "validation_workflow_automation_scripts"
+        },
+        {
+          "file": "backend/tests/scripts/test_aistock_issue_workflow_fast.py",
+          "impact_modules": [
+            "validation.runner",
+            "validation.guardrails"
+          ],
+          "primary_module": "validation.workflow_automation",
+          "risk_level": "high",
+          "rule_id": "validation_workflow_test_override"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/local_data_management.py",
+        "backend/services/data_sync_targets.py",
+        "backend/routers/ingestion.py",
+        "backend/ingestion/tdx_scheduler.py",
+        "frontend/src/app/local-data/page.tsx",
+        "backend/tests/test_local_data_management_facade.py",
+        "backend/tests/test_ingestion_data_stats_readiness_api.py",
+        "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+        "scripts/aistock_runtime_semantics.py",
+        "backend/tests/scripts/test_aistock_issue_workflow_fast.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/local_data_management.py",
+      "backend/services/data_sync_targets.py",
+      "backend/routers/ingestion.py",
+      "backend/ingestion/tdx_scheduler.py",
+      "frontend/src/app/local-data/page.tsx",
+      "backend/tests/test_local_data_management_facade.py",
+      "backend/tests/test_ingestion_data_stats_readiness_api.py",
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "scripts/aistock_runtime_semantics.py",
+      "backend/tests/scripts/test_aistock_issue_workflow_fast.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/local_data_management.py",
+      "backend/services/data_sync_targets.py",
+      "backend/routers/ingestion.py",
+      "backend/ingestion/tdx_scheduler.py",
+      "frontend/src/app/local-data/page.tsx",
+      "backend/tests/test_local_data_management_facade.py",
+      "backend/tests/test_ingestion_data_stats_readiness_api.py",
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "scripts/aistock_runtime_semantics.py",
+      "backend/tests/scripts/test_aistock_issue_workflow_fast.py"
+    ]
+  },
+  "first_seen_at": "2026-12-16T17:53:25.987421Z",
+  "fix_branch": null,
+  "fix_commit": null,
+  "fixed_at": null,
+  "github_issue_number": 7649,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7649",
+  "last_seen_at": "2026-12-16T17:53:25.987421Z",
+  "module": "local_data",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
+  "reproduce_command": "Open /local-data and compare the daily health panel with GET /api/v1/local-data/overview and the integrity day view.",
+  "required_verification": [
+    "l0",
+    "data_sync_autonomy_backend",
+    "validation_workflow_automation"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "backend_restart_required": true,
+    "business_smoke_contract_id": "local_data_freshness",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/local-data/overview",
+    "fresh_process_evidence": [
+      "2026-12-17 CST: fresh AIstock-CI Python process loaded isolated tracked overview source SHA-256 6d24b0c08f4f4161bfd323a39f95490faf0fad2b7ef94e0299613ccab53c3701 and passed the read-only production business smoke in 0.687 seconds. It observed green for 2026-12-16, 9540 historical blocks, 1 other reference block, zero recent blockers, zero stale stats and two T+1 datasets still within their publication windows. DEV rollback proved bounded physical stats with an unchanged aggregate count. Production 2026-12-16 minute partition matched canonical audit at 1252080 rows.",
+      "Local frontend node_modules/typescript/bin/tsc --noEmit --incremental false and node_modules/next/dist/bin/next build both passed with lockfile-matched prebuilt dependencies."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "planned_scope",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": true,
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P0",
+  "status": "open",
+  "suspected_modules": [
+    "local_data"
+  ],
+  "title": "Local data overview conflates historical audits with daily sync and stats cache stalls",
+  "trigger_condition": {
+    "fingerprint": "1fc8636c05e58574173db9f7",
+    "source_event_id": "FE-20261216-1fc8636c05e5"
+  },
+  "ui_intake_hints": {
+    "labels": [
+      "bug",
+      "ui",
+      "module:local_data",
+      "type:bug"
+    ],
+    "recommended_verification": [
+      "l0"
+    ],
+    "reproduce_required": true,
+    "reproduce_template": [
+      "Open the affected AIstock page/route.",
+      "Perform the visible user action that currently fails or looks wrong.",
+      "Verify the expected visible state, table, dialog, or form behavior."
+    ],
+    "schema_version": "aistock_ui_issue_intake_hints_v1",
+    "scope_source": "inferred_from_module_route_and_changed_files",
+    "ui_component_scope": [
+      "backend/services/local_data_management.py",
+      "backend/services/data_sync_targets.py",
+      "backend/routers/ingestion.py",
+      "backend/ingestion/tdx_scheduler.py",
+      "frontend/src/app/local-data/page.tsx",
+      "backend/tests/test_local_data_management_facade.py",
+      "backend/tests/test_ingestion_data_stats_readiness_api.py",
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "scripts/aistock_runtime_semantics.py",
+      "backend/tests/scripts/test_aistock_issue_workflow_fast.py"
+    ],
+    "ui_issue": true,
+    "ui_route": "/local-data",
+    "ui_routes": [
+      "/local-data"
+    ],
+    "visual_acceptance_required": true
+  },
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "local_data",
+        "data_sync_autonomy",
+        "validation_workflow_automation"
+      ],
+      "plans": [
+        "data_sync_autonomy_backend",
+        "validation_workflow_automation"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Use inferred UI route/scope to avoid broad repo scans; validate with frontend tsc and focused E2E when available.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "local_data",
+          "data_sync_autonomy",
+          "validation_workflow_automation"
+        ],
+        "plans": [
+          "data_sync_autonomy_backend",
+          "validation_workflow_automation"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

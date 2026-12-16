@@ -5,6 +5,42 @@ import pytest
 from backend.routers import ingestion
 
 
+def test_stats_observation_time_for_event_and_undated_reference(monkeypatch):
+    observed = dt.datetime(2026, 12, 16, 23, tzinfo=dt.timezone.utc)
+    cached = observed + dt.timedelta(minutes=1)
+    snapshots = [
+        {"data_kind": "stock_basic", "max_date": "2026-12-08", "stats_date_column": "list_date"},
+        {"data_kind": "sw_index_classify", "max_date": None, "stats_date_column": None},
+        {"data_kind": "daily_basic", "max_date": "2026-12-15", "stats_date_column": "trade_date"},
+    ]
+    for item in snapshots:
+        item.update(audit_ready_date="2026-12-16", audit_refreshed_at=observed, stat_generated_at=cached)
+    monkeypatch.setattr(ingestion, "_fetchall", lambda sql: snapshots if "WITH latest_audit" in sql else [])
+    rows = ingestion.list_data_stats()["items"]
+    assert [item["cache_state"] for item in rows] == ["fresh", "fresh", "stale"]
+    assert rows[0]["stats_max_date"] == "2026-12-08" and rows[1]["stats_max_date"] is None
+
+
+def test_nightly_stats_refresh_isolates_failures_and_preserves_pending_partition(monkeypatch):
+    configs = [
+        {"data_kind": "daily_basic", "date_column": "trade_date"},
+        {"data_kind": "kline_minute_raw", "date_column": "trade_time"},
+        {"data_kind": "stock_basic", "date_column": "list_date"},
+    ]
+    monkeypatch.setattr(ingestion, "_fetchall", lambda sql: configs)
+
+    def refresh_partition(config):
+        if config["data_kind"] == "kline_minute_raw":
+            raise TimeoutError
+        return False
+
+    monkeypatch.setattr(ingestion, "_refresh_data_stats_partition", refresh_partition)
+    monkeypatch.setattr(ingestion, "_refresh_one_data_stats", lambda cfg, **kwargs: None)
+    assert ingestion.refresh_stale_data_stats() == {
+        "refreshed": ["stock_basic"], "pending": ["daily_basic"], "failed": ["kline_minute_raw"],
+    }
+
+
 def test_data_stats_overlays_audit_readiness_and_cache_state(monkeypatch):
     calls = []
 

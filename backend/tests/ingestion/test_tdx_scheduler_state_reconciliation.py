@@ -3308,7 +3308,7 @@ def test_freshness_target_persists_schedule_owner_retry_time_and_t_plus_one_dead
     assert record.metadata["raw_expected_date"] == "2026-07-13"
 
 
-def _nightly_retry_report(monkeypatch, scenario, *, jobs=()):
+def _nightly_retry_report(monkeypatch, scenario, *, jobs=(), schedule_id=None):
     day = dt.date(2026, 12, 14)
     dataset = "kline_daily_raw" if scenario == "unverified" else "index_daily"
     scheduler = TDXScheduler.__new__(TDXScheduler)
@@ -3378,7 +3378,8 @@ def _nightly_retry_report(monkeypatch, scenario, *, jobs=()):
                                          add=lambda *_: None,
                                          get_future=lambda _: None if scenario == "unverified" else future)
     scheduler._execute = execute
-    scheduler._run_auto_retry_stale(uuid.uuid4(), None, "schedule", {"job_id": str(parent)})
+    scheduler._update_ingestion_schedule = lambda *_args, **_kw: None
+    scheduler._run_auto_retry_stale(uuid.uuid4(), schedule_id, "schedule", {"job_id": str(parent)})
     assert len(writes) == 1
     return (*writes[0], dispatched, waits, sleeps)
 
@@ -3791,6 +3792,16 @@ def test_auto_retry_no_gap_keeps_clean_summary(monkeypatch):
     status, report, dispatches, waits, _ = _nightly_retry_report(monkeypatch, "healthy")
     assert status == "success" and report["overall"] == "ok"
     assert not dispatches and not waits and not report["retried_datasets"]
+
+
+def test_scheduled_nightly_refresh_records_cache_results_without_changing_sync_status(monkeypatch):
+    from backend.routers import ingestion
+
+    refresh = {"refreshed": ["daily_basic"], "pending": [], "failed": ["kline_minute_raw"]}
+    monkeypatch.setattr(ingestion, "refresh_stale_data_stats", lambda: refresh)
+    status, report, _, _, _ = _nightly_retry_report(monkeypatch, "healthy", schedule_id="nightly")
+    assert status == "success" and report["overall"] == "ok"
+    assert report["stats_refresh"] == refresh
 
 
 def test_auto_retry_dispatch_error_is_not_a_submission(monkeypatch):

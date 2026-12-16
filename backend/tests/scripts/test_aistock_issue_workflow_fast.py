@@ -966,6 +966,27 @@ def test_local_data_overview_validates_counters_without_hiding_real_alerts() -> 
     assert workflow._validate_local_data_freshness(payload, url='/api/v1/local-data/overview')[0] == 'failed'
 
 
+def test_local_data_runtime_smoke_accepts_green_with_historical_blockers_only():
+    payload = _local_data_payload(True)
+    data = payload['data']
+    data.update(
+        status='green', blocked_target_count=9541, retry_target_count=14, active_alert_count=0,
+        historical_audit_blocked_count=9540, recent_operational_blocked_count=0,
+        recent_operational_retry_count=0, active_alerts=[],
+    )
+    data['daily_sync_health'] = {
+        **{key: data[key] for key in (
+            'status', 'historical_audit_blocked_count', 'recent_operational_blocked_count',
+            'recent_operational_retry_count', 'active_alert_count',
+        )},
+        'publication_ready': True, 'quality_blocked_count': 0, 'blocking_alert_count': 0,
+    }
+    endpoint = '/api/v1/local-data/overview'
+    assert workflow._validate_local_data_freshness(payload, url=endpoint)[0] == 'passed'
+    data['daily_sync_health']['quality_blocked_count'] = 1
+    assert workflow._validate_local_data_freshness(payload, url=endpoint)[0] == 'failed'
+
+
 def _result(*, ok: bool = True, stdout: str = "", stderr: str = "", returncode: int = 0) -> dict[str, Any]:
     return {"ok": ok, "stdout": stdout, "stderr": stderr, "returncode": returncode}
 

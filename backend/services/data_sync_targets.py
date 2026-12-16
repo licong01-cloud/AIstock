@@ -106,6 +106,20 @@ class DataSyncTargetRepository:
     def __init__(self, connection_provider: ConnectionProvider = get_conn) -> None:
         self._connection_provider = connection_provider
 
+    @staticmethod
+    def overview_target_counts(conn, recent_start: date | None) -> list[dict[str, Any]]:
+        """Keep historical totals without loading each row into the overview."""
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("""
+                SELECT dataset, CASE WHEN target_date >= %s THEN target_date END AS recent_date,
+                       target_status, COUNT(*) AS target_count,
+                       COUNT(*) FILTER (WHERE target_date < %s) AS historical_count
+                  FROM market.data_sync_targets
+                 WHERE target_status IN ('final_blocked', 'retry')
+                 GROUP BY 1, 2, 3
+            """, (recent_start, recent_start))
+            return [dict(row) for row in cur.fetchall()]
+
     def upsert_target(self, record: DataSyncTargetRecord | Mapping[str, Any], *, conn=None) -> dict[str, Any]:
         if conn is not None and conn.autocommit:
             raise ValueError("caller-owned target upsert requires a transaction")

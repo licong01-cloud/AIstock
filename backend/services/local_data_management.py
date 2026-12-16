@@ -11,17 +11,26 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import uuid
 from collections.abc import Callable
 from typing import Any
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
+from psycopg2 import Error as DatabaseError
 from psycopg2.extras import RealDictCursor
 
 from backend.db.init_tushare_schedules import get_default_schedule_catalog
 from backend.db.pg_pool import get_conn
 from backend.routers import ingestion
+from backend.services.data_integrity.catalog import CN, IntegrityCatalogueUnavailable, canonical_dataset
+from backend.services.data_integrity.repository import IntegritySchemaUnavailable
+from backend.services.data_integrity.service import DailyIntegrityService
+from backend.services.data_sync_targets import DataSyncTargetRepository
+
+_logger = logging.getLogger(__name__)
+_RECENT_TRADING_DAYS = 30
 
 LOCAL_DATA_CONFIRM_RUN = "RUN_LOCAL_DATA"
 LOCAL_DATA_CONFIRM_CHANGE = "APPLY_LOCAL_DATA_CHANGE"
@@ -87,27 +96,52 @@ class LocalDataManagementService:
         active_alerts = list(alerts.get("data", {}).get("alerts") or [])
         sync_targets = list(targets.get("items") or [])
         counts = self._fetch_overview_counts()
+        health = self._load_daily_sync_health()
 
         stale_count = sum(1 for item in datasets if item.get("cache_state") == "stale")
         unknown_count = sum(1 for item in datasets if item.get("readiness_status") == "unknown")
         quality_blocked_count = sum(1 for item in datasets if item.get("readiness_status") == "quality_blocked")
-        blocked_count = counts["blocked_target_count"]
-        retry_count = counts["retry_target_count"]
+        blocked_count = health.pop("blocked_target_total", counts["blocked_target_count"])
+        retry_count = health.pop("retry_target_total", counts["retry_target_count"])
         running_count = counts["active_job_count"]
-        has_error_alert = any(item.get("severity") in {"error", "critical"} for item in active_alerts)
-        status = "red" if blocked_count or has_error_alert or quality_blocked_count else ("yellow" if stale_count or unknown_count or retry_count or active_alerts else "green")
-        summary = self._health_summary(status, stale_count, blocked_count, retry_count, len(active_alerts))
-        if unknown_count:
-            summary += f" {unknown_count} 个数据集 readiness 尚无审计证据（不等于行情缺失）。"
-        if quality_blocked_count:
-            summary += f" {quality_blocked_count} 个数据集存在质量阻断。"
+        historical = health["historical_audit_blocked_count"]
+        recent_blocked = health["recent_operational_blocked_count"]
+        recent_retry = health["recent_operational_retry_count"]
+        recent_quality = health["quality_blocked_count"]
+        alert_count = int(alerts["data"].get("total_count", alerts["data"].get("count", len(active_alerts))))
+        blocking_alerts = int(alerts["data"].get("blocking_count", sum(
+            item.get("severity") in {"error", "critical"} for item in active_alerts
+        )))
+        status = "green"
+        if recent_blocked or recent_quality or blocking_alerts:
+            status = "red"
+        elif recent_retry or alert_count or not health["publication_ready"]:
+            status = "yellow"
+        label = {"green": "当日同步正常", "yellow": "同步待核验或重试", "red": "当日同步阻断"}[status]
+        scopes = set(health.pop("obligation_datasets"))
+        non_daily = []
+        for item in datasets:
+            if health["fact_date"] is None:
+                item["daily_readiness_scope"] = "unverified"
+            elif canonical_dataset(item["data_kind"]) in scopes:
+                item["daily_readiness_scope"] = "required"
+            else:
+                item["daily_readiness_scope"] = "out_of_scope"
+                non_daily.append(item["data_kind"])
+        health.update(status=status, status_label=label, active_alert_count=alert_count,
+                      blocking_alert_count=blocking_alerts)
+        summary = f"本地数据：{label}。"
+        if stale_count:
+            summary += f" {stale_count} 个统计缓存待刷新。"
+        if historical:
+            summary += f" {historical} 个较早交易分区的对账阻断已归入历史状态。"
         return self._response(
             operation="local_data_health_overview",
             risk_level="read_only",
             source_endpoint="local-data composite",
             data={
                 "status": status,
-                "status_label": {"green": "正常", "yellow": "需要关注", "red": "存在阻断"}[status],
+                "status_label": label,
                 "summary": summary,
                 "dataset_count": len(datasets),
                 "stale_dataset_count": stale_count,
@@ -115,19 +149,91 @@ class LocalDataManagementService:
                 "readiness_unknown_count": unknown_count,
                 "quality_blocked_dataset_count": quality_blocked_count,
                 "running_job_count": running_count,
-                "active_alert_count": len(active_alerts),
+                "active_alert_count": alert_count,
                 "blocked_target_count": blocked_count,
                 "retry_target_count": retry_count,
+                "daily_sync_health": health,
+                "daily_readiness_unknown_count": health.get("missing_readiness_count"),
+                "non_daily_readiness_dataset_count": len(non_daily) if health["fact_date"] else None,
+                "non_daily_readiness_datasets": non_daily,
+                "historical_audit_blocked_count": historical,
+                "recent_operational_blocked_count": recent_blocked,
+                "other_blocked_target_count": blocked_count - historical - recent_blocked,
+                "recent_operational_retry_count": recent_retry,
                 "affected_modules": self._affected_modules(sync_targets),
                 "datasets": datasets[:30],
                 "recent_jobs": recent_jobs[:10],
                 "active_jobs": active_jobs,
                 "active_alerts": active_alerts[:20],
                 "sync_targets": sync_targets[:30],
-                "next_actions": self._next_actions(stale_count, blocked_count, retry_count, len(active_alerts)),
+                "next_actions": self._next_actions(stale_count, recent_blocked, recent_retry, alert_count),
             },
             summary=summary,
         )
+
+    @staticmethod
+    def _load_daily_sync_health() -> dict[str, Any]:
+        service = DailyIntegrityService()
+        now = dt.datetime.now(CN)
+        # Before close, the last closed session still owns the daily summary.
+        as_of = now.date() - dt.timedelta(days=now.time() < dt.time(15))
+        health = {
+            "fact_date": None, "state": "UNVERIFIED", "publication_ready": False,
+            "next_session_pending_count": 0, "obligation_datasets": [],
+            "historical_audit_blocked_count": 0,
+            "recent_operational_blocked_count": 0, "recent_operational_retry_count": 0,
+            "quality_blocked_count": 0, "recent_window_start": None,
+        }
+        try:
+            with service.repository.transaction(readonly=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        SELECT cal_date FROM market.trading_calendar
+                         WHERE is_trading AND cal_date <= %s ORDER BY cal_date DESC LIMIT %s
+                    """, (as_of, _RECENT_TRADING_DAYS))
+                    days = [row[0] for row in cur.fetchall()]
+                if not days:
+                    return health
+                start, latest = days[-1], days[0]
+                inputs = service._read(conn, start, latest)
+                calendar = inputs[0]
+                if any(as_of - dt.timedelta(days=i) not in calendar for i in range((as_of - latest).days + 1)):
+                    return health
+                views = {day: service._day(day, *inputs, now) for day in days}
+                targets = DataSyncTargetRepository.overview_target_counts(conn, start)
+        except (DatabaseError, IntegritySchemaUnavailable, IntegrityCatalogueUnavailable) as exc:
+            _logger.warning("daily sync overview unavailable: %s", type(exc).__name__)
+            return health
+
+        day = views[latest]
+        partitions = {(date, item["dataset"]): item for date, view in views.items() for item in view["partitions"]}
+        health.update(
+            fact_date=day["fact_date"], state=day["state"], recent_window_start=start.isoformat(),
+            publication_ready=day["all_sync_complete"] or day["same_day_complete"],
+            next_session_pending_count=day["next_session_pending_count"],
+            obligation_datasets=[item["dataset"] for item in day["partitions"]],
+            missing_readiness_count=sum(
+                item["state"] in {"UNVERIFIED", "VERIFYING"} for item in day["partitions"]
+            ),
+            blocked_target_total=sum(row["target_count"] for row in targets if row["target_status"] == "final_blocked"),
+            retry_target_total=sum(row["target_count"] for row in targets if row["target_status"] == "retry"),
+            quality_blocked_count=sum(
+                item["state"] in {"ERROR", "INCOMPLETE"}
+                or (item["overdue"] and item["state"] == "WAIT_UPSTREAM")
+                for item in day["partitions"]
+            ),
+        )
+        for row in targets:
+            blocked = row["target_status"] == "final_blocked"
+            if blocked:
+                health["historical_audit_blocked_count"] += row["historical_count"]
+            partition = partitions.get((row["recent_date"], canonical_dataset(row["dataset"])))
+            if (partition and partition["category"] == "daily_series"
+                    and not partition["source_complete"] and partition["state"] != "NOT_DUE"
+                    and (partition["overdue"] or partition["state"] in {"ERROR", "INCOMPLETE"})):
+                key = "recent_operational_blocked_count" if blocked else "recent_operational_retry_count"
+                health[key] += row["target_count"]
+        return health
 
     def dataset_status(self, dataset: str) -> dict[str, Any]:
         dataset_key = self._dataset_key(dataset)
@@ -760,21 +866,6 @@ class LocalDataManagementService:
     def _plan_id(payload: dict[str, Any]) -> str:
         digest = hashlib.sha256(json.dumps(payload, ensure_ascii=True, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
         return f"ldmp_{digest}"
-
-    @staticmethod
-    def _health_summary(status: str, stale: int, blocked: int, retry: int, alerts: int) -> str:
-        if status == "green":
-            return "本地数据管理状态正常，暂未发现需要处理的阻断项。"
-        parts = []
-        if stale:
-            parts.append(f"{stale} 个统计缓存滞后（不等于真实数据缺失）")
-        if blocked:
-            parts.append(f"{blocked} 个同步目标最终阻断")
-        if retry:
-            parts.append(f"{retry} 个同步目标等待重试")
-        if alerts:
-            parts.append(f"{alerts} 条活跃告警")
-        return "本地数据需要关注：" + "，".join(parts) + "。"
 
     @staticmethod
     def _affected_modules(targets: list[dict[str, Any]]) -> list[str]:
