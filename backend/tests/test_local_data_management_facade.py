@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-import uuid
 import datetime as dt
-from contextlib import nullcontext
+import json
+import sqlite3
+import uuid
+from contextlib import closing, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -258,50 +260,110 @@ def test_healthy_overview_keeps_historical_count_with_next_session_publication_p
     assert data["stale_stats_cache_count"] == 1
 
 
-def test_recent_target_counts_follow_exact_calendar_partition(monkeypatch):
-    now = dt.datetime.now(local_service.CN)
-    latest = now.date() - dt.timedelta(days=now.time() < dt.time(15))
+def test_overview_attributes_composite_targets_to_the_exact_calendar_partition(monkeypatch):
+    latest = dt.date(2026, 12, 16)
     previous = latest - dt.timedelta(days=1)
+    now = dt.datetime.combine(latest, dt.time(16), tzinfo=local_service.CN)
+    monkeypatch.setattr(local_service, "dt", SimpleNamespace(
+        datetime=SimpleNamespace(now=now.astimezone), time=dt.time, timedelta=dt.timedelta, timezone=dt.timezone,
+    ))
+    targets = [
+        ("adj_factor", "readiness_gate", "2015-05-20", "final_blocked", {}),
+        ("sw_sector", "readiness_gate", previous.isoformat(), "final_blocked",
+         {"integrity_dataset": "sw_index_member"}),
+        ("sw_sector", "integrity_repair", previous.isoformat(), "retry", {"integrity_dataset": "sw_daily"}),
+        ("sw_sector", "integrity_repair", previous.isoformat(), "final_blocked",
+         {"integrity_dataset": "sw_index_member"}),
+        ("sw_sector", "integrity_repair", previous.isoformat(), "final_blocked",
+         {"integrity_dataset": "sw_index_classify"}),
+        ("margin_detail", "readiness_gate", latest.isoformat(), "retry", {}),
+    ]
+    bound_targets = tuple(
+        item for dataset, source, date, status, metadata in targets
+        for item in (dataset, source, date, status, json.dumps(metadata))
+    )
+    grouped_targets = []
 
-    class Cursor(EmptyCursor):
+    class CalendarCursor(EmptyCursor):
+        def execute(self, _sql, params):
+            assert params[0] == latest
+
         def fetchall(self):
             return [(latest,), (previous,)]
 
-    connection = SimpleNamespace(cursor=lambda: Cursor())
-    partitions = [
+    class TargetCursor(EmptyCursor):
+        def execute(self, sql, params):
+            assert params == (previous, previous)
+            assert "market.data_sync_targets" in sql
+            # Evaluate the repository SELECT with bound rows and SQLite's JSON operators.
+            values = ", ".join("(?, ?, ?, ?, ?)" for _ in targets)
+            query = "WITH target_fixture(dataset, data_source, target_date, target_status, metadata) AS (VALUES "
+            query += values + ") "
+            query += sql.replace("market.data_sync_targets", "target_fixture").replace("%s", "?")
+            query_params = (*bound_targets, *(date.isoformat() for date in params))
+            with closing(database.execute(query, query_params)) as cursor:
+                for row in cursor:
+                    target = dict(row)
+                    if target["recent_date"] is not None:
+                        target["recent_date"] = dt.date.fromisoformat(target["recent_date"])
+                    grouped_targets.append(target)
+
+        def fetchall(self):
+            return grouped_targets
+
+    connection = SimpleNamespace(cursor=lambda **kwargs: TargetCursor() if kwargs else CalendarCursor())
+    previous_partitions = [
         {"dataset": "sw_daily", "category": "daily_series", "state": "INCOMPLETE",
          "overdue": True, "source_complete": False},
-        {"dataset": "sw_index_member", "category": "reference", "state": "INCOMPLETE",
-         "overdue": True, "source_complete": False},
+        *[
+            {"dataset": dataset, "category": "reference", "state": "INCOMPLETE",
+             "overdue": True, "source_complete": False}
+            for dataset in ("sw_index_member", "sw_index_classify")
+        ],
+    ]
+    latest_partitions = [
+        {"dataset": "sw_daily", "category": "daily_series", "state": "VALID",
+         "overdue": False, "source_complete": True},
         {"dataset": "margin_detail", "category": "daily_series", "state": "NOT_DUE",
          "overdue": False, "source_complete": False},
     ]
-    day = {
-        "fact_date": latest.isoformat(), "state": "PARTIAL", "all_sync_complete": False,
-        "same_day_complete": False, "next_session_pending_count": 1, "partitions": partitions,
-    }
+
+    def calendar_day(date, *_):
+        return {
+            "fact_date": date.isoformat(), "state": "IN_PROGRESS" if date == latest else "PARTIAL",
+            "all_sync_complete": False, "same_day_complete": date == latest, "next_session_pending_count": 1,
+            "partitions": latest_partitions if date == latest else previous_partitions,
+        }
+
     service = SimpleNamespace(
         repository=SimpleNamespace(transaction=lambda **_: nullcontext(connection)),
         _read=lambda *_: ({latest: True, previous: True}, {}, {}, {}),
-        _day=lambda *_: day,
+        _day=calendar_day,
     )
+    source = FakeSource()
+    monkeypatch.setattr(source, "get_active_alerts", lambda **_: {"alerts": [], "count": 0})
     monkeypatch.setattr(local_service, "DailyIntegrityService", lambda: service)
-    monkeypatch.setattr(local_service.DataSyncTargetRepository, "overview_target_counts", lambda *_: [
-        {"dataset": "adj_factor", "recent_date": None, "target_status": "final_blocked",
-         "target_count": 9541, "historical_count": 9541},
-        {"dataset": "sw_daily", "recent_date": latest, "target_status": "final_blocked",
-         "target_count": 1, "historical_count": 0},
-        {"dataset": "sw_index_member", "recent_date": latest, "target_status": "final_blocked",
-         "target_count": 1, "historical_count": 0},
-        {"dataset": "margin_detail", "recent_date": latest, "target_status": "retry",
-         "target_count": 1, "historical_count": 0},
-    ])
-    health = _read_daily_health()
-    assert health["historical_audit_blocked_count"] == 9541
-    assert health["blocked_target_total"] == 9543
-    assert health["recent_operational_blocked_count"] == 1
-    assert health["quality_blocked_count"] == 2
-    assert health["recent_operational_retry_count"] == 0
+    monkeypatch.setattr(LocalDataManagementService, "_load_daily_sync_health", staticmethod(_read_daily_health))
+    with closing(sqlite3.connect(":memory:")) as database:
+        database.row_factory = sqlite3.Row
+        data = LocalDataManagementService(connection_provider=EmptyConnection, source=source).overview()["data"]
+
+    assert {(item["dataset"], item["target_status"]): item["target_count"] for item in grouped_targets} == {
+        ("adj_factor", "final_blocked"): 1,
+        ("sw_daily", "final_blocked"): 1,
+        ("sw_daily", "retry"): 1,
+        ("sw_index_member", "final_blocked"): 1,
+        ("sw_index_classify", "final_blocked"): 1,
+        ("margin_detail", "retry"): 1,
+    }
+    assert data["status"] == "red"
+    assert data["historical_audit_blocked_count"] == 1
+    assert data["blocked_target_count"] == 4
+    assert data["recent_operational_blocked_count"] == 1
+    assert data["other_blocked_target_count"] == 2
+    assert data["retry_target_count"] == 2
+    assert data["recent_operational_retry_count"] == 1
+    assert data["daily_sync_health"]["quality_blocked_count"] == 0
 
 
 def test_overview_counts_active_jobs_and_targets_independently_from_preview_limits() -> None:
