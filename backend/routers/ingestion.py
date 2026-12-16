@@ -188,12 +188,15 @@ def _data_gap_presence_query(
 DATA_STATS_REFRESH_STATEMENT_TIMEOUT_MS = 600_000
 
 
-def _refresh_one_data_stats(cfg: Dict[str, Any]) -> Dict[str, Any]:
+def _refresh_one_data_stats(
+    cfg: Dict[str, Any], *, statement_timeout_ms: int | None = None,
+) -> Dict[str, Any]:
     """Refresh stats for a single dataset in its own checkout (BUG-960)."""
     data_kind = str(cfg.get("data_kind") or "")
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(f"SET statement_timeout TO {DATA_STATS_REFRESH_STATEMENT_TIMEOUT_MS}")
+            timeout = statement_timeout_ms or DATA_STATS_REFRESH_STATEMENT_TIMEOUT_MS
+            cur.execute(f"SET statement_timeout TO {int(timeout)}")
             table_name = _qualified_table_name(cfg.get("table_name"))
             date_column = str(cfg.get("date_column") or "").strip()
             updated_column = str(cfg.get("updated_column") or "").strip()
@@ -388,6 +391,81 @@ def _refresh_data_stats_backend() -> Dict[str, Any]:
         "items": refreshed,
         "failures": failed,
     }
+
+
+def _stats_follows_fact_date(data_kind: str, date_column: str | None) -> bool:
+    from backend.services.data_integrity.catalog import EVENT, REFERENCE
+
+    return (date_column in {"trade_date", "trade_time"}
+            and data_kind not in EVENT | REFERENCE | {"index_global", "vix_index"})
+
+
+def _refresh_data_stats_partition(
+    cfg: Dict[str, Any], *, statement_timeout_ms: int = 5000,
+) -> bool:
+    """Advance the cached date using a proven physical partition and retain the aggregate count."""
+    with get_conn(autocommit=False, manage_transaction=True) as conn, conn.cursor() as cur:
+        cur.execute("SET LOCAL statement_timeout = %s", (f"{statement_timeout_ms}ms",))
+        cur.execute("SET LOCAL lock_timeout = '500ms'")
+        cur.execute("SET LOCAL max_parallel_workers_per_gather = 0")
+        table = _qualified_table_name(cfg["table_name"])
+        column = _quote_identifier(cfg["date_column"])
+        timed = cfg["date_column"] == "trade_time"
+        lower = "(%s::date::timestamp AT TIME ZONE 'Asia/Shanghai')" if timed else "%s::date"
+        upper = "((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')" if timed else "(%s::date + 1)"
+        day = cfg["audit_date"]
+        cur.execute(f"SELECT count(*) FROM {table} WHERE {column} >= {lower} AND {column} < {upper}", (day, day))
+        row_count = cur.fetchone()[0]
+        if not row_count:
+            return False
+        cur.execute("""
+            UPDATE market.data_stats
+               SET max_date = GREATEST(max_date, %s::date), stat_generated_at = clock_timestamp(),
+                   extra_info = COALESCE(extra_info, '{}'::jsonb)
+                     || jsonb_build_object(
+                         'latest_partition_date', %s::date, 'latest_partition_row_count', %s::bigint,
+                         'aggregate_count_generated_at', COALESCE(
+                             extra_info->'aggregate_count_generated_at', to_jsonb(stat_generated_at)))
+             WHERE data_kind = %s AND table_name = %s
+               AND stat_generated_at IS NOT DISTINCT FROM %s
+        """, (day, day, row_count, cfg["data_kind"], cfg["table_name"], cfg["stat_generated_at"]))
+        return cur.rowcount == 1
+
+
+def refresh_stale_data_stats() -> Dict[str, Any]:
+    """Bound nightly statistics work to cached datasets with newer source observations."""
+    configs = _fetchall("""
+        WITH latest AS (
+            SELECT DISTINCT ON (dataset) dataset, trade_date AS audit_date, refreshed_at
+              FROM market.dataset_date_refresh_audit
+             WHERE status = 'success'
+             ORDER BY dataset, trade_date DESC, refreshed_at DESC
+        )
+        SELECT s.data_kind, s.table_name, c.date_column, c.updated_column,
+               COALESCE(c.extra_info, s.extra_info) AS extra_info,
+               s.stat_generated_at, a.audit_date
+          FROM market.data_stats s
+          LEFT JOIN market.data_stats_config c USING (data_kind)
+          JOIN latest a ON a.dataset = s.data_kind
+         WHERE (c.enabled AND c.table_name = s.table_name OR
+                c.data_kind IS NULL AND s.data_kind = 'sw_index_classify'
+                    AND s.table_name = 'market.sw_index_classify')
+           AND (s.stat_generated_at IS NULL OR s.stat_generated_at < a.refreshed_at)
+         ORDER BY a.refreshed_at DESC, s.data_kind
+    """)
+    refreshed, pending, failed = [], [], []
+    for cfg in configs:
+        kind = cfg["data_kind"]
+        try:
+            if _stats_follows_fact_date(kind, cfg["date_column"]):
+                (refreshed if _refresh_data_stats_partition(cfg) else pending).append(kind)
+            else:
+                _refresh_one_data_stats(cfg, statement_timeout_ms=5000)
+                refreshed.append(kind)
+        except Exception as exc:
+            failed.append(kind)
+            logging.getLogger(__name__).warning("nightly data stats refresh failed for %s: %s", kind, type(exc).__name__)
+    return {"refreshed": refreshed, "pending": pending, "failed": failed}
 
 
 # ---------------------------------------------------------------------------
@@ -2472,9 +2550,11 @@ def list_data_stats() -> Dict[str, Any]:
                la.audit_row_count,
                la.audit_refreshed_at,
                la.audit_quality_status,
-               la.audit_data_max_at
+               la.audit_data_max_at,
+               cfg.date_column AS stats_date_column
           FROM market.data_stats ds
           LEFT JOIN latest_audit la ON la.dataset = ds.data_kind
+          LEFT JOIN market.data_stats_config cfg ON cfg.data_kind = ds.data_kind AND cfg.enabled
          ORDER BY ds.data_kind
         """,
     )
@@ -2484,7 +2564,14 @@ def list_data_stats() -> Dict[str, Any]:
             extra_info = {}
         audit_ready_date = row.get("audit_ready_date")
         stats_max_date = row.get("max_date")
-        if audit_ready_date and stats_max_date:
+        use_observation_clock = "stats_date_column" in row and not _stats_follows_fact_date(
+            row["data_kind"], row["stats_date_column"],
+        )
+        if use_observation_clock and audit_ready_date:
+            generated = row.get("stat_generated_at")
+            observed = row.get("audit_refreshed_at")
+            cache_state = "fresh" if generated and observed and generated >= observed else "stale"
+        elif audit_ready_date and stats_max_date:
             cache_state = "fresh" if stats_max_date >= audit_ready_date else "stale"
         elif audit_ready_date and not stats_max_date:
             cache_state = "stale"
@@ -2502,6 +2589,7 @@ def list_data_stats() -> Dict[str, Any]:
         row["audit_data_max_at"] = _isoformat(row.get("audit_data_max_at"))
         row["stats_date_source"] = "data_stats_cache"
         row["cache_state"] = cache_state
+        row["cache_comparison_basis"] = "audit_observation_time" if use_observation_clock else "fact_date"
         row["readiness_source"] = "dataset_date_refresh_audit"
         row["operator_action_required"] = False
         row["readiness_status"] = (
@@ -2520,6 +2608,9 @@ def list_data_stats() -> Dict[str, Any]:
         row["stats_scope"] = extra_info.get("stats_scope") or "full_table"
         row["stats_window_months"] = extra_info.get("window_months")
         row["full_history_count"] = extra_info.get("full_history_count", True)
+        row["latest_partition_date"] = extra_info.get("latest_partition_date")
+        row["latest_partition_row_count"] = extra_info.get("latest_partition_row_count")
+        row["aggregate_count_generated_at"] = extra_info.get("aggregate_count_generated_at")
         if row.get("data_kind") == KLINE_MINUTE_RAW_KIND and row["stats_scope"] == "recent_window":
             row["stats_scope_label"] = f"最近{row['stats_window_months'] or KLINE_MINUTE_RAW_STATS_WINDOW_MONTHS}个月统计"
         else:
@@ -3342,7 +3433,9 @@ def get_active_alerts(
         with conn.cursor(cursor_factory=pgx.RealDictCursor) as cur:
             cur.execute(
                 """SELECT alert_id, created_at, severity, dataset, alert_type,
-                          title, message, details, acknowledged
+                          title, message, details, acknowledged,
+                          COUNT(*) OVER () AS total_count,
+                          COUNT(*) FILTER (WHERE severity IN ('error','critical')) OVER () AS blocking_count
                    FROM market.data_alerts
                    WHERE acknowledged = FALSE
                      AND severity IN %s
@@ -3351,7 +3444,12 @@ def get_active_alerts(
                 (tuple(severity for severity, level in sev_order.items() if level >= min_level), limit),
             )
             rows = cur.fetchall()
-            return {"alerts": [_serialize_alert(r) for r in rows], "count": len(rows)}
+            totals = rows[0] if rows else {}
+            return {
+                "alerts": [_serialize_alert(r) for r in rows], "count": len(rows),
+                "total_count": int(totals.get("total_count", 0)),
+                "blocking_count": int(totals.get("blocking_count", 0)),
+            }
 
 
 @router.get("/ingestion/alerts/unack-count")

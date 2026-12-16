@@ -32,6 +32,83 @@ type LocalDataTab =
 
 type DataSource = "TDX" | "Tushare" | "xtquant" | "News";
 
+interface LocalDataHealth {
+  status: "green" | "yellow" | "red";
+  status_label: string;
+  daily_sync_health?: { fact_date: string | null; next_session_pending_count: number };
+  active_alert_count: number;
+  recent_operational_blocked_count?: number;
+  recent_operational_retry_count?: number;
+  historical_audit_blocked_count?: number;
+  other_blocked_target_count?: number;
+  blocked_target_count: number;
+  retry_target_count: number;
+  stale_stats_cache_count: number;
+  daily_readiness_unknown_count?: number | null;
+  non_daily_readiness_datasets?: string[];
+}
+
+function LocalDataHealthPanel() {
+  const [health, setHealth] = useState<LocalDataHealth | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [version, refresh] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      try {
+        const response = await fetch(`${TDX_BASE.replace(/\/$/, "")}/api/v1/local-data/overview`, {
+          signal: controller.signal, cache: "no-store",
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const payload: { success: boolean; data?: LocalDataHealth } = await response.json();
+        if (!payload.success || !payload.data?.status_label) throw new Error("总览数据不可用");
+        if (!controller.signal.aborted) {
+          setHealth(payload.data);
+          setError(null);
+        }
+      } catch (cause) {
+        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "读取失败");
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [version]);
+
+  const colors = { green: "#15803d", yellow: "#a16207", red: "#b91c1c" };
+  const daily = health?.daily_sync_health;
+  return (
+    <section className={`${styles.contentCard} ${styles.sectionBlock}`} data-testid="local-data-health-overview">
+      <div className={styles.rowBetweenWrap}>
+        <h2>本地数据同步</h2>
+        <button type="button" className={styles.btnSecondary} onClick={() => refresh(value => value + 1)}>刷新总览</button>
+      </div>
+      {error ? <p role="alert" className={styles.textDangerSmall}>总览读取失败：{error}</p> : health ? (
+        <>
+          <p role="status"><strong style={{ color: colors[health.status] }}>{health.status_label}</strong>{" "}
+            {daily?.fact_date && `交易日 ${daily.fact_date}`}
+          </p>
+          <div className={styles.rowWrapSmall}>
+            <span>活跃告警 {health.active_alert_count}</span>
+            {daily && <span>近期阻断 {health.recent_operational_blocked_count ?? 0}</span>}
+            {daily && <span>近期重试 {health.recent_operational_retry_count ?? 0}</span>}
+            {!!daily?.next_session_pending_count && <span>次日待发布 {daily.next_session_pending_count}</span>}
+            {!!health.daily_readiness_unknown_count && <span>日更缺审计证据 {health.daily_readiness_unknown_count}</span>}
+          </div>
+          <details>
+            <summary>历史对账与统计缓存</summary>
+            <p>历史分区对账阻断 {health.historical_audit_blocked_count ?? "—"}，其他阻断 {health.other_blocked_target_count ?? "—"}。</p>
+            <p>全部同步目标阻断 {health.blocked_target_count}，全部待重试 {health.retry_target_count}。</p>
+            <p>待刷新统计缓存 {health.stale_stats_cache_count}。</p>
+            {!!health.non_daily_readiness_datasets?.length && (
+              <p>未纳入日度门禁：{health.non_daily_readiness_datasets.map(name => formatDatasetLabel(name)).join("、")}。</p>
+            )}
+          </details>
+        </>
+      ) : <p role="status">正在加载同步状态…</p>}
+    </section>
+  );
+}
+
 const FREQUENCY_CHOICES: { label: string; value: string }[] = [
   { label: "手动 (不调度)", value: "" },
   { label: "10 秒", value: "10s" },
@@ -467,6 +544,8 @@ export default function LocalDataPage() {
           </div>
         </div>
       </section>
+
+      <LocalDataHealthPanel />
 
       <section
         className={`${styles.contentCard} ${styles.sectionBlock}`}
@@ -4552,7 +4631,15 @@ function DataStatsTab({
                           )}
                         </td>
                         <td className={styles.statsCell}>
-                          <div>{it.row_count || it.rows || 0}</div>
+                          <div>{it.row_count ?? it.rows ?? "—"}</div>
+                          {it.aggregate_count_generated_at && (
+                            <div className={styles.textMuted}>汇总于 {formatDateTime(it.aggregate_count_generated_at)}</div>
+                          )}
+                          {it.latest_partition_date && (
+                            <div className={styles.textMuted}>
+                              {it.latest_partition_date} 分区 {it.latest_partition_row_count} 条
+                            </div>
+                          )}
                           {statsScopeLabel && (
                             <div className={styles.textMuted}>统计窗口</div>
                           )}

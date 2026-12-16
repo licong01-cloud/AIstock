@@ -5518,6 +5518,14 @@ class TDXScheduler:
             "delayed_retry_datasets": delayed,
             "retry_errors": errors,
         }
+        if schedule_id and triggered_by == "schedule":
+            from backend.routers.ingestion import refresh_stale_data_stats
+
+            try:
+                summary["stats_refresh"] = refresh_stale_data_stats()
+            except Exception as exc:
+                _log.exception("nightly stats refresh unavailable")
+                summary["stats_refresh"] = {"error": type(exc).__name__}
         final_status = "success" if overall == "ok" else "partial"
         if job_id is not None:
             try:

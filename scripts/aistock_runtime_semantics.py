@@ -2490,6 +2490,17 @@ def _validate_local_data_freshness(payload: Any, *, url: str) -> tuple[str, str 
                               if quality in {'error', 'empty_invalid', 'low_coverage', 'unproven'} else 'audit_success')
         expected_cache = ('fresh' if cached >= ready else 'stale') if ready and cached else (
             'stale' if ready else 'audit_missing' if cached else 'unknown')
+        comparison_basis = row.get('cache_comparison_basis', 'fact_date')
+        if comparison_basis == 'audit_observation_time' and ready:
+            try:
+                generated = row.get('stat_generated_at')
+                observed = row.get('audit_refreshed_at')
+                expected_cache = 'fresh' if generated and observed and (
+                    datetime.fromisoformat(generated) >= datetime.fromisoformat(observed)) else 'stale'
+            except (ValueError, TypeError):
+                return 'failed', 'local-data cache observation timestamps invalid', {}
+        elif comparison_basis not in {'fact_date', 'audit_observation_time'}:
+            return 'failed', 'local-data cache comparison basis invalid', {}
         if (row['ready_date'] != ready or row['cache_state'] != expected_cache
                 or row['readiness_status'] != expected_readiness
                 or type(row['operator_action_required']) is not bool):
@@ -2513,10 +2524,37 @@ def _validate_local_data_freshness(payload: Any, *, url: str) -> tuple[str, str 
                     len(rows) == data['dataset_count'] and counts[name] != data[key]):
                 return 'failed', 'local-data overview counters contradict dataset evidence', {}
         status = data.get('status')
-        if not isinstance(status, str) or status not in {'green', 'yellow', 'red'} or (
-                (data['blocked_target_count'] or data['quality_blocked_dataset_count']) and status != 'red') or (
-                status == 'green' and any(data[k] for k in fields if k not in {'dataset_count', 'running_job_count'})):
+        if not isinstance(status, str) or status not in {'green', 'yellow', 'red'}:
             return 'failed', 'local-data overview health status contradicts blockers', {}
+        daily = data.get('daily_sync_health')
+        if daily is None:
+            if ((data['blocked_target_count'] or data['quality_blocked_dataset_count']) and status != 'red'
+                    or status == 'green' and any(data[k] for k in fields if k not in {'dataset_count', 'running_job_count'})):
+                return 'failed', 'local-data overview health status contradicts blockers', {}
+        else:
+            split_fields = ('historical_audit_blocked_count', 'recent_operational_blocked_count',
+                            'recent_operational_retry_count', 'active_alert_count')
+            if (not isinstance(daily, dict) or daily.get('status') != status
+                    or type(daily.get('publication_ready')) is not bool
+                    or type(daily.get('quality_blocked_count')) is not int or daily['quality_blocked_count'] < 0
+                    or any(type(data.get(k)) is not int or data[k] < 0 or daily.get(k) != data[k] for k in split_fields)):
+                return 'failed', 'local-data overview daily health evidence invalid', {}
+            if (data['historical_audit_blocked_count'] + data['recent_operational_blocked_count'] > data['blocked_target_count']
+                    or data['recent_operational_retry_count'] > data['retry_target_count']):
+                return 'failed', 'local-data overview target counters contradict totals', {}
+            alerts = data.get('active_alerts')
+            blocking_alerts = daily.get('blocking_alert_count')
+            if (not isinstance(alerts, list) or len(alerts) > data['active_alert_count']
+                    or type(blocking_alerts) is not int or not 0 <= blocking_alerts <= data['active_alert_count']
+                    or sum(a.get('severity') in {'error', 'critical'} for a in alerts if isinstance(a, dict)) > blocking_alerts):
+                return 'failed', 'local-data overview active alert evidence invalid', {}
+            from backend.services.local_data_management import daily_sync_status
+
+            expected_health = daily_sync_status(
+                daily, active_alerts=data['active_alert_count'], blocking_alerts=blocking_alerts,
+            )
+            if status != expected_health:
+                return 'failed', 'local-data overview health status contradicts daily evidence', {}
         facts.update({key: data[key] for key in fields})
         facts['health_status'] = status
     return 'passed', None, facts
