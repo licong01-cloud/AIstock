@@ -73,8 +73,10 @@ def test_comparison_and_history_routes_preserve_bounded_read_contracts():
     c.app.dependency_overrides[get_history] = lambda: SimpleNamespace(detail=lambda p, v, **kw: dict(program_id=p, list_version_id=v, **kw))
     valid = c.get('/workbench/comparison?period=CUSTOM&start=2026-10-01&end=2026-10-30&force_refresh=true')
     assert valid.status_code == 200 and valid.json()['force_refresh'] is True
-    assert valid.json()['buy_bps'] == .95 and valid.json()['source'] == 'FORWARD'
-    assert c.get('/workbench/comparison/series').json()['series'] is True
+    assert valid.json()['buy_bps'] == .95 and valid.json()['source'] == 'STITCHED'
+    series = c.get('/workbench/comparison/series').json()
+    assert series['series'] is True and series['source'] == 'STITCHED'
+    assert c.get('/workbench/comparison?source=FORWARD').json()['source'] == 'FORWARD'
     for query in ('period=bad', 'buy_bps=-1', 'sell_bps=NaN', 'slippage_bps=1001', 'sample=foo'):
         assert c.get('/workbench/comparison?' + query).status_code == 422
     pinned = c.get('/workbench/programs/p/history/v2?limit=50&offset=20').json()

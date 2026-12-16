@@ -25,7 +25,7 @@ class ComparisonRepository(ReadRepository):
             WHERE """ + ' AND '.join(where), params)[0]['first_date']
 
     def versions_many(self, program_ids, start, end):
-        rows = self.rows(f"""SELECT {HEADER_SQL}, {SOURCE_SQL} AS source
+        rows = self.rows(f"""SELECT {HEADER_SQL}, {SOURCE_SQL} AS source, r.data_source AS declared_data_source
             FROM app.advisory_recommendation_list_version v
             LEFT JOIN app.advisory_review_run r ON r.program_id=v.program_id AND r.review_run_id=v.review_run_id
             WHERE v.program_id=ANY(%s) AND v.trade_date BETWEEN %s AND %s
@@ -99,10 +99,22 @@ class ComparisonRepository(ReadRepository):
             FROM app.advisory_recommendation_list_item WHERE list_version_id=ANY(%s)
             ORDER BY list_version_id,symbol""", (version_ids,)) if version_ids else []
 
+    def first_forward_dates(self, binding_ids):
+        return {row['program_id']: row['first_date'] for row in self.rows(f"""
+            SELECT v.program_id,min(v.trade_date) AS first_date
+            FROM app.advisory_recommendation_list_version v
+            LEFT JOIN app.advisory_review_run r ON r.program_id=v.program_id AND r.review_run_id=v.review_run_id
+            WHERE v.binding_version_id=ANY(%s) AND v.version_status='PUBLISHED'
+              AND ({SOURCE_SQL})='FORWARD' GROUP BY v.program_id""", (binding_ids,))} if binding_ids else {}
+
     def active_bindings(self, program_ids):
-        rows = self.rows("""SELECT program_id,binding_version_id,program_version,package_ids,activation_status,
-            effective_from_trade_date FROM app.advisory_strategy_binding_version
-            WHERE program_id=ANY(%s) AND activation_status='ACTIVE'""", (program_ids,))
+        rows = self.rows("""SELECT b.program_id,b.binding_version_id,b.program_version,b.package_ids,b.activation_status,
+            b.effective_from_trade_date,
+            COALESCE(b.binding_payload_json->'runtime_config_json',b.runtime_config_json) AS runtime_config_json,
+            p.manifest_sha256
+            FROM app.advisory_strategy_binding_version b
+            LEFT JOIN strategy_pkg.package p ON p.package_id=(b.package_ids->>0)
+            WHERE b.program_id=ANY(%s) AND b.activation_status='ACTIVE'""", (program_ids,))
         if len(rows) != len({r['program_id'] for r in rows}):
             raise WorkbenchError('ACTIVE_BINDING_AMBIGUOUS', '策略存在多个生效绑定，请核对源身份。', 503)
         return rows

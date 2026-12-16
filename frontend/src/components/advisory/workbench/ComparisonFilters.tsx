@@ -18,7 +18,7 @@ export default function ComparisonFilters({ programs, loading, onApply }: Props)
     <div className={styles.filters}>
       {draft.period === "CUSTOM" && <><label>开始 <input aria-label="对比开始日期" type="date" value={draft.start} onChange={e => set("start", e.target.value)} required /></label><label>结束 <input aria-label="对比结束日期" type="date" min={draft.start} value={draft.end} onChange={e => set("end", e.target.value)} required /></label></>}
       <label><MetricLabel metric="sample">样本</MetricLabel> <select aria-label="对比样本" value={draft.sample} onChange={e => set("sample", e.target.value)}><option value="COMMON">共同可评价日期</option><option value="OWN">各自全部样本</option></select></label>
-      <label><MetricLabel metric="source">来源</MetricLabel> <select aria-label="对比来源" value={draft.source} onChange={e => set("source", e.target.value)}><option value="FORWARD">正式前向</option><option value="REPLAY">历史回放</option><option value="ALL">全部来源（混合）</option><option value="UNKNOWN">来源待核验</option></select></label>
+      <label><MetricLabel metric="source">来源</MetricLabel> <select aria-label="对比来源" value={draft.source} onChange={e => set("source", e.target.value)}><option value="STITCHED">正式前向 + 同口径历史</option><option value="FORWARD">仅正式前向</option><option value="REPLAY">旧版历史回放</option><option value="ALL">全部来源（混合）</option><option value="UNKNOWN">来源待核验</option></select></label>
       <label><MetricLabel metric="binding">绑定</MetricLabel> <select aria-label="对比绑定" value={draft.binding} onChange={e => set("binding", e.target.value)}><option value="CURRENT">当前绑定</option><option value="ALL">全部绑定（分开显示）</option></select></label>
       <button className={styles.primary} type="submit" disabled={loading || invalid}>{loading ? "正在计算…" : "应用对比"}</button>
     </div>

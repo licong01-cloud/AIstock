@@ -10,6 +10,9 @@ import pytest
 
 from backend.services.advisory_historical_range import input_source_plan
 from backend.services.advisory_historical_range.canonical import canonical_json_sha256
+from backend.services.advisory_workbench import stitched_comparison
+from backend.services.advisory_list_transition import SIGNAL_RECOMMENDATION_POLICY
+from backend.services.advisory_program import normalize_advisory_review_policy
 from backend.services.advisory_workbench.projection import WorkbenchError
 from backend.services.advisory_workbench.range_comparison import build_report, group_key, selection
 from backend.services.canonical_equity_pit import CANONICAL_PIT_AUTHORITY_ID, canonical_rule_parameters_digest
@@ -59,6 +62,42 @@ def planned_run(tmp_path):
                    trade_date_count=len(dates), ordered_trade_dates_hash=canonical_json_sha256(dates))
 
     return create
+
+
+@pytest.mark.parametrize('drift', ['dataset', 'manifest', 'selection', 'list', 'binding', 'runtime', 'policy'])
+def test_stitch_requires_current_frozen_strategy_semantics(monkeypatch, drift):
+    policy = SIGNAL_RECOMMENDATION_POLICY
+    review_policy = normalize_advisory_review_policy({}, target_count=20)
+    live = SimpleNamespace(program_id='p', recommendation_policy_version=policy, target_count=20,
+                           entry_price_basis='next_open_executable', exit_price_basis='next_open_executable',
+                           review_policy=review_policy)
+    monkeypatch.setattr(stitched_comparison, '_program_from_row', lambda _: live)
+    monkeypatch.setattr(stitched_comparison, 'current_selection_hash', lambda: 'selection')
+    frozen = dict(
+        program_config=dict(program_version=1, target_count=20, recommendation_policy_version=policy,
+                            entry_price_basis=live.entry_price_basis, exit_price_basis=live.exit_price_basis),
+        runtime_config={'advisory_recommendation_policy_version': policy}, review_policy=review_policy,
+        style_profile_hash=None,
+    )
+    for key in ('program_config', 'runtime_config', 'review_policy'):
+        frozen[key + '_hash'] = canonical_json_sha256(frozen[key])
+    archive = run('archive', package_id='pkg', manifest_sha256='a' * 64,
+                  dataset_sha256=stitched_comparison.DATASET_SHA256,
+                  selection_semantics_hash='selection',
+                  list_semantics_hash=stitched_comparison.current_list_semantics().semantics_hash,
+                  source_program_id='p', source_binding_version_id='b')
+    binding = dict(binding_version_id='b', program_version=1, package_ids=['pkg'],
+                   manifest_sha256='a' * 64, runtime_config_json={})
+    assert stitched_comparison.matches_program(archive, frozen, {}, binding, unique_package=True)
+    if drift == 'binding':
+        binding['binding_version_id'] = 'different'
+    elif drift == 'runtime':
+        binding['runtime_config_json'] = {'universe_selection': {'mode': 'fixed', 'pool_ids': ['other']}}
+    elif drift == 'policy':
+        live.recommendation_policy_version = 'legacy'
+    else:
+        archive[f'{drift}_sha256' if drift in {'dataset', 'manifest'} else f'{drift}_semantics_hash'] = 'different'
+    assert not stitched_comparison.matches_program(archive, frozen, {}, binding, unique_package=True)
 
 
 @pytest.mark.parametrize('override', [dict(dataset_sha256=None), dict(dataset_sha256='different'),

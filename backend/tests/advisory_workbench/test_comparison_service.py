@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from threading import Event, Lock
 
 import pytest
 
+from backend.services.advisory_historical_range.canonical import canonical_json_sha256
+from backend.services.advisory_workbench import comparison_service, stitched_comparison
 from backend.services.advisory_workbench.comparison_cache import ComparisonCache
 from backend.services.advisory_workbench.comparison_service import ComparisonService
 from backend.services.advisory_workbench.comparison_tracking import tracking_metrics
@@ -26,7 +28,7 @@ class Repo:
         return [dict(program_id=p, program_name=p) for p in ('p', 'q')]
 
     def active_bindings(self, ids):
-        return [dict(program_id=p, binding_version_id='b') for p in ids]
+        return [dict(program_id=p, binding_version_id='b', package_ids=[]) for p in ids]
 
     def calendar(self, *_):
         return build_market()['calendar']
@@ -96,6 +98,130 @@ def test_short_periods_count_market_sessions_and_keep_unmatured_targets(period, 
         assert row['coverage']['mature_count'] == published - 1
         assert row['coverage']['status_counts']['IMMATURE'] == 1
     assert svc.get(period=period, series=True)['source_version'] == summary['source_version']
+
+
+@pytest.mark.parametrize('period', ['5', '10', '20', '60', 'CUSTOM'])
+def test_stitched_seven_packages_use_one_cohort_per_target_and_report_real_gaps(monkeypatch, period):
+    fixture = build_market(84)
+    days = [str(row['cal_date']) for row in fixture['calendar'][:80]]
+    ids = [f'p{i}' for i in range(7)]
+    first_indices = dict(zip(ids, [25, 30, 32, 45, 55, 60, 78], strict=True))
+    cut = days[-1]
+    # Native overlap for each plan is intentional. One gap after activation
+    # stays missing although a historical list also exists for that date.
+    gap = days[74]
+    handoff_day = days[73]
+
+    class StitchRepo(Repo):
+        def __init__(self):
+            self.versions = [
+                version(day, pid) for pid in ids for day in days[first_indices[pid]:]
+                if (pid, day) != (ids[0], gap)
+            ]
+            self.legacy = version(days[21], ids[0])
+            self.legacy.update(list_version_id='legacy', source='REPLAY')
+            self.versions.append(self.legacy)
+            prefixes = {'evidence': 'verified immutable list chain'}
+            self.versions.append(dict(version(handoff_day, ids[-1]), source='UNKNOWN',
+                version_status='PUBLISHED', declared_data_source='HISTORICAL_STATE_HANDOFF',
+                historical_prefixes=prefixes, historical_prefixes_sha256=canonical_json_sha256(prefixes)))
+
+        def programs(self, _):
+            return [dict(program_id=pid, program_name=pid) for pid in ids]
+
+        def calendar(self, *_):
+            return fixture['calendar']
+
+        def first_forward_dates(self, _):
+            return {pid: days[idx] for pid, idx in first_indices.items()}
+
+        def rows(self, sql, params):
+            if sql == stitched_comparison.LIST_SQL:
+                return [
+                    dict(range_run_id=pid, decision_trade_date=day, list_version_id=f'{pid}-archive-{day}',
+                         active_count=2, entered_count=0, held_count=2, list_content_hash='archive-hash')
+                    for pid in params[0] for day in days[:-1]
+                ]
+            if sql == stitched_comparison.ACTIVITY_ITEMS_SQL:
+                return [dict(list_version_id=lid, symbol=symbol, action='HOLD', rank=i)
+                        for lid in params[0] for i, symbol in enumerate(('A', 'B'), 1)]
+            return super().rows(sql, params)
+
+    monkeypatch.setattr(comparison_service, 'eligible_runs', lambda *_: {
+        pid: [dict(range_run_id=pid, completed_day_count=len(days) - 1,
+                   source_plan={'routes': [dict(decision_date=day) for day in days[:-1]]})]
+        for pid in ids
+    })
+    reader = type('FixtureReader', (), {'load': lambda self, **kw: fixture})()
+    svc = ComparisonService(StitchRepo(), reader, ComparisonCache(),
+                            lambda: datetime.combine(date.fromisoformat(cut), datetime.min.time(), tzinfo=CN).replace(hour=16))
+    custom = dict(start=days[20], end=cut) if period == 'CUSTOM' else {}
+    reports = svc.get(period=period, source='STITCHED', **custom)
+    forward = svc.get(period=period, source='FORWARD', **custom)
+    series = svc.get(period=period, source='STITCHED', series=True, **custom)
+    assert forward['status'] == 'NO_COMPARABLE_SAMPLE'
+    assert reports['status'] == 'READY'
+    expected_days = [d for d in days if reports['range']['start'] <= d <= cut]
+    assert reports['common_dates'] == [d for d in expected_days if d <= days[-5] and d != gap]
+    assert reports['common_count'] == len(reports['common_dates'])
+    assert series['source_version'] == reports['source_version']
+    assert series['common_dates'] == reports['common_dates']
+    for row in reports['items']:
+        idx = first_indices[row['program_id']]
+        coverage = row['coverage']
+        n_hist = sum(day < days[idx] for day in expected_days)
+        assert coverage['source_counts'] == {
+            'HISTORICAL_RANGE': n_hist,
+            'FORWARD': len(expected_days) - n_hist - int(row['program_id'] == ids[0] and gap in expected_days),
+        }
+        assert coverage['compared_count'] == reports['common_count']
+        assert coverage['historical_run_ids'] == ([row['program_id']] if n_hist else [])
+    assert reports['items'][0]['coverage']['missing_publication_dates'] == ([gap] if gap in expected_days else [])
+    if gap in expected_days:
+        assert reports['items'][0]['portfolio']['unknown_from'] == gap
+        assert reports['items'][0]['portfolio']['reason'] == 'PUBLICATION_MISSING_IN_SCOPE'
+    if handoff_day in expected_days:
+        assert handoff_day in reports['common_dates']
+        assert reports['items'][-1]['portfolio']['status'] == 'READY'
+        assert reports['items'][-1]['coverage']['source_excluded_date_count'] == 0
+    assert reports['common_excluded_arm_count'] == 0
+
+
+@pytest.mark.parametrize('problem', ['tampered_hash', 'ordinary_unknown', 'duplicate_header'])
+def test_unverified_handoff_cannot_be_replaced_by_an_archive(problem):
+    prefixes = {'evidence': 'verified immutable list chain'}
+    header = dict(version(), version_status='PUBLISHED', source='UNKNOWN',
+                  declared_data_source='HISTORICAL_STATE_HANDOFF', historical_prefixes=prefixes,
+                  historical_prefixes_sha256=canonical_json_sha256(prefixes))
+    headers = [header]
+    if problem == 'tampered_hash':
+        header['historical_prefixes_sha256'] = 'tampered'
+    elif problem == 'ordinary_unknown':
+        header['declared_data_source'] = None
+    else:
+        headers.append(dict(header, list_version_id='other-header'))
+    historical = dict(version(), list_version_id='archive-version', source='HISTORICAL_RANGE')
+    assert stitched_comparison.resolve_handoff_collisions(headers, [historical]) == (headers, [])
+
+
+def test_stitched_portfolio_keeps_the_first_exit_failure_across_later_gaps():
+    class ExitFailureReader(Reader):
+        def load(self, **kwargs):
+            raw = super().load(**kwargs)
+            row = next(r for r in raw['prices'] if r['symbol'] == 'A' and str(r['trade_date']) == '2026-10-05')
+            row['down_limit'] = 11
+            return raw
+
+    repo = Repo()
+    repo.versions = [version(f'2026-10-0{day}', pid) for day in range(1, 6) for pid in ('p', 'q')]
+    repo.versions.append(dict(version('2026-10-07'), source='UNKNOWN'))
+    svc = ComparisonService(repo, ExitFailureReader(), ComparisonCache(),
+                            lambda: datetime(2026, 10, 12, 16, tzinfo=CN))
+    result = svc.get(**{**ARGS, 'end': '2026-10-08'}, source='STITCHED')
+    assert result['items'][0]['portfolio']['reason'] == 'EXIT_NOT_EXECUTABLE'
+    assert result['items'][0]['portfolio']['unknown_from'] == '2026-10-05'
+    assert result['items'][0]['benchmark_portfolio']['reason'] == 'PUBLICATION_MISSING_IN_SCOPE'
+    assert result['items'][0]['benchmark_portfolio']['unknown_from'] == '2026-10-06'
 
 
 def test_empty_common_never_ranks_different_periods_and_own_is_explicit():
@@ -213,11 +339,14 @@ def test_tracking_preserves_raw_price_basis_separate_from_fixed_adjusted_basis()
 def test_no_publication_in_selected_source_is_not_zero_return_and_is_not_a_missing_publication():
     repo = Repo()
     repo.versions[0]['source'] = 'REPLAY'
-    result = service(repo).get(**ARGS)
+    result = service(repo).get(**ARGS, source='STITCHED')
     p = result['items'][0]
     assert p['coverage']['source_excluded_date_count'] == 1
     assert p['coverage']['missing_publication_count'] == 4
     assert p['portfolio']['status'] == 'NOT_EVALUATED' and p['portfolio']['total_return_bps'] is None
+    assert p['portfolio']['reason'] == 'NO_PUBLICATIONS_IN_SCOPE'
+    assert p['portfolio']['unknown_from'] is None
+    assert p['benchmark_portfolio']['unknown_from'] is None
 
 
 def test_unknown_publication_source_cannot_hide_duplicate_identity_or_be_cash():

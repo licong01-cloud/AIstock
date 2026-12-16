@@ -43,7 +43,7 @@ def comparison_args(status: Literal['ENABLED', 'PAUSED', 'DRAFT', 'ARCHIVED', 'A
                     program_ids: str = Query('', max_length=3400),
                     period: Literal['5', '10', '20', '60', '120', 'YTD', 'ALL', 'CUSTOM'] = '60',
                     start: date | None = None, end: date | None = None,
-                    source: Literal['FORWARD', 'REPLAY', 'ALL', 'UNKNOWN'] = 'FORWARD',
+                    source: Literal['STITCHED', 'FORWARD', 'REPLAY', 'ALL', 'UNKNOWN'] = 'STITCHED',
                     binding: Literal['CURRENT', 'ALL'] = 'CURRENT',
                     sample: Literal['COMMON', 'OWN'] = 'COMMON',
                     buy_bps: float = Query(.95, ge=0, le=1000),
