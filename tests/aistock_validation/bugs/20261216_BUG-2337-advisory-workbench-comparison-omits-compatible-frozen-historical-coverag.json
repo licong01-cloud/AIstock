@@ -42,22 +42,36 @@
   "evidence_uris": [],
   "expected": "Both comparison endpoints use verified non-overlapping cohorts and expose genuine gaps.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/routers/advisory_workbench.py",
+      "backend/services/advisory_workbench/comparison_repository.py",
+      "backend/services/advisory_workbench/comparison_service.py",
+      "backend/services/advisory_workbench/stitched_comparison.py",
+      "backend/tests/advisory_workbench/test_api.py",
+      "backend/tests/advisory_workbench/test_comparison_service.py",
+      "backend/tests/advisory_workbench/test_range_comparison.py",
+      "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/ComparisonFilters.tsx",
+      "frontend/src/lib/api/advisoryComparison.ts",
+      "tests/aistock_validation/bugs/20261216_BUG-2337-advisory-workbench-comparison-omits-compatible-frozen-historical-coverag.json"
+    ],
     "added_files": [
       "backend/services/advisory_workbench/stitched_comparison.py"
     ],
     "changed_files": [
-      "backend/services/advisory_workbench/comparison_service.py",
-      "backend/services/advisory_workbench/comparison_repository.py",
-      "backend/services/advisory_workbench/range_comparison.py",
       "backend/routers/advisory_workbench.py",
+      "backend/services/advisory_workbench/comparison_repository.py",
+      "backend/services/advisory_workbench/comparison_service.py",
+      "backend/services/advisory_workbench/stitched_comparison.py",
+      "backend/tests/advisory_workbench/test_api.py",
+      "backend/tests/advisory_workbench/test_comparison_service.py",
+      "backend/tests/advisory_workbench/test_range_comparison.py",
       "frontend/src/components/advisory/workbench/Comparison.tsx",
       "frontend/src/components/advisory/workbench/ComparisonFilters.tsx",
       "frontend/src/lib/api/advisoryComparison.ts",
-      "backend/tests/advisory_workbench/test_comparison_service.py",
-      "backend/tests/advisory_workbench/test_range_comparison.py",
-      "backend/tests/advisory_workbench/test_api.py"
+      "tests/aistock_validation/bugs/20261216_BUG-2337-advisory-workbench-comparison-omits-compatible-frozen-historical-coverag.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/advisory_workbench/comparison_service.py",
@@ -240,11 +254,15 @@
       "Deployment readback also checks /api/v1/advisory/workbench/comparison?period=60&source=STITCHED and its series endpoint against the same snapshot; the catalog health probe is the supported Advisory options route."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
-    "inference_basis": "planned_scope",
+    "inference_basis": "actual_changed_files",
     "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
