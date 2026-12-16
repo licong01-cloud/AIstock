@@ -205,4 +205,3 @@ def project_history(repo, runs, bindings, first_forward, calendar_days, start, e
         items.extend(dict(row, program_id=version['program_id'], binding_version_id=version['binding_version_id'],
                           item_state='ACTIVE') for row in rows)
     return versions, items
-
