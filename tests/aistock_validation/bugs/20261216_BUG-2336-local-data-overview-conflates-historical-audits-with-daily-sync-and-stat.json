@@ -36,20 +36,34 @@
   ],
   "expected": "Calendar-backed recent core sync status, visible historical and reference scope, bounded automatic cache refresh, and truthful statistics.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/routers/ingestion.py",
+      "backend/services/data_sync_targets.py",
+      "backend/services/local_data_management.py",
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "backend/tests/scripts/test_aistock_issue_workflow_fast.py",
+      "backend/tests/test_ingestion_data_stats_readiness_api.py",
+      "backend/tests/test_local_data_management_facade.py",
+      "frontend/src/app/local-data/page.tsx",
+      "scripts/aistock_runtime_semantics.py",
+      "tests/aistock_validation/bugs/20261216_BUG-2336-local-data-overview-conflates-historical-audits-with-daily-sync-and-stat.json"
+    ],
     "added_files": [],
     "changed_files": [
-      "backend/services/local_data_management.py",
-      "backend/services/data_sync_targets.py",
-      "backend/routers/ingestion.py",
       "backend/ingestion/tdx_scheduler.py",
-      "frontend/src/app/local-data/page.tsx",
-      "backend/tests/test_local_data_management_facade.py",
-      "backend/tests/test_ingestion_data_stats_readiness_api.py",
+      "backend/routers/ingestion.py",
+      "backend/services/data_sync_targets.py",
+      "backend/services/local_data_management.py",
       "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "backend/tests/scripts/test_aistock_issue_workflow_fast.py",
+      "backend/tests/test_ingestion_data_stats_readiness_api.py",
+      "backend/tests/test_local_data_management_facade.py",
+      "frontend/src/app/local-data/page.tsx",
       "scripts/aistock_runtime_semantics.py",
-      "backend/tests/scripts/test_aistock_issue_workflow_fast.py"
+      "tests/aistock_validation/bugs/20261216_BUG-2336-local-data-overview-conflates-historical-audits-with-daily-sync-and-stat.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/local_data_management.py",
@@ -261,11 +275,15 @@
     ],
     "health_ref": "http://127.0.0.1:8001/api/v1/health",
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
-    "inference_basis": "planned_scope",
+    "inference_basis": "actual_changed_files",
     "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
     "post_restart_effective_gate": "pending_user_restart",
-    "provisional": true,
+    "provisional": false,
+    "runtime_identity_match": "pending",
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
