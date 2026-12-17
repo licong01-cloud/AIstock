@@ -288,6 +288,7 @@ export type CreateAdvisoryProgramPayload = {
   exit_price_basis?: string;
   review_schedule?: JsonObject;
   universe_selection?: AdvisoryUniverseSelection;
+  selection_controls?: SelectionControlsInput;
   created_by?: string;
   status?: string;
 };
@@ -309,6 +310,39 @@ export type AdvisoryBindingPayload = {
   target_count?: number;
   runtime_config_json?: JsonObject;
   universe_selection?: AdvisoryUniverseSelection;
+  selection_controls?: SelectionControlsInput;
+};
+
+export type SelectionControlsInput = {
+  industry_blacklist: string[];
+  st_block_buy: boolean;
+  disable_hmm?: boolean;
+};
+
+type SelectionAdmission = {
+  status: "SUPPORTED" | "BLOCKED" | "ROLE_LOCKED";
+  reason_code: string;
+};
+
+export type SelectionControlsReadback = {
+  status: SelectionAdmission["status"];
+  industry_blacklist: string[];
+  successor_industry_blacklist?: string[];
+  st_enabled: boolean;
+  st_actions: string[];
+  binding_version_id?: string | null;
+  profile_version_id?: string | null;
+  profile_sha256?: string | null;
+  hmm: {
+    enabled: boolean;
+    successor_enabled?: boolean;
+    successor_snapshot_id?: string | null;
+    successor_preset?: string | null;
+    model_config_id: string | null;
+    snapshot_id: string | null;
+    preset: string | null;
+    admission: Record<"DB_HISTORICAL" | "DATASET_FILES", SelectionAdmission>;
+  };
 };
 
 export type AdvisoryBindingApplyPayload = {

@@ -7,8 +7,9 @@ from backend.services.simulation_runtime.localsim_replay_recovery import (
     LocalSimReplayRecoverRequestV1, LocalSimReplayRecoveryCheckV1,
 )
 
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -21,6 +22,7 @@ from backend.services.miniqmt_execution_runtime import (
     default_miniqmt_execution_runtime_repository,
 )
 from backend.services.miniqmt_execution_runtime.kernel_diagnostics import KernelDiagnosticsReadServiceV1
+from backend.services.simulation_data.trading_calendar import TradeCalendarProvider
 from backend.services.simulation_runtime import SimulationBrokerBackend, SimulationDailyRunStatus
 from backend.services.simulation_runtime.models import OperatorCommand
 from backend.services.simulation_runtime.localsim_cutover_readiness import LocalSimCutoverReadiness
@@ -327,6 +329,18 @@ def get_localsim_cutover_readiness(
         _raise_localsim_http(exc)
 
 
+@router.get("/localsim/selection-controls")
+def get_localsim_selection_controls(
+    package_id: str,
+    profile_version_id: str | None = None,
+    service: LocalSimProductControlPlaneService = Depends(get_localsim_product_service),
+) -> dict[str, Any]:
+    try:
+        return service.authority.selection_controls(package_id, profile_version_id)
+    except TradingCoreError as exc:
+        _raise_localsim_http(exc)
+
+
 @router.post("/localsim/accounts", response_model=LocalSimControlResponseV1)
 def create_localsim_account(
     request: LocalSimAccountCreateRequestV1,
@@ -449,6 +463,19 @@ def create_localsim_successor_release(
     service: LocalSimProductControlPlaneService = Depends(get_localsim_product_service),
 ) -> LocalSimControlResponseV1:
     try:
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        effective = request.effective_from
+        if effective <= today or not TradeCalendarProvider().list_trading_days(effective, effective):
+            raise RuntimeConfigInvalidError(
+                "LocalSIM successor release requires a future trading date",
+                context={"reason_code": "LOCALSIM_SUCCESSOR_FUTURE_TRADING_DATE_REQUIRED"},
+            )
+        base = service.repository.get_binding(request.base_binding_id)
+        if base.effective_from is not None and effective <= base.effective_from:
+            raise RuntimeConfigInvalidError(
+                "LocalSIM successor must start after the base binding",
+                context={"reason_code": "LOCALSIM_SUCCESSOR_AFTER_BASE_REQUIRED"},
+            )
         return service.create_successor_release(account_id=account_id, request=request, created_by="aistock_api")
     except TradingCoreError as exc:
         _raise_localsim_http(exc)

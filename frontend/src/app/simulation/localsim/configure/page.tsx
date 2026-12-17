@@ -3,7 +3,14 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { localSimApi } from "@/lib/simulation/localsim/api";
-import { configRequest, loadHmmChoices, packageLabel, profileLabel, useControlCatalog, type HmmChoice } from "@/lib/simulation/localsim/control-catalog";
+import {
+  configRequest, createSuccessorRelease, packageLabel, profileLabel, successorBase, useControlCatalog,
+} from "@/lib/simulation/localsim/control-catalog";
+import {
+  SelectionControlsFields, selectionControlsDraft, useSelectionControls,
+} from "@/components/trading-console/PaperIndustryBlacklistSelector";
+import type { SelectionControlsInput } from "@/lib/api/advisory";
+import type { LocalSimAccount, LocalSimBinding } from "@/lib/simulation/localsim/types";
 import { onlyInFlightBlocker } from "@/lib/simulation/localsim/presentation";
 import { human, READ_ERROR, safeDate } from "@/lib/simulation/localsim/workbench";
 import { useLocalSimReadback } from "@/lib/simulation/localsim/use-readback";
@@ -15,20 +22,69 @@ export default function ConfigurePage(){
   const [profileId,setProfileId]=useState(""),[versionId,setVersionId]=useState("");
   const [profileName,setProfileName]=useState("日常模拟配置"),[accountName,setAccountName]=useState("日常模拟账户"),[capital,setCapital]=useState("5000000");
   const [effective,setEffective]=useState(""),[config,setConfig]=useState(configRequest()),[topK,setTopK]=useState(20),[weight,setWeight]=useState("0.1"),[commission,setCommission]=useState("3");
-  const [hmm,setHmm]=useState<HmmChoice[]>([]),[hmmError,setHmmError]=useState(""),[hmmRevision,setHmmRevision]=useState(0);
+  const [selectionDraft, setSelectionDraft] = useState<{ scope: string; value: SelectionControlsInput }>();
+  const [accounts, setAccounts] = useState<LocalSimAccount[]>([]);
+  const [accountId, setAccountId] = useState("");
+  const [base, setBase] = useState<LocalSimBinding>();
+  const [successorDate, setSuccessorDate] = useState("");
+  const [accountError, setAccountError] = useState("");
+  const [accountRevision, setAccountRevision] = useState(0);
+  const controlScope = `${catalog.packageId}:${versionId}`;
+  const controls = useSelectionControls(catalog.packageId
+    ? `/simulation-runtime/localsim/selection-controls?${new URLSearchParams(
+      versionId ? { package_id: catalog.packageId, profile_version_id: versionId } : { package_id: catalog.packageId },
+    )}`
+    : "", 0);
+  const selection = controls?.value;
+  const selectionEdit = selectionDraft?.scope === controlScope ? selectionDraft.value : undefined;
+  const savedVersion = catalog.versions.find(version => version.profile_version_id === versionId
+    && version.validation_status === "VALIDATED");
   const [error,setError]=useState(""),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
   useEffect(()=>{let valid=true;localSimApi.tradingCalendarStatus().then(c=>{
     const parts=Object.fromEntries(new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Shanghai",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).formatToParts(new Date()).map(p=>[p.type,p.value]));
-    if(valid)setEffective(c.is_trading_day&&Number(parts.hour)*60+Number(parts.minute)<550?c.as_of_date:c.next_trading_day||"");
+    if (valid) {
+      setEffective(c.is_trading_day&&Number(parts.hour)*60+Number(parts.minute)<550?c.as_of_date:c.next_trading_day||"");
+      setSuccessorDate(c.next_trading_day || "");
+    }
   }).catch(()=>{if(valid)setError(READ_ERROR);});return()=>{valid=false;};},[]);
   useEffect(()=>{setProfileId(catalog.profiles[0]?.profile_id||"");},[catalog.profiles]);
   useEffect(()=>{setVersionId(catalog.versions.find(v=>v.profile_id===profileId)?.profile_version_id||"");},[catalog.versions,profileId]);
   useEffect(()=>{const c=configRequest(catalog.versions.find(v=>v.profile_version_id===versionId));setConfig(c);let preferred:number|undefined;try{const v=JSON.parse(sessionStorage.getItem("localsim-configure-selection")||"null");if(v?.packageId===catalog.packageId&&Number.isInteger(v.topK)&&v.topK>0&&v.topK<=10000)preferred=v.topK;}catch{}setTopK(preferred||c.daily_strategy.top_k);setWeight(String(c.risk_policy.max_position_weight??""));setCommission(String(c.fee_policy.commission_bps??""));},[versionId,catalog.versions,catalog.packageId]);
-  useEffect(()=>{if(!config.hmm.enabled)return;let valid=true;loadHmmChoices().then(v=>{if(valid){setHmm(v);setHmmError("");}}).catch(()=>{if(valid)setHmmError("市场状态模型目录未读取成功；不能使用未核验的快照。");});return()=>{valid=false;};},[config.hmm.enabled,hmmRevision]);
+  useEffect(() => {
+    const controller = new AbortController();
+    setAccounts([]);
+    setAccountId("");
+    setAccountError("");
+    if (catalog.packageId) {
+      void localSimApi.listAccounts({ packageId: catalog.packageId, limit: 200, signal: controller.signal })
+        .then(page => {
+          if (page.next_cursor) throw new Error("当前策略的账户列表未完整读取");
+          if (!controller.signal.aborted) setAccounts(page.items.filter(account => ["ACTIVE", "PAUSED"].includes(account.status)));
+        }).catch(error => {
+          if (!controller.signal.aborted) setAccountError(String(error.message || error));
+        });
+    }
+    return () => controller.abort();
+  }, [catalog.packageId, accountRevision]);
+  useEffect(() => {
+    let active = true;
+    setBase(undefined);
+    if (accountId) {
+      setAccountError("");
+      void successorBase(accountId).then(binding => {
+        if (active) setBase(binding);
+      }).catch(error => { if (active) setAccountError(String(error.message || error)); });
+    }
+    return () => { active = false; };
+  }, [accountId]);
   const ready=readiness.data&&(readiness.data.ready||onlyInFlightBlocker(readiness.data))
     &&!readiness.stale&&!readiness.error&&!catalog.loading&&!catalog.error;
-  async function perform(action:()=>Promise<void>){setBusy(true);setError("");setNotice("");try{await action();}catch{setError("操作未通过原生服务验证，请刷新配置与运行状态后核对；未将失败视为成功。");}finally{setBusy(false);}}
-  const selectedHmm=hmm.find(h=>h.snapshot===config.hmm.snapshot_id);
+  async function perform(action:()=>Promise<void>){
+    setBusy(true);setError("");setNotice("");
+    try { await action(); }
+    catch (error) { setError(error instanceof Error ? error.message : String(error)); }
+    finally { setBusy(false); }
+  }
   return <main className={styles.shell}>
     <header className={styles.header}><div><h1>模拟账户创建与配置</h1><p>选择业务规则；原生服务验证冻结身份、不可变版本及生效日期。</p></div><nav className={styles.nav}><Link href="/simulation/localsim/workbench">交易工作台</Link><Link href="/simulation/localsim/replays">历史回放</Link></nav></header>
     {(error||catalog.error)&&<p role="alert" className={styles.error}>{error||catalog.error}</p>}{catalog.error&&<button className={styles.button} onClick={catalog.reload}>重新读取配置目录</button>}{notice&&<p role="status" className={styles.ready}>{notice}</p>}
@@ -43,16 +99,55 @@ export default function ConfigurePage(){
       <label className={styles.field}>目标持仓股票数<input type="number" min={1} max={10000} value={topK} onChange={e=>setTopK(Number(e.target.value))}/></label>
       <label className={styles.field}>单只股票权重上限（比例）<input type="number" min={0} max={1} step="0.01" value={weight} onChange={e=>setWeight(e.target.value)}/></label>
       <label className={styles.field}>配置佣金费率（万分之一）<input type="number" min={0} step="0.01" value={commission} onChange={e=>setCommission(e.target.value)}/></label>
-      <label className={styles.field}>市场状态模型<input type="checkbox" checked={config.hmm.enabled} onChange={e=>setConfig(c=>({...c,hmm:e.target.checked?{...c.hmm,enabled:true}:{enabled:false,snapshot_id:null,model_version:null,preset:null,state_mapping:{}}}))}/></label>
-      {config.hmm.enabled&&<><label className={`${styles.field} ${styles.wide}`}>已训练的市场状态模型<select value={config.hmm.snapshot_id||""} onChange={e=>setConfig(c=>({...c,hmm:{...c.hmm,snapshot_id:e.target.value,model_version:e.target.value,preset:hmm.find(h=>h.snapshot===e.target.value)?.presets[0]?.key||null}}))}><option value="">请选择合法模型快照</option>{config.hmm.snapshot_id&&!selectedHmm&&<option value={config.hmm.snapshot_id}>原版本冻结模型（提交时重新校验）</option>}{hmm.map(h=><option key={h.snapshot} value={h.snapshot}>{h.label}</option>)}</select></label>
-      <label className={styles.field}>市场状态信号规则<select value={config.hmm.preset||""} onChange={e=>setConfig(c=>({...c,hmm:{...c.hmm,preset:e.target.value}}))}><option value="">请选择信号规则</option>{config.hmm.preset&&!selectedHmm?.presets.some(p=>p.key===config.hmm.preset)&&<option value={config.hmm.preset}>原版本冻结信号规则</option>}{selectedHmm?.presets.map(p=><option key={p.key} value={p.key}>{p.label}</option>)}</select></label>{hmmError&&<p role="alert">{hmmError}<button onClick={()=>setHmmRevision(v=>v+1)}>重新读取模型</button></p>}</>}
-    </div><p className={styles.muted}>成交费用仍以执行政策与实际账本为准；这里不覆盖原引擎最低佣金及税费规则。</p><button className={styles.button} disabled={!ready||busy||!profileId||!Number.isInteger(topK)||topK<1||topK>10000||!weight||Number(weight)<0||Number(weight)>1||!commission||Number(commission)<0||(config.hmm.enabled&&(!config.hmm.snapshot_id||!config.hmm.preset))} onClick={()=>void perform(async()=>{
-      const p=catalog.profiles.find(v=>v.profile_id===profileId);if(!p)throw Error();
-      await localSimApi.createProfileVersion(profileId,p.version,{...config,daily_strategy:{...config.daily_strategy,top_k:topK},risk_policy:{...config.risk_policy,max_position_weight:Number(weight)},fee_policy:{...config.fee_policy,commission_bps:Number(commission)}});catalog.reload();setNotice("规则版本已通过原生验证并创建，请选择对应版本。");
-    })}>验证并创建版本</button></section>
+    </div>
+    {catalog.packageId && <SelectionControlsFields
+      key={controlScope} data={selection} error={controls?.error} draft={selectionEdit} effectiveDay={successorDate}
+      onChange={value => setSelectionDraft({ scope: controlScope, value })}
+    />}
+    {selection?.profile_sha256 && <p className={styles.muted}>规则版本 {versionId} · {selection.profile_sha256}</p>}
+    <p className={styles.muted}>成交费用仍以执行政策与实际账本为准。</p>
+    <button className={styles.button} disabled={!ready || busy || !profileId || !selection
+      || !Number.isInteger(topK) || topK < 1 || topK > 10000 || !weight || Number(weight) < 0 || Number(weight) > 1
+      || !commission || Number(commission) < 0 || (selection.hmm.enabled && !selectionEdit?.disable_hmm)}
+      onClick={() => void perform(async () => {
+        const profile = catalog.profiles.find(item => item.profile_id === profileId);
+        if (!profile || !selection) throw new Error("规则档案或选股配置尚未读回");
+        const created = await localSimApi.createProfileVersion(profileId, profile.version, {
+          ...config,
+          selection_controls: selection.status === "ROLE_LOCKED" ? undefined
+            : selectionEdit ?? selectionControlsDraft(selection),
+          daily_strategy: { ...config.daily_strategy, top_k: topK },
+          risk_policy: { ...config.risk_policy, max_position_weight: Number(weight) },
+          fee_policy: { ...config.fee_policy, commission_bps: Number(commission) },
+        });
+        if (!created.version?.profile_version_id) throw new Error("配置保存回执缺少规则版本，请刷新核对");
+        catalog.reload();
+        setNotice(`规则版本 ${created.version.profile_version_id} 已保存。选择该版本后可为账户发布后继 release。`);
+      })}>验证并创建版本</button></section>
     <section className={styles.card}><h2>创建日常模拟账户</h2><div className={styles.form}>
       <label className={styles.field}>账户名称<input value={accountName} onChange={e=>setAccountName(e.target.value)} maxLength={100}/></label><label className={styles.field}>初始资金（元）<input type="number" min="1" step="0.01" value={capital} onChange={e=>setCapital(e.target.value)}/></label>
       <label className={styles.field}>生效交易日<input value={safeDate(effective)} readOnly/></label><label className={styles.field}>绑定规则版本<select value={versionId} onChange={e=>setVersionId(e.target.value)}><option value="">请选择已验证规则</option>{catalog.versions.filter(v=>v.profile_id===profileId&&v.validation_status==="VALIDATED").map(v=><option key={v.profile_version_id} value={v.profile_version_id}>{v.label}</option>)}</select></label>
-    </div><p className={styles.muted}>执行规则由模拟盘统一绑定为 TWAP。</p><div className={styles.actions}><button className={styles.button} disabled={!ready||busy||!versionId||!effective||Number(capital)<=0||human(accountName,"")!==accountName.trim()} onClick={()=>void perform(async()=>{await localSimApi.createAccount({account_name:accountName.trim(),package_id:catalog.packageId,initial_capital:capital,runtime_profile_version_id:versionId,effective_from:effective});await readiness.refresh();setNotice("模拟账户已创建。");})}>创建模拟账户</button><Link href="/simulation/localsim/workbench">查看账户与资产</Link></div></section></div>
+    </div><p className={styles.muted}>执行规则由模拟盘统一绑定为 TWAP。</p><div className={styles.actions}><button className={styles.button} disabled={!ready||busy||!savedVersion||!selection||selection.hmm.enabled||!effective||Number(capital)<=0||human(accountName,"")!==accountName.trim()} onClick={()=>void perform(async()=>{await localSimApi.createAccount({account_name:accountName.trim(),package_id:catalog.packageId,initial_capital:capital,runtime_profile_version_id:versionId,effective_from:effective});await readiness.refresh();setAccountRevision(value => value + 1);setNotice("模拟账户已创建。");})}>创建模拟账户</button><Link href="/simulation/localsim/workbench">查看账户与资产</Link></div></section>
+    <section className={styles.card}>
+      <h2>发布账户后继 release</h2>
+      <div className={styles.form}>
+        <label className={styles.field}>账户<select value={accountId} onChange={event => { setBase(undefined); setAccountId(event.target.value); }}>
+          <option value="">请选择账户</option>
+          {accounts.map(account => <option key={account.account_id} value={account.account_id}>{account.account_name}</option>)}
+        </select></label>
+        <label className={styles.field}>后继生效交易日<input type="date" value={successorDate} onChange={event => setSuccessorDate(event.target.value)} /></label>
+      </div>
+      {accountError && <p role="alert">{accountError}</p>}
+      {base && <p>承接 release {base.release_id} · 计划于 {safeDate(successorDate)} 应用规则 {savedVersion?.profile_version_id || "未选择"}</p>}
+      {selection?.hmm.enabled && <p role="status">当前规则配置启用了 HMM。请保存关闭 HMM 的新规则版本后再发布。</p>}
+      <button className={styles.button} disabled={!ready || busy || !base || !accountId || !savedVersion || !selection || selection.hmm.enabled || !successorDate}
+        onClick={() => void perform(async () => {
+          if (!base || !savedVersion) throw new Error("缺少承接绑定或已验证规则版本");
+          const result = await createSuccessorRelease(accountId, base, savedVersion.profile_version_id, successorDate);
+          if (!result.release?.release_id || !result.binding?.effective_from) throw new Error("后继 release 回执不完整，请刷新核对");
+          setBase(result.binding);
+          setNotice(`账户后继 release ${result.release.release_id} 已登记，生效交易日 ${result.binding.effective_from}。`);
+        })}>发布后继 release</button>
+    </section></div>
   </main>;
 }

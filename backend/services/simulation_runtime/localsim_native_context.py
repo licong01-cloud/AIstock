@@ -40,6 +40,9 @@ def selection_config_from_localsim_profile(
             auto_compute=False,
             manual_snapshot_required=True,
         )
+    selection_risk = dict(config.risk_policy)
+    if config.selection_controls_version is not None:
+        selection_risk.pop("max_position_weight", None)
     payload = {
         "runtime_profile": {
             "selection": {
@@ -49,7 +52,7 @@ def selection_config_from_localsim_profile(
             },
             "industry_blacklist": list(dict.fromkeys((*daily.industry_filters, *daily.sector_filters))),
             "hmm": hmm,
-            "risk_policy": config.risk_policy,
+            "risk_policy": selection_risk,
         },
         "selection_artifact_config": {"auto_generate": True, "pit_mode": "PREVIOUS_TRADING_DAY_CLOSE"},
     }

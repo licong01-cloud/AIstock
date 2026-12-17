@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
+from backend.services.selection_center.runtime_profile import SELECTION_CONTROLS_VERSION, SelectionControlsInput
 from backend.services.selection_center.canonical_pit_runtime import (
     CANONICAL_PIT_RUNTIME_PROFILE_KEY,
     validate_canonical_pit_runtime_profile,
@@ -81,6 +82,9 @@ class _LocalSimPitProfile(BaseModel):
         payload = handler(self)
         if self.canonical_pit_authority_profile is None:
             payload.pop(CANONICAL_PIT_RUNTIME_PROFILE_KEY, None)
+        for field_name in ("selection_controls_version", "selection_controls"):
+            if payload.get(field_name) is None:
+                payload.pop(field_name, None)
         return payload
 
     @model_validator(mode="after")
@@ -104,6 +108,7 @@ class LocalSimRuntimeProfileConfigV1(_LocalSimPitProfile):
     runtime_variant_id: str | None = None
     runtime_variant_hash: str | None = None
     runtime_variant_materialized_config: dict[str, Any] | None = None
+    selection_controls_version: Literal["selection_runtime_controls_v1"] | None = None
     notes: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -131,6 +136,7 @@ class LocalSimRuntimeProfileConfigRequestV1(_LocalSimPitProfile):
     schema_version: Literal["localsim_runtime_profile_config_request_v1"] = (
         "localsim_runtime_profile_config_request_v1"
     )
+    selection_controls: SelectionControlsInput | None = None
     daily_strategy: LocalSimDailyStrategyConfigV1
     hmm: LocalSimHmmConfigV1
     risk_policy: dict[str, Any]
@@ -155,10 +161,17 @@ class LocalSimRuntimeProfileConfigRequestV1(_LocalSimPitProfile):
         return self
 
     def materialize(self, *, runtime_variant_materialized_config: dict[str, Any] | None) -> LocalSimRuntimeProfileConfigV1:
+        controls = self.selection_controls
+        daily_strategy = self.daily_strategy
+        if controls is not None:
+            daily_strategy = daily_strategy.model_copy(
+                update={"industry_filters": tuple(controls.industry_blacklist), "sector_filters": ()},
+            )
         return LocalSimRuntimeProfileConfigV1(
-            daily_strategy=self.daily_strategy,
+            daily_strategy=daily_strategy,
             hmm=self.hmm,
-            risk_policy=self.risk_policy,
+            risk_policy=controls.selection_risk(self.risk_policy) if controls else self.risk_policy,
+            selection_controls_version=SELECTION_CONTROLS_VERSION if controls else None,
             fee_policy=self.fee_policy,
             runtime_variant_id=self.runtime_variant_id,
             runtime_variant_hash=self.runtime_variant_hash,

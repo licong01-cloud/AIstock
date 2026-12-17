@@ -1,0 +1,57 @@
+# 荐股与 LocalSIM 选择配置 · Phase 1 · F2
+
+## 背景
+
+双端已有版本化配置和共享选股核。任务书将运行期 SW2、附加 ST 禁买与 HMM 准入状态纳入计划配置。
+
+## 范围
+
+新增配置和后继版本，实际绑定与规则读回，按来源说明 HMM 阻断，角色策略只读。
+
+## 非目标
+
+手工个股名单、持仓强退、HMM 启用和历史文件适配、模型训练或运行进程变更属于其他任务。
+
+## 架构
+
+服务端以 SelectionRuntimeProfile 解释选股值。新增字段保存于现有绑定或规则 JSON。共用控件获取现行值与来源准入。
+
+## API/DB/UI/MCP 契约
+
+选择配置读端返回真实版本、准入状态与原因代码。新版本继续使用原有绑定与 release API，行业列表显式收敛为 SW2。ST 附加层使用 st_pit 与 block_buy，账户权重单独保存。HMM 新增启用需要后续逐日权威。旧版读回保持冻结身份。
+
+## Design Acceptance Index
+
+- F-001（A01）行业模式、规范 SW2、双列表清空与旧别名。
+- F-002（A02）附加 ST 禁买与 canonical PIT、账户权重独立。
+- F-003（A03）HMM 真值与来源准入、手动 review、角色锁。
+- F-005（A05）后继版本生效、并发校验及旧配置与回执身份。
+
+## 实施方案
+
+荐股创建原子保存初始绑定，应用时比较已读版本，手动 review 继承绑定。LocalSIM 在规则保存与账户后继 release 分别显示回执。两个页面共用目录与筛选控件。
+
+## 验证方案
+
+直接 pytest 校验共享选择契约、两个控制面和旧配置兼容。Phase 1 专项验收文件归档于 X:/AIstock_temp/LOCALSIM/ 下的 test_selection_controls_phase1.py，SHA-256 为 6711b994580c423eaabb04576e7ac441c1fba548e18ddf0c1adae2895e11c1f8。PR CI 继续执行直接相关的正式计划。前端 tsc 与 Next.js build 校验组件/API 类型。CI 与独立 Gemini Pro 审核绑定到 PR HEAD。
+
+## Design Acceptance Matrix
+
+| design_item | implementation_refs | test_or_evidence | status | gap_or_exception |
+| --- | --- | --- | --- | --- |
+| F-001 | runtime_profile.py, PaperIndustryBlacklistSelector.tsx | pytest X:/AIstock_temp/LOCALSIM/test_selection_controls_phase1.py, npm run build | PASS | 无 |
+| F-002 | localsim_native_context.py, advisory_program.py | artifact: X:/AIstock_temp/LOCALSIM/test_selection_controls_phase1.py | PASS | 无 |
+| F-003 | localsim_product_authority.py, AdvisoryManagement.tsx | artifact: X:/AIstock_temp/LOCALSIM/test_selection_controls_phase1.py, npx tsc --noEmit | PASS | 无 |
+| F-005 | advisory_program.py, localsim_runtime_profile.py | pytest backend/tests/simulation_runtime/test_localsim_runtime_profile.py | PASS | 无 |
+
+## 发布与回滚
+
+发布后继绑定和账户 release 时固定未来交易日。回滚通过新后继恢复旧配置。历史读取使用原版本、日期及凭证。
+
+## 风险
+
+区别显式空名单和原字段缺失。模型登记、历史证据与客户端发布分别验证。失败原因显式返回。
+
+## 生产门禁
+
+零 DDL。CI 与独立审核通过后合入。生产加载与运行验收由用户另行触发。

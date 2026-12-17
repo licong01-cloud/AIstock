@@ -173,6 +173,8 @@ export type TradingCalendarStatus = {
 };
 
 export type RuntimeProfileConfigRequest = {
+  selection_controls?: import("@/lib/api/advisory").SelectionControlsInput;
+  canonical_pit_authority_profile?: JsonObject;
   schema_version: "localsim_runtime_profile_config_request_v1";
   daily_strategy: {
     strategy_id: string;
