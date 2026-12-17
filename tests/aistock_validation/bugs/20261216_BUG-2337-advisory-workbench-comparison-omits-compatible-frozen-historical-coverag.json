@@ -18,7 +18,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2337",
-  "closed_at": null,
+  "closed_at": "2026-12-17T06:20:38.533784Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -220,8 +220,8 @@
   },
   "first_seen_at": "2026-12-16T17:55:43.129611Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "ea14360f18a98cb485e688da2f7041cdd2d78b85",
+  "fixed_at": "2026-12-16T19:00:03Z",
   "github_issue_number": 7650,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7650",
   "last_seen_at": "2026-12-16T17:55:43.129611Z",
@@ -229,6 +229,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7651",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -260,9 +261,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock/tmp/issue_workflow/BUG-2337/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2337",
+      "business_smoke_semantic": {
+        "contract_id": "object_liveness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "c594789ce35850ed8ca366064f1630e63f981411e6078695c4c55ebf332ae93e",
+      "contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+      "expected_identity": "ea14360f18a98cb485e688da2f7041cdd2d78b85",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-17T06:16:36.848829Z",
+      "mode": "read_only",
+      "observed_identity": "3c9c4002b62ddf4ff41fbb1910e69dc6052bf8a6",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "8f48f2713868d4e840e852f46bb4e22ab4ad749ff7c7f151567bf9ad62cc74fb",
+      "receipt_sha256": "74936e3d626b8d5066fc0e30f45796cedaa4e3296ea7c45f9dfee3136fc21e2c",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "5034055a49e209900c8dccc7fa63b021eee29d5de86cb0787fdf6a8e7736d305",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -272,7 +296,31 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P0",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2337",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "7f4ba79f2c5df0e3",
+    "recorded_at": "2026-12-16T19:01:26.254283Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "40c91b254c6846e628e5464ef9fbc3404929314b",
+    "source_merge_commit": "ea14360f18a98cb485e688da2f7041cdd2d78b85",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7651",
+    "validation_evidence": [
+      "python -m nox -s l0 -> passed (0 blocking guardrail findings)",
+      "python -m pytest -q backend/tests/advisory_workbench -p no:cacheprovider -> passed (184 passed, 1 skipped)",
+      "GitHub AIstock CI run 49875852658 -> passed for 40c91b254c6846e628e5464ef9fbc3404929314b",
+      "Gemini-4-Pro independent R2 REV_ENG_ADVISORY_DEC7_REPLAY_AND_60D_FIX_D376C4 -> PASS for 40c91b254c6846e628e5464ef9fbc3404929314b"
+    ],
+    "validation_evidence_digest": "e5cd0851f042a32344da73ecab1464a9b4078af596497504846cc3c8fb4ec847"
+  },
+  "status": "verified",
   "suspected_modules": [
     "advisory"
   ],
@@ -328,6 +376,14 @@
     ],
     "visual_acceptance_required": true
   },
+  "validation_evidence": [
+    "python -m nox -s l0 -> passed (0 blocking guardrail findings)",
+    "python -m pytest -q backend/tests/advisory_workbench -p no:cacheprovider -> passed (184 passed, 1 skipped)",
+    "GitHub AIstock CI run 49875852658 -> passed for 40c91b254c6846e628e5464ef9fbc3404929314b",
+    "Gemini-4-Pro independent R2 REV_ENG_ADVISORY_DEC7_REPLAY_AND_60D_FIX_D376C4 -> PASS for 40c91b254c6846e628e5464ef9fbc3404929314b",
+    "post-restart-verify for backend-main and exact source PR merge SHA -> passed",
+    "Live Advisory browser and 60-session STITCHED summary/series: READY, 7 arms, 10 common dates through 2026-12-07, equal source_version; R2719 53 HISTORICAL_RANGE + 7 FORWARD, SingleAlpha 7 publication gaps -> passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
