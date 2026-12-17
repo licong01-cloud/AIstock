@@ -15,7 +15,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2336",
-  "closed_at": null,
+  "closed_at": "2026-12-17T06:21:08.128269Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -282,10 +282,32 @@
     "planned_target_ids": [
       "backend-main"
     ],
-    "post_restart_effective_gate": "pending_user_restart",
-    "post_restart_receipt_ref": null,
+    "post_restart_effective_gate": "passed",
+    "post_restart_receipt_ref": "F:/Dev/AIstock/tmp/issue_workflow/BUG-2336/post-restart-verify.json",
+    "post_restart_receipt_summary": {
+      "bug_id": "BUG-2336",
+      "business_smoke_semantic": {
+        "contract_id": "local_data_freshness",
+        "reason": null,
+        "verdict": "passed"
+      },
+      "catalog_sha256": "c594789ce35850ed8ca366064f1630e63f981411e6078695c4c55ebf332ae93e",
+      "contract_digest": "559d144bb2757f7df8a8a3dce716fc8e0c8f82b85dd1115eedf3cbd6a0c43784",
+      "expected_identity": "3c9c4002b62ddf4ff41fbb1910e69dc6052bf8a6",
+      "expected_terminal_outcome_digest": null,
+      "generated_at": "2026-12-17T06:16:38.166042Z",
+      "mode": "read_only",
+      "observed_identity": "3c9c4002b62ddf4ff41fbb1910e69dc6052bf8a6",
+      "post_restart_effective_gate": "passed",
+      "probe_evidence_digest": "7bb42c6b2b711cec69bfb9b3083cba52c03cff9f52baf79355f23eae762e31af",
+      "receipt_sha256": "0324262b278e986dcfbe226daac4c8639cb425c5967908f0e7cfca7ce23abc04",
+      "response_content_persisted": false,
+      "runtime_identity_proof_digest": "9ebd53ac303f3df3f92454b11cb59492dcbd67a5db8729a54d01f6c7b6adeb9b",
+      "schema_version": "aistock_post_restart_verify_receipt_summary_v1",
+      "target_id": "backend-main"
+    },
     "provisional": false,
-    "runtime_identity_match": "pending",
+    "runtime_identity_match": true,
     "runtime_impact": "backend",
     "schema_version": "aistock_bug_runtime_contract_v1",
     "target_id": "backend-main",
@@ -318,7 +340,7 @@
     ],
     "validation_evidence_digest": "ad85b606d9eb34bd645967a8bec234cfdc0a5439a414ee6a8d8bc3d83ffae59f"
   },
-  "status": "fixed_source_pending_user_restart",
+  "status": "verified",
   "suspected_modules": [
     "local_data"
   ],
@@ -367,7 +389,9 @@
   "validation_evidence": [
     "python -m nox -s l0 -> passed",
     "rtk pytest backend/tests/test_local_data_management_facade.py backend/tests/test_data_sync_targets.py backend/tests/test_ingestion_data_stats_readiness_api.py -q -p no:cacheprovider -> 40 passed",
-    "git diff --check -> passed"
+    "git diff --check -> passed",
+    "post-restart-verify for backend-main and exact source PR merge SHA -> passed",
+    "Live /local-data browser + GET overview: green, 9540 history, recent 0/0, and 11 snapshots have newer source audits; minute latest 1252080. Scheduled cache hook and stats readiness tests 18 passed -> passed"
   ],
   "verification_budget": {
     "budget": "standard",
