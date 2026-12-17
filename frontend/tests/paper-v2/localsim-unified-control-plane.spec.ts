@@ -1,6 +1,8 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { SELECTION_CONTROLS_VERSION } from "../../src/lib/api/advisory";
+import { mockSw2Directory, selectionControlsReadback } from "./selection-controls-fixtures";
 
 
 const account = {
@@ -46,6 +48,11 @@ const profileVersion = {
   created_at: account.created_at,
 };
 
+const selectionBaseBinding = {
+  binding_id: "simbind_selection_base", release_id: "srr_selection_base",
+  approval_state: "SIM_PASSED", effective_to: null,
+};
+
 const replay = {
   schema_version: "localsim_replay_job_v1",
   replay_job_id: "lsreplay_ui_contract",
@@ -79,7 +86,9 @@ const readiness = {
 };
 
 type MockState = {
-  readiness?: typeof readiness;
+  readiness?: typeof readiness & { selection_controls_version?: string };
+  selectionProfile?: typeof profileVersion;
+  savedSelectionProfile?: typeof profileVersion;
   readinessStatus?: number;
   readinessGate?: () => Promise<void>;
   packagesStatus?: number;
@@ -131,7 +140,7 @@ async function mockLocalSimApi(page: Page, requests: Array<{ method: string; pat
         package_id: account.package_id,
         package_name: "UI Contract Package",
         package_status: "ACTIVE",
-      }] });
+      }, ...(state.selectionProfile ? [{ package_id: "pkg_r2719", package_name: "R2719", package_status: "ACTIVE" }] : [])] });
     }
     if (method === "GET" && path === "/trading-calendar/status") {
       return json(route, {
@@ -146,8 +155,27 @@ async function mockLocalSimApi(page: Page, requests: Array<{ method: string; pat
       });
     }
     if (method === "GET" && path === "/simulation-runtime/localsim/accounts") return json(route, list([account]));
-    if (method === "GET" && path === "/simulation-runtime/localsim/runtime-profiles") return json(route, list([profile]));
-    if (method === "GET" && path === `/simulation-runtime/localsim/runtime-profiles/${profile.profile_id}/versions`) return json(route, list([profileVersion]));
+    if (method === "GET" && path === "/simulation-runtime/localsim/runtime-profiles") {
+      return json(route, list(url.searchParams.get("package_id") === "pkg_r2719" ? [] : [profile]));
+    }
+    if (method === "GET" && path === `/simulation-runtime/localsim/runtime-profiles/${profile.profile_id}/versions`) {
+      const versions = [state.selectionProfile ?? profileVersion];
+      if (state.savedSelectionProfile) versions.push(state.savedSelectionProfile);
+      return json(route, list(versions));
+    }
+    if (method === "POST" && path === `/simulation-runtime/localsim/runtime-profiles/${profile.profile_id}/versions` && state.selectionProfile) {
+      state.savedSelectionProfile = { ...profileVersion, profile_version_id: "rule-successor", version_no: 2 };
+      return json(route, { profile, version: state.savedSelectionProfile });
+    }
+    if (state.selectionProfile && method === "GET" && path === `/simulation-runtime/localsim/accounts/${account.account_id}/bindings`) {
+      return json(route, list([selectionBaseBinding]));
+    }
+    if (state.selectionProfile && method === "POST" && path === `/simulation-runtime/localsim/accounts/${account.account_id}/successor-releases`) {
+      return json(route, {
+        release: { release_id: "srr_selection_successor" },
+        binding: { binding_id: "simbind_selection_successor", release_id: "srr_selection_successor", effective_from: "2026-09-01" },
+      });
+    }
     if (method === "GET" && path === `/strategy-packages/${account.package_id}/execution-policies`) {
       return json(route, { ok: true, execution_policies: [{
         policy_id: "execpol_ui_contract",
@@ -182,6 +210,96 @@ async function mockLocalSimApi(page: Page, requests: Array<{ method: string; pat
     return json(route, { detail: { code: "UNMOCKED", message: `${method} ${path}` } }, 404);
   });
 }
+
+test("LocalSIM Phase 1 saves a successor rule with SW2, ST and explicit HMM disable", async ({ page }) => {
+  test.setTimeout(60_000);
+  const requests: Array<{ method: string; path: string; body?: unknown }> = [];
+  const dialogs: string[] = [];
+  page.on("dialog", async (dialog) => { dialogs.push(dialog.message()); await dialog.dismiss(); });
+  await mockLocalSimApi(page, requests, {
+    readiness: { ...readiness, selection_controls_version: SELECTION_CONTROLS_VERSION },
+    selectionProfile: {
+      ...profileVersion,
+      config_json: {
+        daily_strategy: {
+          strategy_id: "selection", strategy_version: "v1", top_k: 20,
+          industry_filters: ["801125.SI"], sector_filters: ["801181.SI"], parameters: {},
+        },
+        risk_policy: { max_position_weight: 0.17 },
+        fee_policy: { commission_bps: 3 },
+        hmm: { enabled: true, snapshot_id: "snapshot-exact", model_version: "snapshot-exact", preset: "preset_A" },
+      },
+    },
+  });
+  await mockSw2Directory(page);
+  await page.route("**/api/v1/simulation-runtime/localsim/selection-controls?*", route => {
+    const { searchParams } = new URL(route.request().url());
+    const locked = searchParams.get("package_id") === "pkg_r2719";
+    return json(route, selectionControlsReadback({
+      locked, enabled: !locked && searchParams.get("profile_version_id") === profileVersion.profile_version_id,
+      localSim: true,
+    }));
+  });
+  await page.goto("/simulation/localsim/configure");
+
+  const fields = page.getByTestId("selection-runtime-controls");
+  await expect(fields).toContainText(/snapshot-exact.*preset_A/);
+  await expect(fields).toContainText("历史文件适配器未就绪");
+  await expect(page.getByRole("button", { name: "创建模拟账户" })).toBeDisabled();
+  const releaseSection = page.locator("section").filter({ has: page.getByRole("heading", { name: "发布账户后继 release" }) });
+  await releaseSection.locator("select").selectOption(account.account_id);
+  await expect(releaseSection).toContainText(`承接 release ${selectionBaseBinding.release_id}`);
+  const publish = releaseSection.getByRole("button", { name: "发布后继 release" });
+  await expect(publish).toBeDisabled();
+  const mode = fields.getByLabel("名单模式");
+  await mode.selectOption("default");
+  await expect(fields).toContainText("新版本名单 801181.SI");
+  await mode.selectOption("off");
+  await expect(fields.getByText("新版本名单", { exact: false })).toHaveCount(0);
+  await fields.getByRole("checkbox", { name: "附加 ST 禁买" }).check();
+  await expect(fields).toContainText("全局 canonical PIT 资格始终生效");
+
+  const legacyFee = page.getByRole("alert").filter({ hasText: "commission_bps" });
+  await expect(legacyFee).toBeVisible();
+  await page.getByRole("button", { name: "移除新版本的旧费用字段" }).click();
+  await expect(legacyFee).toHaveCount(0);
+  const save = page.getByRole("button", { name: "验证并创建版本" });
+  await expect(save).toBeDisabled();
+  await fields.getByRole("checkbox", { name: "在后继版本关闭 HMM" }).check();
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect(page.getByText(/规则版本 rule-successor 已保存/)).toBeVisible();
+  expect(requests.filter(request => request.method === "POST")).toMatchObject([{
+    path: `/simulation-runtime/localsim/runtime-profiles/${profile.profile_id}/versions`,
+    body: {
+      expected_profile_version: profile.version,
+      config: {
+        selection_controls: { industry_blacklist: [], st_block_buy: true, disable_hmm: true },
+        risk_policy: { max_position_weight: 0.17 },
+      },
+    },
+  }]);
+
+  await expect(publish).toBeDisabled();
+  await page.getByLabel("绑定规则版本").selectOption("rule-successor");
+  await expect(publish).toBeEnabled();
+  await publish.click();
+  await expect(page.getByText(/release srr_selection_successor 已登记，生效交易日 2026-09-01/)).toBeVisible();
+  expect(requests.filter(request => request.method === "POST").at(-1)).toMatchObject({
+    path: `/simulation-runtime/localsim/accounts/${account.account_id}/successor-releases`,
+    body: {
+      base_binding_id: selectionBaseBinding.binding_id,
+      base_release_id: selectionBaseBinding.release_id,
+      runtime_profile_version_id: "rule-successor",
+      effective_from: "2026-09-01",
+    },
+  });
+
+  await page.locator('select:has(option[value="pkg_r2719"])').selectOption("pkg_r2719");
+  await expect(fields.getByLabel("名单模式")).toBeDisabled();
+  await expect(fields.getByRole("checkbox", { name: "附加 ST 禁买" })).toBeDisabled();
+  expect(dialogs).toEqual([]);
+});
 
 test("LocalSIM UI uses only the successor control plane and never calls session or scheduler mutations", async ({ page }) => {
   const requests: Array<{ method: string; path: string; body?: unknown }> = [];

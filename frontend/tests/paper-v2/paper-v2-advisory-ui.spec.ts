@@ -1,5 +1,6 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
-import { advisoryApi, type AdvisoryEntryPrice } from "../../src/lib/api/advisory";
+import { advisoryApi, SELECTION_CONTROLS_VERSION, type AdvisoryEntryPrice } from "../../src/lib/api/advisory";
+import { mockSw2Directory, selectionControlsReadback } from "./selection-controls-fixtures";
 
 test("M1 snapshot client coalesces same identity and one cancelled reader cannot abort another", async () => {
   const original = globalThis.fetch;
@@ -876,6 +877,7 @@ async function mockShellApis(page: Page, tradingDefaults: JsonObject = {}) {
 
 async function mockAdvisoryApis(page: Page, options: {
   initialProgramStatus?: string;
+  selectionControls?: boolean;
   initialLatestReviewTradeDate?: string | null;
   initialLastReviewStatus?: string | null;
   initialListVersions?: JsonObject[];
@@ -1041,7 +1043,11 @@ async function mockAdvisoryApis(page: Page, options: {
       });
     }
     if (path.endsWith("/api/v1/advisory/programs") && method === "GET") {
-      return json(route, { ok: true, programs: [currentProgram(), ...staticExtraPrograms] });
+      return json(route, {
+        ok: true,
+        programs: [currentProgram(), ...staticExtraPrograms],
+        selection_controls_version: options.selectionControls ? SELECTION_CONTROLS_VERSION : undefined,
+      });
     }
     if (path.endsWith("/api/v1/advisory/leaderboard") && method === "GET") {
       await wait(options.leaderboardDelayMs);
@@ -1484,6 +1490,66 @@ test("Advisory page renders task shell before slow leaderboard and detail endpoi
 
   expect(pageErrors).toEqual([]);
   expect(badResponses).toEqual([]);
+});
+
+test("Advisory Phase 1 saves SW2 and ST and requires consent to turn off binding HMM", async ({ page }) => {
+  const dialogs: string[] = [];
+  page.on("dialog", async (dialog) => { dialogs.push(dialog.message()); await dialog.dismiss(); });
+  await mockShellApis(page);
+  const { createBodies, applyBindingBodies, reviewBodies } = await mockAdvisoryApis(page, {
+    initialProgramStatus: "ENABLED", selectionControls: true,
+  });
+  await mockSw2Directory(page);
+  await page.route("**/api/v1/advisory/selection-controls?*", route => {
+    const { searchParams } = new URL(route.request().url());
+    const editing = Boolean(searchParams.get("program_id"));
+    const locked = searchParams.get("package_id") === "pkg_second_candidate";
+    const bindingVersion = applyBindingBodies.length ? `advb_applied_${PROGRAM_ID}` : activeBinding.binding_version_id;
+    return json(route, {
+      ...selectionControlsReadback({ locked, enabled: editing && !locked && !applyBindingBodies.length }),
+      binding_version_id: editing ? bindingVersion : null,
+    });
+  });
+  await page.goto("/paper-v2/advisory/manage");
+
+  const creation = page.getByTestId("selection-runtime-controls");
+  const mode = creation.getByLabel("名单模式");
+  await mode.selectOption("default");
+  await expect(creation).toContainText("新版本名单 801181.SI");
+  await mode.selectOption("custom");
+  await creation.getByLabel("申万二级行业").selectOption("801125.SI");
+  await expect(creation).toContainText("新版本名单 801125.SI");
+  await creation.getByRole("checkbox", { name: "附加 ST 禁买" }).check();
+  await expect(creation).toContainText("全局 canonical PIT 资格始终生效");
+  await page.getByTestId("advisory-create-program").click();
+  await expect.poll(() => createBodies.at(-1)?.selection_controls).toEqual({
+    industry_blacklist: ["801125.SI"], st_block_buy: true,
+  });
+
+  await page.getByTestId(`advisory-preview-${PROGRAM_ID}`).click();
+  await expect.poll(() => reviewBodies.length).toBe(1);
+  expect(reviewBodies[0]).not.toHaveProperty("runtime_config.runtime_profile.industry_blacklist");
+  expect(reviewBodies[0]).not.toHaveProperty("runtime_config.runtime_profile.hmm");
+
+  await page.getByTestId(`advisory-manage-strategy-${PROGRAM_ID}`).click();
+  const edit = page.getByTestId(`advisory-strategy-manager-${PROGRAM_ID}`).getByTestId("selection-runtime-controls");
+  await expect(edit).toContainText(/snapshot-exact.*preset_A/);
+  await expect(edit).toContainText("缺少逐日冻结 HMM 凭证");
+  const apply = page.getByTestId(`advisory-strategy-apply-${PROGRAM_ID}`);
+  await expect(apply).toBeDisabled();
+  await edit.getByLabel("名单模式").selectOption("off");
+  await edit.getByRole("checkbox", { name: "在后继版本关闭 HMM" }).check();
+  await apply.click();
+  await expect.poll(() => applyBindingBodies.at(-1)).toMatchObject({
+    expected_binding_version_id: activeBinding.binding_version_id,
+    effective_from_trade_date: "2026-06-11",
+    binding: { selection_controls: { industry_blacklist: [], st_block_buy: false, disable_hmm: true } },
+  });
+
+  await page.getByTestId(`advisory-strategy-package-${PROGRAM_ID}-pkg-1`).selectOption("pkg_second_candidate");
+  await expect(edit.getByLabel("名单模式")).toBeDisabled();
+  await expect(edit.getByRole("checkbox", { name: "附加 ST 禁买" })).toBeDisabled();
+  expect(dialogs).toEqual([]);
 });
 
 test("Advisory page confirms enable, paginates reviews, sorts active pool, and hides raw payload editors", async ({ page }) => {

@@ -25,7 +25,11 @@ from backend.services.strategy_package.runtime_variant import (
 from backend.services.strategy_package.service import StrategyPackageService
 from backend.services.trading_core.errors import RuntimeConfigInvalidError
 
-from .localsim_native_context import fee_model_from_localsim_profile
+from backend.services.selection_center.runtime_profile import (
+    SelectionRuntimeProfile, parse_selection_runtime_profile, selection_controls_view,
+)
+
+from .localsim_native_context import fee_model_from_localsim_profile, selection_config_from_localsim_profile
 from .localsim_runtime_profile import (
     LocalSimRuntimeProfileConfigRequestV1,
     LocalSimRuntimeProfileConfigV1,
@@ -138,6 +142,39 @@ class LocalSimProductAuthority:
         self._require_package_admission(record)
         return str(record.manifest_sha256)
 
+    def selection_controls(self, package_id: str, profile_version_id: str | None) -> dict[str, Any]:
+        record = self._package_record(package_id)
+        locked = uses_account_decision(record.current_manifest())
+        profile = SelectionRuntimeProfile()
+        result_identity = None
+        if profile_version_id is not None:
+            version = self.profile_repository.get_version(profile_version_id)
+            if (version.package_id, version.manifest_sha256) != (record.package_id, record.manifest_sha256):
+                self._fail("rule version belongs to a different package", "LOCALSIM_RUNTIME_PROFILE_PACKAGE_MISMATCH")
+            config = LocalSimRuntimeProfileConfigV1.model_validate(version.config_json)
+            # Account-only limits are outside the shared selection schema.
+            config = config.model_copy(update={"risk_policy": {
+                key: value for key, value in config.risk_policy.items() if key != "max_position_weight"
+            }})
+            profile = parse_selection_runtime_profile(selection_config_from_localsim_profile(
+                config, manifest_sha256=version.manifest_sha256,
+            ))
+            result_identity = version.config_sha256
+        result = selection_controls_view(profile, role_locked=locked, historical_adapter_missing=True)
+        result["profile_version_id"] = profile_version_id
+        result["profile_sha256"] = result_identity
+        return result
+
+    def require_new_release_hmm_admission(self, profile_version_id: str, *, historical: bool = False) -> None:
+        version = self.profile_repository.get_version(profile_version_id)
+        config = LocalSimRuntimeProfileConfigV1.model_validate(version.config_json)
+        if config.hmm.enabled:
+            self._fail(
+                "this HMM-enabled rule version lacks admission for a new release",
+                "FROZEN_DATASET_HMM_INPUT_UNCOVERED" if historical else "HMM_DAILY_ADMISSION_NOT_AVAILABLE",
+                profile_version_id=profile_version_id,
+            )
+
     def validate_and_materialize_config(
         self,
         *,
@@ -146,6 +183,19 @@ class LocalSimProductAuthority:
         config: LocalSimRuntimeProfileConfigRequestV1,
     ) -> tuple[LocalSimRuntimeProfileConfigV1, dict[str, Any]]:
         self.require_package_identity(package_id=package_id, manifest_sha256=manifest_sha256)
+        controls = config.selection_controls
+        if controls is not None:
+            if config.canonical_pit_authority_profile is None:
+                config = LocalSimRuntimeProfileConfigRequestV1.model_validate(
+                    migrate_runtime_config_to_canonical_pointer(config.model_dump(mode="json")),
+                )
+            if uses_account_decision(self._package_record(package_id).current_manifest()):
+                self._fail("selection controls are locked by the account role contract", "SELECTION_ACCOUNT_ROLE_CONTRACT")
+            controls.require_known_industries()
+            if controls.disable_hmm and config.hmm.enabled:
+                config = config.model_copy(update={"hmm": type(config.hmm)(enabled=False)})
+            if config.hmm.enabled:
+                self._fail("new HMM-enabled rules lack daily admission", "HMM_DAILY_ADMISSION_NOT_AVAILABLE")
         hmm_evidence = self._resolve_hmm(config)
         variant_config, variant_evidence = self._resolve_runtime_variant(
             package_id=package_id,
@@ -153,6 +203,9 @@ class LocalSimProductAuthority:
             config=config,
         )
         materialized = config.materialize(runtime_variant_materialized_config=variant_config)
+        if controls is not None:
+            fee_model_from_localsim_profile(materialized)
+            selection_config_from_localsim_profile(materialized, manifest_sha256=manifest_sha256)
         evidence = {
             "schema_version": "localsim_runtime_profile_validation_evidence_v1",
             "package_id": package_id,
@@ -192,6 +245,7 @@ class LocalSimProductAuthority:
                 package_id=package_id, profile_version_ids=[item.profile_version_id for item in candidates],
             )
         profile = candidates[0]
+        self.require_new_release_hmm_admission(profile.profile_version_id, historical=True)
         fee_model_from_localsim_profile(LocalSimRuntimeProfileConfigV1.model_validate(profile.config_json))
         return self._resolve_product(
             record=record, receipt=receipt, runtime_profile_version_id=profile.profile_version_id,
@@ -274,8 +328,13 @@ class LocalSimProductAuthority:
         *,
         package_id: str,
         runtime_profile_version_id: str,
-        execution_policy_version_id: str = LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID,
+        execution_policy_version_id: str | None = None,
     ) -> LocalSimResolvedProductAuthorityV1:
+        # A new product resolves the current TWAP policy. Continuation callers supply
+        # the already sealed execution-policy identity of the previous release.
+        if execution_policy_version_id is None:
+            self.require_new_release_hmm_admission(runtime_profile_version_id)
+            execution_policy_version_id = LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID
         record = self._package_record(package_id)
         return self._resolve_product(
             record=record, receipt=self._admission_receipt(record),

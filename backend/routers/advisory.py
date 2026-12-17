@@ -44,6 +44,7 @@ from backend.services.advisory_model_first.economic_sector_daily_service_v1 impo
 from backend.services.advisory_model_first.generic_daily_price_api_service_v1 import GenericDailyPriceAPIServiceV1
 from backend.services.advisory_forward.scheduler import advisory_forward_scheduler
 from backend.services.advisory_forward.service import AdvisoryForwardService
+from backend.services.selection_center.runtime_profile import SELECTION_CONTROLS_VERSION, SelectionControlsInput
 from backend.services.trading_core.errors import DataUnavailableError, TradingCoreError, UnsupportedFeatureError
 from backend.services.advisory_historical_range.api_models import (
     HistoricalRangeBuildBridgeRequest,
@@ -87,6 +88,7 @@ class AdvisoryProgramCreateRequest(BaseModel):
     exit_price_basis: str = PRICE_BASIS_NEXT_OPEN
     review_schedule: dict[str, Any] = Field(default_factory=lambda: {"frequency": "daily_after_close"})
     universe_selection: dict[str, Any] = Field(default_factory=lambda: {"mode": "stock_universe", "pool_ids": []})
+    selection_controls: SelectionControlsInput | None = None
     created_by: str | None = None
     status: str = "DRAFT"
 
@@ -146,8 +148,12 @@ class AdvisoryBindingPayload(BaseModel):
     universe_selection: dict[str, Any] | None = None
 
 
+class AdvisorySuccessorBindingPayload(AdvisoryBindingPayload):
+    selection_controls: SelectionControlsInput | None = None
+
+
 class AdvisoryBindingApplyRequest(BaseModel):
-    binding: AdvisoryBindingPayload
+    binding: AdvisorySuccessorBindingPayload
     activation_reason: str = Field(min_length=1)
     expected_program_version: int = Field(ge=1)
     expected_binding_version_id: str = Field(min_length=1)
@@ -768,6 +774,7 @@ def list_programs(
         return {
             "ok": True,
             "programs": [program_to_dict(row) for row in service.list_programs(include_archived=include_archived)],
+            "selection_controls_version": SELECTION_CONTROLS_VERSION,
         }
     except TradingCoreError as exc:
         _raise_http(exc)
@@ -825,6 +832,18 @@ def program_forward_model_metrics(
 ) -> dict[str, Any]:
     try:
         return {"ok": True, **service.model_metrics(program_id)}
+    except TradingCoreError as exc:
+        _raise_http(exc)
+
+
+@router.get("/selection-controls")
+def get_advisory_selection_controls(
+    package_id: str,
+    program_id: str | None = None,
+    service: AdvisoryProgramService = Depends(get_advisory_program_service),
+) -> dict[str, Any]:
+    try:
+        return service.selection_controls(package_id, program_id)
     except TradingCoreError as exc:
         _raise_http(exc)
 
@@ -908,7 +927,7 @@ def apply_binding(
     try:
         result = service.apply_binding(
             program_id,
-            binding=req.binding.model_dump(),
+            binding=req.binding.model_dump(exclude_none=True),
             activation_reason=req.activation_reason,
             source_replay_run_id=req.source_replay_run_id,
             effective_from_trade_date=req.effective_from_trade_date,

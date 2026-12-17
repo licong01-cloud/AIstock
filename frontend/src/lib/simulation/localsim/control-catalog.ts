@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { localSimApi, request } from "./api";
+import type { LocalSimBinding, LocalSimControlResponse, LocalSimListResponse } from "./types";
 import { human, safeDate, READ_ERROR } from "./workbench";
 import type { LocalSimRuntimeProfile, LocalSimRuntimeProfileVersion, RuntimeProfileConfigRequest } from "./types";
 
@@ -35,13 +36,27 @@ export function useControlCatalog({ loadConfiguration = true } = {}) {
   return {packages,packageId,setPackageId,profiles,versions,error,loading,reload:()=>setRevision(v=>v+1)};
 }
 
-export interface HmmChoice { snapshot: string; label: string; presets: {key:string;label:string}[] }
-export async function loadHmmChoices(): Promise<HmmChoice[]> {
-  const configs=await request<{config_id:string;display_name:string;config_json:{signal_presets?:Record<string,unknown>}}[]>("/hmm-training/configs");
-  const pages=await Promise.all(configs.map(c=>request<{snapshot_id:string;display_name?:string;trained_at:string;status:string}[]>(`/hmm-training/configs/${encodeURIComponent(c.config_id)}/snapshots`)));
-  return pages.flatMap((rows,i)=>rows.filter(r=>["ready","completed","success","succeeded"].includes(r.status.toLowerCase())).map((r,j)=>({snapshot:r.snapshot_id,
-    label:`${human(r.display_name,human(configs[i].display_name,"市场状态模型"))} · 训练于 ${safeDate(r.trained_at.slice(0,10))} · 第 ${i+1} 组第 ${j+1} 项`,
-    presets:Object.keys(configs[i].config_json.signal_presets||{}).length ? Object.keys(configs[i].config_json.signal_presets!).map((key,n)=>({key,label:`信号规则第 ${n+1} 项`})) : [{key:"preset_A",label:"默认信号规则"}]}))) ;
+export async function successorBase(accountId: string): Promise<LocalSimBinding> {
+  const path = `/simulation-runtime/localsim/accounts/${encodeURIComponent(accountId)}/bindings`;
+  const page = await request<LocalSimListResponse<LocalSimBinding>>(path);
+  const open = page.items.filter(row => !row.effective_to && ["SIM_VALIDATING", "SIM_PASSED"].includes(row.approval_state));
+  if (page.next_cursor || open.length !== 1) throw new Error("账户缺少唯一可承接的绑定");
+  return open[0];
+}
+
+export async function createSuccessorRelease(
+  accountId: string, base: LocalSimBinding, versionId: string, effectiveFrom: string,
+): Promise<LocalSimControlResponse> {
+  return request(`/simulation-runtime/localsim/accounts/${encodeURIComponent(accountId)}/successor-releases`, {
+    method: "POST",
+    body: JSON.stringify({
+      schema_version: "localsim_successor_release_request_v1",
+      base_release_id: base.release_id,
+      base_binding_id: base.binding_id,
+      runtime_profile_version_id: versionId,
+      effective_from: effectiveFrom,
+    }),
+  });
 }
 
 export function configRequest(base?: LocalSimRuntimeProfileVersion): RuntimeProfileConfigRequest {
@@ -51,7 +66,8 @@ export function configRequest(base?: LocalSimRuntimeProfileVersion): RuntimeProf
   return {schema_version:"localsim_runtime_profile_config_request_v1",
     daily_strategy:daily?structuredClone(daily):{strategy_id:"daily_selection_v1",strategy_version:"v1",top_k:20,industry_filters:[],sector_filters:[],parameters:{}},
     hmm:hmm?structuredClone(hmm):{enabled:false,snapshot_id:null,model_version:null,preset:null,state_mapping:{}},
-    risk_policy:structuredClone(c?.risk_policy as Record<string,unknown>||{max_position_weight:0.1}),fee_policy:structuredClone(c?.fee_policy as Record<string,unknown>||{commission_bps:3}),
+    risk_policy:structuredClone(c?.risk_policy as Record<string,unknown>||{max_position_weight:0.1}),fee_policy:structuredClone(c?.fee_policy as Record<string,unknown>||{}),
     runtime_variant_id:c?.runtime_variant_id as string|null||null,runtime_variant_hash:c?.runtime_variant_hash as string|null||null,
+    canonical_pit_authority_profile: c?.canonical_pit_authority_profile as RuntimeProfileConfigRequest["canonical_pit_authority_profile"],
     metadata:structuredClone(c?.metadata as Record<string,unknown>||{}),notes:"交易工作台创建并由原生服务验证"};
 }

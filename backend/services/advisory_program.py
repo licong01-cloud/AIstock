@@ -53,6 +53,15 @@ from backend.services.advisory_list_transition import (
     AdvisoryTransitionRankObservationV1,
 )
 from backend.services.paper_trading_v2.symbol_names import PaperV2SymbolNameResolver
+from backend.services.selection_center.runtime_profile import (
+    SELECTION_CONTROLS_VERSION,
+    SELECTION_CONTROL_FIELDS,
+    SelectionControlsInput,
+    SelectionRuntimeProfile,
+    parse_selection_controls_profile,
+    selection_controls_view,
+    strip_selection_controls,
+)
 from backend.services.selection_center.models import SelectionMode, SelectionRun, SelectionRunStatus
 from backend.services.selection_center.result_enrichment import SELECTION_PRICE_MODE_DAILY_DB_ONLY
 from backend.services.selection_center.service import SelectionCenterService
@@ -501,6 +510,76 @@ class AdvisoryTradingCalendarProvider(Protocol):
 
 def _binding_error(reason_code: str, message: str, **context: Any) -> RuntimeConfigInvalidError:
     return RuntimeConfigInvalidError(message, context={"reason_code": reason_code, **context})
+
+
+def _advisory_package_controls(
+    config: Mapping[str, Any], package_id: str,
+) -> SelectionRuntimeProfile:
+    override = config.get(package_id)
+    # Selection shallowly overlays the package settings before resolving the profile.
+    effective = {**config, **override} if isinstance(override, dict) else config
+    return parse_selection_controls_profile(effective)
+
+
+def _require_advisory_hmm_off(enabled: bool) -> None:
+    if enabled:
+        raise RuntimeConfigInvalidError(
+            "a new binding cannot enable HMM without daily admission",
+            context={"reason_code": "HMM_DAILY_ADMISSION_NOT_AVAILABLE"},
+        )
+
+
+def _advisory_review_selection_defaults(profile: dict[str, Any]) -> None:
+    profile.setdefault(
+        "hmm",
+        {"enabled": False, "model_config_id": None, "model_snapshot_id": None, "signal_preset": None},
+    )
+    profile.setdefault("industry_blacklist", [])
+
+
+def _pin_package_selection_controls(config: dict[str, Any], package_ids: Iterable[str]) -> None:
+    runtime_profile = config["runtime_profile"]
+    for package_id in package_ids:
+        override = config.get(package_id)
+        if not isinstance(override, Mapping):
+            continue
+        normalized = strip_selection_controls(override)
+        if "runtime_profile" in normalized:
+            normalized["runtime_profile"] = {
+                **(normalized["runtime_profile"] or {}),
+                **{key: deepcopy(runtime_profile[key]) for key in SELECTION_CONTROL_FIELDS},
+            }
+        config[package_id] = normalized
+
+
+def _freeze_selection_controls(
+    config: dict[str, Any], controls: SelectionControlsInput, package_id: str, *,
+    previous_package_id: str | None = None,
+) -> dict[str, Any]:
+    source = _advisory_package_controls(config, package_id)
+    if not controls.disable_hmm:
+        previous_hmm_enabled = (
+            previous_package_id is not None and previous_package_id != package_id
+            and _advisory_package_controls(config, previous_package_id).hmm.enabled
+        )
+        _require_advisory_hmm_off(source.hmm.enabled or previous_hmm_enabled)
+    controls.require_known_industries()
+    result = strip_selection_controls(config)
+    result["selection_controls_version"] = SELECTION_CONTROLS_VERSION
+    profile = result["runtime_profile"] = dict(result.get("runtime_profile") or {})
+    profile.update(
+        industry_blacklist=controls.industry_blacklist,
+        risk_policy=controls.selection_risk(source.risk_policy.model_dump(mode="json", exclude_unset=True)),
+        hmm={"enabled": False},
+    )
+    validated = parse_selection_controls_profile(result)
+    profile.update(
+        industry_blacklist=validated.industry_blacklist,
+        risk_policy=validated.risk_policy.model_dump(mode="json", exclude_unset=True),
+        hmm=validated.hmm.model_dump(mode="json", exclude_unset=True),
+    )
+    _pin_package_selection_controls(result, (package_id,))
+    return result
 
 
 def _successor_runtime_config(
@@ -1594,6 +1673,7 @@ class AdvisoryProgramService:
         exit_price_basis: str = PRICE_BASIS_NEXT_OPEN,
         review_schedule: Mapping[str, Any] | None = None,
         universe_selection: Mapping[str, Any] | None = None,
+        selection_controls: Mapping[str, Any] | None = None,
         created_by: str | None = None,
         status: str = PROGRAM_STATUS_DRAFT,
     ) -> AdvisoryProgram:
@@ -1622,6 +1702,12 @@ class AdvisoryProgramService:
             updated_at=now,
             **config,
         )
+        runtime_config = {"universe_selection": self._normalize_universe_selection(universe_selection)}
+        if selection_controls is not None:
+            self._require_editable_selection_controls(program.package_ids[0])
+            runtime_config = _freeze_selection_controls(
+                runtime_config, SelectionControlsInput.model_validate(selection_controls), program.package_ids[0],
+            )
         initial_binding = _binding_from_program(
             program,
             activation_reason="initial advisory program binding",
@@ -1629,7 +1715,7 @@ class AdvisoryProgramService:
             effective_from_trade_date=self._next_eligible_binding_trade_date(
                 program_id=program.program_id, active_binding=None
             ),
-            runtime_config_json={"universe_selection": self._normalize_universe_selection(universe_selection)},
+            runtime_config_json=runtime_config,
         )
         return self.repository.create_program_with_binding(program, initial_binding)
 
@@ -1783,6 +1869,47 @@ class AdvisoryProgramService:
         program = self.repository.get_program(program_id)
         return binding_to_dict(self._ensure_active_binding(program))
 
+    def _selection_controls_role_locked(self, package_id: str) -> bool:
+        from backend.services.strategy_package.account_decision_contract import uses_account_decision
+
+        manifest = self.selection_service.package_repository.get(package_id).current_manifest()
+        return uses_account_decision(manifest)
+
+    def _require_editable_selection_controls(self, package_id: str) -> None:
+        if self._selection_controls_role_locked(package_id):
+            raise RuntimeConfigInvalidError(
+                "selection controls are locked by the account role contract",
+                context={"reason_code": "SELECTION_ACCOUNT_ROLE_CONTRACT", "package_id": package_id},
+            )
+
+    def selection_controls(self, package_id: str, program_id: str | None) -> dict[str, Any]:
+        locked = self._selection_controls_role_locked(package_id)
+        binding = self.repository.get_active_binding_version(program_id) if program_id else None
+        if program_id and binding is None:
+            raise RuntimeConfigInvalidError("Advisory selection controls require an existing binding")
+        raw = binding.runtime_config_json if binding else {}
+        current = (
+            self._review_runtime_config(_program_with_binding(self.repository.get_program(program_id), binding), raw)
+            if binding else raw
+        )
+        current_package_id = binding.package_ids[0] if binding else package_id
+        result = selection_controls_view(
+            _advisory_package_controls(current, current_package_id),
+            role_locked=locked, historical_adapter_missing=False,
+        )
+        if binding and not locked:
+            successor = _advisory_package_controls(raw, package_id)
+            successor_hmm = successor.hmm
+            if not successor_hmm.enabled and package_id != current_package_id:
+                successor_hmm = _advisory_package_controls(raw, current_package_id).hmm
+            result["successor_industry_blacklist"] = successor.industry_blacklist
+            result["hmm"]["successor_enabled"] = successor_hmm.enabled
+            if successor_hmm.enabled:
+                result["hmm"]["successor_snapshot_id"] = successor_hmm.model_snapshot_id
+                result["hmm"]["successor_preset"] = successor_hmm.signal_preset
+        result["binding_version_id"] = binding.binding_version_id if binding else None
+        return result
+
     def binding_defaults(self, program_id: str) -> dict[str, Any]:
         program = self.repository.get_program(program_id)
         active = self._ensure_active_binding(program)
@@ -1842,13 +1969,47 @@ class AdvisoryProgramService:
             requested_date=effective_from_trade_date,
         )
         updated = replace(program, version=program.version + 1, updated_at=self._now_provider(), **config)
+        runtime_config = _successor_runtime_config(active, binding)
+        if binding.get("selection_controls") is not None:
+            if binding.get("runtime_config_json") is not None:
+                raise RuntimeConfigInvalidError("selection_controls and runtime_config_json cannot be submitted together")
+            self._require_editable_selection_controls(updated.package_ids[0])
+            runtime_config = _freeze_selection_controls(
+                runtime_config, SelectionControlsInput.model_validate(binding["selection_controls"]),
+                updated.package_ids[0], previous_package_id=active.package_ids[0],
+            )
+        else:
+            legacy_aliases = {"industry_blacklist", "sector_blacklist", "enable_sector_hmm"}
+            profile = parse_selection_controls_profile(runtime_config)
+            if legacy_aliases.intersection(runtime_config):
+                _require_advisory_hmm_off(profile.hmm.enabled)
+                runtime_config["runtime_profile"] = {
+                    **(runtime_config.get("runtime_profile") or {}),
+                    "industry_blacklist": profile.industry_blacklist,
+                    "hmm": profile.hmm.model_dump(mode="json", exclude_unset=True),
+                }
+            if binding.get("runtime_config_json") is not None:
+                _require_advisory_hmm_off(
+                    profile.hmm.enabled and bool(profile.hmm.model_snapshot_id or profile.hmm.model_config_id)
+                )
+            # Advisory's legacy review injects an OFF profile for a bare top-level HMM flag.
+            effective_profile = dict(runtime_config.get("runtime_profile") or {})
+            _advisory_review_selection_defaults(effective_profile)
+            current = {**runtime_config, "runtime_profile": effective_profile}
+            profile = parse_selection_controls_profile(current)
+            _require_advisory_hmm_off(
+                profile.hmm.enabled or any(
+                    _advisory_package_controls(current, package_id).hmm.enabled
+                    for package_id in updated.package_ids
+                )
+            )
         successor = _binding_from_program(
             updated,
             activation_reason=str(activation_reason).strip(),
             source_replay_run_id=source_replay_run_id,
             created_by=created_by,
             effective_from_trade_date=successor_date,
-            runtime_config_json=_successor_runtime_config(active, binding),
+            runtime_config_json=runtime_config,
         )
         updated, active_binding = self.repository.replace_program_binding(
             updated,
@@ -2369,7 +2530,7 @@ class AdvisoryProgramService:
             operation="run_review_from_selection",
         )
         effective_runtime_config = self._with_advisory_date_context(
-            self._runtime_config_for_binding(binding, runtime_config),
+            self._runtime_config_for_binding(binding, runtime_config, manual_review=True),
             target_trade_date=review_trade_date,
             selection_as_of_trade_date=selection_as_of_trade_date,
         )
@@ -3794,11 +3955,7 @@ class AdvisoryProgramService:
         selection_profile["top_k"] = max(int(selection_profile.get("top_k") or 0), top_k)
         runtime_profile["selection"] = selection_profile
         runtime_profile.setdefault("tradability", {"exclude_suspended": True})
-        runtime_profile.setdefault(
-            "hmm",
-            {"enabled": False, "model_config_id": None, "model_snapshot_id": None, "signal_preset": None},
-        )
-        runtime_profile.setdefault("industry_blacklist", [])
+        _advisory_review_selection_defaults(runtime_profile)
         artifact_config = deepcopy(config.get("selection_artifact_config") or config.get("selection_artifact") or {})
         if not isinstance(artifact_config, dict):
             raise RuntimeConfigInvalidError(
@@ -3832,6 +3989,8 @@ class AdvisoryProgramService:
         self,
         binding: AdvisoryStrategyBindingVersion,
         override: Mapping[str, Any] | None,
+        *,
+        manual_review: bool = False,
     ) -> dict[str, Any]:
         base = deepcopy(binding.runtime_config_json)
         bound_selection = self._normalize_universe_selection(base.get("universe_selection"))
@@ -3848,8 +4007,39 @@ class AdvisoryProgramService:
                         "requested_universe_selection": requested_selection,
                     },
                 )
+        versioned_controls = base.get("selection_controls_version") == SELECTION_CONTROLS_VERSION
+        if manual_review or versioned_controls:
+            requested_profile = requested.get("runtime_profile")
+            requested = strip_selection_controls(requested)
+            if isinstance(requested_profile, Mapping) and not versioned_controls:
+                bound_profile = base.get("runtime_profile")
+                bound_hmm = bound_profile.get("hmm") if isinstance(bound_profile, Mapping) else None
+                requested_hmm = requested_profile.get("hmm")
+                if (
+                    isinstance(bound_hmm, Mapping) and bound_hmm.get("enabled") is False
+                    and isinstance(requested_hmm, Mapping) and "enabled" not in requested_hmm
+                ):
+                    # Legacy reviews may supply metadata for a disabled HMM.
+                    requested["runtime_profile"]["hmm"] = dict(requested_hmm)
+            requested.pop("selection_controls_version", None)
+            for package_id in binding.package_ids:
+                if not isinstance(requested.get(package_id), Mapping):
+                    continue
+                package_override = strip_selection_controls(requested[package_id])
+                if manual_review and not versioned_controls and isinstance(package_override.get("runtime_profile"), dict):
+                    bound_package = base.get(package_id)
+                    if not isinstance(bound_package, Mapping) or "runtime_profile" not in bound_package:
+                        # A new package-level profile replaces the inherited global profile at selection time.
+                        package_profile = deepcopy(dict(base.get("runtime_profile") or {}))
+                        _advisory_review_selection_defaults(package_profile)
+                        package_override["runtime_profile"] = _deep_merge_dicts(
+                            package_profile, package_override["runtime_profile"]
+                        )
+                requested[package_id] = package_override
         merged = _deep_merge_dicts(base, requested)
         merged["universe_selection"] = bound_selection
+        if versioned_controls:
+            _pin_package_selection_controls(merged, binding.package_ids)
         return merged
 
     @staticmethod

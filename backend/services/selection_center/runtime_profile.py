@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import date
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
@@ -216,7 +217,112 @@ class SelectionRuntimeProfile(BaseModel):
         return normalized
 
 
-def parse_selection_runtime_profile(runtime_config: dict[str, Any] | None) -> SelectionRuntimeProfile:
+SELECTION_CONTROLS_VERSION = "selection_runtime_controls_v1"
+SELECTION_CONTROL_FIELDS = ("industry_blacklist", "risk_policy", "hmm")
+_SELECTION_CONTROL_ALIASES = (
+    *SELECTION_CONTROL_FIELDS, "sector_blacklist", "enable_sector_hmm",
+    "hmm_config_id", "hmm_model_config_id", "hmm_model_snapshot_id", "hmm_model_version_id",
+    "hmm_signal_preset", "hmm_coefficients_path", "hmm_coefficients_file",
+)
+
+
+class SelectionControlsInput(BaseModel):
+    """Operator choices to freeze in a new binding or rule version."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    industry_blacklist: list[str] = Field(max_length=200)
+    st_block_buy: bool
+    disable_hmm: bool = False
+
+    @field_validator("industry_blacklist")
+    @classmethod
+    def _canonical_codes(cls, values: list[str]) -> list[str]:
+        codes = sorted({value.strip().upper() for value in values})
+        if any(re.fullmatch(r"[0-9]{6}\.SI", value) is None for value in codes):
+            raise ValueError("industry blacklist requires canonical SW2 codes")
+        return codes
+
+    def require_known_industries(self) -> None:
+        if not self.industry_blacklist:
+            return
+        from backend.services.selection_center.industry_tree import SelectionIndustryTreeService
+
+        groups = SelectionIndustryTreeService().sw2_tree()
+        known = {row["l2_code"] for group in groups for row in group["children"]}
+        missing = sorted(set(self.industry_blacklist) - known)
+        if missing:
+            raise RuntimeConfigInvalidError(
+                "industry blacklist contains unknown SW2 codes",
+                context={"reason_code": "SELECTION_SW2_CODE_UNKNOWN", "codes": missing},
+            )
+
+    def selection_risk(self, base: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return {
+            **(base or {}),
+            "enabled": self.st_block_buy,
+            "providers": ["st_pit"],
+            "hard_actions": ["block_buy"],
+            "score_overlay": {"enabled": False},
+        }
+
+
+def strip_selection_controls(config: Mapping[str, Any]) -> dict[str, Any]:
+    result = {key: value for key, value in config.items() if key not in _SELECTION_CONTROL_ALIASES}
+    profile = result.get("runtime_profile")
+    if isinstance(profile, Mapping):
+        result["runtime_profile"] = {key: value for key, value in profile.items() if key not in SELECTION_CONTROL_FIELDS}
+    return result
+
+
+def parse_selection_controls_profile(config: Mapping[str, Any]) -> SelectionRuntimeProfile:
+    """Read only the fields managed by the selection controls."""
+    payload = {key: config[key] for key in _SELECTION_CONTROL_ALIASES if key in config}
+    profile = config.get("runtime_profile")
+    if profile is not None:
+        payload["runtime_profile"] = (
+            {key: profile[key] for key in SELECTION_CONTROL_FIELDS if key in profile}
+            if isinstance(profile, Mapping) else profile
+        )
+    return parse_selection_runtime_profile(payload, validate_hmm_identity=False)
+
+
+def selection_controls_view(
+    profile: SelectionRuntimeProfile, *, role_locked: bool, historical_adapter_missing: bool,
+) -> dict[str, Any]:
+    hmm = profile.hmm
+    if role_locked:
+        status, daily_reason, history_reason = "ROLE_LOCKED", "SELECTION_ACCOUNT_ROLE_CONTRACT", "SELECTION_ACCOUNT_ROLE_CONTRACT"
+    else:
+        status = "BLOCKED"
+        daily_reason = "HMM_DAILY_ADMISSION_NOT_AVAILABLE"
+        if hmm.enabled and (not hmm.model_snapshot_id or not hmm.signal_preset):
+            daily_reason = "HMM_EXACT_SNAPSHOT_OR_PRESET_REQUIRED"
+        history_reason = (
+            "FROZEN_DATASET_HMM_INPUT_UNCOVERED" if historical_adapter_missing
+            else "ADVISORY_HR_HMM_FROZEN_EVIDENCE_UNAVAILABLE"
+        )
+    return {
+        "status": "ROLE_LOCKED" if role_locked else "SUPPORTED",
+        "industry_blacklist": profile.industry_blacklist,
+        "st_enabled": profile.risk_policy.enabled and "st_pit" in profile.risk_policy.providers,
+        "st_actions": profile.risk_policy.hard_actions if profile.risk_policy.enabled else [],
+        "hmm": {
+            "enabled": hmm.enabled,
+            "model_config_id": hmm.model_config_id,
+            "snapshot_id": hmm.model_snapshot_id,
+            "preset": hmm.signal_preset,
+            "admission": {
+                "DB_HISTORICAL": {"status": status, "reason_code": daily_reason},
+                "DATASET_FILES": {"status": status, "reason_code": history_reason},
+            },
+        },
+    }
+
+
+def parse_selection_runtime_profile(
+    runtime_config: dict[str, Any] | None, *, validate_hmm_identity: bool = True,
+) -> SelectionRuntimeProfile:
     """Parse the runtime profile with legacy key compatibility.
 
     Legacy top-level keys are accepted so existing tests and API callers can
@@ -310,7 +416,7 @@ def parse_selection_runtime_profile(runtime_config: dict[str, Any] | None) -> Se
             context={"error": str(exc), "runtime_profile": payload},
         ) from exc
 
-    if profile.hmm.enabled:
+    if validate_hmm_identity and profile.hmm.enabled:
         if profile.hmm.manual_snapshot_required and not profile.hmm.model_snapshot_id:
             raise HMMRuntimeUnavailableError(
                 "HMM runtime profile requires model_snapshot_id when manual_snapshot_required=true",
