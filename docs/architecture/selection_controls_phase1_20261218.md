@@ -29,11 +29,11 @@
 
 ## 实施方案
 
-荐股创建原子保存初始绑定，应用时比较已读版本，手动 review 继承绑定。LocalSIM 在规则保存与账户后继 release 分别显示回执。两个页面共用目录与筛选控件。
+荐股创建原子保存初始绑定，应用时比较已读版本，手动 review 继承绑定。LocalSIM 在规则保存与账户后继 release 分别显示回执。新规则使用买入费率、卖出费率和最低费用的引擎契约，保留已存在的原生费用值。旧费用字段显式提示并由操作方选择新版本配置。两个页面共用目录与筛选控件。
 
 ## 验证方案
 
-直接 pytest 校验共享选择契约、两个控制面和旧配置兼容。Phase 1 专项验收文件归档于 X:/AIstock_temp/LOCALSIM/ 下的 test_selection_controls_phase1.py，SHA-256 为 6711b994580c423eaabb04576e7ac441c1fba548e18ddf0c1adae2895e11c1f8。PR CI 继续执行直接相关的正式计划。前端 tsc 与 Next.js build 校验组件/API 类型。CI 与独立 Gemini Pro 审核绑定到 PR HEAD。
+直接 pytest 校验共享选择契约、两个控制面和旧配置兼容。Phase 1 专项验收文件归档于 X:/AIstock_temp/LOCALSIM/ 下的 test_selection_controls_phase1.py，SHA-256 为 8f7819e26d1f18f3466ae34d6949f5d578b674aafa862fb78de68c17a8ace0fd。PR CI 继续执行直接相关的正式计划。前端 tsc 与 Next.js build 校验组件/API 类型。CI 与独立 Gemini Pro 审核绑定到 PR HEAD。
 
 ## Design Acceptance Matrix
 

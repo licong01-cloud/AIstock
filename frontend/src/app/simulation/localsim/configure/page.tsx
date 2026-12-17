@@ -21,7 +21,7 @@ export default function ConfigurePage(){
   const catalog=useControlCatalog(),readiness=useLocalSimReadback(localSimApi.readiness),scheduler=useLocalSimReadback(localSimApi.schedulerVerification);
   const [profileId,setProfileId]=useState(""),[versionId,setVersionId]=useState("");
   const [profileName,setProfileName]=useState("日常模拟配置"),[accountName,setAccountName]=useState("日常模拟账户"),[capital,setCapital]=useState("5000000");
-  const [effective,setEffective]=useState(""),[config,setConfig]=useState(configRequest()),[topK,setTopK]=useState(20),[weight,setWeight]=useState("0.1"),[commission,setCommission]=useState("3");
+  const [effective,setEffective]=useState(""),[config,setConfig]=useState(configRequest()),[topK,setTopK]=useState(20),[weight,setWeight]=useState("0.1");
   const [selectionDraft, setSelectionDraft] = useState<{ scope: string; value: SelectionControlsInput }>();
   const [accounts, setAccounts] = useState<LocalSimAccount[]>([]);
   const [accountId, setAccountId] = useState("");
@@ -49,7 +49,7 @@ export default function ConfigurePage(){
   }).catch(()=>{if(valid)setError(READ_ERROR);});return()=>{valid=false;};},[]);
   useEffect(()=>{setProfileId(catalog.profiles[0]?.profile_id||"");},[catalog.profiles]);
   useEffect(()=>{setVersionId(catalog.versions.find(v=>v.profile_id===profileId)?.profile_version_id||"");},[catalog.versions,profileId]);
-  useEffect(()=>{const c=configRequest(catalog.versions.find(v=>v.profile_version_id===versionId));setConfig(c);let preferred:number|undefined;try{const v=JSON.parse(sessionStorage.getItem("localsim-configure-selection")||"null");if(v?.packageId===catalog.packageId&&Number.isInteger(v.topK)&&v.topK>0&&v.topK<=10000)preferred=v.topK;}catch{}setTopK(preferred||c.daily_strategy.top_k);setWeight(String(c.risk_policy.max_position_weight??""));setCommission(String(c.fee_policy.commission_bps??""));},[versionId,catalog.versions,catalog.packageId]);
+  useEffect(()=>{const c=configRequest(catalog.versions.find(v=>v.profile_version_id===versionId));setConfig(c);let preferred:number|undefined;try{const v=JSON.parse(sessionStorage.getItem("localsim-configure-selection")||"null");if(v?.packageId===catalog.packageId&&Number.isInteger(v.topK)&&v.topK>0&&v.topK<=10000)preferred=v.topK;}catch{}setTopK(preferred||c.daily_strategy.top_k);setWeight(String(c.risk_policy.max_position_weight??""));},[versionId,catalog.versions,catalog.packageId]);
   useEffect(() => {
     const controller = new AbortController();
     setAccounts([]);
@@ -77,6 +77,7 @@ export default function ConfigurePage(){
     }
     return () => { active = false; };
   }, [accountId]);
+  const unknownFeeKeys = Object.keys(config.fee_policy).filter(key => !["open_cost", "close_cost", "min_cost"].includes(key));
   const ready=readiness.data&&(readiness.data.ready||onlyInFlightBlocker(readiness.data))
     &&!readiness.stale&&!readiness.error&&!catalog.loading&&!catalog.error;
   async function perform(action:()=>Promise<void>){
@@ -98,27 +99,52 @@ export default function ConfigurePage(){
       <label className={`${styles.field} ${styles.wide}`}>规则来源<select value={versionId} onChange={e=>setVersionId(e.target.value)}><option value="">标准逐日选股规则</option>{catalog.versions.filter(v=>v.profile_id===profileId).map(v=><option key={v.profile_version_id} value={v.profile_version_id}>{v.label}</option>)}</select></label>
       <label className={styles.field}>目标持仓股票数<input type="number" min={1} max={10000} value={topK} onChange={e=>setTopK(Number(e.target.value))}/></label>
       <label className={styles.field}>单只股票权重上限（比例）<input type="number" min={0} max={1} step="0.01" value={weight} onChange={e=>setWeight(e.target.value)}/></label>
-      <label className={styles.field}>配置佣金费率（万分之一）<input type="number" min={0} step="0.01" value={commission} onChange={e=>setCommission(e.target.value)}/></label>
+      {([
+        ["open_cost", "买入费率（比例）"], ["close_cost", "卖出费率（比例）"], ["min_cost", "最低费用（元）"],
+      ] as const).map(([key, label]) => <label className={styles.field} key={key}>{label}
+        <input type="number" min={0} step="any" placeholder="执行引擎默认值"
+          value={String(config.fee_policy[key] ?? "")}
+          onChange={event => {
+            const input = event.target.value;
+            setConfig(current => {
+              const fee_policy = { ...current.fee_policy };
+              if (input) fee_policy[key] = Number(input);
+              else delete fee_policy[key];
+              return { ...current, fee_policy };
+            });
+          }} />
+      </label>)}
     </div>
     {catalog.packageId && <SelectionControlsFields
       key={controlScope} data={selection} error={controls?.error} draft={selectionEdit} effectiveDay={successorDate}
       onChange={value => setSelectionDraft({ scope: controlScope, value })}
     />}
     {selection?.profile_sha256 && <p className={styles.muted}>规则版本 {versionId} · {selection.profile_sha256}</p>}
-    <p className={styles.muted}>成交费用仍以执行政策与实际账本为准。</p>
+    {unknownFeeKeys.length > 0 && <p role="alert">
+      旧规则费用包含执行引擎无法识别的字段 {unknownFeeKeys.join("、")}。
+      <button type="button" className={styles.button} onClick={() => setConfig(current => ({
+        ...current,
+        fee_policy: Object.fromEntries(Object.entries(current.fee_policy).filter(([key]) => !unknownFeeKeys.includes(key))),
+      }))}>移除新版本的旧费用字段</button>
+    </p>}
+    <p className={styles.muted}>留空使用执行引擎默认费率，成交费用以实际账本为准。</p>
     <button className={styles.button} disabled={!ready || busy || !profileId || !selection
-      || !Number.isInteger(topK) || topK < 1 || topK > 10000 || !weight || Number(weight) < 0 || Number(weight) > 1
-      || !commission || Number(commission) < 0 || (selection.hmm.enabled && !selectionEdit?.disable_hmm)}
+      || !Number.isInteger(topK) || topK < 1 || topK > 10000
+      || (weight !== "" && (!Number.isFinite(Number(weight)) || Number(weight) < 0 || Number(weight) > 1))
+      || unknownFeeKeys.length > 0 || Object.values(config.fee_policy).some(value => !Number.isFinite(Number(value)) || Number(value) < 0)
+      || (selection.hmm.enabled && !selectionEdit?.disable_hmm)}
       onClick={() => void perform(async () => {
         const profile = catalog.profiles.find(item => item.profile_id === profileId);
         if (!profile || !selection) throw new Error("规则档案或选股配置尚未读回");
+        const riskPolicy = { ...config.risk_policy };
+        if (weight !== "") riskPolicy.max_position_weight = Number(weight);
+        else delete riskPolicy.max_position_weight;
         const created = await localSimApi.createProfileVersion(profileId, profile.version, {
           ...config,
           selection_controls: selection.status === "ROLE_LOCKED" ? undefined
             : selectionEdit ?? selectionControlsDraft(selection),
           daily_strategy: { ...config.daily_strategy, top_k: topK },
-          risk_policy: { ...config.risk_policy, max_position_weight: Number(weight) },
-          fee_policy: { ...config.fee_policy, commission_bps: Number(commission) },
+          risk_policy: riskPolicy,
         });
         if (!created.version?.profile_version_id) throw new Error("配置保存回执缺少规则版本，请刷新核对");
         catalog.reload();

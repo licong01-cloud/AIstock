@@ -66,7 +66,7 @@ export function configRequest(base?: LocalSimRuntimeProfileVersion): RuntimeProf
   return {schema_version:"localsim_runtime_profile_config_request_v1",
     daily_strategy:daily?structuredClone(daily):{strategy_id:"daily_selection_v1",strategy_version:"v1",top_k:20,industry_filters:[],sector_filters:[],parameters:{}},
     hmm:hmm?structuredClone(hmm):{enabled:false,snapshot_id:null,model_version:null,preset:null,state_mapping:{}},
-    risk_policy:structuredClone(c?.risk_policy as Record<string,unknown>||{max_position_weight:0.1}),fee_policy:structuredClone(c?.fee_policy as Record<string,unknown>||{commission_bps:3}),
+    risk_policy:structuredClone(c?.risk_policy as Record<string,unknown>||{max_position_weight:0.1}),fee_policy:structuredClone(c?.fee_policy as Record<string,unknown>||{}),
     runtime_variant_id:c?.runtime_variant_id as string|null||null,runtime_variant_hash:c?.runtime_variant_hash as string|null||null,
     canonical_pit_authority_profile: c?.canonical_pit_authority_profile as RuntimeProfileConfigRequest["canonical_pit_authority_profile"],
     metadata:structuredClone(c?.metadata as Record<string,unknown>||{}),notes:"交易工作台创建并由原生服务验证"};

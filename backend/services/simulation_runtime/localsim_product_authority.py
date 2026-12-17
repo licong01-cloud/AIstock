@@ -204,6 +204,7 @@ class LocalSimProductAuthority:
         )
         materialized = config.materialize(runtime_variant_materialized_config=variant_config)
         if controls is not None:
+            fee_model_from_localsim_profile(materialized)
             selection_config_from_localsim_profile(materialized, manifest_sha256=manifest_sha256)
         evidence = {
             "schema_version": "localsim_runtime_profile_validation_evidence_v1",
