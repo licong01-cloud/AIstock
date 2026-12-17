@@ -313,6 +313,8 @@ export type AdvisoryBindingPayload = {
   selection_controls?: SelectionControlsInput;
 };
 
+export const SELECTION_CONTROLS_VERSION = "selection_runtime_controls_v1";
+
 export type SelectionControlsInput = {
   industry_blacklist: string[];
   st_block_buy: boolean;
@@ -1385,6 +1387,9 @@ export const advisoryApi = {
   },
   async deliveryPreflight(payload: AdvisoryDeliveryPreflightPayload): Promise<AdvisoryDeliveryPreflight> {
     return apiFetch<AdvisoryDeliveryPreflight>("/advisory/delivery-preflight", body(payload));
+  },
+  async programCatalog(includeArchived = false): Promise<{ programs: AdvisoryProgram[]; selection_controls_version?: string }> {
+    return apiFetch(`/advisory/programs?include_archived=${includeArchived}`);
   },
   async programs(includeArchived = false): Promise<AdvisoryProgram[]> {
     const data = await apiFetch<{ programs: AdvisoryProgram[] }>(`/advisory/programs?include_archived=${includeArchived}`);

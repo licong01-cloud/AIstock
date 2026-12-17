@@ -22,6 +22,7 @@ from backend.services.miniqmt_execution_runtime import (
     default_miniqmt_execution_runtime_repository,
 )
 from backend.services.miniqmt_execution_runtime.kernel_diagnostics import KernelDiagnosticsReadServiceV1
+from backend.services.selection_center.runtime_profile import SELECTION_CONTROLS_VERSION
 from backend.services.simulation_data.trading_calendar import TradeCalendarProvider
 from backend.services.simulation_runtime import SimulationBrokerBackend, SimulationDailyRunStatus
 from backend.services.simulation_runtime.models import OperatorCommand
@@ -324,7 +325,10 @@ def get_localsim_cutover_readiness(
     readiness: LocalSimCutoverReadiness = Depends(get_localsim_readiness),
 ) -> dict[str, Any]:
     try:
-        return {"ok": True, "readiness": readiness.read().model_dump(mode="json")}
+        return {"ok": True, "readiness": {
+            **readiness.read().model_dump(mode="json"),
+            "selection_controls_version": SELECTION_CONTROLS_VERSION,
+        }}
     except TradingCoreError as exc:
         _raise_localsim_http(exc)
 

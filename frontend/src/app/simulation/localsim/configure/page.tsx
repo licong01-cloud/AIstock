@@ -9,7 +9,7 @@ import {
 import {
   SelectionControlsFields, selectionControlsDraft, useSelectionControls,
 } from "@/components/trading-console/PaperIndustryBlacklistSelector";
-import type { SelectionControlsInput } from "@/lib/api/advisory";
+import { SELECTION_CONTROLS_VERSION, type SelectionControlsInput } from "@/lib/api/advisory";
 import type { LocalSimAccount, LocalSimBinding } from "@/lib/simulation/localsim/types";
 import { onlyInFlightBlocker } from "@/lib/simulation/localsim/presentation";
 import { human, READ_ERROR, safeDate } from "@/lib/simulation/localsim/workbench";
@@ -30,7 +30,8 @@ export default function ConfigurePage(){
   const [accountError, setAccountError] = useState("");
   const [accountRevision, setAccountRevision] = useState(0);
   const controlScope = `${catalog.packageId}:${versionId}`;
-  const controls = useSelectionControls(catalog.packageId
+  const hasSelectionControls = readiness.data?.selection_controls_version === SELECTION_CONTROLS_VERSION;
+  const controls = useSelectionControls(hasSelectionControls && catalog.packageId
     ? `/simulation-runtime/localsim/selection-controls?${new URLSearchParams(
       versionId ? { package_id: catalog.packageId, profile_version_id: versionId } : { package_id: catalog.packageId },
     )}`
@@ -55,7 +56,7 @@ export default function ConfigurePage(){
     setAccounts([]);
     setAccountId("");
     setAccountError("");
-    if (catalog.packageId) {
+    if (hasSelectionControls && catalog.packageId) {
       void localSimApi.listAccounts({ packageId: catalog.packageId, limit: 200, signal: controller.signal })
         .then(page => {
           if (page.next_cursor) throw new Error("当前策略的账户列表未完整读取");
@@ -65,7 +66,7 @@ export default function ConfigurePage(){
         });
     }
     return () => controller.abort();
-  }, [catalog.packageId, accountRevision]);
+  }, [catalog.packageId, accountRevision, hasSelectionControls]);
   useEffect(() => {
     let active = true;
     setBase(undefined);
@@ -115,7 +116,7 @@ export default function ConfigurePage(){
           }} />
       </label>)}
     </div>
-    {catalog.packageId && <SelectionControlsFields
+    {hasSelectionControls && catalog.packageId && <SelectionControlsFields
       key={controlScope} data={selection} error={controls?.error} draft={selectionEdit} effectiveDay={successorDate}
       onChange={value => setSelectionDraft({ scope: controlScope, value })}
     />}
@@ -128,20 +129,20 @@ export default function ConfigurePage(){
       }))}>移除新版本的旧费用字段</button>
     </p>}
     <p className={styles.muted}>留空使用执行引擎默认费率，成交费用以实际账本为准。</p>
-    <button className={styles.button} disabled={!ready || busy || !profileId || !selection
+    <button className={styles.button} disabled={!ready || busy || !profileId || (hasSelectionControls && !selection)
       || !Number.isInteger(topK) || topK < 1 || topK > 10000
       || (weight !== "" && (!Number.isFinite(Number(weight)) || Number(weight) < 0 || Number(weight) > 1))
       || unknownFeeKeys.length > 0 || Object.values(config.fee_policy).some(value => !Number.isFinite(Number(value)) || Number(value) < 0)
-      || (selection.hmm.enabled && !selectionEdit?.disable_hmm)}
+      || (selection?.hmm.enabled && !selectionEdit?.disable_hmm)}
       onClick={() => void perform(async () => {
         const profile = catalog.profiles.find(item => item.profile_id === profileId);
-        if (!profile || !selection) throw new Error("规则档案或选股配置尚未读回");
+        if (!profile || (hasSelectionControls && !selection)) throw new Error("规则档案或选股配置尚未读回");
         const riskPolicy = { ...config.risk_policy };
         if (weight !== "") riskPolicy.max_position_weight = Number(weight);
         else delete riskPolicy.max_position_weight;
         const created = await localSimApi.createProfileVersion(profileId, profile.version, {
           ...config,
-          selection_controls: selection.status === "ROLE_LOCKED" ? undefined
+          selection_controls: !selection || selection.status === "ROLE_LOCKED" ? undefined
             : selectionEdit ?? selectionControlsDraft(selection),
           daily_strategy: { ...config.daily_strategy, top_k: topK },
           risk_policy: riskPolicy,
@@ -153,8 +154,8 @@ export default function ConfigurePage(){
     <section className={styles.card}><h2>创建日常模拟账户</h2><div className={styles.form}>
       <label className={styles.field}>账户名称<input value={accountName} onChange={e=>setAccountName(e.target.value)} maxLength={100}/></label><label className={styles.field}>初始资金（元）<input type="number" min="1" step="0.01" value={capital} onChange={e=>setCapital(e.target.value)}/></label>
       <label className={styles.field}>生效交易日<input value={safeDate(effective)} readOnly/></label><label className={styles.field}>绑定规则版本<select value={versionId} onChange={e=>setVersionId(e.target.value)}><option value="">请选择已验证规则</option>{catalog.versions.filter(v=>v.profile_id===profileId&&v.validation_status==="VALIDATED").map(v=><option key={v.profile_version_id} value={v.profile_version_id}>{v.label}</option>)}</select></label>
-    </div><p className={styles.muted}>执行规则由模拟盘统一绑定为 TWAP。</p><div className={styles.actions}><button className={styles.button} disabled={!ready||busy||!savedVersion||!selection||selection.hmm.enabled||!effective||Number(capital)<=0||human(accountName,"")!==accountName.trim()} onClick={()=>void perform(async()=>{await localSimApi.createAccount({account_name:accountName.trim(),package_id:catalog.packageId,initial_capital:capital,runtime_profile_version_id:versionId,effective_from:effective});await readiness.refresh();setAccountRevision(value => value + 1);setNotice("模拟账户已创建。");})}>创建模拟账户</button><Link href="/simulation/localsim/workbench">查看账户与资产</Link></div></section>
-    <section className={styles.card}>
+    </div><p className={styles.muted}>执行规则由模拟盘统一绑定为 TWAP。</p><div className={styles.actions}><button className={styles.button} disabled={!ready||busy||!savedVersion||(hasSelectionControls&&(!selection||selection.hmm.enabled))||!effective||Number(capital)<=0||human(accountName,"")!==accountName.trim()} onClick={()=>void perform(async()=>{await localSimApi.createAccount({account_name:accountName.trim(),package_id:catalog.packageId,initial_capital:capital,runtime_profile_version_id:versionId,effective_from:effective});await readiness.refresh();setAccountRevision(value => value + 1);setNotice("模拟账户已创建。");})}>创建模拟账户</button><Link href="/simulation/localsim/workbench">查看账户与资产</Link></div></section>
+    {hasSelectionControls && <section className={styles.card}>
       <h2>发布账户后继 release</h2>
       <div className={styles.form}>
         <label className={styles.field}>账户<select value={accountId} onChange={event => { setBase(undefined); setAccountId(event.target.value); }}>
@@ -174,6 +175,6 @@ export default function ConfigurePage(){
           setBase(result.binding);
           setNotice(`账户后继 release ${result.release.release_id} 已登记，生效交易日 ${result.binding.effective_from}。`);
         })}>发布后继 release</button>
-    </section></div>
+    </section>}</div>
   </main>;
 }

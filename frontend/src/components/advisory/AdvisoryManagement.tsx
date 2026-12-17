@@ -5,6 +5,7 @@ import { Fragment, Suspense, memo, useEffect, useMemo, useRef, useState, type Re
 import { useSearchParams } from "next/navigation";
 import {
   advisoryApi,
+  SELECTION_CONTROLS_VERSION,
   type AdvisoryBindingPayload,
   type AdvisoryDeliveryPreflight,
   type AdvisoryEpisode,
@@ -803,14 +804,15 @@ function AdvisoryPageContent() {
   const [programStrategyDrafts, setProgramStrategyDrafts] = useState<Record<string, ProgramStrategyDraft>>({});
   const [createSelectionDraft, setCreateSelectionDraft] = useState<{ packageId: string; value: SelectionControlsInput }>();
   const [creatingProgram, setCreatingProgram] = useState(false);
+  const [hasSelectionControls, setHasSelectionControls] = useState(false);
   const createControlsPackage = packageRows[0]?.packageId || "";
   const createControls = useSelectionControls(
-    createControlsPackage ? `/advisory/selection-controls?package_id=${encodeURIComponent(createControlsPackage)}` : "", 0,
+    hasSelectionControls && createControlsPackage ? `/advisory/selection-controls?package_id=${encodeURIComponent(createControlsPackage)}` : "", 0,
   );
   const editDraft = programStrategyDrafts[expandedStrategyProgramId];
   const editControlsPackage = editDraft?.rows[0]?.packageId || "";
   const editControls = useSelectionControls(
-    editControlsPackage ? `/advisory/selection-controls?package_id=${encodeURIComponent(editControlsPackage)}&program_id=${encodeURIComponent(expandedStrategyProgramId)}` : "",
+    hasSelectionControls && editControlsPackage ? `/advisory/selection-controls?package_id=${encodeURIComponent(editControlsPackage)}&program_id=${encodeURIComponent(expandedStrategyProgramId)}` : "",
     editDraft?.activeBindingVersionId || "",
   );
   const [createDeliveryPreflight, setCreateDeliveryPreflight] = useState<AdvisoryDeliveryPreflight | null>(null);
@@ -1047,8 +1049,10 @@ function AdvisoryPageContent() {
       });
     tradingDefaultsRequestRef.current = tradingDefaultsPromise;
     try {
-      const programRows = await advisoryApi.programs(false);
+      const catalog = await advisoryApi.programCatalog(false);
       if (!stillCurrent()) return;
+      setHasSelectionControls(catalog.selection_controls_version === SELECTION_CONTROLS_VERSION);
+      const programRows = catalog.programs || [];
       const placeholderBoardRows = programRows.map((program) => ({ ...program, metric_status: "LOADING" })) as AdvisoryLeaderboardRow[];
       const hydratedPrograms = programRows;
       setPrograms(hydratedPrograms);
@@ -1177,7 +1181,7 @@ function AdvisoryPageContent() {
       if (packageIds.length !== 1) throw new Error("请选择一个单 Alpha 策略包或一个原生多 Alpha 父包");
       const selectedUniverse = requireUniverseSelection(universeMode, universePoolIds);
       const controls = createControls?.value;
-      if (!controls) throw new Error("选股配置尚未读回，请稍后重试");
+      if (hasSelectionControls && !controls) throw new Error("选股配置尚未读回，请稍后重试");
       const preflight = await advisoryApi.deliveryPreflight({
         package_id: packageIds[0],
         universe_selection: selectedUniverse,
@@ -1187,6 +1191,7 @@ function AdvisoryPageContent() {
       if (preflight.overall_status === "BLOCKED") {
         throw new Error(`策略包交付预检未通过：${preflight.blockers.join("；") || preflight.universe_compatibility.status}`);
       }
+      if (!hasSelectionControls && !window.confirm(`确认创建并启用荐股任务「${programName}」？启用后会进入每日复评与排行榜统计。`)) return;
       const program = await advisoryApi.createProgram({
         program_name: programName,
         package_mode: "single_package",
@@ -1194,7 +1199,7 @@ function AdvisoryPageContent() {
         target_count: targetCount,
         package_weights: { [packageIds[0]]: 1 },
         universe_selection: selectedUniverse,
-        selection_controls: controls.status === "ROLE_LOCKED" ? undefined
+        selection_controls: !controls || controls.status === "ROLE_LOCKED" ? undefined
           : createSelectionDraft?.packageId === packageIds[0] ? createSelectionDraft.value : selectionControlsDraft(controls),
         status: "ENABLED",
       });
@@ -1371,10 +1376,10 @@ function AdvisoryPageContent() {
       const binding = bindingPayloadFromDraft(draft);
       const packageId = binding.package_ids[0];
       const controls = editControls?.value;
-      if (!controls || controls.binding_version_id !== draft.activeBindingVersionId) {
+      if (hasSelectionControls && (!controls || controls.binding_version_id !== draft.activeBindingVersionId)) {
         throw new Error("生效绑定已变化，请重新读取后编辑");
       }
-      if (controls.status !== "ROLE_LOCKED") {
+      if (controls && controls.status !== "ROLE_LOCKED") {
         binding.selection_controls = draft.selectionControls ?? selectionControlsDraft(controls);
       }
       const preflight = await advisoryApi.deliveryPreflight({
@@ -1789,7 +1794,7 @@ function AdvisoryPageContent() {
             </tbody>
           </table>
         </div>
-        {editControlsPackage && <SelectionControlsFields
+        {hasSelectionControls && editControlsPackage && <SelectionControlsFields
           key={`${program.program_id}:${editControlsPackage}:${draft.activeBindingVersionId}`}
           data={editControls?.value} error={editControls?.error} draft={draft.selectionControls}
           onChange={selectionControls => setProgramStrategyDraft(program.program_id, current => ({ ...current, selectionControls }))}
@@ -1807,10 +1812,10 @@ function AdvisoryPageContent() {
           <button
             className="pv2-button-primary"
             data-testid={`advisory-strategy-apply-${program.program_id}`}
-            disabled={loadingBinding || applyRunning || !editControls?.value
+            disabled={loadingBinding || applyRunning || (hasSelectionControls && (!editControls?.value
               || (editControls.value.status !== "ROLE_LOCKED"
                 && (editControls.value.hmm.successor_enabled ?? editControls.value.hmm.enabled)
-                && !draft.selectionControls?.disable_hmm)}
+                && !draft.selectionControls?.disable_hmm)))}
             onClick={() => void applyProgramStrategyBinding(program)}
             type="button"
           >
@@ -1996,9 +2001,9 @@ function AdvisoryPageContent() {
             <h2>创建或管理独立荐股任务</h2>
             <p className="pv2-muted">每个任务绑定一个原生 StrategyPackage；单 Alpha 包和经过回测验证的多 Alpha 父包使用同一运行链路。</p>
           </div>
-          <button className="pv2-button-primary" data-testid="advisory-create-program" disabled={creatingProgram || !createControls?.value} onClick={createProgram} type="button">创建并启用</button>
+          <button className="pv2-button-primary" data-testid="advisory-create-program" disabled={creatingProgram || (hasSelectionControls && !createControls?.value)} onClick={createProgram} type="button">创建并启用</button>
         </div>
-        {createControlsPackage && <SelectionControlsFields key={createControlsPackage}
+        {hasSelectionControls && createControlsPackage && <SelectionControlsFields key={createControlsPackage}
           data={createControls?.value} error={createControls?.error}
           draft={createSelectionDraft?.packageId === createControlsPackage ? createSelectionDraft.value : undefined}
           onChange={value => setCreateSelectionDraft({ packageId: createControlsPackage, value })}

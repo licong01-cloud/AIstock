@@ -44,7 +44,7 @@ from backend.services.advisory_model_first.economic_sector_daily_service_v1 impo
 from backend.services.advisory_model_first.generic_daily_price_api_service_v1 import GenericDailyPriceAPIServiceV1
 from backend.services.advisory_forward.scheduler import advisory_forward_scheduler
 from backend.services.advisory_forward.service import AdvisoryForwardService
-from backend.services.selection_center.runtime_profile import SelectionControlsInput
+from backend.services.selection_center.runtime_profile import SELECTION_CONTROLS_VERSION, SelectionControlsInput
 from backend.services.trading_core.errors import DataUnavailableError, TradingCoreError, UnsupportedFeatureError
 from backend.services.advisory_historical_range.api_models import (
     HistoricalRangeBuildBridgeRequest,
@@ -774,6 +774,7 @@ def list_programs(
         return {
             "ok": True,
             "programs": [program_to_dict(row) for row in service.list_programs(include_archived=include_archived)],
+            "selection_controls_version": SELECTION_CONTROLS_VERSION,
         }
     except TradingCoreError as exc:
         _raise_http(exc)

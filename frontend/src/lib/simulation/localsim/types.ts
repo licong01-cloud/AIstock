@@ -135,6 +135,7 @@ export type LocalSimListResponse<T> = {
 };
 
 export type LocalSimCutoverReadiness = {
+  selection_controls_version?: string;
   schema_version: "localsim_cutover_readiness_v1";
   ready: boolean;
   checked_at: string;
