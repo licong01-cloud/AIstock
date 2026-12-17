@@ -33,16 +33,16 @@
 
 ## 验证方案
 
-直接 pytest 校验共享选择契约、两个控制面和旧配置兼容。Phase 1 专项验收文件归档于 X:/AIstock_temp/LOCALSIM/ 下的 test_selection_controls_phase1.py，SHA-256 为 c86c163d92dd94a5b13e0ee30bb3af775cdcbe1febde1ea0893dbdf01d13717a。前端 tsc、Next.js build 和隔离浏览器覆盖双端界面。下表记录本地验收结果。独立 Gemini Pro R1 要求将新增回归纳入 PR CI。当前 Hub 路径登记仅包括根目录 tests/，实际后端及前端测试目录的写范围申请记录于 CJ_78356D2F30。该项与独立复审均为合入门禁。
+后端新增契约回归由 GitHub CI 的 simulation_core_l2 收集，覆盖两个 API 控制面和旧绑定兼容。两个新增浏览器场景分别由现有 Advisory mocked UI 和 LocalSIM control-plane UI 计划执行，API 请求由测试拦截。前端 tsc 与隔离 Next.js build 校验类型和构建。PR CI 和独立 Gemini Pro 复审绑定同一提交。
 
 ## Design Acceptance Matrix
 
 | design_item | implementation_refs | test_or_evidence | status | gap_or_exception |
 | --- | --- | --- | --- | --- |
-| F-001 | runtime_profile.py, PaperIndustryBlacklistSelector.tsx | pytest X:/AIstock_temp/LOCALSIM/test_selection_controls_phase1.py, npm run build | PASS | 无 |
-| F-002 | localsim_native_context.py, advisory_program.py | artifact: X:/AIstock_temp/LOCALSIM/test_selection_controls_phase1.py | PASS | 无 |
-| F-003 | localsim_product_authority.py, AdvisoryManagement.tsx | artifact: X:/AIstock_temp/LOCALSIM/test_selection_controls_phase1.py, npx tsc --noEmit | PASS | 无 |
-| F-005 | advisory_program.py, localsim_runtime_profile.py | pytest backend/tests/simulation_runtime/test_localsim_runtime_profile.py | PASS | 无 |
+| F-001 | runtime_profile.py, PaperIndustryBlacklistSelector.tsx | pytest backend/tests/simulation_runtime/test_selection_controls_phase1.py, playwright test tests/paper-v2/paper-v2-advisory-ui.spec.ts | PASS | 无 |
+| F-002 | localsim_native_context.py, advisory_program.py | pytest backend/tests/simulation_runtime/test_selection_controls_phase1.py, playwright test tests/paper-v2/localsim-unified-control-plane.spec.ts | PASS | 无 |
+| F-003 | localsim_product_authority.py, AdvisoryManagement.tsx | pytest backend/tests/simulation_runtime/test_selection_controls_phase1.py, playwright 的双端 Phase 1 保存回归 | PASS | 无 |
+| F-005 | advisory_program.py, localsim_runtime_profile.py | pytest backend/tests/simulation_runtime/test_selection_controls_phase1.py backend/tests/simulation_runtime/test_localsim_runtime_profile.py | PASS | 无 |
 
 ## 发布与回滚
 
