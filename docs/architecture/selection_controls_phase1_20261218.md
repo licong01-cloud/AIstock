@@ -33,7 +33,7 @@
 
 ## 验证方案
 
-直接 pytest 校验共享选择契约、两个控制面和旧配置兼容。Phase 1 专项验收文件归档于 X:/AIstock_temp/LOCALSIM/ 下的 test_selection_controls_phase1.py，SHA-256 为 8f7819e26d1f18f3466ae34d6949f5d578b674aafa862fb78de68c17a8ace0fd。PR CI 继续执行直接相关的正式计划。前端 tsc 与 Next.js build 校验组件/API 类型。CI 与独立 Gemini Pro 审核绑定到 PR HEAD。
+直接 pytest 校验共享选择契约、两个控制面和旧配置兼容。Phase 1 专项验收文件归档于 X:/AIstock_temp/LOCALSIM/ 下的 test_selection_controls_phase1.py，SHA-256 为 1071ae9dd86527c4b7e0b7f0865dc8e635680a1f9e12edf2256a8682f5d2cc5f。PR CI 继续执行直接相关的正式计划。前端 tsc 与 Next.js build 校验组件/API 类型。CI 与独立 Gemini Pro 审核绑定到 PR HEAD。
 
 ## Design Acceptance Matrix
 

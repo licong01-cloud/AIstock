@@ -1945,17 +1945,26 @@ class AdvisoryProgramService:
             runtime_config = _freeze_selection_controls(
                 runtime_config, SelectionControlsInput.model_validate(binding["selection_controls"]), requested_package_ids,
             )
-        elif {"industry_blacklist", "sector_blacklist", "enable_sector_hmm"}.intersection(runtime_config):
-            profile = parse_selection_runtime_profile(runtime_config, validate_hmm_identity=False)
-            if profile.hmm.enabled:
-                raise RuntimeConfigInvalidError(
-                    "legacy HMM alias requires explicit disablement before publishing a successor",
-                    context={"reason_code": "HMM_DAILY_ADMISSION_NOT_AVAILABLE"},
+        else:
+            has_legacy_aliases = bool({"industry_blacklist", "sector_blacklist", "enable_sector_hmm"}.intersection(runtime_config))
+            if has_legacy_aliases or binding.get("runtime_config_json") is not None:
+                profile = parse_selection_runtime_profile(runtime_config, validate_hmm_identity=False)
+                package_id = requested_package_ids[0]
+                package_override = runtime_config.get(package_id)
+                effective_package_config = (
+                    {**runtime_config, **package_override} if isinstance(package_override, Mapping) else runtime_config
                 )
-            runtime_config.setdefault("runtime_profile", {}).update(
-                industry_blacklist=profile.industry_blacklist,
-                hmm=profile.hmm.model_dump(mode="json", exclude_unset=True),
-            )
+                package_profile = parse_selection_runtime_profile(effective_package_config, validate_hmm_identity=False)
+                if profile.hmm.enabled or package_profile.hmm.enabled:
+                    raise RuntimeConfigInvalidError(
+                        "a new binding cannot enable HMM without daily admission",
+                        context={"reason_code": "HMM_DAILY_ADMISSION_NOT_AVAILABLE"},
+                    )
+                if has_legacy_aliases:
+                    runtime_config.setdefault("runtime_profile", {}).update(
+                        industry_blacklist=profile.industry_blacklist,
+                        hmm=profile.hmm.model_dump(mode="json", exclude_unset=True),
+                    )
         successor = _binding_from_program(
             updated,
             activation_reason=str(activation_reason).strip(),
