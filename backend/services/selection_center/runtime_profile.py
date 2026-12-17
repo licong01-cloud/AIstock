@@ -275,6 +275,18 @@ def strip_selection_controls(config: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
+def parse_selection_controls_profile(config: Mapping[str, Any]) -> SelectionRuntimeProfile:
+    """Read only the fields managed by the selection controls."""
+    payload = {key: config[key] for key in _SELECTION_CONTROL_ALIASES if key in config}
+    profile = config.get("runtime_profile")
+    if profile is not None:
+        payload["runtime_profile"] = (
+            {key: profile[key] for key in SELECTION_CONTROL_FIELDS if key in profile}
+            if isinstance(profile, Mapping) else profile
+        )
+    return parse_selection_runtime_profile(payload, validate_hmm_identity=False)
+
+
 def selection_controls_view(
     profile: SelectionRuntimeProfile, *, role_locked: bool, historical_adapter_missing: bool,
 ) -> dict[str, Any]:

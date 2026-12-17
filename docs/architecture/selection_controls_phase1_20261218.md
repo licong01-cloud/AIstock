@@ -33,7 +33,7 @@
 
 ## 验证方案
 
-直接 pytest 校验共享选择契约、两个控制面和旧配置兼容。Phase 1 专项验收文件归档于 X:/AIstock_temp/LOCALSIM/ 下的 test_selection_controls_phase1.py，SHA-256 为 1071ae9dd86527c4b7e0b7f0865dc8e635680a1f9e12edf2256a8682f5d2cc5f。PR CI 继续执行直接相关的正式计划。前端 tsc 与 Next.js build 校验组件/API 类型。CI 与独立 Gemini Pro 审核绑定到 PR HEAD。
+直接 pytest 校验共享选择契约、两个控制面和旧配置兼容。Phase 1 专项验收文件归档于 X:/AIstock_temp/LOCALSIM/ 下的 test_selection_controls_phase1.py，SHA-256 为 c86c163d92dd94a5b13e0ee30bb3af775cdcbe1febde1ea0893dbdf01d13717a。前端 tsc、Next.js build 和隔离浏览器覆盖双端界面。下表记录本地验收结果。独立 Gemini Pro R1 要求将新增回归纳入 PR CI。当前 Hub 路径登记仅包括根目录 tests/，实际后端及前端测试目录的写范围申请记录于 CJ_78356D2F30。该项与独立复审均为合入门禁。
 
 ## Design Acceptance Matrix
 
@@ -46,7 +46,7 @@
 
 ## 发布与回滚
 
-发布后继绑定和账户 release 时固定未来交易日。回滚通过新后继恢复旧配置。历史读取使用原版本、日期及凭证。
+发布后继绑定和账户 release 时固定未来交易日。回滚通过新后继恢复旧配置。历史读取使用原版本、日期及凭证。荐股旧绑定的运行配置原样保留，原记录按现有绑定协议关闭生效区间。读回与新绑定准入只解析受管字段，按共享选股服务的包级浅合并规则解析实际值。
 
 ## 风险
 
