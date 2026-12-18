@@ -177,3 +177,19 @@ def test_used_partition_recertification_needs_full_same_contract_frame_proof(cha
         assert engine._historical_db_frame_proof(market, fundamentals, current, **args) == expected
         assert engine.recertified_partitions[0]["current_revision"] == 2
         assert engine._historical_db_frame_proof(market, fundamentals * 2, current, **args) != expected
+
+def test_legacy_locator_is_explicit_runtime_configuration(monkeypatch):
+    from pathlib import PurePosixPath
+    from backend.services.advisory_historical_range.native_checkpoint_legacy import (
+        LEGACY_RELEASE, LEGACY_ROOT_ENV, retained_code_binding,
+    )
+    current = PurePosixPath("/relocated-checkout")
+    relative = "backend/inference_engine.py"
+    monkeypatch.setenv(LEGACY_ROOT_ENV, "/original-checkout")
+    assert retained_code_binding([current / relative], current) == {
+        "/original-checkout/" + relative: LEGACY_RELEASE[relative],
+    }
+    monkeypatch.delenv(LEGACY_ROOT_ENV)
+    assert retained_code_binding([current / relative], current) == {
+        "/relocated-checkout/" + relative: LEGACY_RELEASE[relative],
+    }

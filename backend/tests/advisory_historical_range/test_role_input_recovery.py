@@ -82,6 +82,7 @@ def test_new_file_blocks_prefetch_concurrently_and_preserve_order_and_database_b
 
 def test_isolated_process_receipt_is_exact_and_credentials_are_not_in_spec(monkeypatch, tmp_path):
     import json
+    from uuid import uuid4
     from contextlib import contextmanager
     from pathlib import Path
     from backend.services.advisory_historical_range import candidate_block_worker as worker
@@ -90,10 +91,12 @@ def test_isolated_process_receipt_is_exact_and_credentials_are_not_in_spec(monke
 
     _, _, _, claim, _, _, candidate_ref, _, _ = _sealed_execution_context(tmp_path)
 
+    test_credential = uuid4().hex
+
     @contextmanager
     def factory():
         yield SimpleNamespace(info=SimpleNamespace(host="127.0.0.1", port=5433, dbname="aistock_dev",
-                                                   user="reader", password="test-secret"))
+                                                   user="reader", password=test_credential))
 
     runner = worker.CandidateBlockProcessRunner(conn_factory=factory, artifact_root=tmp_path,
         runtime_root=tmp_path, package_root=tmp_path, repository_root=Path.cwd(),
@@ -104,8 +107,8 @@ def test_isolated_process_receipt_is_exact_and_credentials_are_not_in_spec(monke
 
     def run(args, **kwargs):
         spec = json.loads(kwargs["input"])
-        assert "test-secret" not in kwargs["input"] and "test-secret" not in str(args)
-        assert kwargs["env"]["TDX_DB_PASSWORD"] == "test-secret"
+        assert test_credential not in kwargs["input"] and test_credential not in str(args)
+        assert kwargs["env"]["TDX_DB_PASSWORD"] == test_credential
         assert kwargs["env"]["PGOPTIONS"] == "-c default_transaction_read_only=on"
         return SimpleNamespace(returncode=0, stdout=worker._RECEIPT + json.dumps({
             "resolved_request_hash": spec["resolved_request_hash"], "program_id": spec["program_id"],

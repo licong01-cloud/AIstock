@@ -5,12 +5,14 @@ exact digest for COMPLETE portable checkpoints from the verified deployed
 3c9c4002b release; the original plan, workspace assets, source proof, scores,
 and per-day commit still have to match. Never use it for new score commits.
 """
+import os
 from pathlib import Path, PurePosixPath
 
 # This is evidence from the original Windows checkout bytes read by WSL, not
 # git blob hashes (the checkout uses CRLF). The original locator is part of
-# the v1 digest. New runs continue binding their actual local code.
-LEGACY_WSL_REPO = PurePosixPath("/mnt/f/Dev/AIstock")
+# the v1 digest. The deployed runtime checkout remains the default locator;
+# a relocated verifier can explicitly supply the original WSL repository root.
+LEGACY_ROOT_ENV = "AISTOCK_LEGACY_NATIVE_REPOSITORY_ROOT"
 LEGACY_RELEASE = {
     "backend/data_service/frozen_dataset.py": "53e2fda49e5ff69575b100efb5a3dc75b9f0b8df5853d540623fb12a93d7effb",
     "backend/data_service/moneyflow_contract.py": "be334703f8f66c8392e27fb70d7e6be363c7d1bf977f8002bff137f94ee3dc53",
@@ -44,4 +46,7 @@ def retained_code_binding(files, repository_root: Path) -> dict[str, str]:
     relative = [path.relative_to(repository_root).as_posix() for path in set(files)]
     if any(path not in LEGACY_RELEASE for path in relative):
         raise ValueError("legacy native checkpoint has an unsupported source closure")
-    return {str(LEGACY_WSL_REPO / path): LEGACY_RELEASE[path] for path in relative}
+    legacy_root = PurePosixPath(os.environ.get(LEGACY_ROOT_ENV) or repository_root.as_posix())
+    if not legacy_root.is_absolute() or ".." in legacy_root.parts:
+        raise ValueError("legacy native repository locator must be an absolute WSL path")
+    return {str(legacy_root / path): LEGACY_RELEASE[path] for path in relative}
