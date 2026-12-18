@@ -24,6 +24,9 @@ from .selection_signal_kernel import SelectionSignalDayV1
 from .source_evidence import read_input_capture
 
 CONTRACT = "native_database_checkpoint_verification_v1"
+RECEIPT_MARKER = "AISTOCK_HISTORICAL_EXACT_RETRY="
+MAX_RECEIPT_BYTES = 8192
+MAX_REVISION_SAMPLES = 32
 
 
 def _require_same_used_partitions(previous, current):
@@ -173,7 +176,7 @@ def verify_complete_checkpoint(args):
         raise ValueError("exact retry checkpoint/code/consumer/run identity changed")
     results_root = (output.parent / (output.stem + "_dates")).resolve()
     verified = []
-    equivalent_revisions = []
+    equivalent_revisions = {}
     with ExitStack() as stack:
         inputs = None
         engine = DatabaseCheckpointVerifier(required_window_resolver=native._strategy_package_required_window)
@@ -202,16 +205,34 @@ def verify_complete_checkpoint(args):
                 engine.input_session = inputs
             engine.verify_checkpoint(node_root=output.parent, workspace=workspace,
                                      pit_identity=pit_identity, clocks=clocks, previous=previous)
-            equivalent_revisions.extend(getattr(engine, "recertified_partitions", ()))
+            for row in getattr(engine, "recertified_partitions", ()):
+                key = (row["dataset"], row["trade_date"], row["original_revision"], row["current_revision"])
+                equivalent_revisions.setdefault(key, row)
             verified.append((path, item["sha256"]))
         if (output.read_bytes() != before or expected_binding != binding(include_bridge, retained_release)
                 or hashlib.sha256(Path(__file__).read_bytes()).hexdigest() != verifier_digest
                 or any(hashlib.sha256(path.read_bytes()).hexdigest() != digest for path, digest in verified)):
             raise ValueError("checkpoint/code changed during exact retry")
+    revisions = list(equivalent_revisions.values())
+    revision_digest = hashlib.sha256(json.dumps(revisions, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     return {"verification_contract": CONTRACT, "verified_scores": len(verified), "resource_loads": {},
             "new_score_commits": 0, "binding": expected_binding,
-            "verified_equivalent_revisions": equivalent_revisions,
+            "verified_equivalent_revisions": revisions[:MAX_REVISION_SAMPLES],
+            "verified_equivalent_revision_count": len(revisions),
+            "verified_equivalent_revision_sha256": revision_digest,
             "verifier_sha256": verifier_digest}
+
+
+def _receipt_line(result):
+    # Preserve the full unique count and digest even when the diagnostic
+    # sample must shrink to fit the consumer's stdout record budget.
+    line = RECEIPT_MARKER + json.dumps(result)
+    while len(line.encode("utf-8")) > MAX_RECEIPT_BYTES and result.get("verified_equivalent_revisions"):
+        result["verified_equivalent_revisions"].pop()
+        line = RECEIPT_MARKER + json.dumps(result)
+    if len(line.encode("utf-8")) > MAX_RECEIPT_BYTES:
+        raise ValueError("native checkpoint verification receipt exceeds its byte budget")
+    return line
 
 
 def main():
@@ -230,7 +251,7 @@ def main():
         with inference_output_lease(Path(args.output_path)):
             result = verify_complete_checkpoint(args)
         result["seconds"] = perf_counter() - started
-        print("AISTOCK_HISTORICAL_EXACT_RETRY=" + json.dumps(result))
+        print(_receipt_line(result))
         return 0
     except Exception as exc:
         from .batch_inference_provider import sanitized_native_failure

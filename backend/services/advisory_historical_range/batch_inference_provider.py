@@ -485,7 +485,7 @@ class AdvisoryBatchInferenceProvider(WslStrategyPackageInferenceProvider):
         if verification_only and completed.returncode == 0:
             marker = "AISTOCK_HISTORICAL_EXACT_RETRY="
             receipts = [json.loads(line[len(marker):]) for line in (getattr(completed, "stdout", "") or "").splitlines()
-                        if line.startswith(marker) and len(line) <= 8192]
+                        if line.startswith(marker) and len(line.encode("utf-8")) <= 8192]
             expected_verifier = hashlib.sha256(Path(__file__).with_name("checkpoint_verifier.py").read_bytes()).hexdigest()
             if (len(receipts) != 1 or not isinstance(receipts[0], dict)
                     or receipts[0].get("verification_contract") != "native_database_checkpoint_verification_v1"

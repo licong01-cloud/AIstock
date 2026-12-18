@@ -484,7 +484,8 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
         # retained release. A partial index cannot mix old and new scoring
         # implementations under its already committed digest.
         if (portable and source_plan is not None and previous.get("ok") is True
-                and previous.get("status") == "COMPLETE" and previous.get("binding") != binding):
+                and previous.get("status") == "COMPLETE" and previous.get("binding") != binding
+                and isinstance(previous.get("results"), list) and len(previous["results"]) == len(parsed)):
             retained_release = True
             compatibility_binding = plan_binding(workspace_identities)
             if compatibility_binding == previous.get("binding"):
@@ -500,6 +501,8 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
             raise ValueError("own-run checkpoint is not the requested date prefix")
         completed_retry = (source_plan is not None and previous.get("ok") is True
                            and previous.get("status") == "COMPLETE" and len(previous_results) == len(parsed))
+        if retained_release and not completed_retry:
+            raise ValueError("retained release requires a complete read-only checkpoint")
         for ordinal, item in enumerate(previous_results):
             clocks = parsed[ordinal][0]
             request_id = parsed[ordinal][3]

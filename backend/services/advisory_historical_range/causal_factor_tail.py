@@ -670,7 +670,7 @@ class CausalFactorTailCache:
                 kept = None
                 reused_count = 0
                 if separable and previous.member_proofs is not None:
-                    population = source.primary[0].index.get_level_values("instrument").unique()
+                    population = frozenset().union(*(source.members(source.frames[name]) for name in projection))
                     retained = source.unchanged_members(previous.member_proofs, member_proofs, origin,
                                                         previous.end, population)
                     retained.intersection_update(previous.frame.index.get_level_values("instrument").unique())
@@ -707,6 +707,7 @@ class CausalFactorTailCache:
                 _, old = self.entries.popitem(last=False)
                 self.bytes -= old.size
             self.entries[key] = _Tail(start, end, origin, pins, member_proofs, result.copy(deep=True), size)
+            self.bytes += size
         return result
 
 

@@ -36,6 +36,20 @@ def test_worker_entry_uses_native_output_lease_before_verification(tmp_path, mon
     assert len(calls) == 1 and output.read_text() == "immutable checkpoint"
 
 
+def test_receipt_byte_budget_trims_samples_without_losing_count_or_digest():
+    revisions = [{"dataset": "数据" * 500, "trade_date": f"2026-12-{i:02d}",
+                  "original_revision": 1, "current_revision": 2} for i in range(1, 5)]
+    expected = hashlib.sha256(json.dumps(revisions, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    line = verifier._receipt_line({"verified_equivalent_revisions": revisions.copy(),
+        "verified_equivalent_revision_count": len(revisions), "verified_equivalent_revision_sha256": expected})
+    assert len(line.encode("utf-8")) <= 8192
+    receipt = json.loads(line.split("=", 1)[1])
+    assert 0 < len(receipt["verified_equivalent_revisions"]) < len(revisions)
+    assert receipt["verified_equivalent_revisions"] == revisions[:len(receipt["verified_equivalent_revisions"])]
+    assert receipt["verified_equivalent_revision_count"] == len(revisions)
+    assert receipt["verified_equivalent_revision_sha256"] == expected
+
+
 def _capture():
     return {"schema_version": "aistock_input_capture_v1", "start": "2026-12-01", "end": "2026-12-03",
             "ledger_available": True, "snapshot_kind": "REPEATABLE_READ_READ_ONLY",

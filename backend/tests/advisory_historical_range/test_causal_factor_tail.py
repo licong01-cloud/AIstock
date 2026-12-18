@@ -97,6 +97,61 @@ def test_member_proofs_reuse_unchanged_rows_across_pit_changes():
     assert cache.reused_rows > 0
     assert cache.edge_calculations == 1
 
+
+def test_tail_cache_accounts_for_replacements_lru_eviction_and_oversized_entries():
+    days = pd.date_range("2026-01-01", periods=12)
+    index = pd.MultiIndex.from_product([days, ["A", "B"]], names=["datetime", "instrument"])
+    frame = pd.DataFrame({"close": np.arange(len(index), dtype=float)}, index=index)
+    cache = CausalFactorTailCache(1024**2)
+
+    def insert(key, cutoff, start):
+        result = cache.calculate(key=key, source=FactorTailInput({"daily_pv.h5": date_slice(frame, days[0], cutoff)}),
+                                 start=start, contract=(0, "dates", False), run=lambda inputs: inputs["daily_pv.h5"],
+                                 projection={"daily_pv.h5": ["close"]})
+        pd.testing.assert_frame_equal(result, date_slice(frame, start, cutoff))
+        assert cache.bytes == sum(entry.size for entry in cache.entries.values())
+        assert 0 <= cache.bytes <= cache.max_bytes
+
+    insert("first", days[6], days[4])
+    insert("second", days[6], days[4])
+    insert("first", days[7], days[5])
+    assert list(cache.entries) == ["second", "first"]
+    # Measure the same-sized replacement and permit exactly two entries.
+    cache.max_bytes = cache.bytes + cache.entries["first"].size
+    insert("third", days[7], days[5])
+    assert list(cache.entries) == ["second", "first", "third"]
+    cache.max_bytes = cache.entries["first"].size + cache.entries["third"].size
+    insert("fourth", days[7], days[5])
+    assert list(cache.entries) == ["third", "fourth"]
+    # An oversized replacement removes its old allocation without retaining new bytes.
+    cache.max_bytes = cache.entries["third"].size
+    insert("fourth", days[-1], days[0])
+    assert list(cache.entries) == ["third"]
+    cache.clear()
+    assert cache.bytes == 0 and not cache.entries
+
+
+def test_tail_cache_retains_members_from_all_projected_input_domains():
+    days = pd.date_range("2026-01-01", periods=10)
+    price_index = pd.MultiIndex.from_product([days, ["A"]], names=["datetime", "instrument"])
+    static_index = pd.MultiIndex.from_product([days, ["A", "B"]], names=["datetime", "instrument"])
+    price = pd.DataFrame({"close": np.arange(len(price_index), dtype=float)}, index=price_index)
+    static = pd.DataFrame({"metric": np.arange(len(static_index), dtype=float)}, index=static_index)
+    projection = {"daily_pv.h5": ["close"], "static_factors.parquet": ["metric"]}
+    cache = CausalFactorTailCache(1024**2)
+
+    def factor(inputs):
+        return inputs["daily_pv.h5"].join(inputs["static_factors.parquet"], how="outer")
+
+    for cutoff, start in [(days[7], days[4]), (days[8], days[5])]:
+        frames = {"daily_pv.h5": date_slice(price, days[0], cutoff),
+                  "static_factors.parquet": date_slice(static, days[0], cutoff)}
+        actual = cache.calculate(key="multi", source=FactorTailInput(frames), start=start,
+                                 contract=(0, "dates", False), run=factor, projection=projection)
+        pd.testing.assert_frame_equal(actual, date_slice(factor(frames), start))
+    assert cache.edge_calculations == 1 and cache.reused_rows > 0
+
+
 def test_causal_block_projects_only_proven_members_and_cutoff_and_rejects_changed_support():
     days = pd.date_range("2026-01-01", periods=14)
     index = pd.MultiIndex.from_product([days, ["A", "B", "C"]], names=["datetime", "instrument"])
