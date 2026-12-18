@@ -679,3 +679,27 @@ def test_running_lease_heartbeat_and_expired_takeover_are_distinct() -> None:
         lease_expires_at=now + timedelta(minutes=2),
         entity="day",
     )
+
+def test_candidate_population_bulk_insert_checks_exact_conflicts(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from backend.tests.advisory_historical_range.test_r3_list_projection import _candidate_payload
+    from backend.tests.advisory_historical_range.test_r3_executor import _sealed_execution_context
+
+    _, _, _, claim, _, _, ref, _, _ = _sealed_execution_context(tmp_path)
+    facts = _candidate_payload().candidates
+    rows = [{"symbol": fact.symbol, "candidate_id": fact.candidate_id,
+             "candidate_content_hash": fact.candidate_content_hash, "artifact_matches": True} for fact in facts]
+    inserts, queries = [], []
+    cur = SimpleNamespace(execute=lambda *args: queries.append(args), fetchall=lambda: rows)
+
+    def execute_values(_cur, _query, data, *, page_size):
+        inserts.append((data, page_size))
+
+    monkeypatch.setattr("psycopg2.extras.execute_values", execute_values)
+    PostgresHistoricalRangeRepository._insert_candidates(cur=cur, day_run_id=claim.day_run_id,
+        candidates=facts, candidate_artifact_ref=ref)
+    assert len(inserts) == 1 and len(inserts[0][0]) == len(facts) and len(queries) == 1
+    rows[0]["candidate_content_hash"] = "0" * 64
+    with pytest.raises(HistoricalRangeContractError, match="candidate exact retry payload conflict"):
+        PostgresHistoricalRangeRepository._insert_candidates(cur=cur, day_run_id=claim.day_run_id,
+            candidates=facts, candidate_artifact_ref=ref)

@@ -32,6 +32,10 @@ from backend.services.advisory_historical_range.catalog_source_cache import (
     CACHEABLE_QUERY_IDS,
     CatalogSourceContentError,
     CatalogSourceFileCache,
+    read_sealed_decision_marks,
+)
+from backend.services.advisory_historical_range.decision_mark_state import (
+    EFFECTIVE_MARK_STATE_QUERY, MARK_STATE_QUERIES, effective_mark_state,
 )
 from backend.services.advisory_historical_range.models import (
     HistoricalRangeArtifactRefV1,
@@ -365,6 +369,18 @@ class PostgresHistoricalRangeCatalogExecutor:
                 )
             conn.rollback()
             return result
+
+    def resolve_retained_chunk(
+        self, *, retained_catalog: HistoricalRangeSourceRevisionCatalogV1, **kwargs: Any,
+    ) -> HistoricalRangeCatalogChunkResult:
+        """Seal the parent's unchanged requirements under the successor's planning identity."""
+        plan = kwargs["plan"]
+        inherited = {member.requirement_id: member for member in retained_catalog.members}
+        if (plan.query_contract_hash != retained_catalog.query_contract_hash
+                or plan.calendar_identity_hash != retained_catalog.calendar_identity_hash
+                or not {item.requirement_id for item in plan.requirements} <= set(inherited)):
+            raise ValueError("continuation requirements differ from the sealed parent catalog")
+        return self._planner.resolve_chunk(resolver=_CachedRequirementResolver(inherited), **kwargs)
 
     def _resolve_chunk_from_source_cache(
         self,
@@ -875,10 +891,52 @@ def _plan_uses_source_cache(plan: HistoricalRangeSourceRequirementPlanV1) -> boo
 class PostgresHistoricalRangeSourceRevisionVerifier:
     """Re-read sealed Program/day partitions and reject any catalog drift."""
 
-    def __init__(self, *, conn_factory: ConnFactory) -> None:
+    def __init__(self, *, conn_factory: ConnFactory, source_cache_root: Path | None = None) -> None:
         if conn_factory is None:
             raise ValueError("conn_factory is required")
         self._conn_factory = conn_factory
+        self._source_cache_root = source_cache_root
+        self._archive_batches = {}
+
+    def read_sealed_marks(self, *, catalog, members, decision_trade_date, universe_key):
+        if self._source_cache_root is None:
+            return None
+        catalog_hash = catalog.catalog_hash
+        archive = self._archive_batches.get(catalog_hash)
+        if archive is None:
+            with self._conn_factory() as conn:
+                conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute(
+                        """
+                        SELECT batch_id, request_payload_json FROM app.advisory_historical_range_batch
+                        WHERE source_revision_catalog_hash = %s AND source_revision_catalog_ref IS NOT NULL
+                          AND status <> 'DEDUPLICATED'
+                        """, (catalog_hash,),
+                    )
+                    rows = cur.fetchall()
+                conn.rollback()
+            if not rows:
+                return None
+            if len(rows) != 1:
+                raise HistoricalRangeContractError(REASON_SOURCE_REVISION_MISMATCH,
+                    "sealed market state catalog maps to multiple batches")
+            from .models import HistoricalRangeContinuationV1
+
+            resolved = rows[0]["request_payload_json"].get("resolved_request") or {}
+            lineage = resolved.get("continuation") or (resolved.get("request") or {}).get("continuation")
+            if lineage:
+                retained = HistoricalRangeContinuationV1.model_validate(lineage)
+                archive = (retained.archive_batch_id, retained.archive_requirement_plan_hash,
+                           retained.archive_catalog_generation)
+            else:
+                archive = (str(rows[0]["batch_id"]), None, None)
+            self._archive_batches[catalog_hash] = archive
+        return read_sealed_decision_marks(
+            root=self._source_cache_root, batch_id=archive[0], catalog=catalog, members=members,
+            decision_trade_date=decision_trade_date, universe_key=universe_key,
+            archive_requirement_plan_hash=archive[1], archive_catalog_generation=archive[2],
+        )
 
     def verify_program_day(
         self,
@@ -905,6 +963,16 @@ class PostgresHistoricalRangeSourceRevisionVerifier:
                 "sealed source catalog has no Program/day members",
                 context={"package_id": package_id, "decision_trade_date": decision_trade_date.isoformat()},
             )
+        if source_roles == frozenset({"decision_mark_daily_market", "decision_mark_market_state"}):
+            state = next((row for row in selected if row.source_role == "decision_mark_market_state"), None)
+            universe_key = str((state.bound_parameters or {}).get("universe_key") or "") if state else ""
+            archived = self.read_sealed_marks(catalog=catalog, members=selected,
+                                               decision_trade_date=decision_trade_date, universe_key=universe_key)
+            if archived is not None:
+                return tuple(sorted(
+                    (HistoricalRangeSourceRevisionRefV1(revision_id=row.revision_id, revision_hash=row.revision_hash)
+                     for row in selected), key=lambda item: (item.revision_id, item.revision_hash),
+                ))
         with self._conn_factory() as conn:
             conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -1276,7 +1344,7 @@ class _PostgresRequirementResolver(HistoricalRangeSourceRequirementResolver):
             "historical_pit_universe_existing_readonly",
             "historical_st_risk_existing_readonly",
             "historical_market_history_window",
-            "historical_decision_mark_market_state",
+            *MARK_STATE_QUERIES,
             "historical_fundamental_moneyflow_window",
         }
         if query_id in universe_queries and not universe_key:
@@ -1301,10 +1369,11 @@ class _PostgresRequirementResolver(HistoricalRangeSourceRequirementResolver):
             )
         if query_id == "historical_decision_mark_daily_market":
             return self._stream_query(_DECISION_MARK_DAILY_MARKET_SQL, (trade_date,))
-        if query_id == "historical_decision_mark_market_state":
+        if query_id in MARK_STATE_QUERIES:
             return self._stream_query(
                 _DECISION_MARK_MARKET_STATE_SQL,
                 (trade_date, universe_key, trade_date, trade_date, trade_date),
+                project_state_for_day=trade_date if query_id == EFFECTIVE_MARK_STATE_QUERY else None,
             )
         if query_id == "historical_fundamental_moneyflow_window":
             start = date.fromisoformat(str(parameters["start_date"]))
@@ -1368,6 +1437,7 @@ class _PostgresRequirementResolver(HistoricalRangeSourceRequirementResolver):
         params: tuple[Any, ...],
         *,
         required_non_null: tuple[str, ...] = (),
+        project_state_for_day: date | None = None,
     ) -> tuple[int, str, str]:
         with self._open_stream_cursor(sql, params) as stream_cur:
             rows = stream_cur.fetchmany(self._stream_fetch_size)
@@ -1375,7 +1445,8 @@ class _PostgresRequirementResolver(HistoricalRangeSourceRequirementResolver):
             digest = hashlib.sha256()
             row_count = 0
             while rows:
-                payloads = tuple(row["payload"] for row in rows)
+                payloads = (tuple(effective_mark_state(row["payload"], project_state_for_day) for row in rows)
+                            if project_state_for_day is not None else tuple(row["payload"] for row in rows))
                 framed, count, missing_required = _canonicalize_payload_batch(
                     payloads,
                     required_non_null,

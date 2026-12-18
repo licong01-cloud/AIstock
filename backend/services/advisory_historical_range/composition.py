@@ -147,6 +147,7 @@ def build_historical_range_candidate_producer(
     package_asset_root: Path,
     repository_root: Path,
     hmm_snapshot_provider: Any | None,
+    enable_candidate_processes: bool = True,
 ) -> HistoricalRangeCandidateProducer:
     """Build the isolated historical path without current Selection/Paper repositories."""
 
@@ -176,14 +177,26 @@ def build_historical_range_candidate_producer(
         hmm_snapshot_provider=hmm_snapshot_provider,
         wsl_inference_provider=batch_provider,
     )
+    block_process_runner = None
+    if enable_candidate_processes:
+        from .candidate_block_worker import CandidateBlockProcessRunner
+
+        block_process_runner = CandidateBlockProcessRunner(
+            conn_factory=conn_factory, artifact_root=candidate_artifact_root, runtime_root=task_runtime_root,
+            package_root=package_asset_root, repository_root=repository_root,
+            bridge_root=batch_provider.temporary_root, source_cache_root=task_runtime_root / "catalog-source-cache",
+        )
     return HistoricalRangeCandidateProducer(
         signal_preparation=signal_preparation,
         computation=StrategyPackageSelectionComputation(),
         providers=build_historical_range_read_only_providers(conn_factory=conn_factory),
-        source_verifier=PostgresHistoricalRangeSourceRevisionVerifier(conn_factory=conn_factory),
+        source_verifier=PostgresHistoricalRangeSourceRevisionVerifier(
+            conn_factory=conn_factory, source_cache_root=task_runtime_root / "catalog-source-cache",
+        ),
         artifact_store=HistoricalRangeArtifactStore(root=candidate_artifact_root),
         batch_inference_provider=batch_provider,
         account_decision_service=account_decisions,
+        block_process_runner=block_process_runner,
     )
 
 
@@ -191,6 +204,7 @@ def build_historical_range_decision_mark_provider(
     *,
     conn_factory: Callable[[], Any],
     artifact_root: Path,
+    source_cache_root: Path | None = None,
 ) -> HistoricalRangeDecisionMarkProvider:
     """Build the explicit DB-historical mark path with no inferred root."""
 
@@ -200,7 +214,9 @@ def build_historical_range_decision_mark_provider(
         raise ValueError("historical decision-mark composition requires artifact_root")
     return HistoricalRangeDecisionMarkProvider(
         reader=PostgresHistoricalRangeDecisionMarkReader(conn_factory=conn_factory),
-        source_verifier=PostgresHistoricalRangeSourceRevisionVerifier(conn_factory=conn_factory),
+        source_verifier=PostgresHistoricalRangeSourceRevisionVerifier(
+            conn_factory=conn_factory, source_cache_root=source_cache_root,
+        ),
         artifact_store=HistoricalRangeArtifactStore(root=artifact_root),
     )
 
@@ -241,8 +257,8 @@ def build_historical_range_batch_execution_service(
         hmm_snapshot_provider=hmm_snapshot_provider,
     )
     decision_mark_provider = build_historical_range_decision_mark_provider(
-        conn_factory=conn_factory,
-        artifact_root=artifact_root,
+        conn_factory=conn_factory, artifact_root=artifact_root,
+        source_cache_root=task_runtime_root / "catalog-source-cache",
     )
     return HistoricalRangeBatchExecutionService(
         day_executor=HistoricalRangeDayExecutor(
@@ -537,47 +553,35 @@ _R5_MUTATION_ENV_KEYS = (
     "AISTOCK_ADVISORY_DATASET_STORE_ROOT",
 )
 
+# Numerical and dated-input contracts. Artifact publication, repository state,
+# operation dispatch, caches, routing and observation retain their own versioned
+# integrity checks; their implementation bytes do not define candidate economics.
 _R5_CODE_RELEASE_CLOSURE = (
     "backend/services/advisory_signal_policy.py",
     "backend/services/advisory_account_decision/signal.py",
     "backend/services/advisory_list_transition.py",
-    "backend/services/advisory_historical_range/planning_service.py",
-    "backend/services/advisory_historical_range/requirement_planner.py",
-    "backend/services/advisory_historical_range/request_resolver.py",
     "backend/services/advisory_historical_range/inference_window.py",
-    "backend/services/advisory_historical_range/candidate_producer.py",
-    "backend/services/advisory_historical_range/executor.py",
-    "backend/services/advisory_historical_range/models.py",
-    "backend/services/advisory_historical_range/repository.py",
     "backend/services/advisory_historical_range/semantics.py",
     "backend/services/advisory_historical_range/selection_signal_kernel.py",
-    "backend/services/advisory_historical_range/batch_inference_provider.py",
-    "backend/services/advisory_historical_range/historical_predictions.py",
-    "backend/services/advisory_historical_range/historical_feature_batch.py",
+    "backend/services/advisory_historical_range/input_source_plan.py",
+    "backend/services/advisory_historical_range/source_roles.py",
     "backend/services/advisory_historical_range/inference_inputs.py",
-    "backend/services/advisory_historical_range/frozen_prediction_prefix.py",
     "backend/services/advisory_historical_range/frozen_qlib_batch.py",
     "backend/services/advisory_historical_range/frozen_qlib_bridge.py",
-    "backend/services/advisory_historical_range/source_evidence.py",
-    "backend/services/advisory_historical_range/input_source_plan.py",
-    "backend/services/advisory_historical_range/task_input_sources.py",
-    "backend/services/advisory_historical_range/source_roles.py",
-    "backend/services/advisory_historical_range/inference_features.py",
-    "backend/services/advisory_historical_range/feature_panel_store.py",
-    "backend/services/advisory_historical_range/feature_panel_lifecycle.py",
-    "backend/services/advisory_historical_range/inference_session.py",
-    "backend/services/advisory_historical_range/factor_input_materialization.py",
     "backend/services/advisory_historical_range/alpha158_batch.py",
+    "backend/services/advisory_historical_range/causal_factor_tail.py",
+    "backend/services/advisory_historical_range/inference_features.py",
+    "backend/services/advisory_historical_range/factor_input_materialization.py",
+    "backend/services/advisory_historical_range/decision_mark_state.py",
+    "backend/services/advisory_historical_range/decision_mark_provider.py",
+    "backend/services/advisory_historical_range/candidate_projector.py",
     "backend/data_service/frozen_dataset.py",
     "backend/data_service/qe_data_service.py",
     "backend/data_service/moneyflow_contract.py",
     "backend/data_service/preprocessor.py",
     "backend/inference_engine.py",
-    "scripts/strategy_package_live_inference.py",
-    "backend/services/strategy_package/live_inference.py",
     "backend/services/strategy_package/runtime_schema.py",
     "backend/services/strategy_package/multi_alpha_live.py",
-    "backend/services/strategy_package/selection_artifact.py",
     "backend/services/strategy_package/selection_computation.py",
     "backend/services/strategy_package/selection_signal_preparation.py",
 )
@@ -611,7 +615,17 @@ _ADVISORY_ACCOUNT_DECISION_CLOSURE = (
     "backend/services/trading_core/corporate_action_source.py",
     "backend/services/simulation_runtime/localsim_corporate_actions.py",
 )
-_R5_CODE_RELEASE_CLOSURE += _ADVISORY_ACCOUNT_DECISION_CLOSURE
+_R5_CODE_RELEASE_CLOSURE += (
+    "backend/services/advisory_account_decision/transition.py",
+    "backend/services/advisory_account_decision/historical_book.py",
+    "backend/services/advisory_account_decision/source_plan.py",
+    "backend/services/strategy_package/account_decision_contract.py",
+    "backend/services/strategy_package/account_decision_inference.py",
+    "backend/services/strategy_package/account_decision_features.py",
+    "backend/services/strategy_package/account_decision_sequences.py",
+    "backend/services/strategy_package/r2719_policy.py",
+    "backend/services/trading_core/corporate_actions.py",
+)
 _R5_SELECTION_CLOSURE += _ADVISORY_ACCOUNT_DECISION_CLOSURE
 
 

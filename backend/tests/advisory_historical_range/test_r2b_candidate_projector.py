@@ -86,3 +86,26 @@ def test_projector_rejects_symbol_introduced_after_alpha_raw(tmp_path) -> None: 
             computation=invalid,
             runtime_profile_hash=profile_hash,
         )
+
+def test_shared_lineage_retains_every_original_single_alpha_field(tmp_path):
+    from backend.services.advisory_historical_range.canonical import canonical_json_sha256
+    from backend.services.advisory_historical_range.models import SHARED_CANDIDATE_LINEAGE_STAGE_KEY
+
+    program, prepared, profile_hash, computation = _projector_inputs(tmp_path)
+    kwargs = dict(frozen_program=program, day_run_id="ahrd_lineage",
+                  prepared_signal=prepared.prepared_signal, raw_artifact=prepared.raw,
+                  computation=computation, runtime_profile_hash=profile_hash)
+    projector = HistoricalRangeCandidateProjector()
+    original, legacy_trace = projector.project(**kwargs)
+    compact, trace = projector.project(**kwargs, compact_lineage=True)
+    common = trace["metadata"][SHARED_CANDIDATE_LINEAGE_STAGE_KEY]
+    for old, new in zip(original, compact, strict=True):
+        assert old.membership_status == new.membership_status
+        assert old.alpha_raw_score == new.alpha_raw_score
+        assert old.selection_effective_rank == new.selection_effective_rank
+        lineage = new.component_lineage_json
+        assert lineage["common_lineage_sha256"] == canonical_json_sha256(common)
+        expanded = {**common, **{key: lineage[key] for key in ("symbol", "stage_exclusions", "component_scores")}}
+        assert expanded == old.component_lineage_json
+    assert {key: trace[key] for key in legacy_trace if key != "metadata"} == {
+        key: legacy_trace[key] for key in legacy_trace if key != "metadata"}

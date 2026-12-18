@@ -8,12 +8,14 @@ import logging
 import os
 import stat
 import tempfile
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
-from backend.services.advisory_historical_range.canonical import canonical_json_sha256, canonical_json_text
+from backend.services.advisory_historical_range.canonical import canonical_json_bytes, canonical_json_sha256
 from backend.services.advisory_historical_range.models import (
     REASON_ARTIFACT_COLLISION,
     REASON_ARTIFACT_NOT_FOUND,
@@ -22,6 +24,7 @@ from backend.services.advisory_historical_range.models import (
     HistoricalRangeArtifactEnvelopeV1,
     HistoricalRangeArtifactKind,
     HistoricalRangeArtifactRefV1,
+    HistoricalRangeCandidateArtifactPayloadV2,
     HistoricalRangeContractError,
     HistoricalRangePlanningArtifactEnvelopeV1,
     HistoricalRangeSourceRevisionRefV1,
@@ -53,12 +56,21 @@ _NAMESPACE_BY_KIND: dict[HistoricalRangeArtifactKind, str] = {
 
 HistoricalRangeStoredEnvelope = HistoricalRangeArtifactEnvelopeV1 | HistoricalRangePlanningArtifactEnvelopeV1
 
+# The same immutable candidate/request is consumed by the producer, day
+# executor, and repository. A hit still reads and hashes the complete file.
+# Only previously validated, read-only objects are retained, bounded by bytes.
+_READBACK_CACHE_LIMIT = 64 * 1024**2
+_READBACK_CACHE: OrderedDict[tuple[Path, str, str], tuple[int, HistoricalRangeArtifactEnvelopeV1, HistoricalRangeCandidateArtifactPayloadV2 | None]] = OrderedDict()
+_READBACK_CACHE_BYTES = 0
+_READBACK_CACHE_LOCK = RLock()
+
 
 @dataclass(frozen=True)
 class StoredHistoricalRangeArtifact:
     ref: HistoricalRangeArtifactRefV1
     path: Path
     idempotent: bool
+    envelope: HistoricalRangeStoredEnvelope
 
 
 class HistoricalRangeArtifactStore:
@@ -107,7 +119,7 @@ class HistoricalRangeArtifactStore:
 
     def _publish(self, envelope: HistoricalRangeStoredEnvelope) -> StoredHistoricalRangeArtifact:
         identity = str(envelope.semantic_content_hash)
-        content = (canonical_json_text(envelope.model_dump(mode="json")) + "\n").encode("utf-8")
+        content = canonical_json_bytes(envelope.model_dump(mode="json")) + b"\n"
         destination = self._destination(envelope.artifact_kind, identity)
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -232,8 +244,11 @@ class HistoricalRangeArtifactStore:
 
     def load_readonly(self, ref: HistoricalRangeArtifactRefV1) -> HistoricalRangeArtifactEnvelopeV1:
         """Internal read path; ordinary load keeps its mutable-copy contract."""
-        envelope = self.load(ref)
-        return envelope.model_copy(update={"payload": sealed_json_view(envelope.payload)})
+        envelope = self._load(ref, planning=False, readonly=True)
+        if not isinstance(envelope, HistoricalRangeArtifactEnvelopeV1):
+            raise HistoricalRangeContractError(REASON_ARTIFACT_TAMPERED,
+                                               "planning artifact was loaded through the sealed artifact API")
+        return envelope
 
     def load_planning(self, ref: HistoricalRangeArtifactRefV1) -> HistoricalRangePlanningArtifactEnvelopeV1:
         envelope = self._load(ref, planning=True)
@@ -249,7 +264,43 @@ class HistoricalRangeArtifactStore:
         ref: HistoricalRangeArtifactRefV1,
         *,
         planning: bool,
+        readonly: bool = False,
     ) -> HistoricalRangeStoredEnvelope:
+        raw = self._read_ref_bytes(ref)
+        file_sha256 = ref.file_sha256
+        key = (self._root, ref.relative_path, file_sha256)
+        with _READBACK_CACHE_LOCK:
+            cached = _READBACK_CACHE.get(key) if readonly else None
+            if cached is not None:
+                _READBACK_CACHE.move_to_end(key)
+        envelope = cached[1] if cached is not None else self._parse_exact(
+            raw=raw,
+            expected_kind=ref.artifact_kind,
+            expected_identity=ref.semantic_content_hash,
+            expected_planning=planning,
+        )
+        if (
+            envelope.artifact_kind is not ref.artifact_kind
+            or envelope.semantic_content_hash != ref.semantic_content_hash
+            or
+            envelope.producer_contract_version != ref.producer_contract_version
+            or envelope.payload_schema_version != ref.payload_schema_version
+            or envelope.payload_sha256 != ref.payload_sha256
+        ):
+            raise HistoricalRangeContractError(
+                REASON_ARTIFACT_TAMPERED,
+                "artifact contract metadata differs from its exact ref",
+                context={"relative_path": ref.relative_path},
+            )
+        if readonly and cached is None:
+            return self._remember_readback(key, len(raw), envelope)
+        return envelope
+
+    def verify_ref_bytes(self, ref: HistoricalRangeArtifactRefV1) -> None:
+        """Verify the exact bytes of a ref whose canonical content was already validated."""
+        self._read_ref_bytes(ref)
+
+    def _read_ref_bytes(self, ref: HistoricalRangeArtifactRefV1) -> bytes:
         destination = self._destination(ref.artifact_kind, ref.semantic_content_hash)
         if ref.relative_path != destination.relative_to(self._root).as_posix():
             raise HistoricalRangeContractError(
@@ -265,23 +316,51 @@ class HistoricalRangeArtifactStore:
                 "artifact raw file hash differs from its exact ref",
                 context={"relative_path": ref.relative_path},
             )
-        envelope = self._parse_exact(
-            raw=raw,
-            expected_kind=ref.artifact_kind,
-            expected_identity=ref.semantic_content_hash,
-            expected_planning=planning,
-        )
-        if (
-            envelope.producer_contract_version != ref.producer_contract_version
-            or envelope.payload_schema_version != ref.payload_schema_version
-            or envelope.payload_sha256 != ref.payload_sha256
-        ):
-            raise HistoricalRangeContractError(
-                REASON_ARTIFACT_TAMPERED,
-                "artifact contract metadata differs from its exact ref",
-                context={"relative_path": ref.relative_path},
-            )
-        return envelope
+        return raw
+
+    @staticmethod
+    def _remember_readback(key, size, envelope):
+        global _READBACK_CACHE_BYTES
+        frozen = envelope.model_copy(update={"payload": sealed_json_view(envelope.payload)})
+        if size <= _READBACK_CACHE_LIMIT and isinstance(frozen, HistoricalRangeArtifactEnvelopeV1):
+            with _READBACK_CACHE_LOCK:
+                existing = _READBACK_CACHE.pop(key, None)
+                if existing is not None:
+                    _READBACK_CACHE_BYTES -= existing[0]
+                while _READBACK_CACHE and _READBACK_CACHE_BYTES + size > _READBACK_CACHE_LIMIT:
+                    _, (removed, _, _) = _READBACK_CACHE.popitem(last=False)
+                    _READBACK_CACHE_BYTES -= removed
+                _READBACK_CACHE[key] = (size, frozen, None)
+                _READBACK_CACHE_BYTES += size
+        return frozen
+
+    def validated_candidate_payload(self, envelope, ref: HistoricalRangeArtifactRefV1):
+        """Reuse the typed validation of exactly the immutable envelope already read."""
+        if envelope.artifact_kind is not HistoricalRangeArtifactKind.CANDIDATE_ARTIFACT:
+            raise ValueError("candidate payload requires a candidate artifact")
+        if (envelope.semantic_content_hash != ref.semantic_content_hash
+                or envelope.payload_sha256 != ref.payload_sha256):
+            raise ValueError("candidate payload envelope differs from its exact ref")
+        key = (self._root, ref.relative_path, ref.file_sha256)
+        with _READBACK_CACHE_LOCK:
+            cached = _READBACK_CACHE.get(key)
+            if cached is not None and cached[1] is envelope and cached[2] is not None:
+                return cached[2]
+        payload = HistoricalRangeCandidateArtifactPayloadV2.model_validate(envelope.payload)
+        if cached is None or cached[1] is not envelope:
+            return payload
+        payload = payload.model_copy(update={
+            "candidates": tuple(fact.model_copy(update={"component_lineage_json": sealed_json_view(fact.component_lineage_json)})
+                                for fact in payload.candidates),
+            "raw_signal_semantic_header": sealed_json_view(payload.raw_signal_semantic_header),
+            "raw_inference_receipt": sealed_json_view(payload.raw_inference_receipt),
+            "stage_trace": sealed_json_view(payload.stage_trace),
+        })
+        with _READBACK_CACHE_LOCK:
+            current = _READBACK_CACHE.get(key)
+            if current is not None and current[1] is envelope:
+                _READBACK_CACHE[key] = (current[0], envelope, payload)
+        return payload
 
     def _existing(
         self,
@@ -324,7 +403,11 @@ class HistoricalRangeArtifactStore:
             payload_sha256=str(envelope.payload_sha256),
             file_sha256=hashlib.sha256(raw).hexdigest(),
         )
-        return StoredHistoricalRangeArtifact(ref=ref, path=path, idempotent=idempotent)
+        if isinstance(envelope, HistoricalRangeArtifactEnvelopeV1) and envelope.artifact_kind in {
+            HistoricalRangeArtifactKind.CANDIDATE_ARTIFACT, HistoricalRangeArtifactKind.REQUEST,
+        }:
+            self._remember_readback((self._root, ref.relative_path, ref.file_sha256), len(raw), envelope)
+        return StoredHistoricalRangeArtifact(ref=ref, path=path, idempotent=idempotent, envelope=envelope)
 
     def _read_bytes(self, path: Path) -> bytes:
         try:
@@ -374,7 +457,7 @@ class HistoricalRangeArtifactStore:
                 REASON_ARTIFACT_TAMPERED,
                 "stored artifact identity differs from its path/ref",
             )
-        canonical = (canonical_json_text(envelope.model_dump(mode="json")) + "\n").encode("utf-8")
+        canonical = canonical_json_bytes(envelope.model_dump(mode="json")) + b"\n"
         if canonical != raw:
             raise HistoricalRangeContractError(
                 REASON_ARTIFACT_TAMPERED,

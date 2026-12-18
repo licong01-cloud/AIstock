@@ -1,4 +1,4 @@
-"""Freeze the exact source closure used by one historical-range request."""
+"""Freeze the numerical source contract used by a historical-range request."""
 
 from __future__ import annotations
 
@@ -19,8 +19,7 @@ class HistoricalRangeCodeReleaseV1:
 
     def semantic_payload(self) -> dict[str, object]:
         return {
-            "schema_version": "advisory_historical_range_code_release_v1",
-            "git_commit": self.git_commit,
+            "schema_version": "advisory_historical_range_code_release_v2",
             "file_content_hashes": [
                 {"relative_path": relative, "content_sha256": digest}
                 for relative, digest in self.file_content_hashes
@@ -60,11 +59,12 @@ class HistoricalRangeCodeReleaseResolver:
             git_commit=commit,
             file_content_hashes=ordered,
         )
+        contract_hash = canonical_json_sha256(release.semantic_payload())
         return HistoricalRangeCodeReleaseV1(
-            code_release_id=release.code_release_id,
-            code_release_hash=canonical_json_sha256(release.semantic_payload()),
-            git_commit=release.git_commit,
-            file_content_hashes=release.file_content_hashes,
+            code_release_id=f"code_{contract_hash[:16]}",
+            code_release_hash=contract_hash,
+            git_commit=commit,
+            file_content_hashes=ordered,
         )
 
     def _git_commit(self) -> str:

@@ -386,6 +386,52 @@ def test_planned_batch_recovers_committed_seeds_before_daily_index_update(tmp_pa
     assert (output.read_bytes(), output.stat().st_mtime_ns) == sealed
 
 
+def test_retained_release_rejects_truncated_complete_index_before_scoring(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from backend.services.advisory_historical_range.inference_session import PORTABLE_WORKSPACE_ID
+    from backend.services.advisory_historical_range.selection_signal_kernel import SelectionSignalDayV1
+
+    output = _batch_args(tmp_path, monkeypatch, [{"trade_date": day} for day in ("2026-06-02", "2026-06-03")])
+    monkeypatch.setattr(sys, "argv", sys.argv + ["--source-plan-file", str(tmp_path / "source.json"),
+                                                "--portable-workspaces", "--resume"])
+    monkeypatch.setattr(runner.source_plans, "load_source_plan", lambda *a, **k: {
+        "plan_hash": "fixture-immutable-v1", "file_source": None,
+    })
+    monkeypatch.setattr(runner.source_plans, "resolve_prediction_source", lambda *a: {"source": "DATABASE"})
+    monkeypatch.setattr(runner, "_portable_plan_workspaces", lambda parsed: ("original-model",) * len(parsed))
+    binding_attempts = []
+
+    def binding(*args, **kwargs):
+        binding_attempts.append(kwargs["retained_release"])
+        return "old-v1" if kwargs["retained_release"] else "new-v2"
+
+    monkeypatch.setattr(runner, "_plan_binding", binding)
+    day = date(2026, 6, 2)
+    clocks = SelectionSignalDayV1(day, day, day)
+    path = runner._day_output(tmp_path / "batch_dates", clocks, None)
+    runner._atomic_json(path, {"ok": True, "scores": [{"instrument": "SH600000", "score": 0.1}],
+        "universe_count": 1, "source_read_receipts": [], "input_context": {},
+        "metadata": {"binding": "old-v1", "clocks": clocks.to_dict(), "consumer_scope": "ADVISORY",
+            "run_id": "test-owned-run", "request_id": None, "workspace_content_identity": "original-model",
+            "effective_trade_date": str(day)}})
+    digest = sha256(path.read_bytes()).hexdigest()
+    runner._atomic_json(path.with_name("commit.json"), {"binding": "old-v1", "clocks": clocks.to_dict(), "sha256": digest})
+    runner._atomic_json(output, {"ok": True, "status": "COMPLETE", "binding": "old-v1", "consumer_scope": "ADVISORY",
+        "run_id": "test-owned-run", "workspace_identity_contract": PORTABLE_WORKSPACE_ID,
+        "results": [{"trade_date": str(day), "request_id": None, "output_path": str(path), "sha256": digest}]})
+    before = {file: file.read_bytes() for file in tmp_path.rglob("*.json")}
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("truncated retained release entered the input/scoring path")
+
+    monkeypatch.setattr(runner.source_plans, "create_input_session", unexpected)
+    monkeypatch.setattr(runner, "_run_request", unexpected)
+    with pytest.raises(ValueError, match="exact retry input/code/consumer/run identity changed"):
+        runner.main()
+    assert binding_attempts == [False]
+    assert {file: file.read_bytes() for file in tmp_path.rglob("*.json")} == before
+
+
 def test_score_json_hash_is_of_exact_committed_unicode_bytes(tmp_path):
     from hashlib import sha256
 

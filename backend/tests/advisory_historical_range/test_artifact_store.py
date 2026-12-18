@@ -124,3 +124,23 @@ def test_load_detects_raw_file_tamper_and_ref_path_tamper(tmp_path: Path) -> Non
     with pytest.raises(HistoricalRangeContractError) as path_tamper:
         store.load(wrong_ref)
     assert path_tamper.value.reason_code == REASON_ARTIFACT_TAMPERED
+
+def test_readonly_cache_reuses_only_the_exact_file_and_never_exposes_mutable_payload(tmp_path):
+    resolved = resolved_request()
+    root = tmp_path / "shared-cas"
+    store = HistoricalRangeArtifactStore(root=root)
+    stored = store.publish_payload(artifact_kind=HistoricalRangeArtifactKind.REQUEST,
+        producer_contract_version="phase1r_r1", payload_schema_version=resolved.schema_version,
+        resolved_request_hash=resolved.request_payload_sha256, payload=resolved.model_dump(mode="json"))
+    first = store.load_readonly(stored.ref)
+    second = HistoricalRangeArtifactStore(root=root).load_readonly(stored.ref)
+    assert first is second
+    mutable = store.load(stored.ref)
+    mutable.payload["changed"] = True
+    assert "changed" not in first.payload
+    with pytest.raises(TypeError):
+        first.payload["changed"] = True
+    stored.path.write_bytes(b"{}\n")
+    with pytest.raises(HistoricalRangeContractError) as error:
+        store.load_readonly(stored.ref)
+    assert error.value.reason_code == REASON_ARTIFACT_TAMPERED

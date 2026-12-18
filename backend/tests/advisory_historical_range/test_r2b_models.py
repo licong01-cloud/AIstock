@@ -275,3 +275,21 @@ def test_candidate_and_day_input_hashes_are_one_way(tmp_path: Path) -> None:
             "list_semantics_hash": resolved.list_semantics_hash,
         }
     )
+
+def test_fast_canonical_encoder_keeps_existing_json_bytes():
+    import json
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    from backend.services.advisory_historical_range.canonical import canonicalize, canonical_json_bytes
+
+    examples = [
+        {"utf8": "\u2028\u2029????", "control": "".join(map(chr, range(32))),
+         "price": Decimal("1.23456789"), "ratio": -0.0,
+         "sequence": [True, None, {"z": 5, "a": Decimal("0.000000000005")}],
+         "date": datetime(2026, 1, 1, tzinfo=timezone.utc), "set": {3, 1, 2}},
+        {"large_integer": 2**80, 1: "first", "1": "last"},
+    ]
+    for payload in examples:
+        old = json.dumps(canonicalize(payload), ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"), allow_nan=False).encode("utf-8")
+        assert canonical_json_bytes(payload) == old

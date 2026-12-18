@@ -1,7 +1,8 @@
 from copy import deepcopy
-from datetime import date
+from datetime import date, timedelta
 import hashlib
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -79,6 +80,92 @@ def test_completed_db_checkpoint_uses_readonly_verifier_and_never_overwrites_ind
         provider._execute(workspace.workspace_path, clocks, scope)
     assert (root / "batch.json").read_bytes() == original
     assert len(calls) == 2
+
+
+def test_multiseed_recertification_receipt_is_bounded_and_parsed_by_provider(tmp_path, monkeypatch, capsys):
+    from backend.services.advisory_historical_range import batch_inference_provider as adapter
+    from backend.services.advisory_historical_range import checkpoint_verifier as verifier
+    from backend.services.advisory_historical_range import input_source_plan as sources
+    from backend.services.advisory_historical_range.inference_session import PORTABLE_WORKSPACE_ID
+    from backend.services.advisory_historical_range.selection_signal_kernel import SelectionSignalDayV1
+    from backend.tests.advisory_historical_range.test_input_source_plan import POLICY
+    from scripts import strategy_package_live_inference as native
+
+    provider, workspace, days, _ = _fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(provider, "_execute", AdvisoryBatchInferenceProvider._execute.__get__(provider))
+    monkeypatch.setattr(adapter, "_workspace_identity", lambda *a, **k: "frozen-model")
+    monkeypatch.setattr(adapter, "win_to_wsl_path", str)
+    clocks = tuple(SelectionSignalDayV1(day, day, day) for day in days)
+    plan = sources.build_source_plan(mode="DATABASE_ONLY", consumer_scope="ADVISORY", run_id="own",
+        trading_calendar=["2026-06-01", *map(str, days)], native_policy=POLICY,
+        days=[{**clock.to_dict(), "history_start": "2026-06-01"} for clock in clocks])
+    scope = adapter._BatchScope(days=days, run_id="own", source_revision=plan["plan_hash"], source_plan=plan)
+    seeds = {f"seed-{i}": workspace.workspace_path for i in range(10)}
+    revisions = [{"dataset": "sector_data", "trade_date": str(date(2026, 4, 1) + timedelta(days=i)),
+                  "original_revision": 170, "current_revision": 183} for i in range(60)]
+    # Same dataset/date but a different revision pair must remain distinct.
+    revisions.append({**revisions[0], "current_revision": 184})
+    checked = []
+
+    def verify(self, **kwargs):
+        checked.append(kwargs["clocks"])
+        self.recertified_partitions = revisions
+
+    monkeypatch.setattr(verifier.DatabaseCheckpointVerifier, "verify_checkpoint", verify)
+    monkeypatch.setattr(native, "_portable_plan_workspaces", lambda parsed: ("frozen-model",) * len(parsed))
+    monkeypatch.setattr(native, "_plan_binding", lambda *a, **k: "original-code")
+    monkeypatch.setattr(sources, "input_receipt", lambda *a: {"bound": True})
+    monkeypatch.setattr(sources, "create_input_session", lambda source, clock, **kwargs: SimpleNamespace(
+        source_plan_route=sources.resolve_prediction_source(source, clock), close=lambda: None))
+    receipts = []
+
+    def execute(args, **kwargs):
+        plan_path = next((provider.temporary_root / "ADVISORY").glob("*/*/plan-*.json"))
+        output = plan_path.with_name("batch.json")
+        if not output.exists():
+            results = []
+            for clock in clocks:
+                for seed in seeds:
+                    path = native._day_output(output.parent / "batch_dates", clock, seed)
+                    _atomic_json(path, {"ok": True, "scores": [{"instrument": "SH600000", "score": 0.1}],
+                        "universe_count": 1, "source_read_receipts": [],
+                        "input_context": {"source_plan_receipt": {"bound": True}},
+                        "metadata": {"binding": "original-code", "clocks": clock.to_dict(),
+                            "consumer_scope": "ADVISORY", "run_id": "own", "request_id": seed,
+                            "workspace_content_identity": "frozen-model", "effective_trade_date": str(clock.data_cutoff)}})
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                    _atomic_json(path.with_name("commit.json"), {"binding": "original-code", "clocks": clock.to_dict(), "sha256": digest})
+                    results.append({"trade_date": str(clock.decision_date), "request_id": seed,
+                                    "output_path": str(path), "sha256": digest})
+            _atomic_json(output, {"ok": True, "status": "COMPLETE", "binding": "original-code", "consumer_scope": "ADVISORY",
+                "run_id": "own", "workspace_identity_contract": PORTABLE_WORKSPACE_ID, "results": results})
+            return SimpleNamespace(returncode=0)
+        assert "checkpoint_verifier" in args[-1]
+        monkeypatch.setattr(sys, "argv", ["checkpoint_verifier", "--runtime-workspace", str(workspace.workspace_path),
+            "--historical-plan", str(plan_path), "--consumer-scope", "ADVISORY", "--run-id", "own",
+            "--input-revision", plan["plan_hash"], "--temp-root", str(output.parent), "--output-path", str(output),
+            "--source-plan-file", str(output.with_name("source-plan.json")), "--resume", "--historical-read-only", "--portable-workspaces"])
+        code = verifier.main()
+        captured = capsys.readouterr()
+        assert code == 0, captured.err
+        receipts.append(captured.out.strip())
+        return SimpleNamespace(returncode=code, stdout=captured.out, stderr=captured.err)
+
+    monkeypatch.setattr(adapter.subprocess, "run", execute)
+    root, _ = provider._execute(workspace.workspace_path, clocks, scope, seed_workspaces=seeds)
+    original = {path: path.read_bytes() for path in root.rglob("*.json")}
+    provider._execute(workspace.workspace_path, clocks, scope, seed_workspaces=seeds)
+    assert len(checked) == 20
+    assert {path: path.read_bytes() for path in root.rglob("*.json")} == original
+    line, = receipts
+    assert len(line.encode("utf-8")) <= 8192
+    receipt = json.loads(line.split("=", 1)[1])
+    sample = receipt["verified_equivalent_revisions"]
+    assert 0 < len(sample) < len(revisions) and sample == revisions[:len(sample)]
+    assert receipt["verified_equivalent_revision_count"] == len(revisions)
+    assert receipt["verified_equivalent_revision_sha256"] == hashlib.sha256(
+        json.dumps(revisions, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    assert receipt["verified_scores"] == 20 and receipt["new_score_commits"] == 0
 
 
 def _fixture(tmp_path, monkeypatch):
@@ -301,3 +388,24 @@ def test_resume_uses_original_native_block_for_the_remaining_dates():
     ))
     assert scopes == [dates[:2], dates[2:4], dates[4:]]
     assert found == [(day, day) for day in dates[1:]]
+
+def test_native_worker_reserves_memory_before_second_child_starts(monkeypatch):
+    from threading import Event, Thread
+    from types import SimpleNamespace
+    from backend.services.advisory_historical_range.batch_inference_provider import native_worker_slot
+
+    monkeypatch.setattr("psutil.virtual_memory", lambda: SimpleNamespace(available=15 * 1024**3))
+    waiting, started = Event(), Event()
+
+    def second():
+        waiting.set()
+        with native_worker_slot():
+            started.set()
+
+    with native_worker_slot():
+        thread = Thread(target=second)
+        thread.start()
+        assert waiting.wait(1)
+        assert not started.wait(0.1)
+    assert started.wait(1)
+    thread.join()

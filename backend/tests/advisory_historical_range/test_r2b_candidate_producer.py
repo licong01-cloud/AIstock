@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from copy import deepcopy
+
 from datetime import UTC, date, datetime
 
 import pytest
@@ -590,3 +592,25 @@ def test_candidate_producer_preserves_valid_empty_stage_evidence(tmp_path) -> No
     assert result.candidates
     assert {item.membership_status for item in result.candidates} == {"EXCLUDED"}
     assert result.stage_trace["risk_policy_adjusted"]["excluded_count"] == len(result.candidates)
+
+def test_shared_lineage_readback_rejects_a_modified_common_proof(tmp_path):
+    from backend.services.advisory_historical_range.candidate_projector import HistoricalRangeCandidateProjector
+    from backend.services.advisory_historical_range.models import (
+        HistoricalRangeCandidateArtifactPayloadV2, SHARED_CANDIDATE_LINEAGE_STAGE_KEY,
+    )
+
+    class CompactProjector(HistoricalRangeCandidateProjector):
+        def project(self, **kwargs):
+            return super().project(**{**kwargs, "compact_lineage": True})
+
+    producer, request, _verifier, program = _fixture(tmp_path)
+    producer._projector = CompactProjector()
+    result = producer.produce(request_payload=request, research_program_id=program.research_program_id,
+                              decision_trade_date=TRADE_DATE)
+    document = producer._artifact_store.load(result.candidate_artifact_ref).payload
+    HistoricalRangeCandidateArtifactPayloadV2.model_validate(document)
+    altered = deepcopy(document)
+    altered["stage_trace"]["metadata"][SHARED_CANDIDATE_LINEAGE_STAGE_KEY]["components"] = []
+    altered["stage_closure_hash"] = None
+    with pytest.raises(ValueError, match="shared lineage reference"):
+        HistoricalRangeCandidateArtifactPayloadV2.model_validate(altered)

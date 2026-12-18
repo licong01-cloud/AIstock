@@ -8,7 +8,10 @@ from typing import Any, Iterable, Mapping
 
 from backend.services.advisory_historical_range.canonical import canonical_json_sha256
 from backend.services.advisory_historical_range.models import (
+    HistoricalRangeAlphaMode,
     HistoricalRangeCandidateFactV1,
+    SHARED_CANDIDATE_LINEAGE_SCHEMA_VERSION,
+    SHARED_CANDIDATE_LINEAGE_STAGE_KEY,
     HistoricalRangeFrozenProgramV1,
     derive_prefixed_id,
 )
@@ -33,6 +36,7 @@ class HistoricalRangeCandidateProjector:
         raw_artifact: PreparedRawSelectionArtifactV2,
         computation: StrategyPackageSelectionComputationResultV1,
         runtime_profile_hash: str,
+        compact_lineage: bool = False,
     ) -> tuple[tuple[HistoricalRangeCandidateFactV1, ...], dict[str, Any]]:
         package_id = frozen_program.package_id
         trace = computation.stage_trace_by_package.get(package_id)
@@ -83,10 +87,25 @@ class HistoricalRangeCandidateProjector:
             },
             "runtime_profile_hash": runtime_profile_hash,
         }
+        fact_lineage = common_lineage
+        if compact_lineage:
+            if frozen_program.alpha_mode is not HistoricalRangeAlphaMode.SINGLE_ALPHA:
+                raise ValueError("shared candidate lineage requires a single-alpha Program")
+            # All common evidence remains in the same content-addressed
+            # candidate artifact. Each fact binds that exact shared evidence.
+            stage_trace["metadata"][SHARED_CANDIDATE_LINEAGE_STAGE_KEY] = common_lineage
+            fact_lineage = {
+                "schema_version": SHARED_CANDIDATE_LINEAGE_SCHEMA_VERSION,
+                "common_lineage_sha256": canonical_json_sha256(common_lineage),
+                "package_id": frozen_program.package_id,
+                "manifest_sha256": frozen_program.manifest_sha256,
+                "alpha_mode": frozen_program.alpha_mode.value,
+                "runtime_profile_hash": runtime_profile_hash,
+            }
         facts: list[HistoricalRangeCandidateFactV1] = []
         for symbol in sorted(raw_symbols):
             symbol_lineage = {
-                **common_lineage,
+                **fact_lineage,
                 "symbol": symbol,
                 "stage_exclusions": exclusions.get(symbol, []),
                 "component_scores": _identity_metadata(alpha[symbol].component_scores),

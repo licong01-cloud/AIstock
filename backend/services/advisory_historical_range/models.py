@@ -36,6 +36,8 @@ SOURCE_REVISION_CATALOG_SCHEMA_VERSION = "advisory_historical_range_source_revis
 SOURCE_CATALOG_CHECKPOINT_SCHEMA_VERSION = "advisory_historical_range_source_catalog_checkpoint_v1"
 HMM_BINDING_SET_SCHEMA_VERSION = "advisory_historical_range_hmm_binding_set_v1"
 CANDIDATE_ARTIFACT_PAYLOAD_SCHEMA_VERSION = "advisory_historical_range_candidate_artifact_payload_v2"
+SHARED_CANDIDATE_LINEAGE_SCHEMA_VERSION = "advisory_historical_range_candidate_component_lineage_v2"
+SHARED_CANDIDATE_LINEAGE_STAGE_KEY = "candidate_component_lineage_common"
 DECISION_MARK_SET_PAYLOAD_SCHEMA_VERSION = "advisory_historical_range_decision_mark_set_v1"
 DAY_ATTEMPT_RECEIPT_PAYLOAD_SCHEMA_VERSION = "advisory_historical_range_day_attempt_receipt_v1"
 DAY_RECEIPT_PAYLOAD_SCHEMA_VERSION_V2 = "advisory_historical_range_day_receipt_payload_v2"
@@ -479,6 +481,34 @@ HistoricalRangeProgramSpecV1: TypeAlias = Annotated[
 ]
 
 
+class HistoricalRangeInheritedPrefixV1(_StrictContract):
+    range_run_id: str = Field(min_length=1, max_length=160)
+    completed_days: int = Field(ge=1)
+    last_day_receipt_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    last_list_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class HistoricalRangeContinuationV1(_StrictContract):
+    batch_id: str = Field(min_length=1, max_length=160)
+    resolved_request_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    archive_batch_id: str = Field(min_length=1, max_length=160)
+    archive_requirement_plan_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    archive_catalog_generation: int = Field(ge=1)
+    prefixes: dict[str, HistoricalRangeInheritedPrefixV1]
+
+    def validate_programs(self, program_ids: set[str], trade_date_count: int) -> None:
+        if not self.prefixes.keys() <= program_ids:
+            raise ValueError("continuation prefix refers to a Program outside the sealed request")
+        if sum(prefix.completed_days for prefix in self.prefixes.values()) >= trade_date_count * len(program_ids):
+            raise ValueError("continuation requires at least one unfinished day")
+        for program_id, prefix in self.prefixes.items():
+            expected_run = derive_prefixed_id("ahrr", {
+                "resolved_request_hash": self.resolved_request_hash, "research_program_id": program_id,
+            })
+            if prefix.range_run_id != expected_run or prefix.completed_days > trade_date_count:
+                raise ValueError("continuation prefix differs from the parent's Program calendar or identity")
+
+
 class HistoricalRangeResearchBatchRequestV1(_StrictContract):
     """Client-facing request. Package-derived identities are intentionally absent."""
 
@@ -489,6 +519,7 @@ class HistoricalRangeResearchBatchRequestV1(_StrictContract):
     start_trade_date: date
     end_trade_date: date
     selection_input_source_mode: Literal["FILE_ONLY", "DATABASE_ONLY", "FILE_THEN_DATABASE"] | None = None
+    continuation: HistoricalRangeContinuationV1 | None = None
     data_source: Literal[HISTORICAL_RANGE_DATA_SOURCE] = HISTORICAL_RANGE_DATA_SOURCE
     origin: Literal[HISTORICAL_RANGE_ORIGIN] = HISTORICAL_RANGE_ORIGIN
     research_scope: Literal[HISTORICAL_RANGE_RESEARCH_SCOPE] = HISTORICAL_RANGE_RESEARCH_SCOPE
@@ -503,6 +534,8 @@ class HistoricalRangeResearchBatchRequestV1(_StrictContract):
         payload = serializer(self)
         if self.selection_input_source_mode is None:
             payload.pop("selection_input_source_mode", None)
+        if self.continuation is None:
+            payload.pop("continuation", None)
         return payload
 
     @field_validator("request_id", "client_idempotency_key", "requested_by")
@@ -536,6 +569,8 @@ class HistoricalRangeResearchBatchRequestV1(_StrictContract):
         return self
 
     def semantic_payload(self) -> dict[str, Any]:
+        # The resolved request binds continuation. The business-request digest
+        # stays shared across equivalent runs in the supersedes chain.
         return {
             "schema_version": self.schema_version,
             "program_specs": [item.semantic_payload() for item in self.program_specs],
@@ -1264,6 +1299,8 @@ class ResolvedHistoricalRangeRequestV1(_StrictContract):
             raise ValueError("frozen Program identities do not match requested Program specs")
         if set(self.date_plan.per_program_input_warmup_ranges) != requested_ids:
             raise ValueError("per_program_input_warmup_ranges must contain exactly every resolved Program")
+        if self.request.continuation:
+            self.request.continuation.validate_programs(requested_ids, len(self.date_plan.ordered_trade_dates))
         if (
             self.request.start_trade_date != self.date_plan.start_trade_date
             or self.request.end_trade_date != self.date_plan.end_trade_date
@@ -1310,6 +1347,7 @@ class ResolvedHistoricalRangeRequestV1(_StrictContract):
         return {
             "schema_version": self.schema_version,
             "user_request_semantic_hash": self.request.user_request_semantic_hash,
+            **({"continuation": self.request.continuation.model_dump(mode="json")} if self.request.continuation else {}),
             "date_plan_hash": self.date_plan.date_plan_hash,
             "ordered_trade_dates_hash": self.date_plan.ordered_trade_dates_hash,
             "source_revision_catalog_hash": self.source_revision_catalog_hash,
@@ -1343,6 +1381,7 @@ class HistoricalRangeResolvedRequestSnapshotV1(_StrictContract):
         "advisory_historical_range_resolved_request_snapshot_v1"
     )
     user_request_semantic_hash: str = Field(min_length=64, max_length=64)
+    continuation: HistoricalRangeContinuationV1 | None = None
     frozen_programs: tuple[HistoricalRangeFrozenProgramV1, ...] = Field(min_length=1)
     date_plan: HistoricalRangeDatePlanV1
     source_revision_catalog_hash: str = Field(min_length=64, max_length=64)
@@ -1352,6 +1391,13 @@ class HistoricalRangeResolvedRequestSnapshotV1(_StrictContract):
     list_semantics_hash: str = Field(min_length=64, max_length=64)
     resolved_program_set_hash: str = Field(min_length=64, max_length=64)
     request_payload_sha256: str = Field(min_length=64, max_length=64)
+
+    @model_serializer(mode="wrap")
+    def _serialize_legacy_request(self, serializer: Any) -> dict[str, Any]:
+        payload = serializer(self)
+        if self.continuation is None:
+            payload.pop("continuation", None)
+        return payload
 
     @field_validator(
         "user_request_semantic_hash",
@@ -1373,6 +1419,8 @@ class HistoricalRangeResolvedRequestSnapshotV1(_StrictContract):
             raise ValueError("resolved request snapshot Program identities must be unique")
         if set(self.date_plan.per_program_input_warmup_ranges) != program_ids:
             raise ValueError("resolved request snapshot date plan does not cover every Program")
+        if self.continuation:
+            self.continuation.validate_programs(program_ids, len(self.date_plan.ordered_trade_dates))
         for program in programs:
             if (
                 program.selection_semantics_version != self.selection_semantics_version
@@ -1401,6 +1449,7 @@ class HistoricalRangeResolvedRequestSnapshotV1(_StrictContract):
         return {
             "schema_version": RESOLVED_REQUEST_SCHEMA_VERSION,
             "user_request_semantic_hash": self.user_request_semantic_hash,
+            **({"continuation": self.continuation.model_dump(mode="json")} if self.continuation else {}),
             "date_plan_hash": self.date_plan.date_plan_hash,
             "ordered_trade_dates_hash": self.date_plan.ordered_trade_dates_hash,
             "source_revision_catalog_hash": self.source_revision_catalog_hash,
@@ -1426,6 +1475,7 @@ class HistoricalRangeResolvedRequestSnapshotV1(_StrictContract):
     ) -> "HistoricalRangeResolvedRequestSnapshotV1":
         return cls(
             user_request_semantic_hash=str(resolved.request.user_request_semantic_hash),
+            continuation=resolved.request.continuation,
             frozen_programs=resolved.frozen_programs,
             date_plan=resolved.date_plan,
             source_revision_catalog_hash=resolved.source_revision_catalog_hash,
@@ -2255,6 +2305,30 @@ class HistoricalRangeCandidateArtifactPayloadV2(_StrictContract):
             raise ValueError("candidate artifact symbols must be unique")
         if any(item.day_run_id != self.day_run_id for item in candidates):
             raise ValueError("candidate artifact contains facts for another day")
+        compact = [item for item in candidates if item.component_lineage_json.get("schema_version")
+                   == SHARED_CANDIDATE_LINEAGE_SCHEMA_VERSION]
+        metadata = self.stage_trace.get("metadata")
+        common = metadata.get(SHARED_CANDIDATE_LINEAGE_STAGE_KEY) if isinstance(metadata, dict) else None
+        if compact or common is not None:
+            if (self.alpha_mode is not HistoricalRangeAlphaMode.SINGLE_ALPHA
+                    or not isinstance(common, dict) or len(compact) != len(candidates)
+                    or common.get("schema_version") != "advisory_historical_range_candidate_component_lineage_v1"
+                    or common.get("package_id") != self.package_id
+                    or common.get("manifest_sha256") != self.manifest_sha256
+                    or common.get("runtime_profile_hash") != self.runtime_profile_hash):
+                raise ValueError("shared single-alpha candidate lineage is incomplete or has a different identity")
+            common_hash = canonical_json_sha256(common)
+            for item in compact:
+                lineage = item.component_lineage_json
+                if (lineage.get("common_lineage_sha256") != common_hash
+                        or lineage.get("symbol") != item.symbol
+                        or lineage.get("package_id") != self.package_id
+                        or lineage.get("manifest_sha256") != self.manifest_sha256
+                        or lineage.get("alpha_mode") != self.alpha_mode.value
+                        or lineage.get("runtime_profile_hash") != self.runtime_profile_hash
+                        or not isinstance(lineage.get("component_scores"), dict)
+                        or not isinstance(lineage.get("stage_exclusions"), list)):
+                    raise ValueError("candidate shared lineage reference does not close the exact common evidence")
         if any(item.advisory_model_rank is not None or item.advisory_model_score is not None for item in candidates):
             raise ValueError("R2-B candidate artifact cannot invent advisory model scores")
         included_count = sum(item.membership_status == "INCLUDED" for item in candidates)

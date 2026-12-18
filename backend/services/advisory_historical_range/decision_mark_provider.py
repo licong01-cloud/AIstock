@@ -17,6 +17,7 @@ import psycopg2.extras
 
 from backend.services.advisory_historical_range.artifact_store import HistoricalRangeArtifactStore
 from backend.services.advisory_historical_range.canonical import canonical_json_sha256
+from backend.services.advisory_historical_range.decision_mark_state import effective_mark_state
 from backend.services.advisory_historical_range.models import (
     DECISION_MARK_SET_PAYLOAD_SCHEMA_VERSION,
     HistoricalRangeArtifactKind,
@@ -37,7 +38,7 @@ from backend.services.advisory_historical_range.requirement_planner import progr
 
 
 DECISION_MARK_PROVIDER_CONTRACT_VERSION = "advisory_historical_range_decision_mark_provider_v1"
-DECISION_MARK_POLICY_VERSION = "pit_decision_then_mature_mark_v1"
+DECISION_MARK_POLICY_VERSION = "pit_decision_then_mature_mark_v2"
 
 _MARKET_SQL = """
     SELECT COALESCE(price.ts_code, adj.ts_code) AS ts_code,
@@ -211,17 +212,6 @@ class HistoricalRangeDecisionMarkProvider:
                 key=lambda item: (item.revision_id, item.revision_hash),
             )
         )
-        initial_refs = self._source_verifier.verify_program_day(
-            catalog=catalog,
-            research_program_id=program.research_program_id,
-            package_id=program.package_id,
-            component_ids=component_ids,
-            decision_trade_date=decision_trade_date,
-            source_roles=DECISION_MARK_SOURCE_ROLES_V1,
-        )
-        if initial_refs != expected_refs:
-            raise ValueError("pre-read decision-mark source refs differ from the sealed role selection")
-
         universe_key = program_pit_universe_key(program)
         state_members = tuple(
             member for member in selection.decision_mark_members
@@ -239,10 +229,28 @@ class HistoricalRangeDecisionMarkProvider:
             )
         ):
             raise ValueError("decision-mark PIT universe/date differs from the sealed market-state source")
-        market_rows, state_rows, observed_at = self._reader.read(
-            decision_trade_date=decision_trade_date,
-            universe_key=universe_key,
-        )
+        archived_reader = getattr(self._source_verifier, "read_sealed_marks", None)
+        archived = (archived_reader(catalog=catalog, members=selection.decision_mark_members,
+                                    decision_trade_date=decision_trade_date, universe_key=universe_key)
+                    if archived_reader is not None else None)
+        if archived is None:
+            initial_refs = self._source_verifier.verify_program_day(
+                catalog=catalog,
+                research_program_id=program.research_program_id,
+                package_id=program.package_id,
+                component_ids=component_ids,
+                decision_trade_date=decision_trade_date,
+                source_roles=DECISION_MARK_SOURCE_ROLES_V1,
+            )
+            if initial_refs != expected_refs:
+                raise ValueError("pre-read decision-mark source refs differ from the sealed role selection")
+
+            market_rows, state_rows, observed_at = self._reader.read(
+                decision_trade_date=decision_trade_date, universe_key=universe_key,
+            )
+        else:
+            market_rows, state_rows, observed_at = archived
+            initial_refs = expected_refs
         subjects = tuple(sorted({str(item).upper() for item in included_symbols} | {str(item).upper() for item in previous_marks_by_symbol}))
         marks = tuple(
             self._build_mark(
@@ -257,16 +265,17 @@ class HistoricalRangeDecisionMarkProvider:
             )
             for symbol in subjects
         )
-        final_refs = self._source_verifier.verify_program_day(
-            catalog=catalog,
-            research_program_id=program.research_program_id,
-            package_id=program.package_id,
-            component_ids=component_ids,
-            decision_trade_date=decision_trade_date,
-            source_roles=DECISION_MARK_SOURCE_ROLES_V1,
-        )
-        if final_refs != initial_refs:
-            raise ValueError("decision-mark source refs changed during the read-only mark projection")
+        if archived is None:
+            final_refs = self._source_verifier.verify_program_day(
+                catalog=catalog,
+                research_program_id=program.research_program_id,
+                package_id=program.package_id,
+                component_ids=component_ids,
+                decision_trade_date=decision_trade_date,
+                source_roles=DECISION_MARK_SOURCE_ROLES_V1,
+            )
+            if final_refs != initial_refs:
+                raise ValueError("decision-mark source refs changed during the read-only mark projection")
         source_set_hash = canonical_json_sha256([item.model_dump(mode="json") for item in expected_refs])
         mark_set = HistoricalRangeDecisionMarkSetV1(
             range_run_id=range_run_id,
@@ -298,7 +307,7 @@ class HistoricalRangeDecisionMarkProvider:
             source_revision_refs=expected_refs,
             upstream_refs=upstream,
         )
-        envelope = self._artifact_store.load(stored.ref)
+        envelope = stored.envelope
         parsed = HistoricalRangeDecisionMarkSetV1.model_validate(envelope.payload)
         if (
             parsed != mark_set
@@ -325,7 +334,7 @@ class HistoricalRangeDecisionMarkProvider:
     ) -> HistoricalRangeDecisionMarkV2:
         raw = _decimal_or_none((market_row or {}).get("close_li"))
         adjustment = _decimal_or_none((market_row or {}).get("adj_factor"))
-        state = dict(state_row or {})
+        state = effective_mark_state(dict(state_row), decision_trade_date) if state_row else {}
         legal_no_quote = bool(state.get("suspended")) or not bool(state.get("pit_eligible", False)) or _is_terminal(state, decision_trade_date)
         evidence_hash = canonical_json_sha256(
             {

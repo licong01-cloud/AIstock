@@ -612,7 +612,7 @@ def test_candidate_prefetch_consumes_a_complete_chunk_before_refill(tmp_path) ->
 
 
 
-def test_frozen_program_prepares_all_candidates_before_first_publication_and_reuses_partial_work(tmp_path):
+def test_frozen_program_prepares_bounded_candidates_and_reuses_partial_work(tmp_path):
     store, batch, run, claim, _, _, candidate_ref, _, _ = _sealed_execution_context(tmp_path)
     dates = (claim.decision_trade_date, date(2026, 6, 4), date(2026, 6, 5))
     request = SimpleNamespace(
@@ -633,13 +633,36 @@ def test_frozen_program_prepares_all_candidates_before_first_publication_and_reu
         candidate_producer=SimpleNamespace(prepare_prediction_range=prepare_prediction_range),
         decision_mark_provider=SimpleNamespace(),
     )
-    with pytest.raises(RuntimeError, match="injected"):
-        executor._produce_prefetched_candidates(request_payload=request, claim=claim, candidate_prefetch_per_program=2)
-    assert executor._prefetched_candidates == {(claim.range_run_id, dates[0]): candidate_ref}
     assert executor._produce_prefetched_candidates(request_payload=request, claim=claim, candidate_prefetch_per_program=2) == candidate_ref
+    assert executor._prefetched_candidates == {}
     for ordinal, day in enumerate(dates[1:], 2):
         next_claim = claim.model_copy(update={"decision_trade_date": day, "ordinal": ordinal})
         assert executor._produce_prefetched_candidates(
             request_payload=request, claim=next_claim, candidate_prefetch_per_program=2,
         ) == candidate_ref
-    assert calls == [dates, dates[1:], (), ()]
+    assert calls == [dates[:2], dates[1:]]
+
+def test_prediction_stream_preserves_order_and_bounded_stop():
+    from threading import Event
+    from backend.services.advisory_historical_range.executor import _CandidatePrefetchStream
+
+    days = (date(2026, 6, 3), date(2026, 6, 4), date(2026, 6, 5))
+    first_committed = Event()
+    produced = []
+
+    def source():
+        for day in days:
+            if day == days[2]:
+                assert first_committed.wait(3), "writer must consume while production continues"
+            produced.append(day)
+            yield day, str(day)
+
+    stream = _CandidatePrefetchStream(source(), max_pending=1)
+    try:
+        assert stream.take(days[0]) == str(days[0])
+        first_committed.set()
+        assert stream.take(days[1]) == str(days[1])
+        assert stream.take(days[2]) == str(days[2])
+    finally:
+        stream.close()
+    assert produced == list(days)

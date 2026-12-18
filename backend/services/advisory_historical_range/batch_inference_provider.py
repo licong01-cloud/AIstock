@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import subprocess
 import uuid
+from threading import Condition
 from typing import Any
 
 from backend.infra.wsl_qlib_runner import win_to_wsl_path
@@ -38,6 +39,41 @@ from .inference_session import (
 )
 from .selection_signal_kernel import SelectionSignalDayV1
 from . import input_source_plan as source_plans
+
+
+# Native children share the Windows/WSL host across Programs and requests.
+# Allow a serial worker on a smaller host; admit parallel workers only with
+# observed physical headroom. The real SingleAlpha benchmark peaked <10 GiB
+# per process. Waiting here never changes any task, service, or committed day.
+_NATIVE_WORKER_CONDITION = Condition()
+_NATIVE_WORKERS = 0
+_NATIVE_WORKER_CAPACITY = 1
+
+
+@contextmanager
+def native_worker_slot():
+    import psutil
+
+    global _NATIVE_WORKERS, _NATIVE_WORKER_CAPACITY
+    with _NATIVE_WORKER_CONDITION:
+        def can_start():
+            return _NATIVE_WORKERS == 0 or (_NATIVE_WORKERS < _NATIVE_WORKER_CAPACITY
+                and psutil.virtual_memory().available >= 12 * 1024**3)
+        _NATIVE_WORKER_CONDITION.wait_for(can_start, timeout=None)
+        if _NATIVE_WORKERS == 0:
+            # Reserve the measured per-worker memory before children reach
+            # their RSS peaks; observation alone would permit overbooking while
+            # several children are still starting.
+            available = psutil.virtual_memory().available
+            _NATIVE_WORKER_CAPACITY = max(1, min(source_plans.PORTABLE_DYNAMIC_PARALLEL_BLOCKS,
+                                                  (available - 3 * 1024**3) // 10_000_000_000))
+        _NATIVE_WORKERS += 1
+    try:
+        yield
+    finally:
+        with _NATIVE_WORKER_CONDITION:
+            _NATIVE_WORKERS -= 1
+            _NATIVE_WORKER_CONDITION.notify_all()
 
 
 def sanitized_native_failure(value: Any) -> dict[str, Any]:
@@ -422,10 +458,11 @@ class AdvisoryBatchInferenceProvider(WslStrategyPackageInferenceProvider):
                    + self._build_env_exports(historical_read_only=True) + " python " + " ".join(self._quote(arg) for arg in arguments))
         previous_index_stamp = output.stat().st_mtime_ns if output.exists() else None
         try:
-            completed = subprocess.run(["wsl", "-d", self.distro, "bash", "-lc", command], capture_output=True,
-                                       text=True, encoding="utf-8", errors="replace", check=False,
-                                       timeout=self.timeout_seconds,
-                                       creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            with native_worker_slot():
+                completed = subprocess.run(["wsl", "-d", self.distro, "bash", "-lc", command], capture_output=True,
+                                           text=True, encoding="utf-8", errors="replace", check=False,
+                                           timeout=self.timeout_seconds,
+                                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         except subprocess.TimeoutExpired:
             raise DataUnavailableError("own historical inference batch timed out", context={
                 "reason_code": "advisory_batch_timeout", "run_id": scope.run_id,
@@ -448,7 +485,7 @@ class AdvisoryBatchInferenceProvider(WslStrategyPackageInferenceProvider):
         if verification_only and completed.returncode == 0:
             marker = "AISTOCK_HISTORICAL_EXACT_RETRY="
             receipts = [json.loads(line[len(marker):]) for line in (getattr(completed, "stdout", "") or "").splitlines()
-                        if line.startswith(marker) and len(line) <= 8192]
+                        if line.startswith(marker) and len(line.encode("utf-8")) <= 8192]
             expected_verifier = hashlib.sha256(Path(__file__).with_name("checkpoint_verifier.py").read_bytes()).hexdigest()
             if (len(receipts) != 1 or not isinstance(receipts[0], dict)
                     or receipts[0].get("verification_contract") != "native_database_checkpoint_verification_v1"

@@ -8,6 +8,9 @@ from datetime import date
 from typing import Any
 
 from backend.services.advisory_historical_range.canonical import canonical_json_sha256
+from backend.services.advisory_historical_range.decision_mark_state import (
+    EFFECTIVE_MARK_STATE_QUERY, LEGACY_MARK_STATE_QUERY,
+)
 from backend.services.advisory_historical_range.models import (
     HistoricalRangeDatePlanV1,
     HistoricalRangeFrozenProgramV1,
@@ -186,7 +189,7 @@ class HistoricalRangeSourceRequirementPlanner:
                     requirements,
                     source_role="decision_mark_market_state",
                     dataset_id="market.decision_mark_market_state",
-                    query_template_id="historical_decision_mark_market_state",
+                    query_template_id=EFFECTIVE_MARK_STATE_QUERY if planned else LEGACY_MARK_STATE_QUERY,
                     parameters={
                         "trade_date": date_text,
                         "universe_key": pit_universe_key,

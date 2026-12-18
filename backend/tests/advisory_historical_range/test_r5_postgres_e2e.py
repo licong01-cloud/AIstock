@@ -237,3 +237,313 @@ def test_real_dev_cancel_stale_batch_version_keeps_waiting_state(waiting_cancel_
         cur.execute('SELECT status,waiting_stage,row_version FROM app.advisory_historical_range_batch WHERE batch_id=%s',
                     (batch_id,))
         assert cur.fetchone() == before
+
+
+@pytest.mark.skipif(
+    bool(_MISSING_DEV_DB_KEYS) or os.environ.get("AISTOCK_ADVISORY_CONTINUATION_DEV") != "1",
+    reason="opt in to the rollback-only two-day DEV continuation case",
+)
+def test_real_dev_continuation_reuses_prefix_and_only_executes_missing_date(tmp_path):
+    from contextlib import closing, contextmanager
+    from datetime import date
+    from types import SimpleNamespace
+
+    from fastapi import BackgroundTasks, Response
+
+    from backend.routers.advisory import continue_historical_range_batch
+    from backend.services.canonical_equity_pit import (
+        CANONICAL_PIT_AUTHORITY_ID, CANONICAL_PIT_RULE_VERSION, CANONICAL_PIT_UNIVERSE_KEY,
+        PitAuthorityStatus, PitConsumerBinding, canonical_rule_parameters_digest,
+    )
+    from backend.services.canonical_pit_inference_boundary import InferencePitIdentity, InferencePitMode
+    from backend.services.advisory_historical_range import input_source_plan as sources
+    from backend.services.advisory_historical_range.api_models import HistoricalRangeContinueRequest
+    from backend.services.advisory_historical_range.artifact_store import HistoricalRangeArtifactStore
+    from backend.services.advisory_historical_range.canonical import canonical_json_sha256
+    from backend.services.advisory_historical_range.catalog_postgres import PostgresHistoricalRangeCatalogExecutor
+    from backend.services.advisory_historical_range.continuation import INHERITED_EVIDENCE_KEY
+    from backend.services.advisory_historical_range.executor import (
+        HistoricalRangeBatchExecutionService, HistoricalRangeDayExecutor, _decision_cutoff,
+    )
+    from backend.services.advisory_historical_range.models import (
+        HistoricalRangeArtifactKind, HistoricalRangeContractError, HistoricalRangeSourceRequirementPlanV1,
+        HistoricalRangeSourceRequirementV1, HistoricalRangeSourceRevisionRefV1,
+        build_candidate_input_hash, derive_day_run_id, derive_prefixed_id,
+    )
+    from backend.services.advisory_historical_range.planning_service import HistoricalRangePlanningService
+    from backend.services.advisory_historical_range.repository import PostgresHistoricalRangeRepository
+    from backend.services.advisory_historical_range.service import HistoricalRangeApplicationService
+    from backend.services.advisory_historical_range.source_roles import select_day_source_roles
+    from backend.services.advisory_historical_range.task_input_sources import _days, _source_run_id, native_input_policy
+    from backend.tests.advisory_historical_range.conftest import digest, research_spec, resolved_request
+    from backend.tests.advisory_historical_range.test_r2b_catalog_planner import _plan, _Resolver
+    from backend.tests.advisory_historical_range.test_r3_list_projection import _candidate_payload, _mark_set, _program
+
+    dates = (date(2026, 6, 3), date(2026, 6, 4))
+    fixture_id = uuid4().hex
+    base = resolved_request(specs=(research_spec(target_count=2),), trade_dates=dates,
+                            client_key=f"continuation-dev-{fixture_id}", request_id=f"test-{fixture_id}")
+    program = _program()
+    request = type(base.request).model_validate({
+        **base.request.model_dump(mode="python", exclude={"user_request_semantic_hash"}),
+        "selection_input_source_mode": "DATABASE_ONLY",
+    })
+    days = _days(base.date_plan, program)
+    pit = InferencePitIdentity(mode=InferencePitMode.ROLLING_RUNTIME, binding=PitConsumerBinding(
+        authority_id=CANONICAL_PIT_AUTHORITY_ID, authority_status=PitAuthorityStatus.ACTIVE_CANONICAL,
+        universe_key=CANONICAL_PIT_UNIVERSE_KEY, rule_version=CANONICAL_PIT_RULE_VERSION,
+        rule_parameters_digest=canonical_rule_parameters_digest(), activation_generation=1,
+        activation_envelope_digest=digest("continuation-fixture-activation"), expected_source_commit="a"*40,
+        state_source_digest=digest("continuation-fixture-source"), coverage_start=dates[0], coverage_end=dates[-1],
+    ))
+    plan_input = sources.build_source_plan(
+        mode="DATABASE_ONLY", consumer_scope="ADVISORY", run_id=_source_run_id(request, program, base.date_plan),
+        trading_calendar=sorted({row["history_start"] for row in days} | set(map(str, dates))),
+        days=days, native_policy=native_input_policy(program), runtime_pit_identity=pit.as_dict(),
+    )
+    program = type(program).model_validate({
+        **program.model_dump(mode="python", exclude={"frozen_program_hash"}), "selection_input_source_plan": plan_input,
+    })
+    basis = _plan(1).requirements[0]
+    requirements = tuple(
+        HistoricalRangeSourceRequirementV1.model_validate({
+            **basis.model_dump(mode="python", exclude={"parameter_template_hash", "requirement_hash"}),
+            "requirement_id": f"{role}:{day}", "source_role": role, "decision_trade_date": day,
+            "parameter_template": {"trade_date": str(day)},
+        })
+        for day in dates for role in ("pit_universe", "decision_mark_daily_market")
+    )
+    plan = HistoricalRangeSourceRequirementPlanV1(
+        request=request, date_plan=base.date_plan, frozen_programs=(program,), requirements=requirements,
+        query_contract_hash=digest("continuation-query-contract"), calendar_identity_hash=digest("calendar"),
+        code_release_hash=program.code_release_hash,
+    )
+    store = HistoricalRangeArtifactStore(root=tmp_path/"continuation")
+    connect_kwargs = _validated_dev_connect_kwargs(_DEV_ENV_VALUES)
+    conn = psycopg2.connect(**connect_kwargs, connect_timeout=5)
+
+    class OuterTransaction:
+        def __getattr__(self, name):
+            return getattr(conn, name)
+
+        def set_session(self, **_kwargs):
+            pass
+
+        def rollback(self):
+            pass
+
+    @contextmanager
+    def factory():
+        yield OuterTransaction()
+
+    class Catalog(PostgresHistoricalRangeCatalogExecutor):
+        def resolve_chunk(self, **kwargs):
+            return self._planner.resolve_chunk(resolver=_Resolver(), **kwargs)
+
+    repository = PostgresHistoricalRangeRepository(conn_factory=factory, artifact_store=store)
+    query = PostgresHistoricalRangeQueryRepository(conn_factory=factory)
+    planning = HistoricalRangePlanningService(
+        repository=repository, artifact_store=store, program_resolver=object(),
+        calendar_resolver=object(), code_release_resolver=object(), requirement_planner=object(),
+        catalog_executor=Catalog(conn_factory=factory),
+        selection_semantics_version=program.selection_semantics_version,
+        selection_semantics_hash=program.selection_semantics_hash,
+    )
+    candidate_calls, mark_calls = [], []
+    parent_should_fail = True
+
+    def refs(catalog, day, role):
+        selected = select_day_source_roles(
+            catalog=catalog, research_program_id=program.research_program_id, package_id=program.package_id,
+            component_ids=("leg_a",), decision_trade_date=day,
+        )
+        members = getattr(selected, role)
+        return tuple(HistoricalRangeSourceRevisionRefV1(revision_id=item.revision_id, revision_hash=item.revision_hash)
+                     for item in members)
+
+    def produce(*, request_payload, research_program_id, decision_trade_date, request_artifact_ref):
+        day = decision_trade_date
+        candidate_calls.append(day)
+        if parent_should_fail and day == dates[1]:
+            raise HistoricalRangeContractError("TEST_TERMINAL_DAY", "fixture failure after a completed day")
+        resolved = request_payload.resolved_request
+        catalog = request_payload.source_revision_catalog
+        range_run_id = derive_prefixed_id("ahrr", {
+            "resolved_request_hash": resolved.request_payload_sha256, "research_program_id": research_program_id,
+        })
+        day_id = derive_day_run_id(range_run_id, day, dates.index(day)+1)
+        old = _candidate_payload()
+        candidate = type(old).model_validate({
+            **old.model_dump(mode="python", exclude={"candidates", "stage_closure_hash"}),
+            "range_run_id": range_run_id, "day_run_id": day_id, "decision_trade_date": day,
+            "source_revision_refs": refs(catalog, day, "candidate_members"),
+            "candidates": [{
+                **item.model_dump(mode="python", exclude={"candidate_content_hash"}),
+                "day_run_id": day_id,
+                "candidate_id": derive_prefixed_id("ahc", {"day_run_id": day_id, "symbol": item.symbol}),
+            } for item in old.candidates],
+            "candidate_input_hash": build_candidate_input_hash(
+                range_run_id=range_run_id, research_program_id=research_program_id, decision_trade_date=day,
+                frozen_program_hash=program.frozen_program_hash, runtime_profile_hash=old.runtime_profile_hash,
+                code_release_hash=program.code_release_hash, selection_semantics_hash=program.selection_semantics_hash,
+                calendar_identity_hash=catalog.calendar_identity_hash, universe_identity_hash=old.universe_identity_hash,
+                source_revision_catalog_hash=catalog.catalog_hash, query_contract_hash=catalog.query_contract_hash,
+            ),
+        })
+        saved = store.publish_payload(
+            artifact_kind=HistoricalRangeArtifactKind.CANDIDATE_ARTIFACT, producer_contract_version="fixture",
+            payload_schema_version=candidate.schema_version, resolved_request_hash=resolved.request_payload_sha256,
+            payload=candidate.model_dump(mode="json"), range_run_id=range_run_id, day_run_id=day_id,
+            source_revision_refs=candidate.source_revision_refs, upstream_refs=(request_artifact_ref,),
+        )
+        return SimpleNamespace(candidate_artifact_ref=saved.ref)
+
+    def marks(**arguments):
+        day = arguments["decision_trade_date"]
+        mark_calls.append(day)
+        source_refs = refs(arguments["catalog"], day, "decision_mark_members")
+        old = _mark_set()
+        mark_set = type(old).model_validate({
+            **old.model_dump(mode="python", exclude={"marks", "mark_set_hash"}),
+            "range_run_id": arguments["range_run_id"], "day_run_id": arguments["day_run_id"],
+            "decision_trade_date": day, "upstream_request_ref": arguments["request_ref"],
+            "predecessor_day_receipt_ref": arguments["predecessor_day_receipt_ref"],
+            "source_revision_refs": source_refs,
+            "source_revision_set_hash": canonical_json_sha256([item.model_dump(mode="json") for item in source_refs]),
+            "marks": [{**old.marks[0].model_dump(mode="python"), "source_revision_refs": source_refs,
+                       "decision_trade_date": day, "fact_effective_at": _decision_cutoff(day),
+                       "decision_cutoff": _decision_cutoff(day)}],
+        })
+        saved = store.publish_payload(
+            artifact_kind=HistoricalRangeArtifactKind.DECISION_MARK_SET, producer_contract_version="fixture",
+            payload_schema_version=mark_set.schema_version, resolved_request_hash=arguments["resolved_request_hash"],
+            payload=mark_set.model_dump(mode="json"), range_run_id=mark_set.range_run_id, day_run_id=mark_set.day_run_id,
+            source_revision_refs=source_refs, upstream_refs=tuple(ref for ref in
+                (arguments["request_ref"], arguments["predecessor_day_receipt_ref"]) if ref is not None),
+        )
+        return SimpleNamespace(artifact_ref=saved.ref, mark_set=mark_set)
+
+    def new_runtime():
+        engine = HistoricalRangeDayExecutor(
+            repository=repository, artifact_store=store,
+            candidate_producer=SimpleNamespace(produce=produce, prepare_prediction_range=lambda **_: None),
+            decision_mark_provider=SimpleNamespace(produce=marks),
+        )
+        return SimpleNamespace(repository=repository, planning=planning, query=query, artifact_store=store,
+                               execution=HistoricalRangeBatchExecutionService(day_executor=engine))
+
+    try:
+        parent = planning._publish_plan(plan)
+        service = HistoricalRangeApplicationService(runtime_factory=new_runtime, candidate_prefetch_per_program=1)
+        starter = BackgroundTasks()
+        service._dispatch_created_batch(new_runtime(), parent, starter)
+        asyncio.run(starter())
+        parent_before = query.get_batch(parent.batch_id)
+        assert parent_before["status"] == "PARTIAL" and parent_before["continuation_available"] is True
+        parent_run, = repository.list_execution_runs(batch_id=parent.batch_id)
+        original_day = derive_day_run_id(parent_run.range_run_id, dates[0], 1)
+        original = repository.full_readback_successful_day(day_run_id=original_day)
+        parent_should_fail = False
+        candidate_calls.clear()
+        mark_calls.clear()
+        background = BackgroundTasks()
+        args = HistoricalRangeContinueRequest(expected_row_version=parent_before["row_version"])
+        response = continue_historical_range_batch(parent.batch_id, args, background, Response(), service)
+        successor_id = response["data"]["batch"]["batch_id"]
+        assert successor_id != parent.batch_id
+        asyncio.run(background())
+        successor = query.get_batch(successor_id)
+        assert successor["status"] == "COMPLETED" and successor["supersedes_batch_id"] == parent.batch_id
+        assert successor["successful_day_count"] == 2
+        assert candidate_calls == mark_calls == [dates[1]]
+        run, = repository.list_execution_runs(batch_id=successor_id)
+        inherited = repository.full_readback_successful_day(day_run_id=derive_day_run_id(run.range_run_id, dates[0], 1))
+        continued = repository.full_readback_successful_day(day_run_id=derive_day_run_id(run.range_run_id, dates[1], 2))
+        assert inherited.candidate_payload.raw_inference_receipt[INHERITED_EVIDENCE_KEY]["receipt"] == original.receipt_ref.model_dump(mode="json")
+        assert continued.receipt.previous_day_receipt_ref == inherited.receipt_ref
+        assert continued.receipt.episode_snapshots[0].episode_id == inherited.receipt.episode_snapshots[0].episode_id
+        retry_background = BackgroundTasks()
+        retry = continue_historical_range_batch(parent.batch_id, args, retry_background, Response(), service)
+        assert retry["data"]["batch"]["batch_id"] == successor_id and retry["data"]["exact_retry"] is True
+        assert not retry_background.tasks
+        assert repository.full_readback_successful_day(day_run_id=original_day) == original
+        assert query.get_batch(parent.batch_id) == parent_before
+        with conn.cursor() as cur:
+            cur.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        with closing(psycopg2.connect(**connect_kwargs, connect_timeout=5,
+                                     options="-c default_transaction_read_only=on")) as independent:
+            with independent.cursor() as cur:
+                statement = "SELECT count(*) FROM app.advisory_historical_range_batch WHERE batch_id IN (%s, %s)"
+                cur.execute(statement, (parent.batch_id, successor_id))
+                assert cur.fetchone()[0] == 0
+                conn.rollback()
+                cur.execute(statement, (parent.batch_id, successor_id))
+                assert cur.fetchone()[0] == 0
+    finally:
+        conn.rollback()
+        conn.close()
+
+def test_subset_continuation_excludes_completed_and_unrequested_programs(tmp_path):
+    from types import SimpleNamespace
+    from backend.services.advisory_historical_range.artifact_store import HistoricalRangeArtifactStore
+    from backend.services.advisory_historical_range.models import (
+        HistoricalRangeArtifactKind, HistoricalRangeContractError, HistoricalRangeInheritedPrefixV1,
+        HistoricalRangeSourceRequirementPlanV1, derive_prefixed_id,
+    )
+    from backend.services.advisory_historical_range.planning_service import HistoricalRangePlanningService
+    from backend.tests.advisory_historical_range.conftest import digest, research_spec, resolved_request
+    from backend.tests.advisory_historical_range.test_r2b_catalog_planner import _plan
+
+    base = resolved_request(specs=tuple(research_spec(target_count=n) for n in (1, 2, 3)))
+    request = type(base.request).model_validate({
+        **base.request.model_dump(mode="python", exclude={"user_request_semantic_hash"}),
+        "selection_input_source_mode": "DATABASE_ONLY",
+    })
+    programs = base.frozen_programs
+    ids = [p.research_program_id for p in programs]
+    common = _plan(1).requirements[0]
+    requirements = [common]
+    for program in programs:
+        requirements.append(type(common).model_validate({
+            **common.model_dump(mode="python", exclude={"parameter_template_hash", "requirement_hash"}),
+            "requirement_id": f"input:{program.research_program_id}", "source_role": "selection_input_plan",
+            "package_id": program.package_id, "parameter_template": {"selector": {"research_program_id": program.research_program_id}},
+            "depends_on_requirement_ids": (common.requirement_id,),
+        }))
+    original = HistoricalRangeSourceRequirementPlanV1(
+        request=request, date_plan=base.date_plan, frozen_programs=programs, requirements=tuple(requirements),
+        query_contract_hash=digest("query"), calendar_identity_hash=digest("calendar"),
+        code_release_hash=programs[0].code_release_hash,
+    )
+    store = HistoricalRangeArtifactStore(root=tmp_path / "subset")
+    stored = store.publish_planning_payload(artifact_kind=HistoricalRangeArtifactKind.SOURCE_REQUIREMENT_PLAN,
+        planning_identity_hash=original.planning_identity_hash, batch_id=original.batch_id, catalog_generation=1,
+        producer_contract_version="fixture", payload_schema_version=original.schema_version, payload=original.model_dump(mode="json"))
+    request_hash = digest("parent")
+    prefixes = {
+        pid: HistoricalRangeInheritedPrefixV1(range_run_id=derive_prefixed_id("ahrr", {
+            "resolved_request_hash": request_hash, "research_program_id": pid}), completed_days=count,
+            last_day_receipt_hash=digest("receipt"+pid), last_list_hash=digest("list"+pid))
+        for pid, count in [(ids[0], len(base.date_plan.ordered_trade_dates)), (ids[1], 1)]
+    }
+    repo = SimpleNamespace(load_continuation_parent=lambda **_: ({"row_version": 9,
+        "request_payload_sha256": request_hash, "requirement_plan_ref": stored.ref.model_dump(mode="json")}, prefixes),
+        find_existing_source_planning_batch=lambda **_: None)
+    service = HistoricalRangePlanningService(repository=repo, artifact_store=store, program_resolver=object(),
+        calendar_resolver=object(), code_release_resolver=object(), requirement_planner=object(),
+        catalog_executor=object(), selection_semantics_version=programs[0].selection_semantics_version,
+        selection_semantics_hash=programs[0].selection_semantics_hash)
+    service._retained_request = lambda *_: SimpleNamespace(
+        resolved_request=SimpleNamespace(frozen_programs=programs, date_plan=base.date_plan,
+            request_payload_sha256=request_hash, continuation=None),
+        source_revision_catalog=SimpleNamespace(requirement_plan_hash=original.requirement_plan_hash, catalog_generation=1),
+    )
+    service._publish_plan = lambda value: value
+    continued = service.create_continuation(batch_id=original.batch_id, expected_row_version=9,
+                                             research_program_ids=(ids[1],))
+    assert [p.research_program_id for p in continued.frozen_programs] == [ids[1]]
+    assert set(continued.date_plan.per_program_input_warmup_ranges) == {ids[1]}
+    assert set(continued.request.continuation.prefixes) == {ids[1]}
+    assert {r.requirement_id for r in continued.requirements} == {common.requirement_id, f"input:{ids[1]}"}
+    with pytest.raises(HistoricalRangeContractError, match="unfinished"):
+        service.create_continuation(batch_id=original.batch_id, expected_row_version=9, research_program_ids=(ids[0],))

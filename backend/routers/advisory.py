@@ -49,6 +49,7 @@ from backend.services.trading_core.errors import DataUnavailableError, TradingCo
 from backend.services.advisory_historical_range.api_models import (
     HistoricalRangeBuildBridgeRequest,
     HistoricalRangeCommandRequest,
+    HistoricalRangeContinueRequest,
     HistoricalRangeCreateRequest,
     HistoricalRangeRefreshOutcomesRequest,
 )
@@ -578,6 +579,22 @@ def list_historical_range_operations(
         )
     )
     return _page_envelope("operations", result)
+
+
+@router.post("/historical-range-batches/{batch_id}/continue", status_code=202)
+def continue_historical_range_batch(
+    batch_id: str,
+    req: HistoricalRangeContinueRequest,
+    background_tasks: BackgroundTasks,
+    response: Response,
+    service: HistoricalRangeApplicationService = Depends(get_historical_range_application_service),
+) -> dict[str, Any]:
+    result = _historical_range_call(lambda: service.continue_batch(
+        batch_id, expected_row_version=req.expected_row_version, background_tasks=background_tasks,
+        research_program_ids=req.research_program_ids,
+    ))
+    _set_mutation_status(response, result)
+    return result
 
 
 @router.post("/historical-range-batches/{batch_id}/resume", status_code=202)
