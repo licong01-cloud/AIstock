@@ -1244,9 +1244,23 @@ class HistoricalRangeApplicationService:
             raise HistoricalRangeServiceError(exc.reason_code, str(exc), context=exc.receipt) from exc
         except FrozenDatasetError as exc:
             raise HistoricalRangeServiceError(exc.reason_code, str(exc), context={"owner": "Data", **exc.context}) from exc
+        return self._dispatch_created_batch(runtime, created, background_tasks)
+
+    def continue_batch(
+        self, batch_id: str, *, expected_row_version: int, background_tasks: BackgroundTaskRegistrar,
+        research_program_ids: tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        runtime = self._mutation_runtime_factory()
+        created = runtime.planning.create_continuation(batch_id=batch_id, expected_row_version=expected_row_version,
+                                                       research_program_ids=research_program_ids)
+        return self._dispatch_created_batch(runtime, created, background_tasks, recover_queued_execution=True)
+
+    def _dispatch_created_batch(self, runtime, created, background_tasks, *, recover_queued_execution=False) -> dict[str, Any]:
         batch = runtime.query.get_batch(created.batch_id)
         operation = runtime.query.get_operation(created.catalog_operation_id)
-        scheduled = _operation_dispatchable(operation)
+        scheduled = _operation_dispatchable(operation) or (
+            recover_queued_execution and batch["status"] == "QUEUED" and operation["status"] == "COMPLETED"
+        )
         if scheduled:
             self._dispatcher.schedule(
                 background_tasks,

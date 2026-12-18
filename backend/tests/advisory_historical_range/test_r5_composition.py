@@ -29,7 +29,7 @@ def test_outcome_producer_identity_includes_planner_semantics(tmp_path: Path) ->
     assert after != before
 
 
-def test_candidate_code_release_covers_shared_historical_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_candidate_code_release_ignores_orchestration_and_preserves_numeric_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from backend.services.advisory_historical_range import composition
     from backend.services.advisory_historical_range.code_release import HistoricalRangeCodeReleaseResolver
 
@@ -40,16 +40,33 @@ def test_candidate_code_release_covers_shared_historical_replay(tmp_path: Path, 
         source.write_text("frozen source\n", encoding="utf-8")
     monkeypatch.setattr(HistoricalRangeCodeReleaseResolver, "_git_commit", lambda self: "a" * 40)
     resolver = HistoricalRangeCodeReleaseResolver(repository_root=tmp_path, closure_paths=closure)
+    base = resolver.resolve()
+    monkeypatch.setattr(HistoricalRangeCodeReleaseResolver, "_git_commit", lambda self: "b" * 40)
+    assert resolver.resolve().git_commit != base.git_commit
+    assert resolver.resolve().code_release_id == base.code_release_id
+    assert resolver.resolve().code_release_hash == base.code_release_hash
     for relative_path in (
         "backend/services/advisory_historical_range/historical_predictions.py",
         "backend/services/advisory_historical_range/feature_panel_store.py",
+        "backend/services/advisory_historical_range/executor.py",
+        "backend/services/advisory_historical_range/repository.py",
+        "backend/routers/advisory.py",
+        "frontend/src/app/advisory/page.tsx",
+    ):
+        path = tmp_path / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("new orchestration source\n", encoding="utf-8")
+        assert relative_path not in dict(base.file_content_hashes)
+        assert resolver.resolve().code_release_hash == base.code_release_hash
+    for relative_path in (
         "backend/data_service/frozen_dataset.py",
         "backend/services/strategy_package/multi_alpha_live.py",
-        "backend/services/strategy_package/selection_artifact.py",
+        "backend/services/advisory_historical_range/selection_signal_kernel.py",
+        "backend/services/advisory_historical_range/causal_factor_tail.py",
     ):
         previous = resolver.resolve()
         assert relative_path in dict(previous.file_content_hashes)
-        (tmp_path / relative_path).write_text("changed source\n", encoding="utf-8")
+        (tmp_path / relative_path).write_text("changed numerical source\n", encoding="utf-8")
         assert resolver.resolve().code_release_hash != previous.code_release_hash
 
 

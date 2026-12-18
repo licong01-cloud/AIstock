@@ -1,16 +1,19 @@
 """Ordered Phase 1R R3 historical-range execution without runtime side effects.
 
-The service consumes one explicitly supplied sealed batch.  It does not start
-processes, schedule work, create orders, or write to Selection/Paper/Simulation.
+The service consumes one explicitly supplied sealed batch. Stateless candidate
+preparation may run ahead under a bounded read-only stream. The ordered writer
+commits only the claimed day, with no Selection/Paper/Simulation side effects.
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 import logging
+from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
@@ -59,6 +62,7 @@ from backend.services.advisory_historical_range.models import (
     build_candidate_input_hash,
     build_day_input_hash_v3,
     build_day_receipt_payload_v2,
+    derive_day_run_id,
     derive_prefixed_id,
 )
 from backend.services.advisory_historical_range.semantics import (
@@ -140,6 +144,8 @@ class HistoricalRangeExecutionRepository(Protocol):
 
     def load_reusable_candidate_ref(self, **kwargs: Any) -> HistoricalRangeArtifactRefV1 | None: ...
 
+    def load_completed_candidate_prefix(self, **kwargs: Any) -> dict[date, HistoricalRangeArtifactRefV1]: ...
+
     def load_predecessor_state(self, *, day_run_id: str) -> HistoricalRangePredecessorStateV1: ...
 
     def load_episode_entry_sequences(self, *, range_run_id: str) -> dict[str, int]: ...
@@ -177,6 +183,72 @@ class HistoricalRangeExecutionRepository(Protocol):
     def cancel_execution_batch(self, **kwargs: Any) -> tuple[str, ...]: ...
 
 
+class _CandidatePrefetchStream:
+    """A bounded stream of verified artifact refs; only the day writer commits facts."""
+
+    def __init__(self, source, *, max_pending):
+        self._source = source
+        self._stop = Event()
+        self._queue = Queue(maxsize=max_pending)
+        self._take_lock = Lock()
+        self._last_delivered = None
+        self._thread = Thread(target=self._run, name="advisory-candidate-prefetch", daemon=True)
+        self._thread.start()
+
+    def _put(self, item):
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.25)
+                return True
+            except Full:
+                continue
+        return False
+
+    def _run(self):
+        try:
+            while not self._stop.is_set():
+                try:
+                    day, ref = next(self._source)
+                except StopIteration:
+                    break
+                if not self._put((day, ref, None)):
+                    return
+        except Exception as exc:
+            self._put((None, None, exc))
+        else:
+            self._put((None, None, None))
+        finally:
+            self._source.close()
+
+    def take(self, expected_day):
+        with self._take_lock:
+            if self._last_delivered is not None and self._last_delivered[0] == expected_day:
+                return self._last_delivered[1]
+            while True:
+                try:
+                    day, ref, error = self._queue.get(timeout=0.25)
+                    break
+                except Empty:
+                    if self._stop.is_set() or not self._thread.is_alive():
+                        raise ConnectionError("candidate prediction stream stopped before its next claimed date")
+            if error is not None:
+                raise error
+            if day != expected_day or ref is None:
+                raise HistoricalRangeContractError(
+                    "ADVISORY_HR_PREDICTION_RANGE_INCOMPLETE",
+                    "streamed prediction did not cover the next claimed trade date",
+                )
+            self._last_delivered = (day, ref)
+            return ref
+
+    def stop(self):
+        self._stop.set()
+
+    def close(self):
+        self.stop()
+        self._thread.join()
+
+
 class HistoricalRangeDayExecutor:
     """Execute a bounded set of ordered day claims from one sealed batch."""
 
@@ -198,6 +270,31 @@ class HistoricalRangeDayExecutor:
         self._list_transition_adapter = list_transition_adapter or HistoricalRangeListTransitionAdapter()
         self._prefetch_lock = Lock()
         self._prefetched_candidates: dict[tuple[str, date], HistoricalRangeArtifactRefV1] = {}
+        self._streaming_batches: dict[str, int] = {}
+        self._prediction_streams: dict[tuple[str, str], _CandidatePrefetchStream] = {}
+        self._retired_streams: dict[str, list[_CandidatePrefetchStream]] = {}
+
+    @contextmanager
+    def streaming_prefetch(self, batch_id):
+        with self._prefetch_lock:
+            self._streaming_batches[batch_id] = self._streaming_batches.get(batch_id, 0) + 1
+        try:
+            yield
+        finally:
+            streams = []
+            with self._prefetch_lock:
+                active = self._streaming_batches[batch_id] - 1
+                if active:
+                    self._streaming_batches[batch_id] = active
+                else:
+                    del self._streaming_batches[batch_id]
+                    keys = [key for key in self._prediction_streams if key[0] == batch_id]
+                    streams = [self._prediction_streams.pop(key) for key in keys]
+                    streams.extend(self._retired_streams.pop(batch_id, []))
+            for stream in streams:
+                stream.stop()
+            for stream in streams:
+                stream.close()
 
     def execute_batch_slice(
         self,
@@ -337,90 +434,128 @@ class HistoricalRangeDayExecutor:
             program = _program_for_claim(request_payload=request_payload, claim=claim)
             predecessor = self._repository.load_predecessor_state(day_run_id=claim.day_run_id)
             _validate_predecessor_against_claim(claim=claim, predecessor=predecessor)
-            candidate_ref = self._repository.load_reusable_candidate_ref(day_run_id=claim.day_run_id)
-            if candidate_ref is None and getattr(program.admitted_package_projection,"account_decision_method",None):
-                self._candidate_producer.prepare_account_role_predictions(request_payload=request_payload,program=program)
-                candidate_ref = self._candidate_producer.produce(request_payload=request_payload,
-                    research_program_id=claim.research_program_id,decision_trade_date=claim.decision_trade_date,
-                    request_artifact_ref=claim.request_ref,historical_context=predecessor).candidate_artifact_ref
-            elif candidate_ref is None:
-                candidate_ref = self._produce_prefetched_candidates(
-                    request_payload=request_payload,
-                    claim=claim,
-                    candidate_prefetch_per_program=candidate_prefetch_per_program,
-                )
-            elif program.selection_input_source_plan is not None:
-                candidate_ref = self._candidate_producer.revalidate_candidate(
-                    request_payload=request_payload, research_program_id=program.research_program_id,
-                    decision_trade_date=claim.decision_trade_date, request_artifact_ref=claim.request_ref,
-                    candidate_ref=candidate_ref)
-            candidate_payload = _load_candidate_payload(store=self._artifact_store, ref=candidate_ref)
-            _validate_candidate_for_claim(
-                claim=claim,
-                request_payload=request_payload,
-                program=program,
-                candidate_payload=candidate_payload,
-            )
-            stage = "CANDIDATE_BOUND_INPUT"
-            previous_marks = _previous_marks(predecessor)
-            mark_result = self._decision_mark_provider.produce(
-                resolved_request_hash=claim.resolved_request_hash,
-                catalog=request_payload.source_revision_catalog,
-                program=program,
-                range_run_id=claim.range_run_id,
-                day_run_id=claim.day_run_id,
-                decision_trade_date=claim.decision_trade_date,
-                request_ref=claim.request_ref,
-                included_symbols={
-                    item.symbol for item in candidate_payload.candidates if item.membership_status == "INCLUDED"
-                } | set(candidate_payload.raw_inference_receipt.get("advisory_account_decision_receipt",{})
-                        .get("snapshot",{}).get("holdings",{})),
-                previous_marks_by_symbol=previous_marks,
-                predecessor_day_receipt_ref=claim.previous_day_receipt_ref,
-                decision_cutoff=_decision_cutoff(claim.decision_trade_date),
-            )
-            mark_ref = mark_result.artifact_ref
-            stage = "DAY_INPUT"
-            day_input_hash = build_day_input_hash_v3(
-                candidate_input_hash=candidate_payload.candidate_input_hash,
-                candidate_artifact_ref=candidate_ref,
-                decision_mark_set_ref=mark_ref,
-                decision_mark_policy_hash=mark_result.mark_set.mark_policy_hash,
-                previous_list_hash=claim.previous_list_hash,
-                previous_day_receipt_ref=claim.previous_day_receipt_ref,
-                list_semantics_version=semantics.schema_version,
-                list_semantics_hash=semantics.semantics_hash,
-            )
             next_trade_date = _next_trade_date(request_payload, claim)
-            projection = self._list_transition_adapter.build_projection(
-                program=program,
-                candidate_payload=candidate_payload,
-                decision_mark_set=mark_result.mark_set,
-                decision_mark_set_ref=mark_ref,
-                previous_episodes=predecessor.active_episodes,
-                entry_sequences_by_symbol=self._repository.load_episode_entry_sequences(range_run_id=claim.range_run_id),
-                previous_list_version_id=claim.previous_list_version_id,
-                previous_list_hash=claim.previous_list_hash,
-                previous_day_receipt_hash=(
-                    claim.previous_day_receipt_ref.semantic_content_hash if claim.previous_day_receipt_ref else None
-                ),
-                day_input_hash=day_input_hash,
-                next_trade_date=next_trade_date,
-                is_range_end=next_trade_date is None,
-                decision_cutoff=_decision_cutoff(claim.decision_trade_date),
-                semantics=semantics,
-            )
-            if projection.list_version is None:
-                raise HistoricalRangeDayWaitingInput(
-                    "ADVISORY_HR_LIST_PROJECTION_WAITING_INPUT",
-                    "historical list projection lacks complete decision-day evidence",
-                    reason_codes=projection.blocking_diagnostics,
+            lineage = request_payload.resolved_request.continuation
+            prefix = lineage.prefixes.get(claim.research_program_id) if lineage else None
+            reason_codes = ()
+            if prefix is not None and claim.ordinal <= prefix.completed_days:
+                from .continuation import reissue_inherited_day
+
+                stage = "CONTINUATION_PREFIX"
+                parent_day = derive_day_run_id(prefix.range_run_id, claim.decision_trade_date, claim.ordinal)
+                inherited = reissue_inherited_day(
+                    store=self._artifact_store, claim=claim, lineage=lineage, program=program,
+                    catalog=request_payload.source_revision_catalog,
+                    readback=self._repository.full_readback_successful_day(day_run_id=parent_day),
                 )
-            terminal_status = (
-                HistoricalRangeDayStatus.COMPLETE
-                if candidate_payload.candidate_outcome == "CANDIDATES_AVAILABLE"
-                else HistoricalRangeDayStatus.VALID_NO_CANDIDATE
-            )
+                candidate_payload, candidate_ref, mark_ref = inherited.candidate, inherited.candidate_ref, inherited.mark_ref
+                day_input_hash, terminal_status, reason_codes = inherited.input_hash, inherited.terminal_status, inherited.reason_codes
+                list_version, items, episodes = inherited.list_version, inherited.items, inherited.episodes
+            else:
+                candidate_ref = self._repository.load_reusable_candidate_ref(day_run_id=claim.day_run_id)
+                if candidate_ref is None and getattr(program.admitted_package_projection,"account_decision_method",None):
+                    self._candidate_producer.prepare_account_role_predictions(
+                        request_payload=request_payload, program=program,
+                        missing_dates=self._candidate_producer.prediction_block_dates(
+                            request_payload=request_payload, research_program_id=claim.research_program_id,
+                            current=claim.decision_trade_date, block_size=candidate_prefetch_per_program,
+                        ),
+                    )
+                    candidate_ref = self._candidate_producer.produce(request_payload=request_payload,
+                        research_program_id=claim.research_program_id,decision_trade_date=claim.decision_trade_date,
+                        request_artifact_ref=claim.request_ref,historical_context=predecessor).candidate_artifact_ref
+                elif candidate_ref is None:
+                    candidate_ref = self._produce_prefetched_candidates(
+                        request_payload=request_payload,
+                        claim=claim,
+                        candidate_prefetch_per_program=candidate_prefetch_per_program,
+                    )
+                elif program.selection_input_source_plan is not None:
+                    candidate_ref = self._candidate_producer.revalidate_candidate(
+                        request_payload=request_payload, research_program_id=program.research_program_id,
+                        decision_trade_date=claim.decision_trade_date, request_artifact_ref=claim.request_ref,
+                        candidate_ref=candidate_ref)
+                candidate_payload = _load_candidate_payload(store=self._artifact_store, ref=candidate_ref)
+                _validate_candidate_for_claim(
+                    claim=claim,
+                    request_payload=request_payload,
+                    program=program,
+                    candidate_payload=candidate_payload,
+                )
+                if (getattr(program, "selection_input_source_plan", None) is not None
+                        and claim.ordinal == len(request_payload.resolved_request.date_plan.ordered_trade_dates)):
+                    seal = getattr(self._candidate_producer, "publish_prepared_prediction_range", None)
+                    if seal is not None:
+                        candidates = self._repository.load_completed_candidate_prefix(
+                            range_run_id=claim.range_run_id, completed_days=claim.ordinal - 1,
+                        )
+                        verified = self._repository.load_verified_prediction_prefix(
+                            range_run_id=claim.range_run_id, candidates=candidates,
+                        )
+                        candidates[claim.decision_trade_date] = candidate_ref
+                        verified[claim.decision_trade_date] = candidate_payload.raw_inference_receipt.get("historical_prediction_ref")
+                        seal(request_payload=request_payload, research_program_id=claim.research_program_id,
+                             candidates=candidates, verified_predictions=verified)
+                stage = "CANDIDATE_BOUND_INPUT"
+                previous_marks = _previous_marks(predecessor)
+                mark_result = self._decision_mark_provider.produce(
+                    resolved_request_hash=claim.resolved_request_hash,
+                    catalog=request_payload.source_revision_catalog,
+                    program=program,
+                    range_run_id=claim.range_run_id,
+                    day_run_id=claim.day_run_id,
+                    decision_trade_date=claim.decision_trade_date,
+                    request_ref=claim.request_ref,
+                    included_symbols={
+                        item.symbol for item in candidate_payload.candidates if item.membership_status == "INCLUDED"
+                    } | set(candidate_payload.raw_inference_receipt.get("advisory_account_decision_receipt",{})
+                            .get("snapshot",{}).get("holdings",{})),
+                    previous_marks_by_symbol=previous_marks,
+                    predecessor_day_receipt_ref=claim.previous_day_receipt_ref,
+                    decision_cutoff=_decision_cutoff(claim.decision_trade_date),
+                )
+                mark_ref = mark_result.artifact_ref
+                stage = "DAY_INPUT"
+                day_input_hash = build_day_input_hash_v3(
+                    candidate_input_hash=candidate_payload.candidate_input_hash,
+                    candidate_artifact_ref=candidate_ref,
+                    decision_mark_set_ref=mark_ref,
+                    decision_mark_policy_hash=mark_result.mark_set.mark_policy_hash,
+                    previous_list_hash=claim.previous_list_hash,
+                    previous_day_receipt_ref=claim.previous_day_receipt_ref,
+                    list_semantics_version=semantics.schema_version,
+                    list_semantics_hash=semantics.semantics_hash,
+                )
+                projection = self._list_transition_adapter.build_projection(
+                    program=program,
+                    candidate_payload=candidate_payload,
+                    decision_mark_set=mark_result.mark_set,
+                    decision_mark_set_ref=mark_ref,
+                    previous_episodes=predecessor.active_episodes,
+                    entry_sequences_by_symbol=self._repository.load_episode_entry_sequences(range_run_id=claim.range_run_id),
+                    previous_list_version_id=claim.previous_list_version_id,
+                    previous_list_hash=claim.previous_list_hash,
+                    previous_day_receipt_hash=(
+                        claim.previous_day_receipt_ref.semantic_content_hash if claim.previous_day_receipt_ref else None
+                    ),
+                    day_input_hash=day_input_hash,
+                    next_trade_date=next_trade_date,
+                    is_range_end=next_trade_date is None,
+                    decision_cutoff=_decision_cutoff(claim.decision_trade_date),
+                    semantics=semantics,
+                )
+                if projection.list_version is None:
+                    raise HistoricalRangeDayWaitingInput(
+                        "ADVISORY_HR_LIST_PROJECTION_WAITING_INPUT",
+                        "historical list projection lacks complete decision-day evidence",
+                        reason_codes=projection.blocking_diagnostics,
+                    )
+                terminal_status = (
+                    HistoricalRangeDayStatus.COMPLETE
+                    if candidate_payload.candidate_outcome == "CANDIDATES_AVAILABLE"
+                    else HistoricalRangeDayStatus.VALID_NO_CANDIDATE
+                )
+                list_version, items, episodes = projection.list_version, projection.items, projection.episodes
             receipt_payload = build_day_receipt_payload_v2(
                 range_run_id=claim.range_run_id,
                 day_run_id=claim.day_run_id,
@@ -429,9 +564,10 @@ class HistoricalRangeDayExecutor:
                 candidate_artifact_ref=candidate_ref,
                 decision_mark_set_ref=mark_ref,
                 previous_day_receipt_ref=claim.previous_day_receipt_ref,
-                list_version=projection.list_version,
-                items=projection.items,
-                episodes=projection.episodes,
+                list_version=list_version,
+                items=items,
+                episodes=episodes,
+                reason_codes=reason_codes,
             )
             upstream = (candidate_ref, mark_ref) + (
                 (claim.previous_day_receipt_ref,) if claim.previous_day_receipt_ref is not None else ()
@@ -461,6 +597,7 @@ class HistoricalRangeDayExecutor:
                 result_hash=receipt_ref.semantic_content_hash,
                 candidate_artifact_ref=candidate_ref,
                 attempt_receipt_ref=receipt_ref,
+                reason_codes=reason_codes,
                 started_at=datetime.now(UTC),
                 finished_at=datetime.now(UTC),
             )
@@ -474,10 +611,11 @@ class HistoricalRangeDayExecutor:
                 decision_mark_set_ref=mark_ref,
                 previous_day_receipt_ref=claim.previous_day_receipt_ref,
                 day_receipt_ref=receipt_ref,
-                list_version=projection.list_version,
+                list_version=list_version,
                 candidates=candidate_payload.candidates,
-                items=projection.items,
-                episodes=projection.episodes,
+                items=items,
+                episodes=episodes,
+                reason_codes=reason_codes,
                 attempt=attempt,
             )
             committed = True
@@ -492,6 +630,12 @@ class HistoricalRangeDayExecutor:
                 self.reconcile_run(range_run_id=claim.range_run_id)
             return HistoricalRangeDayExecutionResultV1(day_run_id=claim.day_run_id, status=terminal_status)
         except Exception as exc:  # The failure path persists a typed receipt and never becomes empty success.
+            with self._prefetch_lock:
+                stream = self._prediction_streams.pop((claim.batch_id, claim.range_run_id), None)
+                if stream is not None:
+                    self._retired_streams.setdefault(claim.batch_id, []).append(stream)
+            if stream is not None:
+                stream.stop()
             try:
                 claim = heartbeat.stop()
             except Exception as heartbeat_exc:
@@ -552,9 +696,44 @@ class HistoricalRangeDayExecutor:
         claim: HistoricalRangeClaimedDayV1,
         candidate_prefetch_per_program: int,
     ) -> HistoricalRangeArtifactRefV1:
+        current_key = (claim.range_run_id, claim.decision_trade_date)
+        with self._prefetch_lock:
+            current = self._prefetched_candidates.pop(current_key, None)
+        if current is not None:
+            return current
+
+        stream_key = (claim.batch_id, claim.range_run_id)
+        with self._prefetch_lock:
+            streaming = claim.batch_id in self._streaming_batches
+            stream = self._prediction_streams.get(stream_key)
+        can_stream = getattr(self._candidate_producer, "can_stream_prediction_range", None)
+        if streaming and stream is None and can_stream is not None and can_stream(
+            request_payload=request_payload, research_program_id=claim.research_program_id,
+            request_artifact_ref=claim.request_ref,
+        ):
+            from .input_source_plan import PORTABLE_DYNAMIC_BLOCK_DAYS, PORTABLE_DYNAMIC_PARALLEL_BLOCKS
+
+            source = self._candidate_producer.stream_prediction_range(
+                request_payload=request_payload, research_program_id=claim.research_program_id,
+                first_date=claim.decision_trade_date, block_size=candidate_prefetch_per_program,
+                request_artifact_ref=claim.request_ref,
+            )
+            stream = _CandidatePrefetchStream(
+                iter(source), max_pending=PORTABLE_DYNAMIC_BLOCK_DAYS * PORTABLE_DYNAMIC_PARALLEL_BLOCKS,
+            )
+            with self._prefetch_lock:
+                self._prediction_streams[stream_key] = stream
+        if stream is not None:
+            return stream.take(claim.decision_trade_date)
+
         prepare = getattr(self._candidate_producer, "prepare_prediction_range", None)
         if prepare is not None:
-            remaining = request_payload.resolved_request.date_plan.ordered_trade_dates[claim.ordinal - 1:]
+            dates = request_payload.resolved_request.date_plan.ordered_trade_dates
+            choose_block = getattr(self._candidate_producer, "prediction_block_dates", None)
+            remaining = (choose_block(
+                request_payload=request_payload, research_program_id=claim.research_program_id,
+                current=claim.decision_trade_date, block_size=candidate_prefetch_per_program,
+            ) if choose_block is not None else dates[claim.ordinal - 1:claim.ordinal - 1 + candidate_prefetch_per_program])
             with self._prefetch_lock:
                 missing = tuple(day for day in remaining if (claim.range_run_id, day) not in self._prefetched_candidates)
             predictions = prepare(
@@ -562,27 +741,29 @@ class HistoricalRangeDayExecutor:
                 missing_dates=missing, block_size=candidate_prefetch_per_program, request_artifact_ref=claim.request_ref,
             )
             if predictions is not None:
-                for trade_date, ref in predictions:
-                    self._remember_prefetched_candidate(claim, trade_date, ref)
+                try:
+                    for trade_date, ref in predictions:
+                        if trade_date not in missing:
+                            raise ValueError("prediction prefetch returned a day outside the missing block")
+                        self._remember_prefetched_candidate(claim, trade_date, ref)
+                except Exception as exc:
+                    with self._prefetch_lock:
+                        current = self._prefetched_candidates.pop(current_key, None)
+                    if current is None:
+                        raise
+                    # The claimed candidate is verified and durable. A later
+                    # date's failure is observed by its own ordered claim.
+                    LOGGER.warning("Historical prefetch interrupted after current day %s: %s",
+                                   claim.decision_trade_date, type(exc).__name__)
+                    return current
                 with self._prefetch_lock:
                     if any((claim.range_run_id, day) not in self._prefetched_candidates for day in remaining):
                         raise HistoricalRangeContractError(
                             "ADVISORY_HR_PREDICTION_RANGE_INCOMPLETE",
-                            "planned Program has unpublished prediction dates",
+                            "planned Program has unpublished prediction dates in its current block",
                             context={"range_run_id": claim.range_run_id, "decision_trade_date": str(claim.decision_trade_date)},
                         )
-                    candidates = {day: self._prefetched_candidates[(claim.range_run_id, day)] for day in remaining}
-                seal = getattr(self._candidate_producer, "publish_prepared_prediction_range", None)
-                if missing and seal is not None:
-                    seal(request_payload=request_payload, research_program_id=claim.research_program_id,
-                         candidates=candidates)
-                with self._prefetch_lock:
-                    return self._prefetched_candidates.pop((claim.range_run_id, claim.decision_trade_date))
-        current_key = (claim.range_run_id, claim.decision_trade_date)
-        with self._prefetch_lock:
-            current = self._prefetched_candidates.pop(current_key, None)
-        if current is not None:
-            return current
+                    return self._prefetched_candidates.pop(current_key)
 
         dates = request_payload.resolved_request.date_plan.ordered_trade_dates[
             claim.ordinal - 1 : claim.ordinal - 1 + candidate_prefetch_per_program
@@ -1167,35 +1348,37 @@ class HistoricalRangeBatchExecutionService:
         lease_seconds: int = 3600,
     ) -> HistoricalRangeBatchExecutionResultV1:
         all_results: list[HistoricalRangeDayExecutionResultV1] = []
-        while True:
-            slice_results = self._day_executor.execute_batch_slice(
+        streaming = getattr(self._day_executor, "streaming_prefetch", None)
+        with streaming(batch_id) if streaming is not None else nullcontext():
+            while True:
+                slice_results = self._day_executor.execute_batch_slice(
+                    batch_id=batch_id,
+                    worker_id=worker_id,
+                    max_program_concurrency=max_program_concurrency,
+                    candidate_prefetch_per_program=candidate_prefetch_per_program,
+                    max_day_commits_per_slice=day_slice_size,
+                    lease_seconds=lease_seconds,
+                )
+                if not slice_results:
+                    break
+                all_results.extend(slice_results)
+                # A slice with only waiting/retry/failure outcomes has reached a
+                # durable boundary. Successful results cause the next bounded slice.
+                if not any(
+                    item.status in {HistoricalRangeDayStatus.COMPLETE, HistoricalRangeDayStatus.VALID_NO_CANDIDATE}
+                    for item in slice_results
+                ):
+                    break
+            # A worker can exit after the day commit but before its run receipt is
+            # finalized. A later resume then has no day left to claim, so close
+            # every recoverable run from durable day facts before aggregating the
+            # batch. Completed runs are idempotent no-ops.
+            for run in _list_all_execution_runs(
+                repository=self._day_executor._repository,
                 batch_id=batch_id,
-                worker_id=worker_id,
-                max_program_concurrency=max_program_concurrency,
-                candidate_prefetch_per_program=candidate_prefetch_per_program,
-                max_day_commits_per_slice=day_slice_size,
-                lease_seconds=lease_seconds,
-            )
-            if not slice_results:
-                break
-            all_results.extend(slice_results)
-            # A slice with only waiting/retry/failure outcomes has reached a
-            # durable boundary. Successful results cause the next bounded slice.
-            if not any(
-                item.status in {HistoricalRangeDayStatus.COMPLETE, HistoricalRangeDayStatus.VALID_NO_CANDIDATE}
-                for item in slice_results
             ):
-                break
-        # A worker can exit after the day commit but before its run receipt is
-        # finalized. A later resume then has no day left to claim, so close
-        # every recoverable run from durable day facts before aggregating the
-        # batch. Completed runs are idempotent no-ops.
-        for run in _list_all_execution_runs(
-            repository=self._day_executor._repository,
-            batch_id=batch_id,
-        ):
-            self._day_executor.reconcile_run(range_run_id=run.range_run_id)
-        self._day_executor.reconcile_batch(batch_id=batch_id)
+                self._day_executor.reconcile_run(range_run_id=run.range_run_id)
+            self._day_executor.reconcile_batch(batch_id=batch_id)
         return _batch_result(batch_id=batch_id, results=all_results)
 
     def resume_until_blocked(
@@ -2015,9 +2198,7 @@ def _validate_predecessor_against_claim(*, claim: HistoricalRangeClaimedDayV1, p
 
 
 def _load_candidate_payload(*, store: HistoricalRangeArtifactStore, ref: HistoricalRangeArtifactRefV1):
-    from backend.services.advisory_historical_range.models import HistoricalRangeCandidateArtifactPayloadV2
-
-    return HistoricalRangeCandidateArtifactPayloadV2.model_validate(store.load(ref).payload)
+    return store.validated_candidate_payload(store.load_readonly(ref), ref)
 
 
 def _previous_marks(predecessor: HistoricalRangePredecessorStateV1):

@@ -16,7 +16,9 @@ from datetime import date, datetime, timedelta
 from functools import partial, update_wrapper
 import hashlib
 from itertools import groupby
+from pathlib import Path
 import json
+import os
 from threading import RLock
 from time import perf_counter
 from types import FunctionType
@@ -265,6 +267,7 @@ class InferenceInputSession:
         self.database_model_frames: Callable | None = None
         self.model_universe_reader: Callable | None = None
         self.prime_model_range: Callable | None = None
+        self.factor_block_input: Callable | None = None
         self.install_frozen_partitions: Callable | None = None
         self.frozen_partitions: FrozenRangePartitions | None = None
         self.file_dataset = None
@@ -658,6 +661,7 @@ class InferenceInputSession:
             self._clear_model_views()
             self._model_domain = None
             self._frozen_model_interval = None
+            self.factor_block_input = None
             self._quarterly_history = None
             self._quarterly_history_bytes = 0
             self.model_interval_bytes = 0
@@ -673,6 +677,7 @@ class InferenceInputSession:
             self._clear_model_views()
             self._model_domain = None
             self._frozen_model_interval = None
+            self.factor_block_input = None
             self._quarterly_history = None
             self._quarterly_history_bytes = 0
             self.model_interval_bytes = 0
@@ -965,6 +970,8 @@ def file_input_session(*, consumer_scope: str, run_id: str, binding: dict[str, A
     field_schemas = {}
 
     def install_partitions(plan, store):
+        if os.name != "nt" and dataset.root.is_relative_to(Path("/mnt/wsl")):
+            return
         routes = [{**row, **row.get("prediction_input", {})} for row in plan["routes"]
                   if row.get("prediction_input", row)["source"] == "DATASET_FILES"]
         session.frozen_partitions = FrozenRangePartitions(dataset, routes, store)
@@ -1121,6 +1128,27 @@ def file_input_session(*, consumer_scope: str, run_id: str, binding: dict[str, A
         start = min(date.fromisoformat(r["history_start"]) for r in routes)
         end = max(date.fromisoformat(r["data_cutoff"]) for r in routes)
         previous = getattr(session, "source_plan_route", None)
+
+        def factor_block_input():
+            # The block belongs to one immutable file release. The model
+            # still obtains each day's exact separate PIT population and raw
+            # window; only certified causal factor outputs can be projected
+            # from the union frame.
+            members = sorted(set().union(*(dataset.members(date.fromisoformat(r["data_cutoff"])) for r in routes)))
+            restore = session.source_plan_route
+            session.source_plan_route = {"history_start": str(start), "data_cutoff": str(end)}
+            try:
+                history = session.model_price_reader(members, start, end)
+                fundamental = session.model_static_builder(members, start, end)
+                size = sum(int(frame.memory_usage(index=True, deep=True).sum()) for frame in (history, fundamental))
+                if size > session.max_bytes:
+                    return None
+                dataset.assert_unchanged()
+                return history, fundamental
+            finally:
+                session.source_plan_route = restore
+
+        session.factor_block_input = factor_block_input
         session.source_plan_route = {"history_start": str(start), "data_cutoff": str(end)}
         try:
             if "static_factors" in dataset.binding["files"]:

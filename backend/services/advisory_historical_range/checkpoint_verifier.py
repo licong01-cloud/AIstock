@@ -2,7 +2,7 @@
 
 Scoring keeps its original closed code binding. This separate verifier may
 ignore revisions of datasets the bound native model never reads, but must
-reproduce its entire raw-frame proof and every used partition version.
+reproduce its entire raw-frame proof and every used partition contract.
 """
 from __future__ import annotations
 
@@ -52,8 +52,33 @@ def _require_same_used_partitions(previous, current):
             raise sources.SourcePlanError("SOURCE_CAPTURE_ARTIFACT_UNAVAILABLE", owner="Data")
         return selected
 
-    if pins(previous) != pins(current):
+    original, observed = pins(previous), pins(current)
+    if original.keys() != observed.keys():
         raise sources.SourcePlanError("SOURCE_INPUT_DRIFT", owner="Data", component="model_partition_versions")
+    recertified = []
+    audit_fields = {"data_revision", "validated_revision", "validation_id", "metadata"}
+    ledger_fields = {"dataset", "trade_date", "data_revision", "validated_revision", "validation_status",
+                     "validation_id", "scope_version", "rule_version", "metadata"}
+    for key, old in original.items():
+        new = observed[key]
+        if old == new:
+            continue
+        # A corrected provider partition/version can contain exactly the same
+        # consumed numerical frames. Only fully validated re-certifications
+        # under the same scope/rule are eligible for the full frame proof.
+        if (set(old) != ledger_fields or set(new) != ledger_fields
+                or any(old[field] != new[field] for field in ledger_fields - audit_fields)
+                or old["validation_status"] != "VALID"
+                or not old["scope_version"] or not old["rule_version"]
+                or type(old["data_revision"]) is not int or type(new["data_revision"]) is not int
+                or old["validated_revision"] != old["data_revision"]
+                or new["validated_revision"] != new["data_revision"]
+                or new["data_revision"] < old["data_revision"]
+                or not old["validation_id"] or not new["validation_id"]):
+            raise sources.SourcePlanError("SOURCE_INPUT_DRIFT", owner="Data", component="model_partition_versions")
+        recertified.append({"dataset": key[0], "trade_date": key[1],
+                            "original_revision": old["data_revision"], "current_revision": new["data_revision"]})
+    return tuple(recertified)
 
 
 class DatabaseCheckpointVerifier(InferenceEngine):
@@ -67,10 +92,10 @@ class DatabaseCheckpointVerifier(InferenceEngine):
         return super().verify_historical_db_frames(**kwargs)
 
     def _historical_db_frame_proof(self, history, fundamental, capture, **kwargs):
-        _require_same_used_partitions(self._original_capture, capture)
-        # All used versions must be exact. Only then may the ORIGINAL ledger
-        # digest be used to reproduce the original proof of complete numerical
-        # frames, universe, PIT, window and resolution. No scores are computed.
+        self.recertified_partitions = _require_same_used_partitions(self._original_capture, capture)
+        # The original ledger stays immutable. Reproduce the original proof of
+        # the entire consumed frames, universe, PIT, window and resolution
+        # under the validated current snapshot. The caller rejects any difference.
         return super()._historical_db_frame_proof(
             history, fundamental,
             {**capture, "input_revision_sha256": self._original_capture["input_revision_sha256"]},
@@ -117,13 +142,30 @@ def verify_complete_checkpoint(args):
         raise ValueError("checkpoint clocks are duplicated or out of order")
     identities = native._portable_plan_workspaces(parsed)
 
-    def binding():
+    def binding(include_bridge, retained_release):
         return native._plan_binding(plan, parsed, args.consumer_scope, args.run_id, args.input_revision, False,
-                                    workspace_identities=native._portable_plan_workspaces(parsed))
+                                    workspace_identities=native._portable_plan_workspaces(parsed),
+                                    calendar_features=include_bridge, retained_release=retained_release)
 
-    expected_binding = binding()
     before = output.read_bytes()
     index = json.loads(before)
+    include_bridge = native._uses_frozen_feature_store(source_plan=source, binding_value=None)
+    retained_release = False
+    expected_binding = binding(include_bridge, retained_release)
+    if expected_binding != index.get("binding"):
+        # The old launcher supported an explicitly disabled file cache. Prove
+        # the exact stored digest with the known old release and cache policy;
+        # all dated input and workspace evidence is still checked below.
+        options = (include_bridge, False) if include_bridge else (False,)
+        for old in (False, True):
+            for bridge in options:
+                candidate = binding(bridge, old)
+                if candidate == index.get("binding"):
+                    expected_binding, include_bridge, retained_release = candidate, bridge, old
+                    break
+            else:
+                continue
+            break
     if (index.get("ok") is not True or index.get("status") != "COMPLETE"
             or index.get("binding") != expected_binding or index.get("consumer_scope") != args.consumer_scope
             or index.get("run_id") != args.run_id or index.get("workspace_identity_contract") != PORTABLE_WORKSPACE_ID
@@ -131,6 +173,7 @@ def verify_complete_checkpoint(args):
         raise ValueError("exact retry checkpoint/code/consumer/run identity changed")
     results_root = (output.parent / (output.stem + "_dates")).resolve()
     verified = []
+    equivalent_revisions = []
     with ExitStack() as stack:
         inputs = None
         engine = DatabaseCheckpointVerifier(required_window_resolver=native._strategy_package_required_window)
@@ -159,13 +202,15 @@ def verify_complete_checkpoint(args):
                 engine.input_session = inputs
             engine.verify_checkpoint(node_root=output.parent, workspace=workspace,
                                      pit_identity=pit_identity, clocks=clocks, previous=previous)
+            equivalent_revisions.extend(getattr(engine, "recertified_partitions", ()))
             verified.append((path, item["sha256"]))
-        if (output.read_bytes() != before or expected_binding != binding()
+        if (output.read_bytes() != before or expected_binding != binding(include_bridge, retained_release)
                 or hashlib.sha256(Path(__file__).read_bytes()).hexdigest() != verifier_digest
                 or any(hashlib.sha256(path.read_bytes()).hexdigest() != digest for path, digest in verified)):
             raise ValueError("checkpoint/code changed during exact retry")
     return {"verification_contract": CONTRACT, "verified_scores": len(verified), "resource_loads": {},
             "new_score_commits": 0, "binding": expected_binding,
+            "verified_equivalent_revisions": equivalent_revisions,
             "verifier_sha256": verifier_digest}
 
 

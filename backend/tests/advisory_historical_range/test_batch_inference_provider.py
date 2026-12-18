@@ -301,3 +301,24 @@ def test_resume_uses_original_native_block_for_the_remaining_dates():
     ))
     assert scopes == [dates[:2], dates[2:4], dates[4:]]
     assert found == [(day, day) for day in dates[1:]]
+
+def test_native_worker_reserves_memory_before_second_child_starts(monkeypatch):
+    from threading import Event, Thread
+    from types import SimpleNamespace
+    from backend.services.advisory_historical_range.batch_inference_provider import native_worker_slot
+
+    monkeypatch.setattr("psutil.virtual_memory", lambda: SimpleNamespace(available=15 * 1024**3))
+    waiting, started = Event(), Event()
+
+    def second():
+        waiting.set()
+        with native_worker_slot():
+            started.set()
+
+    with native_worker_slot():
+        thread = Thread(target=second)
+        thread.start()
+        assert waiting.wait(1)
+        assert not started.wait(0.1)
+    assert started.wait(1)
+    thread.join()

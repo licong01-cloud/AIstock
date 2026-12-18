@@ -707,13 +707,13 @@ def test_summary_regime_resolves_each_exact_artifact_once(tmp_path, monkeypatch,
         payload={"stage_trace": {"metadata": {"hmm": {"regime": regime}}}},
     )
     calls = []
-    native_load = store.load
+    native_load = store.load_readonly
 
     def counted_load(ref):
         calls.append(ref)
         return native_load(ref)
 
-    monkeypatch.setattr(store, "load", counted_load)
+    monkeypatch.setattr(store, "load_readonly", counted_load)
     provider = PostgresHistoricalRangeSummaryContextProvider(
         conn_factory=None, artifact_store=store, source_provider=None,
     )

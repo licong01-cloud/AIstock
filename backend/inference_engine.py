@@ -2135,6 +2135,16 @@ class InferenceEngine:
             and getattr(self.input_session, "database_calendar", None) is not None
             and self.input_session.capture_factory is not None
         )
+        allow_causal_sequence_tail = False
+        if (prepare_model_input and source_route is not None and sequence_length > 1
+                and processor_bundle is not None and self.feature_session is not None
+                and not alpha158_feats and not quarterly_factors and manifest.get("observation_panel") is None):
+            from qlib.data.dataset.processor import Fillna, RobustZScoreNorm
+
+            allow_causal_sequence_tail = all(
+                type(processor) in (Fillna, RobustZScoreNorm) for processor in processor_bundle.for_call()
+            )
+
         group_identity = None
         definitions = None
         if prepare_model_input and self.feature_session is not None and _strict_inference_enabled():
@@ -2152,6 +2162,7 @@ class InferenceEngine:
                     "pit": resolved_pit_identity.as_dict(), "observation_panel": manifest.get("observation_panel"),
                     "columns": [factor_order, dynamic_feats, alpha158_feats], "definitions": definitions,
                     "sequence_length": sequence_length, "expected_feature_count": num_features_expected,
+                    "causal_sequence_tail": allow_causal_sequence_tail,
                 })
                 if file_source is not None:
                     file_source.assert_unchanged()
@@ -2386,12 +2397,41 @@ class InferenceEngine:
                 t_start = time.time()
                 timings.mark("precomputed_static_materialization")
 
+                sequence_tail_start = None
+                if allow_causal_sequence_tail:
+                    from .services.advisory_historical_range.causal_factor_tail import date_slice
+
+                    available_dates = _safe_get_datetime_level(df_history).unique().sort_values()
+                    if len(available_dates) >= sequence_length + 5:
+                        sequence_tail_start = available_dates[-sequence_length - 5]
+                    block_factory = getattr(self.input_session, "factor_block_input", None)
+                    if (sequence_tail_start is not None and block_factory is not None
+                            and not self.feature_session.causal_block_attempted):
+                        self.feature_session.causal_block_attempted = True
+                        block_inputs = block_factory()
+                        if block_inputs is not None:
+                            from .services.advisory_historical_range.causal_factor_tail import CausalFactorBlock
+
+                            block_history, block_raw = block_inputs
+                            block_price = _factor_price_view(block_history)
+                            block_fundamental = _factor_fundamental_view(
+                                block_raw, block_history, block_price, input_session=self.input_session,
+                                dynamic_feats=dynamic_feats, diagnostic_path=diagnostic_path,
+                            )
+                            block_shared = SharedFactorFrames(factor_module, block_price, block_fundamental)
+                            self.feature_session.causal_block = CausalFactorBlock(
+                                block_shared.frames, max_bytes=self.feature_session.sequence_tails.max_bytes,
+                            )
+
                 def identify_factor(function: Any) -> str | None:
                     if legal_input_identity is None:
                         return None
-                    return self.feature_session.dynamic_identity(
+                    identity = self.feature_session.dynamic_identity(
                         module=factor_module, function=function, input_identity=legal_input_identity,
                     )
+                    if identity is not None and sequence_tail_start is not None:
+                        identity += ":sequence_tail:" + sequence_tail_start.isoformat()
+                    return identity
 
                 def calculate_factor(name: str, function: Any, identity: str | None) -> pd.DataFrame:
                     factor = generated_factor_name(name)
@@ -2405,6 +2445,8 @@ class InferenceEngine:
                                 shared_factor_inputs = SharedFactorFrames(factor_module, *prepared_factor_frames())
                             calculation = shared_factor_inputs.prepare(
                                 function, range_cache=self.feature_session.factor_ranges, window=required_window,
+                                tail_start=sequence_tail_start, tail_cache=self.feature_session.sequence_tails,
+                                factor_block=self.feature_session.causal_block,
                             )
                             if calculation is not None:
                                 return calculation()
@@ -2413,7 +2455,11 @@ class InferenceEngine:
                             return function()
                         history_is_untouched = False
                         return function(df_history)
-                    return self.feature_session.evaluate(identity=identity, calculate=invoke) if identity else invoke()
+                    def calculate_tail():
+                        result = invoke()
+                        return date_slice(result, sequence_tail_start) if sequence_tail_start is not None else result
+
+                    return self.feature_session.evaluate(identity=identity, calculate=calculate_tail) if identity else calculate_tail()
 
                 def assemble_dynamic_panel() -> pd.DataFrame:
                     logger.info(f"开始逐个执行 {len(all_calc_funcs)} 个SOTA因子计算函数")
@@ -2449,6 +2495,7 @@ class InferenceEngine:
                             output_date=(_safe_get_datetime_level(df_history).max()
                                          if prepare_model_input and sequence_length == 1 and _strict_inference_enabled()
                                          and manifest.get("observation_panel") is None else None),
+                            sequence_tail_start=sequence_tail_start,
                         )
                     else:
                         df_factors_raw = assemble_dynamic_panel()
@@ -2685,6 +2732,7 @@ class InferenceEngine:
             if history_filter is not None:
                 df_factors_combined = history_filter(df_factors_combined)
                 df_today = df_factors_combined.loc[_safe_get_datetime_level(df_factors_combined) == actual_date]
+            df_factors_combined.attrs["_sequence_tail_applied"] = sequence_tail_start is not None
             df_factors_combined.attrs["_native_feature_evidence"] = {
                 "price_rows": len(df_history), "market_input_hash": market_input_hash or _frame_receipt_sha256(df_history),
                 "fundamental_rows": fundamental_rows, "fundamental_input_hash": fundamental_input_hash,
@@ -2718,6 +2766,12 @@ class InferenceEngine:
             )
         else:
             df_factors_combined = prepare_features()
+        if df_factors_combined.attrs.pop("_sequence_tail_applied", False):
+            pool_rows = df_factors_combined.index.get_level_values("instrument").isin(universe)
+            if _safe_get_datetime_level(df_factors_combined.loc[pool_rows]).nunique() < sequence_length:
+                allow_causal_sequence_tail = False
+                df_factors_combined = prepare_features()
+                df_factors_combined.attrs.pop("_sequence_tail_applied", None)
         group_reused = int(not feature_group_prepared)
         feature_evidence = df_factors_combined.attrs.pop("_native_feature_evidence")
         if group_reused:
@@ -2952,6 +3006,12 @@ class InferenceEngine:
                                     + self.feature_session.factor_ranges.bytes
                                     if self.feature_session else 0),
             dynamic_range_rows_reused=(self.feature_session.factor_ranges.reused_rows if self.feature_session else 0),
+            causal_sequence_rows_reused=(self.feature_session.sequence_tails.reused_rows if self.feature_session else 0),
+            causal_sequence_edge_calculations=(self.feature_session.sequence_tails.edge_calculations if self.feature_session else 0),
+            causal_block_prepared_factors=(self.feature_session.causal_block.prepared_factors
+                                           if self.feature_session and self.feature_session.causal_block else 0),
+            causal_block_projected_rows=(self.feature_session.causal_block.projected_rows
+                                         if self.feature_session and self.feature_session.causal_block else 0),
             dynamic_range_edge_calculations=(self.feature_session.factor_ranges.edge_calculations if self.feature_session else 0),
             alpha158_row_cache_hits=(self.feature_session.rolling_hits if self.feature_session else 0),
             alpha158_row_calculations=(self.feature_session.rolling_calculations if self.feature_session else 0),

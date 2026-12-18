@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from collections import OrderedDict
+from copy import deepcopy
+from threading import RLock
 from pathlib import Path
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -41,7 +43,6 @@ from backend.services.advisory_historical_range.models import (
     HistoricalRangeBackgroundDispatchFailureV1,
     HistoricalRangeBridgeResultStatus,
     HistoricalRangeCandidateFactV1,
-    HistoricalRangeCandidateArtifactPayloadV2,
     HistoricalRangeContractError,
     HistoricalRangeDatePlanV1,
     HistoricalRangeHMMBindingSetV1,
@@ -135,11 +136,22 @@ class DayCommitResult:
 
 
 @dataclass(frozen=True)
+class HistoricalRangeSuccessfulDayAnchor:
+    ordinal: int
+    decision_trade_date: date
+    receipt_ref: HistoricalRangeArtifactRefV1
+    receipt: HistoricalRangeDayReceiptPayloadV2
+    db_identity: tuple
+    fact_counts: tuple[int, int, int]
+    prediction_ref: dict | None
+
+
+@dataclass(frozen=True)
 class HistoricalRangeRunFinalizationFacts:
     run: HistoricalRangeExecutionRunV1
     resolved_request_hash: str
     total_day_count: int
-    successful_days: tuple[HistoricalRangeSuccessfulDayReadbackV1, ...]
+    successful_days: tuple[HistoricalRangeSuccessfulDayAnchor, ...]
     blocking_day_run_id: str | None
     blocking_ordinal: int | None
     blocking_trade_date: date | None
@@ -281,6 +293,8 @@ class PostgresHistoricalRangeRepository:
             raise ValueError("artifact_store is required")
         self._conn_factory = conn_factory
         self._artifact_store = artifact_store
+        self._verified_success_days: OrderedDict[str, HistoricalRangeSuccessfulDayAnchor] = OrderedDict()
+        self._success_day_lock = RLock()
         self._validated_upstream_closures: OrderedDict[tuple, tuple] = OrderedDict()
         self._outcome_subject_identities: OrderedDict[tuple[str, str, str], tuple[str, str, str | None]] = OrderedDict()
 
@@ -310,6 +324,9 @@ class PostgresHistoricalRangeRepository:
                 ref = HistoricalRangeArtifactRefV1.model_validate(row["requirement_plan_ref"])
                 plan = HistoricalRangeSourceRequirementPlanV1.model_validate(
                     self._artifact_store.load_planning(ref).payload)
+                if plan.request.continuation != request.continuation:
+                    raise HistoricalRangeContractError(REASON_IDEMPOTENCY_CONFLICT,
+                        "same client key has a different continuation source")
                 self._assert_planning_batch_matches(existing=dict(row), plan=plan,
                     artifacts=HistoricalRangePlanningArtifactBindingsV1(
                         requirement_plan_ref=ref, artifact_root_identity_hash=self._artifact_store.root_identity_hash))
@@ -323,7 +340,8 @@ class PostgresHistoricalRangeRepository:
                     if program.selection_input_source_plan is None:
                         raise HistoricalRangeContractError(REASON_IDEMPOTENCY_CONFLICT,
                             "stored source-mode task is missing its frozen source plan")
-                    validate_program_source_plan(program=program, date_plan=plan.date_plan, request=plan.request)
+                    validate_program_source_plan(program=program, date_plan=plan.date_plan,
+                                                 request=None if plan.request.continuation else plan.request)
                 result = self._planning_batch_result(cur=cur, batch_id=str(row["batch_id"]), idempotent=True)
             conn.rollback()
         return result
@@ -448,6 +466,46 @@ class PostgresHistoricalRangeRepository:
                     catalog_operation_id=catalog_operation.operation_id,
                     idempotent=False,
                 )
+
+    def load_continuation_parent(self, *, batch_id: str):
+        """Return the immutable request anchors and contiguous successful prefixes."""
+        from .models import HistoricalRangeInheritedPrefixV1
+
+        with self._conn_factory() as conn:
+            conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT * FROM app.advisory_historical_range_batch WHERE batch_id = %s", (batch_id,))
+                batch = cur.fetchone()
+                if (batch is None or batch["status"] not in {"PARTIAL", "FAILED"} or batch["finished_at"] is None
+                        or int(batch["recoverable_program_count"]) != 0 or batch["request_artifact_ref"] is None):
+                    raise self._repository_error("continuation requires a sealed terminal batch with unfinished days",
+                                                 batch_id=batch_id)
+                cur.execute(
+                    """
+                    SELECT run.research_program_id, array_agg(day.ordinal ORDER BY day.ordinal) AS ordinals,
+                           (array_agg(day.day_receipt_hash ORDER BY day.ordinal DESC))[1] AS receipt_hash,
+                           (array_agg(day.list_version_hash ORDER BY day.ordinal DESC))[1] AS list_hash,
+                           run.range_run_id
+                    FROM app.advisory_historical_range_run AS run
+                    JOIN app.advisory_historical_range_day_run AS day ON day.range_run_id = run.range_run_id
+                    WHERE run.batch_id = %s AND day.status IN ('COMPLETE', 'VALID_NO_CANDIDATE')
+                    GROUP BY run.range_run_id, run.research_program_id
+                    """,
+                    (batch_id,),
+                )
+                rows = cur.fetchall()
+            conn.rollback()
+        prefixes = {}
+        for row in rows:
+            count = len(row["ordinals"])
+            if row["ordinals"] != list(range(1, count + 1)):
+                raise self._repository_error("continuation source has a non-contiguous successful prefix",
+                                             range_run_id=row["range_run_id"])
+            prefixes[row["research_program_id"]] = HistoricalRangeInheritedPrefixV1(
+                range_run_id=row["range_run_id"], completed_days=count,
+                last_day_receipt_hash=row["receipt_hash"], last_list_hash=row["list_hash"],
+            )
+        return dict(batch), prefixes
 
     def load_catalog_planning_state(self, *, operation_id: str) -> HistoricalRangeCatalogPlanningState:
         """Load the exact current-generation checkpoint chain for worker resume."""
@@ -689,24 +747,34 @@ class PostgresHistoricalRangeRepository:
                     FROM app.advisory_historical_range_batch AS predecessor
                     LEFT JOIN app.advisory_historical_range_batch AS successor
                       ON successor.supersedes_batch_id = predecessor.batch_id
-                    WHERE predecessor.user_request_semantic_hash = %s
+                    WHERE (predecessor.user_request_semantic_hash = %s OR predecessor.batch_id = %s)
                       AND predecessor.batch_id <> %s
                       AND predecessor.request_payload_sha256 IS NOT NULL
                       AND predecessor.request_payload_sha256 <> %s
                       AND predecessor.status <> 'DEDUPLICATED'
                       AND successor.batch_id IS NULL
+                      AND (%s::text IS NULL OR predecessor.batch_id = %s)
+                      AND (%s::text IS NULL OR predecessor.request_payload_sha256 = %s)
                     ORDER BY predecessor.sealed_at DESC, predecessor.batch_id DESC
                     LIMIT 1
                     FOR UPDATE OF predecessor
                     """,
                     (
                         resolved.request.user_request_semantic_hash,
+                        resolved.request.continuation.batch_id if resolved.request.continuation else None,
                         batch_id,
                         resolved.request_payload_sha256,
+                        resolved.request.continuation.batch_id if resolved.request.continuation else None,
+                        resolved.request.continuation.batch_id if resolved.request.continuation else None,
+                        resolved.request.continuation.resolved_request_hash if resolved.request.continuation else None,
+                        resolved.request.continuation.resolved_request_hash if resolved.request.continuation else None,
                     ),
                 )
                 predecessor = cur.fetchone()
                 supersedes_batch_id = str(predecessor["batch_id"]) if predecessor is not None else None
+                if resolved.request.continuation and supersedes_batch_id != resolved.request.continuation.batch_id:
+                    raise self._repository_error("the sealed continuation source already has a successor",
+                                                 batch_id=batch_id)
                 request_json = dict(batch["request_payload_json"])
                 request_json["resolved_request"] = resolved.model_dump(mode="json")
                 request_json["artifact_refs"] = {
@@ -2512,6 +2580,70 @@ class PostgresHistoricalRangeRepository:
             predecessor=predecessor,
         )
 
+    @staticmethod
+    def _success_day_identity(day):
+        return (
+            int(day["row_version"]), int(day["ordinal"]), day["decision_trade_date"], str(day["status"]),
+            str(day["day_receipt_hash"]), str(day["candidate_artifact_hash"]), str(day["list_version_id"]),
+            str(day["list_version_hash"]), int(day["attempt_no"]),
+        )
+
+    @staticmethod
+    def _success_day_select():
+        return """
+            SELECT day.day_run_id, day.ordinal, day.decision_trade_date, day.status, day.row_version,
+                   day.day_receipt_hash, day.candidate_artifact_hash, day.list_version_id,
+                   day.list_version_hash, day.attempt_no,
+                   (SELECT count(*) FROM app.advisory_historical_range_candidate c
+                    WHERE c.day_run_id = day.day_run_id) AS candidate_count,
+                   (SELECT count(*) FROM app.advisory_historical_range_list_item item
+                    WHERE item.list_version_id = day.list_version_id) AS item_count,
+                   (SELECT count(*) FROM app.advisory_historical_range_episode_snapshot episode
+                    WHERE episode.list_version_id = day.list_version_id) AS episode_count
+            FROM app.advisory_historical_range_day_run day
+        """
+
+    def _remember_success_day(self, day, readback):
+        anchor = HistoricalRangeSuccessfulDayAnchor(
+            ordinal=readback.ordinal, decision_trade_date=readback.decision_trade_date,
+            receipt_ref=readback.receipt_ref, receipt=readback.receipt.model_copy(deep=True),
+            db_identity=self._success_day_identity(day),
+            fact_counts=(len(readback.candidate_payload.candidates), len(readback.receipt.items),
+                         len(readback.receipt.episode_snapshots)),
+            prediction_ref=deepcopy(readback.candidate_payload.raw_inference_receipt.get("historical_prediction_ref")),
+        )
+        with self._success_day_lock:
+            self._verified_success_days[str(day["day_run_id"])] = anchor
+            self._verified_success_days.move_to_end(str(day["day_run_id"]))
+            while len(self._verified_success_days) > 512:
+                self._verified_success_days.popitem(last=False)
+        return anchor
+
+    def _success_day_anchor(self, day):
+        with self._success_day_lock:
+            anchor = self._verified_success_days.get(str(day["day_run_id"]))
+        counts = (int(day["candidate_count"]), int(day["item_count"]), int(day["episode_count"]))
+        if anchor is not None and anchor.db_identity == self._success_day_identity(day) and anchor.fact_counts == counts:
+            # Exact file hashes are checked again even after a process-local full
+            # readback. Immutable committed DB facts are identified by the
+            # terminal row/hash anchors and their complete population counts.
+            for ref in (anchor.receipt_ref, anchor.receipt.candidate_artifact_ref, anchor.receipt.decision_mark_set_ref):
+                self._artifact_store.verify_ref_bytes(ref)
+            return HistoricalRangeSuccessfulDayAnchor(
+                anchor.ordinal, anchor.decision_trade_date, anchor.receipt_ref, anchor.receipt.model_copy(deep=True),
+                anchor.db_identity, anchor.fact_counts, deepcopy(anchor.prediction_ref),
+            )
+        self.full_readback_successful_day(day_run_id=str(day["day_run_id"]))
+        with self._success_day_lock:
+            checked = self._verified_success_days[str(day["day_run_id"])]
+        if checked.db_identity != self._success_day_identity(day) or checked.fact_counts != counts:
+            raise HistoricalRangeContractError(REASON_REPOSITORY_CONFLICT,
+                                               "successful day changed during exact readback")
+        return HistoricalRangeSuccessfulDayAnchor(
+            checked.ordinal, checked.decision_trade_date, checked.receipt_ref, checked.receipt.model_copy(deep=True),
+            checked.db_identity, checked.fact_counts, deepcopy(checked.prediction_ref),
+        )
+
     def load_predecessor_state(self, *, day_run_id: str) -> HistoricalRangePredecessorStateV1:
         """Load and fully verify only the immediately preceding committed day."""
         with self._conn_factory() as conn:
@@ -2525,12 +2657,16 @@ class PostgresHistoricalRangeRepository:
                     (day_run_id,),
                 )
                 row = cur.fetchone()
-        if row is None:
-            raise self._repository_error("day run does not exist", day_run_id=day_run_id)
-        predecessor_day_run_id = row["previous_day_run_id"]
-        if predecessor_day_run_id is None:
-            return HistoricalRangePredecessorStateV1(day_run_id=day_run_id)
-        readback = self.full_readback_successful_day(day_run_id=str(predecessor_day_run_id))
+                if row is None:
+                    raise self._repository_error("day run does not exist", day_run_id=day_run_id)
+                predecessor_day_run_id = row["previous_day_run_id"]
+                if predecessor_day_run_id is None:
+                    return HistoricalRangePredecessorStateV1(day_run_id=day_run_id)
+                cur.execute(self._success_day_select() + " WHERE day.day_run_id = %s", (predecessor_day_run_id,))
+                predecessor_row = cur.fetchone()
+        if predecessor_row is None:
+            raise self._repository_error("day predecessor does not exist", day_run_id=day_run_id)
+        readback = self._success_day_anchor(predecessor_row)
         active = tuple(
             item
             for item in readback.receipt.episode_snapshots
@@ -2549,7 +2685,7 @@ class PostgresHistoricalRangeRepository:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
                     """
-                    SELECT day.*, run.research_program_id, batch.request_payload_sha256
+                    SELECT day.*, run.research_program_id, batch.request_payload_sha256, batch.request_artifact_ref
                     FROM app.advisory_historical_range_day_run AS day
                     JOIN app.advisory_historical_range_run AS run ON run.range_run_id = day.range_run_id
                     JOIN app.advisory_historical_range_batch AS batch ON batch.batch_id = run.batch_id
@@ -2618,7 +2754,6 @@ class PostgresHistoricalRangeRepository:
         list_version = self._list_version_fact_from_row(dict(list_row))
         items = tuple(self._list_item_fact_from_row(item) for item in item_rows)
         episodes = tuple(self._episode_fact_from_row(item) for item in episode_rows)
-        candidates = tuple(self._candidate_fact_from_row(item) for item in candidate_rows)
         attempt = self._day_attempt_from_row(dict(attempt_row))
         receipt_ref = HistoricalRangeArtifactRefV1.model_validate(day["day_receipt_ref"])
         candidate_ref = HistoricalRangeArtifactRefV1.model_validate(day["candidate_artifact_ref"])
@@ -2656,6 +2791,7 @@ class PostgresHistoricalRangeRepository:
             list_version=list_version,
             items=items,
             episodes=episodes,
+            reason_codes=tuple(day["reason_codes_json"] or ()),
         )
         if canonicalize(receipt.model_dump(mode="json")) != canonicalize(expected_receipt):
             raise HistoricalRangeContractError(
@@ -2684,8 +2820,26 @@ class PostgresHistoricalRangeRepository:
             range_run_id=str(day["range_run_id"]),
             day_run_id=day_run_id,
         )
-        candidate_payload = HistoricalRangeCandidateArtifactPayloadV2.model_validate(candidate_envelope.payload)
-        if tuple(sorted(candidate_payload.candidates, key=lambda item: item.symbol)) != candidates:
+        candidate_payload = self._artifact_store.validated_candidate_payload(candidate_envelope, receipt.candidate_artifact_ref)
+        from .continuation import INHERITED_EVIDENCE_KEY, INHERITED_PRODUCER, verify_inherited_source
+
+        if (candidate_envelope.producer_contract_version == INHERITED_PRODUCER
+                or INHERITED_EVIDENCE_KEY in candidate_payload.raw_inference_receipt):
+            request = self._load_artifact(
+                HistoricalRangeArtifactRefV1.model_validate(day["request_artifact_ref"]),
+                expected_kind=HistoricalRangeArtifactKind.REQUEST,
+                resolved_request_hash=str(day["request_payload_sha256"]),
+            )
+            lineage = HistoricalRangeResolvedRequestArtifactPayloadV1.model_validate(request.payload).resolved_request.continuation
+            verify_inherited_source(store=self._artifact_store, lineage=lineage, candidate=candidate_payload, ordinal=int(day["ordinal"]))
+        expected_candidates = tuple(sorted(candidate_payload.candidates, key=lambda item: item.symbol))
+        artifact_document = receipt.candidate_artifact_ref.model_dump(mode="json")
+        if len(candidate_rows) != len(expected_candidates) or any(
+            any(row[field] != getattr(fact, field) for field in HistoricalRangeCandidateFactV1.model_fields)
+            or row["artifact_ref"] != artifact_document
+            or row["artifact_hash"] != receipt.candidate_artifact_ref.semantic_content_hash
+            for row, fact in zip(candidate_rows, expected_candidates, strict=True)
+        ):
             raise HistoricalRangeContractError(
                 REASON_REPOSITORY_CONFLICT,
                 "candidate DB facts differ from the exact candidate artifact",
@@ -2729,7 +2883,7 @@ class PostgresHistoricalRangeRepository:
                 "successful day final attempt differs from the canonical receipt",
                 context={"day_run_id": day_run_id},
             )
-        return HistoricalRangeSuccessfulDayReadbackV1(
+        readback = HistoricalRangeSuccessfulDayReadbackV1(
             ordinal=int(day["ordinal"]),
             decision_trade_date=day["decision_trade_date"],
             receipt_ref=receipt_ref,
@@ -2738,6 +2892,8 @@ class PostgresHistoricalRangeRepository:
             decision_mark_set=mark_set,
             attempt=attempt,
         )
+        self._remember_success_day(day, readback)
+        return readback
 
     def load_episode_entry_sequences(self, *, range_run_id: str) -> dict[str, int]:
         with self._conn_factory() as conn:
@@ -2752,6 +2908,43 @@ class PostgresHistoricalRangeRepository:
                     (range_run_id,),
                 )
                 return {str(row["symbol"]): int(row["entry_sequence"]) for row in cur.fetchall()}
+
+    def load_verified_prediction_prefix(self, *, range_run_id, candidates):
+        """Use prediction references from already verified immutable completed days."""
+        result = {}
+        with self._success_day_lock:
+            for ordinal, (day, ref) in enumerate(candidates.items(), start=1):
+                day_id = derive_day_run_id(range_run_id, day, ordinal)
+                anchor = self._verified_success_days.get(day_id)
+                if anchor is not None and anchor.receipt.candidate_artifact_ref == ref:
+                    result[day] = deepcopy(anchor.prediction_ref)
+        return result
+
+    def load_completed_candidate_prefix(
+        self, *, range_run_id: str, completed_days: int,
+    ) -> dict[date, HistoricalRangeArtifactRefV1]:
+        """Read the exact committed prefix without re-running any of its predictions."""
+        with self._conn_factory() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT ordinal, decision_trade_date, candidate_artifact_ref, candidate_artifact_hash
+                    FROM app.advisory_historical_range_day_run
+                    WHERE range_run_id = %s AND status IN ('COMPLETE', 'VALID_NO_CANDIDATE')
+                    ORDER BY ordinal
+                    """,
+                    (range_run_id,),
+                )
+                rows = cur.fetchall()
+        if [row["ordinal"] for row in rows] != list(range(1, completed_days + 1)):
+            raise self._repository_error("committed prediction prefix is not contiguous", range_run_id=range_run_id)
+        result = {}
+        for row in rows:
+            ref = HistoricalRangeArtifactRefV1.model_validate(row["candidate_artifact_ref"])
+            if ref.semantic_content_hash != row["candidate_artifact_hash"]:
+                raise self._repository_error("committed candidate reference hash differs", range_run_id=range_run_id)
+            result[row["decision_trade_date"]] = ref
+        return result
 
     def load_reusable_candidate_ref(self, *, day_run_id: str) -> HistoricalRangeArtifactRefV1 | None:
         """Return only the latest durable non-success attempt's exact candidate ref."""
@@ -3079,12 +3272,7 @@ class PostgresHistoricalRangeRepository:
                     raise self._repository_error("range run does not exist", range_run_id=range_run_id)
                 run_data = dict(run_row)
                 cur.execute(
-                    """
-                    SELECT day_run_id, ordinal, decision_trade_date, status
-                    FROM app.advisory_historical_range_day_run
-                    WHERE range_run_id = %s
-                    ORDER BY ordinal
-                    """,
+                    self._success_day_select() + " WHERE day.range_run_id = %s ORDER BY day.ordinal",
                     (range_run_id,),
                 )
                 day_rows = tuple(dict(item) for item in cur.fetchall())
@@ -3103,7 +3291,7 @@ class PostgresHistoricalRangeRepository:
             ),
             final_receipt_hash=(str(run_data["final_receipt_hash"]) if run_data["final_receipt_hash"] else None),
         )
-        successful: list[HistoricalRangeSuccessfulDayReadbackV1] = []
+        successful: list[HistoricalRangeSuccessfulDayAnchor] = []
         blocking: dict[str, Any] | None = None
         success_statuses = {
             HistoricalRangeDayStatus.COMPLETE.value,
@@ -3117,7 +3305,7 @@ class PostgresHistoricalRangeRepository:
                     context={"range_run_id": range_run_id},
                 )
             if blocking is None and str(day["status"]) in success_statuses:
-                readback = self.full_readback_successful_day(day_run_id=str(day["day_run_id"]))
+                readback = self._success_day_anchor(day)
                 if successful:
                     previous = successful[-1]
                     if (
@@ -3551,6 +3739,7 @@ class PostgresHistoricalRangeRepository:
                 "RANGE_RECEIPT upstream set differs from the typed run receipt payload",
                 context={"range_run_id": range_run_id},
             )
+        self._assert_upstream_snapshot_unchanged()
         return self.transition_run(
             range_run_id=range_run_id,
             expected_row_version=expected_row_version,
@@ -3958,7 +4147,7 @@ class PostgresHistoricalRangeRepository:
             range_run_id=range_run_id,
             day_run_id=day_run_id,
         )
-        candidate_payload = HistoricalRangeCandidateArtifactPayloadV2.model_validate(candidate_envelope.payload)
+        candidate_payload = self._artifact_store.validated_candidate_payload(candidate_envelope, candidate_artifact_ref)
         if (
             candidate_payload.range_run_id != range_run_id
             or candidate_payload.day_run_id != day_run_id
@@ -3983,6 +4172,11 @@ class PostgresHistoricalRangeRepository:
             resolved_request_hash=resolved_request_hash,
         )
         request_payload = HistoricalRangeResolvedRequestArtifactPayloadV1.model_validate(request_envelope.payload)
+        from .continuation import INHERITED_EVIDENCE_KEY, verify_inherited_source
+
+        if request_payload.resolved_request.continuation or INHERITED_EVIDENCE_KEY in candidate_payload.raw_inference_receipt:
+            verify_inherited_source(store=self._artifact_store, lineage=request_payload.resolved_request.continuation,
+                                    candidate=candidate_payload, ordinal=int(day_identity["ordinal"]))
         frozen_program = next(
             (
                 item
@@ -4281,12 +4475,10 @@ class PostgresHistoricalRangeRepository:
                 ):
                     raise ValueError("list predecessor facts differ from the canonical day chain")
                 self._insert_day_attempt(cur=cur, attempt=attempt)
-                for candidate in candidates:
-                    self._insert_candidate(
-                        cur=cur,
-                        candidate=candidate,
-                        candidate_artifact_ref=candidate_artifact_ref,
-                    )
+                self._insert_candidates(
+                    cur=cur, day_run_id=day_run_id, candidates=candidates,
+                    candidate_artifact_ref=candidate_artifact_ref,
+                )
                 self._insert_list_version(cur=cur, fact=list_version)
                 for item in items:
                     self._insert_list_item(cur=cur, fact=item)
@@ -5180,7 +5372,7 @@ class PostgresHistoricalRangeRepository:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
                     """
-                    SELECT day.range_run_id, day.decision_trade_date, day.previous_day_run_id,
+                    SELECT day.range_run_id, day.decision_trade_date, day.previous_day_run_id, day.ordinal,
                            run.research_program_id,
                            batch.request_payload_sha256,
                            batch.request_artifact_ref,
@@ -6872,28 +7064,6 @@ class PostgresHistoricalRangeRepository:
         return row
 
     @staticmethod
-    def _candidate_fact_from_row(row: Mapping[str, Any]) -> HistoricalRangeCandidateFactV1:
-        return HistoricalRangeCandidateFactV1(
-            candidate_id=str(row["candidate_id"]),
-            day_run_id=str(row["day_run_id"]),
-            symbol=str(row["symbol"]),
-            membership_status=str(row["membership_status"]),
-            alpha_raw_rank=row["alpha_raw_rank"],
-            alpha_raw_score=row["alpha_raw_score"],
-            hmm_adjusted_rank=row["hmm_adjusted_rank"],
-            hmm_adjusted_score=row["hmm_adjusted_score"],
-            risk_policy_adjusted_rank=row["risk_policy_adjusted_rank"],
-            risk_policy_adjusted_score=row["risk_policy_adjusted_score"],
-            selection_effective_rank=row["selection_effective_rank"],
-            selection_effective_score=row["selection_effective_score"],
-            advisory_model_rank=row["advisory_model_rank"],
-            advisory_model_score=row["advisory_model_score"],
-            component_lineage_json=dict(row["component_lineage_json"]),
-            component_lineage_hash=str(row["component_lineage_hash"]),
-            candidate_content_hash=str(row["candidate_content_hash"]),
-        )
-
-    @staticmethod
     def _list_version_fact_from_row(row: Mapping[str, Any]) -> HistoricalRangeListVersionFactV1:
         return HistoricalRangeListVersionFactV1(
             list_version_id=str(row["list_version_id"]),
@@ -7213,72 +7383,68 @@ class PostgresHistoricalRangeRepository:
         return dict(row)
 
     @staticmethod
-    def _insert_candidate(
+    def _insert_candidates(
         *,
         cur: Any,
-        candidate: HistoricalRangeCandidateFactV1,
+        day_run_id: str,
+        candidates: Sequence[HistoricalRangeCandidateFactV1],
         candidate_artifact_ref: HistoricalRangeArtifactRefV1,
     ) -> None:
-        cur.execute(
-            """
-            INSERT INTO app.advisory_historical_range_candidate (
-                candidate_id, day_run_id, symbol, membership_status,
-                alpha_raw_rank, alpha_raw_score, hmm_adjusted_rank,
-                hmm_adjusted_score, risk_policy_adjusted_rank,
-                risk_policy_adjusted_score, selection_effective_rank,
-                selection_effective_score, advisory_model_rank,
-                advisory_model_score, component_lineage_json,
-                component_lineage_hash, artifact_ref, artifact_hash,
-                candidate_content_hash
-            ) VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s
+        """Insert the exhaustive daily population and verify every immutable identity in bulk."""
+        artifact = psycopg2.extras.Json(candidate_artifact_ref.model_dump(mode="json"))
+        artifact_hash = candidate_artifact_ref.semantic_content_hash
+        if candidates:
+            psycopg2.extras.execute_values(
+                cur,
+                """
+                INSERT INTO app.advisory_historical_range_candidate (
+                    candidate_id, day_run_id, symbol, membership_status,
+                    alpha_raw_rank, alpha_raw_score, hmm_adjusted_rank,
+                    hmm_adjusted_score, risk_policy_adjusted_rank,
+                    risk_policy_adjusted_score, selection_effective_rank,
+                    selection_effective_score, advisory_model_rank,
+                    advisory_model_score, component_lineage_json,
+                    component_lineage_hash, artifact_ref, artifact_hash,
+                    candidate_content_hash
+                ) VALUES %s ON CONFLICT DO NOTHING
+                """,
+                [
+                    (
+                        fact.candidate_id, fact.day_run_id, fact.symbol, fact.membership_status,
+                        fact.alpha_raw_rank, fact.alpha_raw_score, fact.hmm_adjusted_rank,
+                        fact.hmm_adjusted_score, fact.risk_policy_adjusted_rank,
+                        fact.risk_policy_adjusted_score, fact.selection_effective_rank,
+                        fact.selection_effective_score, fact.advisory_model_rank,
+                        fact.advisory_model_score, psycopg2.extras.Json(fact.component_lineage_json),
+                        fact.component_lineage_hash, artifact, artifact_hash, fact.candidate_content_hash,
+                    )
+                    for fact in candidates
+                ],
+                page_size=500,
             )
-            ON CONFLICT DO NOTHING
-            """,
-            (
-                candidate.candidate_id,
-                candidate.day_run_id,
-                candidate.symbol,
-                candidate.membership_status,
-                candidate.alpha_raw_rank,
-                candidate.alpha_raw_score,
-                candidate.hmm_adjusted_rank,
-                candidate.hmm_adjusted_score,
-                candidate.risk_policy_adjusted_rank,
-                candidate.risk_policy_adjusted_score,
-                candidate.selection_effective_rank,
-                candidate.selection_effective_score,
-                candidate.advisory_model_rank,
-                candidate.advisory_model_score,
-                psycopg2.extras.Json(candidate.component_lineage_json),
-                candidate.component_lineage_hash,
-                psycopg2.extras.Json(candidate_artifact_ref.model_dump(mode="json")),
-                candidate_artifact_ref.semantic_content_hash,
-                candidate.candidate_content_hash,
-            ),
-        )
         cur.execute(
             """
-            SELECT candidate_id, candidate_content_hash, artifact_ref, artifact_hash
-            FROM app.advisory_historical_range_candidate
-            WHERE day_run_id = %s AND symbol = %s
+            SELECT symbol, candidate_id, candidate_content_hash,
+                   (artifact_ref = %s::jsonb AND artifact_hash = %s) AS artifact_matches
+            FROM app.advisory_historical_range_candidate WHERE day_run_id = %s
             """,
-            (candidate.day_run_id, candidate.symbol),
+            (artifact, artifact_hash, day_run_id),
         )
-        row = cur.fetchone()
-        if (
-            row is None
-            or row["candidate_id"] != candidate.candidate_id
-            or row["candidate_content_hash"] != candidate.candidate_content_hash
-            or canonicalize(row["artifact_ref"]) != canonicalize(candidate_artifact_ref.model_dump(mode="json"))
-            or row["artifact_hash"] != candidate_artifact_ref.semantic_content_hash
-        ):
+        rows = {row["symbol"]: row for row in cur.fetchall()}
+        if len(rows) != len(candidates):
             raise HistoricalRangeContractError(
-                REASON_REPOSITORY_CONFLICT,
-                "candidate exact retry payload conflict",
-                context={"day_run_id": candidate.day_run_id, "symbol": candidate.symbol},
+                REASON_REPOSITORY_CONFLICT, "candidate population exact retry differs",
+                context={"day_run_id": day_run_id, "stored_count": len(rows), "expected_count": len(candidates)},
             )
+        for fact in candidates:
+            row = rows.get(fact.symbol)
+            if (row is None or row["candidate_id"] != fact.candidate_id
+                    or row["candidate_content_hash"] != fact.candidate_content_hash
+                    or row["artifact_matches"] is not True):
+                raise HistoricalRangeContractError(
+                    REASON_REPOSITORY_CONFLICT, "candidate exact retry payload conflict",
+                    context={"day_run_id": day_run_id, "symbol": fact.symbol},
+                )
 
     @staticmethod
     def _insert_list_version(*, cur: Any, fact: HistoricalRangeListVersionFactV1) -> None:

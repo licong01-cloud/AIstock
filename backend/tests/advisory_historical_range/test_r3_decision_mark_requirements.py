@@ -34,7 +34,7 @@ def test_planned_mark_state_pins_native_pit_while_quotes_remain_unfiltered(
     tmp_path, monkeypatch, authority, mode,
 ) -> None:
     from backend.services.advisory_historical_range import input_source_plan as sources
-    from backend.services.advisory_historical_range.task_input_sources import freeze_program_input_sources
+    from backend.services.advisory_historical_range import task_input_sources
     from backend.tests.advisory_historical_range.test_input_source_plan import _canonical_policy, _snapshot
 
     dates = ("2026-01-20", "2026-01-21") if mode == "FILE_ONLY" else (
@@ -44,7 +44,9 @@ def test_planned_mark_state_pins_native_pit_while_quotes_remain_unfiltered(
     if mode != "DATABASE_ONLY":
         snapshot = _snapshot(tmp_path, policy=_canonical_policy())
         monkeypatch.setattr(sources, "freeze_file_source", lambda **_: deepcopy(snapshot))
-    programs = freeze_program_input_sources(request=request, date_plan=date_plan, frozen_programs=(program,))
+        monkeypatch.setattr(task_input_sources, "_prediction_calendar",
+                            lambda frozen, requested: sorted(set(frozen["calendar"]) | set(requested)))
+    programs = task_input_sources.freeze_program_input_sources(request=request, date_plan=date_plan, frozen_programs=(program,))
     assert programs[0].admitted_package_projection.canonical_pit_binding is None
     before = programs[0].model_dump(mode="json")
     plan = HistoricalRangeSourceRequirementPlanner().build(

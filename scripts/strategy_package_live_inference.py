@@ -373,6 +373,13 @@ def _input_session(args, *, run_id, source_identity, max_bytes):
                                   source_identity=source_identity, max_bytes=max_bytes)
 
 
+def _uses_frozen_feature_store(*, source_plan, binding_value, native_workspaces=(),
+                               store_mib=32 * 1024, reference=False):
+    return not reference and (store_mib > 0 or bool(native_workspaces)) and (
+        binding_value is not None or (source_plan is not None and source_plan.get("file_source") is not None)
+    )
+
+
 def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path) -> int:
     plan = json.loads(Path(args.historical_plan).read_text(encoding="utf-8"))
     if not isinstance(plan, list) or not plan:
@@ -446,15 +453,19 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
     native_qe = legacy_native or bool(native_workspaces)
     calendar_features = bool(file_workspaces - native_workspaces) and not args.performance_reference
     store_mib = getattr(args, "feature_store_mib", 32 * 1024)
-    use_file_cache = not args.performance_reference and (store_mib > 0 or bool(native_workspaces)) and (
-        binding_value is not None or (source_plan is not None and source_plan["file_source"] is not None)
+    use_file_cache = _uses_frozen_feature_store(
+        source_plan=source_plan, binding_value=binding_value, native_workspaces=native_workspaces,
+        store_mib=store_mib, reference=args.performance_reference,
     )
+
+    retained_release = False
+    include_bridge = calendar_features or use_file_cache
 
     def plan_binding(identities=None):
         # Pin the bridge for non-projecting readers of the same Alpha158 panels too.
         return _plan_binding(plan, parsed, args.consumer_scope, run_id, source_revision, args.performance_reference,
                              workspace_identities=identities if portable else None, native_workspaces=native_workspaces,
-                             calendar_features=calendar_features or use_file_cache)
+                             calendar_features=include_bridge, retained_release=retained_release)
 
     def verify_plan_binding():
         identities = _portable_plan_workspaces(parsed) if portable else None
@@ -469,6 +480,17 @@ def _run_owned_historical_plan(args: argparse.Namespace, runtime_workspace: Path
     completed_retry = False
     if args.resume:
         previous = json.loads(output.read_text(encoding="utf-8"))
+        # Only a fully published portable checkpoint can use the exact
+        # retained release. A partial index cannot mix old and new scoring
+        # implementations under its already committed digest.
+        if (portable and source_plan is not None and previous.get("ok") is True
+                and previous.get("status") == "COMPLETE" and previous.get("binding") != binding):
+            retained_release = True
+            compatibility_binding = plan_binding(workspace_identities)
+            if compatibility_binding == previous.get("binding"):
+                binding = compatibility_binding
+            else:
+                retained_release = False
         if (previous.get("binding") != binding or previous.get("consumer_scope") != args.consumer_scope
                 or previous.get("run_id") != run_id
                 or previous.get("workspace_identity_contract") != index.get("workspace_identity_contract")):
@@ -857,7 +879,7 @@ def _portable_plan_workspaces(parsed):
 
 
 def _plan_binding(plan, parsed, consumer_scope, run_id, source_revision, reference, *, workspace_identities=None,
-                  native_workspaces=(), calendar_features=False):
+                  native_workspaces=(), calendar_features=False, retained_release=False):
     files = [Path(__file__), Path(inference_engine_module.__file__)]
     files.append(REPO_ROOT / "backend/services/strategy_package/live_inference.py")
     files.extend(REPO_ROOT / "backend/data_service" / name for name in (
@@ -868,6 +890,8 @@ def _plan_binding(plan, parsed, consumer_scope, run_id, source_revision, referen
         "alpha158_batch", "inference_session", "inference_inputs", "inference_features", "selection_signal_kernel",
         "factor_input_materialization", "input_source_plan", "feature_panel_store", "feature_panel_lifecycle", "historical_feature_batch",
         "frozen_prediction_prefix", "source_evidence", "quarterly_factor_history")]
+    if not retained_release:
+        files.append(leaf / "causal_factor_tail.py")
     assets = {}
     if calendar_features:
         files.append(leaf / "frozen_qlib_bridge.py")
@@ -917,10 +941,34 @@ def _plan_binding(plan, parsed, consumer_scope, run_id, source_revision, referen
             environment[package] = version(package)
         except PackageNotFoundError:
             environment[package] = None
+    if retained_release:
+        if reference or workspace_identities is None:
+            raise ValueError("retained native release requires portable Advisory checkpoints")
+        from backend.services.advisory_historical_range.native_checkpoint_legacy import retained_code_binding
+
+        code = retained_code_binding(files, REPO_ROOT)
+    elif workspace_identities is not None:
+        # Portable runs already bind the normalized generated wrapper and
+        # package-owned assets. Publication/cache lifecycle files cannot
+        # change that numerical model or the C-bounded source proof.
+        orchestration = {
+            "scripts/strategy_package_live_inference.py",
+            "backend/services/strategy_package/live_inference.py",
+            "backend/services/advisory_historical_range/feature_panel_store.py",
+            "backend/services/advisory_historical_range/feature_panel_lifecycle.py",
+        }
+        code = {
+            path.relative_to(REPO_ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in set(files) if path.relative_to(REPO_ROOT).as_posix() not in orchestration
+        }
+    else:
+        code = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in set(files)}
     identity = {"plan": plan, "consumer": consumer_scope, "run": run_id, "source": source_revision, "reference": reference,
-                "code": {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in set(files)}, "assets": assets,
+                "code": code, "assets": assets,
                 "python": sys.version, "environment": environment, "window": _strategy_package_required_window([]),
                 "window_config": {key: os.getenv(key) for key in ("AISTOCK_INFERENCE_NATURAL_DAY_MULTIPLIER", "AISTOCK_INFERENCE_NATURAL_DAY_BUFFER", "AISTOCK_STRICT_INFERENCE")}}
+    if workspace_identities is not None and not retained_release:
+        identity["binding_contract"] = "native_historical_numerical_binding_v2"
     return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
 
 

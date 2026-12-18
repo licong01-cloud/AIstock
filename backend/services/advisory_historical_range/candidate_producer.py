@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import logging
 from typing import Any, Protocol
@@ -14,9 +15,9 @@ from backend.services.advisory_historical_range.candidate_projector import Histo
 from backend.services.advisory_historical_range.models import (
     CANDIDATE_ARTIFACT_PAYLOAD_SCHEMA_VERSION,
     REASON_ARTIFACT_NOT_FOUND,
+    HistoricalRangeAlphaMode,
     HistoricalRangeArtifactKind,
     HistoricalRangeArtifactRefV1,
-    HistoricalRangeCandidateArtifactPayloadV2,
     HistoricalRangeCandidateProductionResultV1,
     HistoricalRangeContractError,
     HistoricalRangeFrozenProgramV1,
@@ -86,6 +87,7 @@ class HistoricalRangeCandidateProducer:
         projector: HistoricalRangeCandidateProjector | None = None,
         batch_inference_provider: Any | None = None,
         account_decision_service: Any | None = None,
+        block_process_runner: Any | None = None,
     ) -> None:
         dependencies = (signal_preparation, computation, providers, source_verifier, artifact_store)
         if any(item is None for item in dependencies):
@@ -99,6 +101,7 @@ class HistoricalRangeCandidateProducer:
         self._projector = projector or HistoricalRangeCandidateProjector()
         self._batch_inference_provider = batch_inference_provider
         self._account_decision_service = account_decision_service
+        self._block_process_runner = block_process_runner
         self._prepared_role_plans: set[tuple[str, date]] = set()
 
     def prepare_account_role_predictions(self, *, request_payload, program, missing_dates=None):
@@ -154,6 +157,69 @@ class HistoricalRangeCandidateProducer:
                     logging.getLogger(__name__).warning("candidate batch future day failed; day=%s error_type=%s", day, type(exc).__name__)
         return results
 
+    def prediction_block_dates(self, *, request_payload, research_program_id, current, block_size):
+        from .input_source_plan import (
+            NATIVE_FROZEN_PREDICTION_BLOCK_DAYS, PORTABLE_DYNAMIC_PARALLEL_BLOCKS,
+            PORTABLE_DYNAMIC_DATABASE_PARALLEL_BLOCKS, portable_dynamic_blocks, prediction_date_blocks,
+        )
+
+        dates = request_payload.resolved_request.date_plan.ordered_trade_dates
+        plan = self._source_plan(request_payload, research_program_id)
+        blocks = tuple(prediction_date_blocks(dates, block_size=block_size, source_plan=plan,
+                                              native_file_block_size=NATIVE_FROZEN_PREDICTION_BLOCK_DAYS))
+        program = next(p for p in request_payload.resolved_request.frozen_programs
+                       if p.research_program_id == research_program_id)
+        parallel = portable_dynamic_blocks(plan) and not getattr(program.admitted_package_projection,
+                                                                  "account_decision_method", None)
+        file_dates = {date.fromisoformat(row["decision_date"]) for row in (plan or {}).get("routes", ())
+                      if row.get("prediction_input", row)["source"] == "DATASET_FILES"}
+        for offset, block in enumerate(blocks):
+            if current in block:
+                group = list(block[block.index(current):])
+                if parallel:
+                    is_file = current in file_dates
+                    width = (PORTABLE_DYNAMIC_PARALLEL_BLOCKS if is_file
+                             else PORTABLE_DYNAMIC_DATABASE_PARALLEL_BLOCKS)
+                    for following in blocks[offset + 1:offset + width]:
+                        if any((day in file_dates) != is_file for day in following):
+                            break
+                        group.extend(following)
+                return tuple(group)
+        raise ValueError("claimed date is outside the frozen prediction blocks")
+
+    def can_stream_prediction_range(self, *, request_payload, research_program_id, request_artifact_ref):
+        from .input_source_plan import portable_dynamic_blocks
+
+        if self._block_process_runner is None or request_artifact_ref is None:
+            return False
+        program = next(p for p in request_payload.resolved_request.frozen_programs
+                       if p.research_program_id == research_program_id)
+        return bool(
+            portable_dynamic_blocks(program.selection_input_source_plan)
+            and program.alpha_mode is HistoricalRangeAlphaMode.SINGLE_ALPHA
+            and not program.resolved_hmm_binding_set_ref
+            and not getattr(program.admitted_package_projection, "account_decision_method", None)
+            and not parse_selection_runtime_profile_for_computation(program.runtime_config).hmm.enabled
+        )
+
+    def stream_prediction_range(self, *, request_payload, research_program_id, first_date, block_size,
+                                request_artifact_ref):
+        """Prepare consecutive bounded waves while the writer commits prior days."""
+        dates = request_payload.resolved_request.date_plan.ordered_trade_dates
+        remaining = dates[dates.index(first_date):]
+        while remaining:
+            group = self.prediction_block_dates(
+                request_payload=request_payload, research_program_id=research_program_id,
+                current=remaining[0], block_size=block_size,
+            )
+            if group != remaining[:len(group)]:
+                raise ValueError("prediction stream changed the frozen calendar order")
+            yield from self.prepare_prediction_range(
+                request_payload=request_payload, research_program_id=research_program_id,
+                missing_dates=group, block_size=block_size, request_artifact_ref=request_artifact_ref,
+            )
+            remaining = remaining[len(group):]
+
     def prepare_prediction_range(
         self, *, request_payload, research_program_id: str,
         missing_dates: tuple[date, ...], block_size: int, request_artifact_ref=None,
@@ -179,17 +245,31 @@ class HistoricalRangeCandidateProducer:
         self, *, request_payload, research_program_id: str, missing_dates: tuple[date, ...],
         block_size: int, request_artifact_ref, plan,
     ):
-        from .input_source_plan import NATIVE_FROZEN_PREDICTION_BLOCK_DAYS, prediction_date_blocks
+        from .input_source_plan import (
+            NATIVE_FROZEN_PREDICTION_BLOCK_DAYS, PORTABLE_DYNAMIC_PARALLEL_BLOCKS,
+            PORTABLE_DYNAMIC_DATABASE_PARALLEL_BLOCKS, portable_dynamic_blocks, prediction_date_blocks,
+        )
 
         full_dates = request_payload.resolved_request.date_plan.ordered_trade_dates
         remaining = set(missing_dates)
         if not remaining.issubset(full_dates):
             raise ValueError("missing prediction dates exceed the frozen calendar")
-        for block in prediction_date_blocks(full_dates, block_size=block_size, source_plan=plan,
-                                            native_file_block_size=NATIVE_FROZEN_PREDICTION_BLOCK_DAYS):
-            wanted = [day for day in block if day in remaining]
-            if not wanted:
-                continue
+        blocks = [(block, tuple(day for day in block if day in remaining))
+                  for block in prediction_date_blocks(full_dates, block_size=block_size, source_plan=plan,
+                                                       native_file_block_size=NATIVE_FROZEN_PREDICTION_BLOCK_DAYS)
+                  if remaining.intersection(block)]
+
+        runner = getattr(self, "_block_process_runner", None)
+        use_process = (runner is not None and len(blocks) > 1 and self.can_stream_prediction_range(
+            request_payload=request_payload, research_program_id=research_program_id,
+            request_artifact_ref=request_artifact_ref,
+        ))
+
+        def produce_block(block, wanted):
+            if use_process:
+                yield from runner.produce(request_ref=request_artifact_ref, request_payload=request_payload,
+                                          research_program_id=research_program_id, block=block, wanted=wanted)
+                return
             with self._batch_inference_provider.batch_dates(
                 trade_dates=block, run_id=plan["run_id"], source_revision=plan["plan_hash"], source_plan=plan,
             ):
@@ -200,16 +280,52 @@ class HistoricalRangeCandidateProducer:
                     )
                     yield day, result.candidate_artifact_ref
 
-    def publish_prepared_prediction_range(self, *, request_payload, research_program_id, candidates):
+        def collect_block(block, wanted):
+            completed = []
+            try:
+                completed.extend(produce_block(block, wanted))
+            except Exception as exc:
+                return completed, exc
+            return completed, None
+
+        file_dates = {date.fromisoformat(row["decision_date"]) for row in plan["routes"]
+                      if row.get("prediction_input", row)["source"] == "DATASET_FILES"}
+        is_file = bool(remaining) and all(day in file_dates for day in remaining)
+        is_database = bool(remaining) and all(day not in file_dates for day in remaining)
+        width = PORTABLE_DYNAMIC_PARALLEL_BLOCKS if is_file else PORTABLE_DYNAMIC_DATABASE_PARALLEL_BLOCKS
+        parallel = portable_dynamic_blocks(plan) and (is_file or is_database)
+        if parallel and 1 < len(blocks) <= width:
+            # Individual blocks have independent sealed score artifacts.
+            # Publish candidates to the ordered day executor in calendar order.
+            with ThreadPoolExecutor(max_workers=len(blocks)) as pool:
+                futures = [pool.submit(collect_block, block, wanted) for block, wanted in blocks]
+                for future in futures:
+                    completed, error = future.result()
+                    yield from completed
+                    if error is not None:
+                        raise error
+        else:
+            for block, wanted in blocks:
+                yield from produce_block(block, wanted)
+
+    def publish_prepared_prediction_range(self, *, request_payload, research_program_id, candidates,
+                                          verified_predictions=None):
         from .historical_predictions import publish_prediction_range
 
         plan = self._source_plan(request_payload, research_program_id)
+        if plan is None:
+            return
         program = next(p for p in request_payload.resolved_request.frozen_programs
                        if p.research_program_id == research_program_id)
-        references = [
-            self._artifact_store.load(ref).payload["raw_inference_receipt"].get("historical_prediction_ref")
-            for ref in candidates.values()
-        ]
+        verified_predictions = verified_predictions or {}
+        references = []
+        for day, ref in candidates.items():
+            if day in verified_predictions:
+                self._artifact_store.verify_ref_bytes(ref)
+                references.append(verified_predictions[day])
+            else:
+                references.append(self._artifact_store.load_readonly(ref).payload["raw_inference_receipt"]
+                                  .get("historical_prediction_ref"))
         if any(ref is None for ref in references):
             return  # Existing native evidence remains valid without a full-score export.
         sealed = publish_prediction_range(
@@ -375,8 +491,17 @@ class HistoricalRangeCandidateProducer:
             ),
             prepared_signals={program.package_id: prepared.prepared_signal},
         )
+        from .models import SHARED_CANDIDATE_LINEAGE_STAGE_KEY
+
+        old_candidate = self._artifact_store.load_readonly(expected_candidate_ref) if expected_candidate_ref else None
+        compact_lineage = bool(plan and program.alpha_mode is HistoricalRangeAlphaMode.SINGLE_ALPHA)
+        if old_candidate is not None:
+            compact_lineage = SHARED_CANDIDATE_LINEAGE_STAGE_KEY in (
+                old_candidate.payload.get("stage_trace", {}).get("metadata") or {}
+            )
         facts, stage_trace = self._projector.project(
             frozen_program=program,
+            compact_lineage=compact_lineage,
             day_run_id=day_run_id,
             prepared_signal=prepared.prepared_signal,
             raw_artifact=prepared.raw,
@@ -482,7 +607,7 @@ class HistoricalRangeCandidateProducer:
         if final_refs != source_refs:
             raise ArtifactGenerationFailedError("historical source refs changed during candidate computation")
         if expected_candidate_ref is not None:
-            old = self._artifact_store.load(expected_candidate_ref)
+            old = old_candidate
             if (old.resolved_request_hash != resolved.request_payload_sha256
                     or old.range_run_id != range_run_id or old.day_run_id != day_run_id
                     or canonical_json_sha256(old.payload) != canonical_json_sha256(payload_document)):
@@ -502,16 +627,14 @@ class HistoricalRangeCandidateProducer:
             source_revision_refs=source_refs,
             upstream_refs=upstream_refs,
         )
-        readback = self._artifact_store.load(stored.ref)
-        parsed_payload = HistoricalRangeCandidateArtifactPayloadV2.model_validate(readback.payload)
-        expected_payload = HistoricalRangeCandidateArtifactPayloadV2.model_validate(payload_document)
-        parsed_document = parsed_payload.model_dump(mode="json")
-        expected_document = expected_payload.model_dump(mode="json")
-        readback_payload_hash = canonical_json_sha256(parsed_document)
-        expected_payload_hash = canonical_json_sha256(expected_document)
-        payload_equal = readback_payload_hash == expected_payload_hash
+        # publish_payload has already read the persisted canonical bytes and
+        # verified their envelope and payload hashes. The typed builder above
+        # validated every candidate fact; verify those same bytes once here.
+        readback = stored.envelope
+        expected_payload_hash = canonical_json_sha256(payload_document)
         if (
-            not payload_equal
+            stored.ref.payload_sha256 != expected_payload_hash
+            or readback.payload_sha256 != expected_payload_hash
             or readback.source_revision_refs != source_refs
             or readback.range_run_id != range_run_id
             or readback.day_run_id != day_run_id
@@ -519,22 +642,9 @@ class HistoricalRangeCandidateProducer:
         ):
             raise ArtifactGenerationFailedError(
                 "historical candidate artifact readback differs from the produced payload",
-                context={
-                    "day_run_id": day_run_id,
-                    "relative_path": stored.ref.relative_path,
-                    "payload_equal": payload_equal,
-                    "payload_differing_fields": sorted(
-                        key
-                        for key in set(parsed_document) | set(expected_document)
-                        if parsed_document.get(key) != expected_document.get(key)
-                    ),
-                    "readback_payload_hash": readback_payload_hash,
-                    "expected_payload_hash": expected_payload_hash,
-                    "source_refs_equal": readback.source_revision_refs == source_refs,
-                    "range_run_id_equal": readback.range_run_id == range_run_id,
-                    "day_run_id_equal": readback.day_run_id == day_run_id,
-                    "resolved_request_hash_equal": readback.resolved_request_hash == resolved.request_payload_sha256,
-                },
+                context={"day_run_id": day_run_id, "relative_path": stored.ref.relative_path,
+                         "readback_payload_hash": readback.payload_sha256,
+                         "expected_payload_hash": expected_payload_hash},
             )
         return HistoricalRangeCandidateProductionResultV1(
             research_program_id=research_program_id,

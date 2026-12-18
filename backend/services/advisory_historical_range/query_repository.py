@@ -201,7 +201,12 @@ class PostgresHistoricalRangeQueryRepository:
                    (catalog.status = 'RUNNING' AND catalog.lease_expires_at <= clock_timestamp()) AS catalog_lease_expired,
                    (batch.status = 'PLANNING' AND catalog.status IN ('QUEUED', 'WAITING_INPUT')) OR
                    (batch.status = 'PLANNING' AND catalog.status = 'RUNNING' AND catalog.lease_expires_at <= clock_timestamp())
-                       AS planning_recoverable
+                       AS planning_recoverable,
+                   (batch.status IN ('PARTIAL', 'FAILED')
+                       AND batch.finished_at IS NOT NULL AND batch.recoverable_program_count = 0
+                       AND batch.request_artifact_ref IS NOT NULL
+                       AND batch.request_payload_json->'request'->>'selection_input_source_mode' IS NOT NULL)
+                       AS continuation_available
             FROM app.advisory_historical_range_batch batch
             LEFT JOIN LATERAL (
                 SELECT * FROM app.advisory_historical_range_operation operation

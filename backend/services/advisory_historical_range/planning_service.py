@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from threading import Event, Lock, Thread
 from typing import Any, Mapping
 
@@ -17,8 +18,10 @@ from .models import (
     HMM_BINDING_SET_SCHEMA_VERSION,
     HistoricalRangeArtifactBindingsV1,
     HistoricalRangeArtifactKind,
+    HistoricalRangeArtifactRefV1,
     HistoricalRangeCatalogPhase,
     HistoricalRangeContractError,
+    HistoricalRangeContinuationV1,
     HistoricalRangeHMMBindingSetV1,
     HistoricalRangeHMMBindingV1,
     HistoricalRangeOperationStatus,
@@ -26,9 +29,11 @@ from .models import (
     HistoricalRangeResolvedRequestArtifactPayloadV1,
     HistoricalRangeResearchBatchRequestV1,
     HistoricalRangeSourceCatalogCheckpointV1,
+    HistoricalRangeSourceRequirementPlanV1,
     HistoricalRangeSourceRevisionCatalogV1,
     HistoricalRangeUnresolvedRequirementV1,
     ResolvedHistoricalRangeRequestV1,
+    derive_prefixed_id,
 )
 from .repository import (
     CreatedHistoricalRangePlanningBatch,
@@ -171,6 +176,8 @@ class HistoricalRangePlanningService:
     def create(
         self, request: HistoricalRangeResearchBatchRequestV1, *, accept_previous_database_default: bool = False,
     ) -> CreatedHistoricalRangePlanningBatch:
+        if request.continuation is not None:
+            raise ValueError("continuation must be resolved from the sealed parent by create_continuation")
         if request.selection_input_source_mode is not None:
             existing = self._repository.find_existing_source_planning_batch(
                 request=request, accept_previous_database_default=accept_previous_database_default,
@@ -202,6 +209,110 @@ class HistoricalRangePlanningService:
             code_release_hash=release.code_release_hash,
             code_release_manifest=release.semantic_payload(),
         )
+        return self._publish_plan(plan)
+
+    def create_continuation(self, *, batch_id: str, expected_row_version: int,
+                            research_program_ids: tuple[str, ...] | None = None) -> CreatedHistoricalRangePlanningBatch:
+        batch, prefixes = self._repository.load_continuation_parent(batch_id=batch_id)
+        if int(batch["row_version"]) != expected_row_version:
+            raise HistoricalRangeContractError(
+                "ADVISORY_HR_ROW_VERSION_CONFLICT", "continuation source row version differs",
+                context={"batch_id": batch_id},
+            )
+        parent = self._retained_request(batch_id, str(batch["request_payload_sha256"]))
+        original_plan_ref = HistoricalRangeArtifactRefV1.model_validate(batch["requirement_plan_ref"])
+        original_plan = HistoricalRangeSourceRequirementPlanV1.model_validate(
+            self._artifact_store.load_planning(original_plan_ref).payload
+        )
+        if (original_plan.batch_id != batch_id
+                or original_plan.requirement_plan_hash != parent.source_revision_catalog.requirement_plan_hash):
+            raise HistoricalRangeContractError(
+                "ADVISORY_HR_CONTINUATION_PLAN_MISMATCH", "parent requirement plan differs from the sealed request",
+            )
+        if original_plan.request.selection_input_source_mode is None:
+            raise HistoricalRangeContractError(
+                "ADVISORY_HR_CONTINUATION_SOURCE_UNSUPPORTED", "continuation requires an explicit frozen source plan",
+            )
+        programs = parent.resolved_request.frozen_programs
+        date_plan = parent.resolved_request.date_plan
+        incomplete = {program.research_program_id for program in programs
+                      if program.research_program_id not in prefixes
+                      or prefixes[program.research_program_id].completed_days < len(date_plan.ordered_trade_dates)}
+        selected = set(research_program_ids) if research_program_ids is not None else incomplete
+        if (not selected or not selected <= incomplete
+                or (research_program_ids is not None and len(selected) != len(research_program_ids))):
+            raise HistoricalRangeContractError(
+                "ADVISORY_HR_CONTINUATION_PROGRAM_INVALID", "continuation must select unique unfinished parent Programs",
+            )
+        retained_programs = tuple(program for program in programs if program.research_program_id in selected)
+        selected_packages = {program.package_id for program in retained_programs}
+        requirements = {item.requirement_id: item for item in original_plan.requirements}
+        keep = {
+            item.requirement_id for item in requirements.values()
+            if item.package_id in {None, *selected_packages}
+            and (item.source_role not in {"selection_input_plan", "hmm_frozen_evidence"}
+                 or (item.parameter_template.get("selector") or {}).get("research_program_id") in selected)
+        }
+        pending = list(keep)
+        while pending:
+            for dependency in requirements[pending.pop()].depends_on_requirement_ids:
+                if dependency not in keep:
+                    keep.add(dependency)
+                    pending.append(dependency)
+
+        ancestor = parent.resolved_request.continuation
+        lineage = HistoricalRangeContinuationV1(
+            batch_id=batch_id,
+            resolved_request_hash=parent.resolved_request.request_payload_sha256,
+            archive_batch_id=ancestor.archive_batch_id if ancestor else batch_id,
+            archive_requirement_plan_hash=(ancestor.archive_requirement_plan_hash if ancestor
+                                           else parent.source_revision_catalog.requirement_plan_hash),
+            archive_catalog_generation=(ancestor.archive_catalog_generation if ancestor
+                                        else parent.source_revision_catalog.catalog_generation),
+            prefixes={pid: prefix for pid, prefix in prefixes.items() if pid in selected},
+        )
+        selection = derive_prefixed_id("ahrq", {"continues": batch_id, "program_ids": sorted(selected)})
+        request = HistoricalRangeResearchBatchRequestV1.model_validate({
+            **original_plan.request.model_dump(mode="python", exclude={"user_request_semantic_hash"}),
+            "request_id": selection,
+            "client_idempotency_key": f"historical-range-continuation:{batch_id}:{selection}",
+            "program_specs": tuple(spec for spec in original_plan.request.program_specs
+                                   if spec.research_program_id in selected),
+            "continuation": lineage,
+        })
+        retained_dates = type(date_plan).model_validate({
+            **date_plan.model_dump(mode="python", exclude={"date_plan_hash", "per_program_input_warmup_ranges_hash"}),
+            "per_program_input_warmup_ranges": {pid: value for pid, value in date_plan.per_program_input_warmup_ranges.items()
+                                                if pid in selected},
+        })
+        existing = self._repository.find_existing_source_planning_batch(request=request)
+        if existing is not None:
+            return existing
+        return self._publish_plan(HistoricalRangeSourceRequirementPlanV1.model_validate({
+            **original_plan.model_dump(mode="python", exclude={"requirement_plan_hash"}),
+            "request": request,
+            "frozen_programs": retained_programs,
+            "date_plan": retained_dates,
+            "requirements": tuple(item for item in original_plan.requirements if item.requirement_id in keep),
+        }))
+
+    @lru_cache(maxsize=4)
+    def _retained_request(self, batch_id: str, request_hash: str) -> HistoricalRangeResolvedRequestArtifactPayloadV1:
+        batch = self._repository.load_execution_batch(batch_id=batch_id)
+        envelope = self._artifact_store.load_readonly(batch.request_ref)
+        if (batch.artifact_root_identity_hash != self._artifact_store.root_identity_hash
+                or batch.resolved_request_hash != request_hash or envelope.resolved_request_hash != request_hash):
+            raise HistoricalRangeContractError(
+                "ADVISORY_HR_CONTINUATION_REQUEST_MISMATCH", "continuation source differs from the sealed request",
+            )
+        payload = HistoricalRangeResolvedRequestArtifactPayloadV1.model_validate(envelope.payload)
+        if payload.resolved_request.request_payload_sha256 != request_hash:
+            raise HistoricalRangeContractError(
+                "ADVISORY_HR_CONTINUATION_REQUEST_MISMATCH", "source payload differs from the sealed request",
+            )
+        return payload
+
+    def _publish_plan(self, plan: HistoricalRangeSourceRequirementPlanV1) -> CreatedHistoricalRangePlanningBatch:
         stored = self._artifact_store.publish_planning_payload(
             artifact_kind=HistoricalRangeArtifactKind.SOURCE_REQUIREMENT_PLAN,
             planning_identity_hash=plan.planning_identity_hash,
@@ -286,7 +397,14 @@ class HistoricalRangePlanningService:
             expected_row_version = int(current["row_version"])
 
         try:
-            chunk = self._catalog_executor.resolve_chunk(
+            lineage = state.plan.request.continuation
+            resolve = self._catalog_executor.resolve_chunk
+            retained = {}
+            if lineage is not None:
+                parent = self._retained_request(lineage.batch_id, lineage.resolved_request_hash)
+                retained["retained_catalog"] = parent.source_revision_catalog
+                resolve = self._catalog_executor.resolve_retained_chunk
+            chunk = resolve(
                 plan=state.plan,
                 catalog_generation=int(operation["catalog_generation"]),
                 phase=phase,
@@ -296,6 +414,7 @@ class HistoricalRangePlanningService:
                 previous_checkpoint_ref=previous_ref,
                 previous_checkpoint=previous_checkpoint,
                 chunk_size=chunk_size,
+                **retained,
             )
         except HistoricalRangeContractError as exc:
             stop_heartbeat(cause=exc)
@@ -442,7 +561,7 @@ class HistoricalRangePlanningService:
             calendar_identity_hash=plan.calendar_identity_hash,
             members=tuple(verify_members.values()),
         )
-        resolved_programs = self._bind_resolved_hmm_evidence(
+        resolved_programs = plan.frozen_programs if plan.request.continuation else self._bind_resolved_hmm_evidence(
             plan=plan,
             catalog=catalog,
             catalog_generation=int(state.operation["catalog_generation"]),

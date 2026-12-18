@@ -702,9 +702,9 @@ def test_native_closure_memoizes_validated_edges_to_already_visited_node(tmp_pat
         payload={"root": 1}, upstream_refs=parents,
     ).ref
     envelope = store.load(root)
-    native_load = store.load
+    native_load = store.load_readonly
     calls = []
-    monkeypatch.setattr(store, "load", lambda ref: calls.append(ref) or native_load(ref))
+    monkeypatch.setattr(store, "load_readonly", lambda ref: calls.append(ref) or native_load(ref))
     repository = PostgresHistoricalRangeRepository(conn_factory=lambda: None, artifact_store=store)
     # The shared leaf was visited in a prior day-context branch of this same
     # traversal. New edges still need validation, but not repeated payload loads.

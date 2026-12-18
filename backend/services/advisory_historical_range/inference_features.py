@@ -19,6 +19,9 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .causal_factor_tail import (
+    CausalFactorTailCache, FactorTailInput, factor_contract, factor_input_projection, rolling_percentile_frame,
+)
 from .feature_panel_store import FeaturePanelStore
 from .inference_inputs import frame_identity
 
@@ -170,6 +173,7 @@ class SharedFactorFrames:
         if not fundamental.empty:
             self.frames.update({name: fundamental for name in (*STATIC_ALIASES, "static_factors.parquet")})
         self.reads = self.factors = self.projected_reads = 0
+        self.tail_input = None
 
     @staticmethod
     @lru_cache(maxsize=128)
@@ -243,9 +247,26 @@ class SharedFactorFrames:
                 outputs += 1
             elif method in {"to_csv", "to_pickle", "to_parquet", "to_sql", "to_feather", "to_excel", "to_json"}:
                 return None
+        # This exact sealed ATR factor uses scipy.percentileofscore inside
+        # a Python callback. The vectorized rolling-rank identity preserves
+        # the formula, including ties and NaN propagation.
+        if hashlib.sha256(data).hexdigest() == "9c444414cec4d420a05055d60ba85ab5b5376cfb37d8ab6a9b0ea9dca5309a39":
+            functions = [node for node in ast.walk(tree)
+                         if isinstance(node, ast.FunctionDef) and node.name == "rolling_pctrank"]
+            if len(functions) != 1:
+                return None
+            assignments = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                           and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                           and node.targets[0].id == "pctile"]
+            if len(assignments) != 1:
+                return None
+            assignments[0].value = ast.parse("__shared_factor_rolling_percentile(atr_14)", mode="eval").body
         return compile(ast.fix_missing_locations(tree), str(source), "exec") if outputs == 1 else None
 
-    def prepare(self, function: Callable, *, range_cache=None, window: int | None = None) -> Callable[[], pd.DataFrame] | None:
+    def prepare(
+        self, function: Callable, *, range_cache=None, window: int | None = None,
+        tail_start=None, tail_cache=None, factor_block=None,
+    ) -> Callable[[], pd.DataFrame] | None:
         if not self.enabled:
             return None
         try:
@@ -287,7 +308,8 @@ class SharedFactorFrames:
 
             exec(program, {"__name__": "__main__", "__file__": str(source),
                            "__shared_factor_read": read, "__shared_factor_result": write,
-                           "__shared_factor_input_exists": frames.__contains__})
+                           "__shared_factor_input_exists": frames.__contains__,
+                           "__shared_factor_rolling_percentile": lambda frame: rolling_percentile_frame(frame, tail_start)})
             if isinstance(result, pd.Series):
                 result = result.to_frame(name=name)
             if not isinstance(result, pd.DataFrame):
@@ -299,20 +321,40 @@ class SharedFactorFrames:
 
         contract_key = hashlib.sha256(source_bytes).hexdigest()
         contract = _RANGE_FACTORS.get(contract_key)
-        projection = _EXACT_FACTOR_INPUT_COLUMNS.get(contract_key)
+        projection = _EXACT_FACTOR_INPUT_COLUMNS.get(contract_key) or factor_input_projection(contract_key)
+
+        can_project = projection is not None and all(
+            name in self.frames and self.frames[name].columns.is_unique
+            and set(columns).issubset(self.frames[name]) for name, columns in projection.items()
+        ) and ("static_factors.parquet" not in projection
+               or not self.frames["daily_pv.h5"].columns.intersection(projection["static_factors.parquet"]).size)
 
         def calculate():
-            if projection is not None and all(
-                name in self.frames and self.frames[name].columns.is_unique
-                and set(columns).issubset(self.frames[name]) for name, columns in projection.items()
-            ) and ("static_factors.parquet" not in projection
-                   or not self.frames["daily_pv.h5"].columns.intersection(projection["static_factors.parquet"]).size):
+            if tail_start is not None and tail_cache is not None:
+                if self.tail_input is None:
+                    self.tail_input = FactorTailInput(self.frames)
+                tail_contract = factor_contract(contract_key)
+                projected = projection if can_project else None
+                def calculate(frames):
+                    return run(frames, projected)
+
+                result = (factor_block.calculate(
+                    key=contract_key, source=self.tail_input, start=tail_start, contract=tail_contract,
+                    projection=projected, run=calculate,
+                ) if factor_block is not None else None)
+                if result is None:
+                    result = tail_cache.calculate(
+                        key=contract_key, source=self.tail_input, start=tail_start,
+                        contract=tail_contract, projection=projected, run=calculate,
+                        reuse=factor_block is None,
+                    )
+            elif can_project:
                 result = run(self.frames, projection)
             elif contract is not None and range_cache is not None:
                 result = range_cache.calculate((contract_key, window), contract, self.frames, run)
             else:
                 result = run(self.frames)
-            if result.empty:
+            if result.empty and tail_start is None:
                 raise ValueError(f"factor {name} returned no usable result")
             return result
 
@@ -471,6 +513,9 @@ class InferenceFeatureSession:
         self._rolling_entries: OrderedDict[str, tuple[pd.DataFrame, int]] = OrderedDict()
         self._rolling_budget = max_bytes // 8 if keep_rolling_rows else 0
         self.factor_ranges = ExactFactorRangeCache(max_bytes // 4 if keep_rolling_rows else 0)
+        self.sequence_tails = CausalFactorTailCache(max_bytes // 2)
+        self.causal_block = None
+        self.causal_block_attempted = False
         self.rolling_bytes = self.rolling_hits = self.rolling_calculations = 0
         self.rolling_projection_hits = self.rolling_projection_bytes = 0
         self._alpha_projection = None
@@ -491,7 +536,7 @@ class InferenceFeatureSession:
                 environment[package] = None
         module = Path(__file__).resolve()
         code = [module.with_name(name) for name in (
-            "inference_features.py", "alpha158_batch.py", "inference_inputs.py",
+            "inference_features.py", "causal_factor_tail.py", "alpha158_batch.py", "inference_inputs.py",
             "factor_input_materialization.py", "feature_panel_store.py",
         )]
         backend = module.parents[2]
@@ -578,11 +623,14 @@ class InferenceFeatureSession:
         calculate: Callable[[], pd.DataFrame],
         database_panel_scope: str | None = None,
         output_date: pd.Timestamp | None = None,
+        sequence_tail_start: pd.Timestamp | None = None,
     ) -> pd.DataFrame:
         """Reuse an assembled matrix for identical, ordered legal raw factor inputs."""
         identity = "dynamic_panel:" + json.dumps(ordered_identities, ensure_ascii=True, separators=(",", ":"))
         if output_date is not None:
             identity += ":tabular_cutoff:" + output_date.isoformat()
+        if sequence_tail_start is not None:
+            identity += ":sequence_tail:" + sequence_tail_start.isoformat()
 
         def compute():
             frame = calculate()
@@ -594,7 +642,8 @@ class InferenceFeatureSession:
             return frame
 
         return self._evaluate(identity=identity, calculate=compute, panel=True,
-                              database_panel_scope=database_panel_scope)
+                              database_panel_scope=database_panel_scope,
+                              persist=sequence_tail_start is None)
 
     def evaluate_alpha158_panel(
         self,
@@ -621,6 +670,7 @@ class InferenceFeatureSession:
         panel: bool,
         verify_reuse: Callable[[pd.DataFrame], bool] | None = None,
         database_panel_scope: str | None = None,
+        persist: bool = True,
     ) -> pd.DataFrame:
         with self._lock:
             key = hashlib.sha256((self.environment + json.dumps(self.source_scope) + identity).encode()).hexdigest()
@@ -639,7 +689,7 @@ class InferenceFeatureSession:
             persisted_key = None
             result = None
             persistent_scope = database_panel_scope if database_panel_scope is not None else self.frozen_feature_scope
-            if panel and self.panel_store is not None and persistent_scope is not None:
+            if persist and panel and self.panel_store is not None and persistent_scope is not None:
                 persisted_key = hashlib.sha256(
                     json.dumps([self.environment, persistent_scope, identity], separators=(",", ":")).encode()
                 ).hexdigest()
@@ -665,7 +715,7 @@ class InferenceFeatureSession:
             if self.max_bytes == 0:
                 return result
             size = int(result.memory_usage(index=True, deep=True).sum())
-            budget = self.max_bytes - self._rolling_budget - self.factor_ranges.max_bytes
+            budget = self.max_bytes - self._rolling_budget - self.factor_ranges.max_bytes - self.sequence_tails.max_bytes
             if size <= budget:
                 while self._entries and (self.retained_bytes + size > budget
                                          or len(self._entries) >= self.max_entries):
@@ -684,6 +734,9 @@ class InferenceFeatureSession:
                 self._alpha_projection = None
                 self.rolling_projection_bytes = 0
                 self.factor_ranges.clear()
+                self.sequence_tails.clear()
+                self.causal_block = None
+                self.causal_block_attempted = False
                 self.retained_bytes = self.rolling_bytes = 0
                 self.source_scope = scope
             self.frozen_feature_scope = frozen_feature_scope
@@ -734,4 +787,7 @@ class InferenceFeatureSession:
             self._alpha_projection = None
             self.rolling_projection_bytes = 0
             self.factor_ranges.clear()
+            self.sequence_tails.clear()
+            self.causal_block = None
+            self.causal_block_attempted = False
             self.retained_bytes = self.rolling_bytes = 0

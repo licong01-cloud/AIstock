@@ -81,8 +81,9 @@ def test_used_partition_change_or_unprovable_capture_is_rejected(change):
         verifier._require_same_used_partitions(old, current)
 
 
+@pytest.mark.parametrize("binding_mode", ["file_then_database", "database_only", "retained_release"])
 @pytest.mark.parametrize("tamper", [None, "code", "score", "commit", "receipt", "foreign_run"])
-def test_complete_native_retry_preserves_scores_and_checks_identity(tmp_path, monkeypatch, tamper):
+def test_complete_native_retry_preserves_scores_and_checks_identity(tmp_path, monkeypatch, tamper, binding_mode):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     root = tmp_path / "checkpoint"
@@ -104,11 +105,23 @@ def test_complete_native_retry_preserves_scores_and_checks_identity(tmp_path, mo
         "run_id": "own" if tamper != "foreign_run" else "other", "workspace_identity_contract": PORTABLE_WORKSPACE_ID,
         "results": [{"trade_date": str(clocks.decision_date), "request_id": None, "output_path": str(score), "sha256": digest}]})
     calls = []
-    monkeypatch.setattr(verifier.sources, "load_source_plan", lambda *a, **k: {"plan_hash": "source"})
+    monkeypatch.setattr(verifier.sources, "load_source_plan", lambda *a, **k: {
+        "plan_hash": "source", "file_source": None if binding_mode == "database_only" else {"binding": {}},
+    })
     monkeypatch.setattr(verifier.sources, "resolve_prediction_source", lambda *a: {"source": "DATABASE"})
     monkeypatch.setattr(verifier.sources, "input_receipt", lambda *a: {"bound": tamper != "receipt"})
     monkeypatch.setattr(native, "_portable_plan_workspaces", lambda *a: ("original-model",))
-    monkeypatch.setattr(native, "_plan_binding", lambda *a, **k: "changed-code" if tamper == "code" else "original-code")
+    def digest_binding(*args, **kwargs):
+        bridge = kwargs["calendar_features"]
+        retained = kwargs["retained_release"]
+        matched = {
+            "file_then_database": bridge and not retained,
+            "database_only": not bridge and not retained,
+            "retained_release": bridge and retained,
+        }[binding_mode]
+        return "original-code" if matched and tamper != "code" else "changed-code"
+
+    monkeypatch.setattr(native, "_plan_binding", digest_binding)
     monkeypatch.setattr(verifier.sources, "create_input_session", lambda *a, **k: SimpleNamespace(
         source_plan_route={"source": "DATABASE"}, close=lambda: None))
     monkeypatch.setattr(verifier.DatabaseCheckpointVerifier, "verify_checkpoint", lambda self, **k: calls.append(k["clocks"]))
@@ -129,3 +142,38 @@ def test_complete_native_retry_preserves_scores_and_checks_identity(tmp_path, mo
             assert result["verified_scores"] == 1 and result["new_score_commits"] == 0
         assert calls == [clocks, clocks]
     assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+
+
+@pytest.mark.parametrize("change", ["recertified", "scope", "rule", "unvalidated", "regressed", "unknown_metadata"])
+def test_used_partition_recertification_needs_full_same_contract_frame_proof(change):
+    previous = _capture()
+    for row in previous["partition_refs"]:
+        row.update(validated_revision=1, validation_status="VALID", validation_id="original",
+                   scope_version="scope", rule_version="rule", metadata={"validation": {"state": "VALID"}})
+    current = deepcopy(previous)
+    leaf = current["partition_refs"][0]
+    leaf.update(data_revision=2, validated_revision=2, validation_id="recertified")
+    if change == "scope":
+        leaf["scope_version"] = "new"
+    elif change == "rule":
+        leaf["rule_version"] = "new"
+    elif change == "unvalidated":
+        leaf["validated_revision"] = 1
+    elif change == "regressed":
+        leaf.update(data_revision=0, validated_revision=0)
+    elif change == "unknown_metadata":
+        leaf["unrecognized_contract_field"] = "value"
+    engine = object.__new__(verifier.DatabaseCheckpointVerifier)
+    engine._original_capture = previous
+    market = pd.DataFrame({"close": [10.0]})
+    fundamentals = pd.DataFrame({"pe": [15.0]})
+    args = dict(universe=["SH600000"], pit=SimpleNamespace(as_dict=lambda: {"generation": 1}),
+                start=date(2026, 12, 1), end=date(2026, 12, 3), resolution="frozen_prediction_plan_calendar")
+    if change != "recertified":
+        with pytest.raises(SourcePlanError):
+            engine._historical_db_frame_proof(market, fundamentals, current, **args)
+    else:
+        expected = InferenceEngine._historical_db_frame_proof(market, fundamentals, previous, **args)
+        assert engine._historical_db_frame_proof(market, fundamentals, current, **args) == expected
+        assert engine.recertified_partitions[0]["current_revision"] == 2
+        assert engine._historical_db_frame_proof(market, fundamentals * 2, current, **args) != expected

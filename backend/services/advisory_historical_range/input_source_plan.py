@@ -156,7 +156,8 @@ def _coverage(snapshot: dict, policy: dict) -> dict:
 
 PREDICTION_POLICY = "frozen_prediction_cutoff_v1"
 CONFIGURED_QE_PANELS = object()
-REPLAY_PANEL_POLICY = "owned_frozen_factor_panel_v1"
+LEGACY_REPLAY_PANEL_POLICY = "owned_frozen_factor_panel_v1"
+REPLAY_PANEL_POLICY = "owned_frozen_factor_panel_v2"
 
 
 def _prediction_route(row: dict, body: dict, coverage: dict, file_end: str) -> dict:
@@ -300,7 +301,8 @@ def has_file_predictions(plan: dict) -> bool:
 def _validate_replay_panel_policy(body: dict) -> None:
     policy = body["replay_panel_policy"]
     if (not isinstance(policy, dict) or set(policy) != {"schema_version", "package_id", "package_manifest_sha256"}
-            or policy["schema_version"] != REPLAY_PANEL_POLICY or not isinstance(policy["package_id"], str)
+            or policy["schema_version"] not in {LEGACY_REPLAY_PANEL_POLICY, REPLAY_PANEL_POLICY}
+            or not isinstance(policy["package_id"], str)
             or not policy["package_id"] or not _sha(policy["package_manifest_sha256"])
             or "qe_native_panels" in body or body["file_source"] is None or not has_file_predictions(body)):
         raise SourcePlanError("SOURCE_REPLAY_PANEL_POLICY_INVALID")
@@ -374,10 +376,15 @@ def create_input_session(plan: dict, clocks: SelectionSignalDayV1, *, consumer_s
     from .inference_inputs import database_input_session, file_input_session
     plan = validate_source_plan(plan, consumer_scope=consumer_scope, run_id=run_id)
     route = resolve_prediction_source(plan, clocks)
+    local_root = root_override
+    if plan.get("file_source") is not None:
+        from .frozen_qlib_bridge import registered_provider_root
+
+        local_root = registered_provider_root(plan, root_override)
     if route["source"] == "DATASET_FILES":
         session = file_input_session(consumer_scope=consumer_scope, run_id=run_id,
                                      binding=plan["file_source"]["binding"], max_bytes=max_bytes,
-                                     root_override=root_override)
+                                     root_override=local_root)
         # Recheck the extra coverage authority against the same release; this
         # does not inspect today's active profile or create a new binding.
         from backend.data_service.frozen_dataset import content_pin
@@ -394,7 +401,7 @@ def create_input_session(plan: dict, clocks: SelectionSignalDayV1, *, consumer_s
             from .frozen_prediction_prefix import FrozenPredictionPrefix
 
             dataset = FrozenDataset(plan["file_source"]["binding"], consumer_scope=consumer_scope,
-                                    run_id=run_id, root_override=root_override)
+                                    run_id=run_id, root_override=local_root)
             try:
                 prefix = FrozenPredictionPrefix(dataset, _day(route["frozen_prefix_cutoff"]),
                                                 _day(route["database_suffix_start"]))
@@ -412,6 +419,16 @@ def create_input_session(plan: dict, clocks: SelectionSignalDayV1, *, consumer_s
 
 
 NATIVE_FROZEN_PREDICTION_BLOCK_DAYS = 32
+PORTABLE_DYNAMIC_BLOCK_DAYS = 8
+PORTABLE_DYNAMIC_PARALLEL_BLOCKS = 3
+PORTABLE_DYNAMIC_DATABASE_PARALLEL_BLOCKS = 2
+
+
+def portable_dynamic_blocks(plan: dict | None) -> bool:
+    """Only new portable H5 plans may change their native block boundaries."""
+    return bool(plan and (plan.get("replay_panel_policy") or {}).get("schema_version") == REPLAY_PANEL_POLICY
+                and not plan.get("qe_native_panels")
+                and "static_factors" not in ((plan.get("file_source") or {}).get("binding") or {}).get("files", {}))
 
 
 def prediction_date_blocks(days: tuple[date, ...], *, block_size: int, source_plan: dict | None = None,
@@ -424,7 +441,15 @@ def prediction_date_blocks(days: tuple[date, ...], *, block_size: int, source_pl
     sources = {} if source_plan is None else {
         _day(row["decision_date"]): {**row, **row.get("prediction_input", {})} for row in source_plan["routes"]
     }
-    has_native = bool(source_plan and source_plan.get("qe_native_panels") and native_file_block_size is not None)
+    legacy_native = bool(source_plan and source_plan.get("qe_native_panels"))
+    new_portable_blocks = bool(source_plan and
+                               (source_plan.get("replay_panel_policy") or {}).get("schema_version") == REPLAY_PANEL_POLICY)
+    has_native = bool((legacy_native or new_portable_blocks) and native_file_block_size is not None)
+    # Portable dynamic packages retain a smaller, memory-bounded file block.
+    # The file-native legacy path can keep its original larger interval.
+    native_size = native_file_block_size if legacy_native else min(
+        native_file_block_size or block_size, PORTABLE_DYNAMIC_BLOCK_DAYS if portable_dynamic_blocks(source_plan) else 16,
+    )
     offsets = {day: offset for offset, day in enumerate(source_plan["trading_calendar"])} if has_native else {}
 
     def source_key(day):
@@ -433,12 +458,12 @@ def prediction_date_blocks(days: tuple[date, ...], *, block_size: int, source_pl
         route = sources[day]
         identity = route["source"], route.get("file_binding_hash"), route.get("frozen_prefix_cutoff")
         if has_native and route["source"] == "DATASET_FILES":
-            return (*identity, offsets[route["data_cutoff"]] // native_file_block_size)
+            return (*identity, offsets[route["data_cutoff"]] // native_size)
         return identity
 
     for key, group in groupby(days, key=source_key):
         consecutive = tuple(group)
-        size = native_file_block_size if has_native and key[0] == "DATASET_FILES" else block_size
+        size = native_size if has_native and key[0] == "DATASET_FILES" else block_size
         for offset in range(0, len(consecutive), size):
             yield consecutive[offset:offset + size]
 

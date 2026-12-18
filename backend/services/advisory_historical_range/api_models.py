@@ -67,6 +67,11 @@ class HistoricalRangeCreateRequest(R5StrictModel):
         return self
 
 
+class HistoricalRangeContinueRequest(R5StrictModel):
+    expected_row_version: int = Field(ge=1)
+    research_program_ids: tuple[str, ...] | None = Field(default=None, min_length=1)
+
+
 class HistoricalRangeCommandRequest(R5StrictModel):
     operation_idempotency_key: str = Field(min_length=1, max_length=200)
     expected_row_version: int = Field(ge=1)

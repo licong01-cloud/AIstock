@@ -8,6 +8,8 @@ import logging
 import os
 import re
 import sqlite3
+import stat
+from contextlib import closing
 import threading
 import time
 import uuid
@@ -21,9 +23,15 @@ import orjson
 import psycopg2.extras
 
 from .canonical import canonical_json_sha256
+from .decision_mark_state import EFFECTIVE_MARK_STATE_QUERY, MARK_STATE_QUERIES, effective_mark_state
 from .models import (
     HistoricalRangeCatalogPhase,
     HistoricalRangeSourceRequirementPlanV1,
+    HistoricalRangeContractError,
+    HistoricalRangeRevisionAdmissibility,
+    HistoricalRangeSourceRevisionCatalogV1,
+    HistoricalRangeSourceRevisionMemberV1,
+    REASON_SOURCE_REVISION_MISMATCH,
 )
 
 
@@ -34,7 +42,7 @@ CACHEABLE_QUERY_IDS = frozenset(
         "historical_trading_calendar_window",
         "historical_market_history_window",
         "historical_decision_mark_daily_market",
-        "historical_decision_mark_market_state",
+        *MARK_STATE_QUERIES,
         "historical_fundamental_moneyflow_window",
         "historical_suspend_lookup",
         "historical_industry_membership",
@@ -103,6 +111,111 @@ def frame_payloads(payloads: Iterable[bytes], *, required_non_null: tuple[str, .
     if framed:
         digest.update(framed)
     return count, digest.hexdigest()
+
+
+def decision_mark_state_rows(conn, day, universe_key):
+    if not universe_key:
+        raise CatalogSourceContentError("historical decision mark state has no explicit PIT universe binding")
+    suspended = {row[0] for row in conn.execute(
+        "SELECT DISTINCT ts_code FROM suspend WHERE trade_date=? AND suspend_type='S'", (day,),
+    )}
+    pit = {row[0] for row in conn.execute(
+        "SELECT ts_code FROM pit WHERE universe_key=? AND eligible_start<=? AND eligible_end>=?",
+        (universe_key, day, day),
+    )}
+    for row in conn.execute("SELECT * FROM stock_basic WHERE list_date IS NULL OR list_date<=? ORDER BY ts_code", (day,)):
+        yield {"ts_code": row["ts_code"], "list_date": row["list_date"], "delist_date": row["delist_date"],
+               "list_status": row["list_status"], "suspended": row["ts_code"] in suspended,
+               "pit_eligible": row["ts_code"] in pit}
+
+
+def read_sealed_decision_marks(
+    *, root: Path, batch_id: str, catalog: HistoricalRangeSourceRevisionCatalogV1,
+    members: tuple[HistoricalRangeSourceRevisionMemberV1, ...], decision_trade_date: date, universe_key: str,
+    archive_requirement_plan_hash: str | None = None, archive_catalog_generation: int | None = None,
+):
+    """Read the original, sealed VERIFY extract; never substitute a newer snapshot."""
+    plan_hash = archive_requirement_plan_hash or catalog.requirement_plan_hash
+    identity = {
+        "schema_version": _CACHE_SCHEMA_VERSION,
+        "planning_identity_hash": canonical_json_sha256(
+            {"batch_id": batch_id, "requirement_plan_hash": plan_hash}),
+        "requirement_plan_hash": plan_hash,
+        "catalog_generation": archive_catalog_generation or catalog.catalog_generation,
+        "phase": HistoricalRangeCatalogPhase.VERIFY.value,
+    }
+    path = root.resolve() / f"{canonical_json_sha256(identity)}.sqlite3"
+    try:
+        attrs = path.lstat()
+    except FileNotFoundError:
+        return None
+    day = decision_trade_date.isoformat()
+    context = {"batch_id": batch_id, "decision_trade_date": day}
+    try:
+        if not stat.S_ISREG(attrs.st_mode) or getattr(attrs, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+            raise CatalogSourceContentError("sealed VERIFY archive is not a regular file")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            manifest = conn.execute("SELECT payload_json FROM cache_manifest WHERE singleton=1").fetchone()
+            metadata = json.loads(manifest[0]) if manifest else {}
+            if metadata.get("status") != "COMPLETE" or any(metadata.get(key) != value for key, value in identity.items()):
+                raise CatalogSourceContentError("sealed decision mark archive identity differs")
+            observed_at = datetime.fromisoformat(metadata["observed_at"])
+            if observed_at.utcoffset() is None or any(member.observed_at != observed_at for member in members):
+                raise CatalogSourceContentError("sealed decision mark observation differs")
+            by_role = {member.source_role: member for member in members}
+            if len(members) != 2 or set(by_role) != {"decision_mark_daily_market", "decision_mark_market_state"}:
+                raise CatalogSourceContentError("sealed marks require both exact source partitions")
+            market_member = by_role["decision_mark_daily_market"]
+            state_member = by_role["decision_mark_market_state"]
+            for member in members:
+                parameters = member.bound_parameters or {}
+                if (member.decision_trade_date != decision_trade_date or parameters.get("trade_date") != day
+                        or member.admissibility is not HistoricalRangeRevisionAdmissibility.RETROSPECTIVE_DB_CONTENT_HASH):
+                    raise CatalogSourceContentError("sealed mark source date/admissibility differs")
+            if (market_member.query_template_id != "historical_decision_mark_daily_market"
+                    or state_member.query_template_id not in MARK_STATE_QUERIES
+                    or (state_member.bound_parameters or {}).get("universe_key") != universe_key):
+                raise CatalogSourceContentError("sealed mark source query differs")
+            market = {}
+            states = {}
+
+            def prices():
+                for row in conn.execute("SELECT daily_payload FROM market WHERE trade_date=? ORDER BY ts_code", (day,)):
+                    encoded = row[0]
+                    payload = orjson.loads(encoded)
+                    symbol = str(payload["ts_code"]).upper()
+                    if not symbol or symbol in market or payload["trade_date"] != day:
+                        raise CatalogSourceContentError("sealed mark price has an invalid or duplicate identity")
+                    factor = payload["adj_factor"]
+                    market[symbol] = {"ts_code": payload["ts_code"], "close_li": payload["close_li"],
+                                      "adj_factor": float(factor) if factor is not None else None}
+                    yield encoded
+
+            def state_payloads():
+                for row in decision_mark_state_rows(conn, day, universe_key):
+                    if state_member.query_template_id == EFFECTIVE_MARK_STATE_QUERY:
+                        row = effective_mark_state(row, decision_trade_date)
+                    symbol = str(row["ts_code"]).upper()
+                    if not symbol or symbol in states:
+                        raise CatalogSourceContentError("sealed market state has an invalid or duplicate identity")
+                    states[symbol] = row
+                    yield canonical_payload_bytes(row)
+
+            for member, payloads in ((market_member, prices), (state_member, state_payloads)):
+                actual = (*frame_payloads(payloads()), _JSONB_SCHEMA_HASH)
+                if actual != (member.row_count, member.content_hash, member.schema_fingerprint):
+                    raise HistoricalRangeContractError(
+                        REASON_SOURCE_REVISION_MISMATCH, "sealed mark archive content differs",
+                        context={**context, "source_role": member.source_role, "partition_ref": member.partition_ref,
+                                 "actual_row_count": actual[0], "actual_content_hash": actual[1],
+                                 "expected_row_count": member.row_count, "expected_content_hash": member.content_hash,
+                        },
+                    )
+            return market, states, observed_at
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, CatalogSourceCacheError) as exc:
+        raise HistoricalRangeContractError(REASON_SOURCE_REVISION_MISMATCH,
+            "sealed decision mark archive failed exact readback", context=context) from exc
 
 
 class CatalogSourceFileCache:
@@ -273,7 +386,7 @@ class CatalogSourceFileCache:
             "historical_pit_universe_existing_readonly",
             "historical_st_risk_existing_readonly",
             "historical_market_history_window",
-            "historical_decision_mark_market_state",
+            *MARK_STATE_QUERIES,
             "historical_fundamental_moneyflow_window",
         }:
             extractors.append(("pit", self._extract_pit))
@@ -284,10 +397,10 @@ class CatalogSourceFileCache:
             "historical_decision_mark_daily_market",
         }:
             extractors.append(("market", self._extract_market))
-        if "historical_decision_mark_market_state" in query_ids:
+        if query_ids & MARK_STATE_QUERIES:
             extractors.append(("stock-basic", self._extract_stock_basic))
         if query_ids & {
-            "historical_decision_mark_market_state",
+            *MARK_STATE_QUERIES,
             "historical_suspend_lookup",
         }:
             extractors.append(("suspend", self._extract_suspend))
@@ -589,7 +702,7 @@ class CatalogSourceFileCache:
             "historical_trading_calendar_window": ("range_start", "trade_date"),
             "historical_market_history_window": ("universe_key", "start_date", "trade_date"),
             "historical_decision_mark_daily_market": ("trade_date",),
-            "historical_decision_mark_market_state": ("universe_key", "trade_date"),
+            **{query: ("universe_key", "trade_date") for query in MARK_STATE_QUERIES},
             "historical_fundamental_moneyflow_window": (
                 "universe_key",
                 "start_date",
@@ -643,15 +756,11 @@ class CatalogSourceFileCache:
                 return (*frame_payloads(payloads()), _JSONB_SCHEMA_HASH)
             if query_id == "historical_decision_mark_daily_market":
                 return (*frame_payloads(row[0] for row in conn.execute("SELECT daily_payload FROM market WHERE trade_date=? ORDER BY ts_code", (trade_date,))), _JSONB_SCHEMA_HASH)
-            if query_id == "historical_decision_mark_market_state":
-                suspended = {row[0] for row in conn.execute("SELECT DISTINCT ts_code FROM suspend WHERE trade_date=? AND suspend_type='S'", (trade_date,))}
-                if not universe_key:
-                    raise CatalogSourceContentError(
-                        "historical decision mark state has no explicit PIT universe binding"
-                    )
-                pit = {row[0] for row in conn.execute("SELECT ts_code FROM pit WHERE universe_key=? AND eligible_start<=? AND eligible_end>=?", (universe_key, trade_date, trade_date))}
-                payloads = (canonical_payload_bytes({"ts_code": row["ts_code"], "list_date": row["list_date"], "delist_date": row["delist_date"], "list_status": row["list_status"], "suspended": row["ts_code"] in suspended, "pit_eligible": row["ts_code"] in pit}) for row in conn.execute("SELECT * FROM stock_basic WHERE list_date IS NULL OR list_date<=? ORDER BY ts_code", (trade_date,)))
-                return (*frame_payloads(payloads), _JSONB_SCHEMA_HASH)
+            if query_id in MARK_STATE_QUERIES:
+                rows = decision_mark_state_rows(conn, trade_date, universe_key)
+                if query_id == EFFECTIVE_MARK_STATE_QUERY:
+                    rows = (effective_mark_state(row, date.fromisoformat(trade_date)) for row in rows)
+                return (*frame_payloads(canonical_payload_bytes(row) for row in rows), _JSONB_SCHEMA_HASH)
             if query_id == "historical_fundamental_moneyflow_window":
                 start = str(parameters["start_date"])
                 total = 0
