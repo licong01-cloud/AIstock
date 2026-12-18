@@ -2,6 +2,7 @@ from datetime import date
 
 import numpy as np
 import pandas as pd
+import pytest
 from scipy.stats import percentileofscore
 
 from backend.services.advisory_historical_range.causal_factor_tail import (
@@ -128,3 +129,67 @@ def test_causal_block_projects_only_proven_members_and_cutoff_and_rejects_change
     assert evaluate(changed, days[8]) is None
     # A cutoff whose required input starts before the prepared block must fall back.
     assert evaluate(date_slice(source, days[0], days[8]), days[3]) is None
+
+
+def test_causal_block_rejects_union_only_calendar_date_inside_output():
+    days = pd.date_range(date(2026, 1, 1), periods=10)
+    index = pd.MultiIndex.from_product([days, ["A", "B"]], names=["datetime", "instrument"])
+    complete = pd.DataFrame({"close": np.arange(len(index), dtype=float)}, index=index)
+    complete = complete.drop((days[5], "A"))
+    daily = complete.loc[(slice(days[0], days[8]), "A"), :]
+    frames = {"daily_pv.h5": daily}
+    projection = {"daily_pv.h5": ["close"]}
+
+    def factor(inputs):
+        wide = inputs["daily_pv.h5"]["close"].unstack()
+        return wide.rolling(3).sum().stack(future_stack=True).to_frame("factor")
+
+    block = CausalFactorBlock({"daily_pv.h5": complete}, 1024**2)
+    kwargs = dict(key="wide", source=FactorTailInput(frames), start=days[4],
+                  contract=(3, "dates", False), run=factor, projection=projection)
+    assert block.calculate(**kwargs) is None
+    unshared = CausalFactorTailCache(1024**2).calculate(**kwargs, reuse=False)
+    pd.testing.assert_frame_equal(unshared, date_slice(factor(frames), days[4]))
+
+
+@pytest.mark.parametrize("missing_tail", [False, True])
+def test_causal_block_rejects_unproven_support_across_input_domains(missing_tail):
+    days = pd.date_range(date(2026, 1, 1), periods=10)
+    index = pd.MultiIndex.from_product([days, ["A", "B"]], names=["datetime", "instrument"])
+    price = pd.DataFrame({"close": np.arange(len(index), dtype=float)}, index=index)
+    static = pd.DataFrame({"metric": np.arange(len(index), dtype=float) + 1}, index=index)
+    complete = {"daily_pv.h5": price, "static_factors.parquet": static}
+    if missing_tail:
+        daily = {"daily_pv.h5": date_slice(price, days[0], days[8]),
+                 "static_factors.parquet": date_slice(static, days[0], days[7])}
+    else:
+        daily = {"daily_pv.h5": price.loc[(slice(days[0], days[8]), "A"), :],
+                 "static_factors.parquet": static.loc[(slice(days[0], days[8]), "B"), :]}
+    projection = {"daily_pv.h5": ["close"], "static_factors.parquet": ["metric"]}
+
+    def factor(inputs):
+        return (inputs["daily_pv.h5"]["close"] * inputs["static_factors.parquet"]["metric"]).to_frame("factor")
+
+    block = CausalFactorBlock(complete, 1024**2)
+    kwargs = dict(key="multi-input", source=FactorTailInput(daily), start=days[5],
+                  contract=(0, "dates", False), run=factor, projection=projection)
+    assert block.calculate(**kwargs) is None
+    unshared = CausalFactorTailCache(1024**2).calculate(**kwargs, reuse=False)
+    pd.testing.assert_frame_equal(unshared, date_slice(factor(daily), days[5]))
+
+
+def test_causal_block_result_contains_only_members_of_factor_inputs():
+    days = pd.date_range(date(2026, 1, 1), periods=10)
+    index = pd.MultiIndex.from_product([days, ["A", "B"]], names=["datetime", "instrument"])
+    complete = pd.DataFrame({"close": np.arange(len(index), dtype=float)}, index=index)
+    price = complete.loc[(slice(days[0], days[8]), "A"), :]
+    static = complete.loc[(slice(days[0], days[8]), "B"), :]
+    daily = {"daily_pv.h5": price, "static_factors.parquet": static}
+    block = CausalFactorBlock({"daily_pv.h5": complete, "static_factors.parquet": complete}, 1024**2)
+
+    def factor(inputs):
+        return inputs["daily_pv.h5"].copy()
+
+    actual = block.calculate(key="single-input", source=FactorTailInput(daily), start=days[5],
+                             contract=(0, "dates", False), run=factor, projection={"daily_pv.h5": ["close"]})
+    pd.testing.assert_frame_equal(actual, date_slice(factor(daily), days[5]))

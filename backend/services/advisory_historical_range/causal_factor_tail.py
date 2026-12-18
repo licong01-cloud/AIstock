@@ -1,9 +1,8 @@
 """Causal sequence tail reuse for byte-reviewed frozen factor scripts.
 
-Every request receives its existing C-bounded input frames. Reuse requires the
-complete overlapping raw data, including sparse instrument rows, columns and
-dtypes, to have the same fingerprints. Unrecognised formulas retain full
-native execution; no forward date is provided to a factor.
+Every daily view is C-bounded. A bounded union panel may be used for exact
+finite per-instrument formulas only when the daily calendar, row support and
+input values through C match. Unrecognised formulas retain full daily execution.
 """
 
 from collections import OrderedDict
@@ -406,20 +405,21 @@ class FactorTailInput:
         self._pins[key] = tuple(all_pins)
         return self._pins[key]
 
-    def matches_block(self, block, projection, origin, output_start, lookback, mode):
+    def matches_block(self, block, projection, members, origin, output_start, lookback, mode, cutoff):
         for name, columns in projection.items():
             frame, complete = self.frames[name], block.frames[name]
             if not set(columns).issubset(complete.columns):
                 return False
-            key = (id(frame), id(complete))
+            dates, grid = self.dates(frame)
+            if dates[0] > origin or dates[-1] != cutoff:
+                return False
+            key = (id(frame), id(complete), members)
             if key not in self._block_alignments:
-                dates, grid = self.dates(frame)
-                symbols = self.members(frame)
                 positions = complete.index.get_indexer(frame.index)
                 matched = positions >= 0
                 left, right = complete.index.slice_locs((dates[0],), (dates[-1],))
                 window = complete.index[left:right]
-                allowed = np.append(window.levels[1].isin(symbols), False)
+                allowed = np.append(window.levels[1].isin(members), False)
                 included = allowed[window.codes[1]]
                 seen = np.zeros(len(complete), dtype=bool)
                 seen[positions[matched]] = True
@@ -428,7 +428,7 @@ class FactorTailInput:
                 mismatch_dates = [index.get_level_values("datetime").max()
                                   for index in (extra, missing) if len(index)]
                 last_domain_change = max(mismatch_dates) if mismatch_dates else None
-                same_grid = grid.equals(window[included].get_level_values("datetime").unique())
+                same_grid = grid.equals(window.get_level_values("datetime").unique())
                 early = set(complete.index[:left].unique(level="instrument"))
                 self._block_alignments[key] = positions, matched, last_domain_change, same_grid, early
             positions, matched, last_domain_change, same_grid, early = self._block_alignments[key]
@@ -590,7 +590,9 @@ class CausalFactorBlock:
         origin = source.origin(start, lookback, mode)
         if price_required and source.missing_prices(origin):
             return None
-        if not source.matches_block(self.input, projection, origin, start, lookback, mode):
+        end = source.dates(source.primary[0])[0][-1]
+        members = frozenset().union(*(source.members(source.frames[name]) for name in projection))
+        if not source.matches_block(self.input, projection, members, origin, start, lookback, mode, end):
             return None
         entry = self.frames.get(key)
         if entry is None:
@@ -609,8 +611,6 @@ class CausalFactorBlock:
             block_origin, first, panel = entry
             if block_origin > origin or first > start:
                 return None
-        end = source.dates(source.primary[0])[0][-1]
-        members = set().union(*(source.members(frame) for frame in source.primary))
         selected = date_slice(panel, start, end)
         accepted = np.append(selected.index.levels[1].isin(members), False)
         selected = selected.iloc[accepted[selected.index.codes[1]]]
