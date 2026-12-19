@@ -3073,6 +3073,7 @@ class HistoricalRangeOutcomeRefreshRequestV1(_StrictContract):
     max_parallel_runs: int = Field(default=2, ge=1, le=64)
     lease_seconds: int = Field(default=300, ge=30, le=3600)
     file_source_binding: dict[str, Any] | None = None
+    database_source_binding: dict[str, Any] | None = None
     summary_mode: Literal["REFRESH", "DEFER", "ONLY"] = "REFRESH"
     request_hash: str | None = Field(default=None, min_length=64, max_length=64)
 
@@ -3081,6 +3082,8 @@ class HistoricalRangeOutcomeRefreshRequestV1(_StrictContract):
         data = handler(self)
         if self.summary_mode == "REFRESH":
             data.pop("summary_mode", None)
+        if self.database_source_binding is None:
+            data.pop("database_source_binding", None)
         return data
 
     @field_validator("policy_bundle_hash", "producer_code_hash", "request_hash")
@@ -3128,6 +3131,13 @@ class HistoricalRangeOutcomeRefreshRequestV1(_StrictContract):
             source = self.file_source_binding
             if canonical_json_sha256({key: value for key, value in source.items() if key != "binding_hash"}) != source.get("binding_hash"):
                 raise ValueError("outcome file source binding hash differs")
+        if self.database_source_binding is not None:
+            source = self.database_source_binding
+            if self.file_source_binding is not None or source.get("schema_version") != "advisory_outcome_database_v1":
+                raise ValueError("outcome must bind exactly one source route")
+            if (canonical_json_sha256({key: value for key, value in source.items() if key != "binding_hash"}) != source.get("binding_hash")
+                    or source.get("label_as_of_trade_date") != self.label_as_of_trade_date.isoformat()):
+                raise ValueError("outcome database source binding hash or label differs")
         digest = canonical_json_sha256(self.model_dump(mode="json", exclude=exclusions))
         if self.request_hash is not None and self.request_hash != digest:
             raise ValueError("request_hash does not match outcome refresh request")

@@ -153,6 +153,21 @@ def freeze_outcome_file_binding(
     return {**body, "binding_hash": canonical_json_sha256(body)}
 
 
+def verified_outcome_file_calendar(binding: dict[str, Any]) -> tuple[date, ...]:
+    """Read the calendar pinned by the registered file publication."""
+    if canonical_json_sha256({key: value for key, value in binding.items() if key != "binding_hash"}) != binding.get("binding_hash"):
+        raise _error("frozen file binding hash differs")
+    root = Path(binding["profile"]["controller_paths"]["candidate_root"]).resolve()
+    pin = binding["files"]["day_calendar"]
+    raw = _inside(root, pin["path"]).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != pin["sha256"]:
+        raise _error("frozen day_calendar file hash differs")
+    dates = tuple(date.fromisoformat(line.strip()) for line in raw.decode("utf-8-sig").splitlines() if line.strip())
+    if not dates or tuple(sorted(set(dates))) != dates:
+        raise _error("file calendar is empty, duplicated or unordered")
+    return dates
+
+
 class FileHistoricalRangeOutcomeSourceProvider(HistoricalRangeOutcomeSourceProvider):
     """One immutable market window shared by all symbols, horizons and projections."""
 

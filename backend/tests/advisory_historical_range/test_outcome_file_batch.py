@@ -307,6 +307,50 @@ def test_frozen_command_exact_retry_does_not_resolve_new_profile(tmp_path):
         factory.build_frozen(old.batch_id, api, artifact_store=store, resolved_request_hash="b" * 64)
 
 
+def test_outcome_command_binds_database_when_label_exceeds_verified_file_calendar(tmp_path):
+    from types import SimpleNamespace
+    from backend.services.advisory_historical_range.api_models import HistoricalRangeRefreshOutcomesRequest
+    from backend.services.advisory_historical_range.artifact_store import HistoricalRangeArtifactStore
+    from backend.services.advisory_historical_range.runtime_factories import HistoricalRangeR5OutcomeRequestFactory
+    from backend.tests.advisory_historical_range.test_r4_outcome_service import _request_contract
+
+    old = _request_contract()
+    file_binding = freeze_outcome_file_binding(_dataset(tmp_path / "dataset"))
+    calls = []
+
+    class Registry:
+        def resolve(self, **kwargs):
+            return ((old.range_run_ids[0], SimpleNamespace(bundle_ref=old.policy_bundle_ref,
+                bundle=SimpleNamespace(horizons=(1,), policy_bundle_hash=old.policy_bundle_hash))),)
+
+        def freeze_database_outcome_binding(self, *, batch_id, label_as_of_trade_date, file_binding, file_calendar):
+            calls.append((batch_id, label_as_of_trade_date, file_calendar[-1]))
+            body = {"schema_version": "advisory_outcome_database_v1", "start_trade_date": "2026-01-19",
+                    "label_as_of_trade_date": str(label_as_of_trade_date),
+                    "trading_dates": ["2026-01-19", "2026-01-20", "2026-01-21", "2026-01-22"],
+                    "file_binding_hash": file_binding["binding_hash"], "file_calendar_end": str(file_calendar[-1])}
+            return {**body, "binding_hash": canonical_json_sha256(body)}
+
+        def register_frozen_policy_refs(self, refs):
+            pass
+
+    factory = HistoricalRangeR5OutcomeRequestFactory(policy_registry=Registry(),
+        identities=SimpleNamespace(outcome_producer_hash="e" * 64), file_binding_factory=lambda: file_binding)
+    store = HistoricalRangeArtifactStore(root=tmp_path / "artifacts")
+    api = HistoricalRangeRefreshOutcomesRequest(operation_idempotency_key="calendar-bound-command",
+        expected_row_version=1, label_as_of_trade_date=date(2026, 1, 22),
+        range_run_ids=list(old.range_run_ids), horizons=[1])
+    first = factory.build_frozen(old.batch_id, api, artifact_store=store, resolved_request_hash="a" * 64)
+    request, = first.requests
+    assert request.file_source_binding is None
+    assert request.database_source_binding["file_binding_hash"] == file_binding["binding_hash"]
+    assert request.database_source_binding["trading_dates"][-1] == "2026-01-22"
+    assert calls == [(old.batch_id, date(2026, 1, 22), date(2026, 1, 21))]
+    factory._file_binding_factory = lambda: pytest.fail("exact retry rebound the source")
+    assert factory.build_frozen(old.batch_id, api, artifact_store=store, resolved_request_hash="a" * 64) == first
+    assert len(calls) == 1
+
+
 def test_file_and_native_row_adapters_preserve_identical_price_paths(tmp_path):
     from backend.services.advisory_historical_range.outcome_source import HistoricalRangeOutcomeSourceProvider
 

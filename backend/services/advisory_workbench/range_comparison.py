@@ -1,12 +1,13 @@
 """Compare immutable range lists using the workbench's fixed five-session cohort."""
 from bisect import bisect_right
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 
 from backend.data_service import frozen_dataset
 from backend.services.advisory_historical_range.canonical import canonical_json_sha256
 from backend.services.advisory_historical_range.input_source_plan import validate_source_plan
 from backend.services.advisory_historical_range.models import require_sha256
+from backend.services.advisory_historical_range.pit_comparison_identity import ComparisonPitWindow
 from backend.services.advisory_historical_range.program_performance import cost_contract, reporting_cutoff
 from backend.services.canonical_equity_pit import CANONICAL_PIT_UNIVERSE_KEY
 from .comparison_market import ComparisonMarketReader, Market, observation_keys
@@ -30,7 +31,10 @@ RUN_SQL = """SELECT r.range_run_id,r.batch_id,r.package_id,r.package_version,r.m
     LEFT JOIN app.advisory_program p ON p.program_id=r.source_program_id
     WHERE r.completed_day_count>0 AND b.status <> 'CANCELLED' AND b.canonical_batch_id IS NULL
       AND NOT EXISTS (SELECT 1 FROM app.advisory_historical_range_batch replacement
-                      WHERE replacement.supersedes_batch_id=b.batch_id AND replacement.status <> 'CANCELLED')"""
+                      JOIN app.advisory_historical_range_run replacement_run ON replacement_run.batch_id=replacement.batch_id
+                      WHERE replacement.supersedes_batch_id=b.batch_id AND replacement.status <> 'CANCELLED'
+                        AND replacement.canonical_batch_id IS NULL
+                        AND replacement_run.research_program_id=r.research_program_id)"""
 
 LIST_SQL = """SELECT d.decision_trade_date,l.range_run_id,l.list_version_id,l.list_content_hash,
     l.active_count,l.enter_count AS entered_count,l.hold_count AS held_count
@@ -47,7 +51,7 @@ def _matches_grid(run, dates):
             and canonical_json_sha256(dates) == run['ordered_trade_dates_hash'])
 
 
-def _source_identity(run):
+def _source_identity(run, *, pit_window=None):
     """Verify each frozen plan, comparing data inputs independently of model and warmup."""
     saved = run['source_plan']
     if not isinstance(saved, dict) or not saved.get('run_id'):
@@ -69,25 +73,36 @@ def _source_identity(run):
     prediction_end = min(bounds[1] for k, bounds in coverage.items() if k not in {'minute', 'suspend'})
     routes = []
     uses_db = False
+    db_cutoffs = []
     for row in plan['routes']:
         prediction = row.get('prediction_input', row)
         uses_db |= 'DATABASE' in (row['source'], prediction['source'])
+        if 'DATABASE' in (row['source'], prediction['source']):
+            db_cutoffs.append(row['data_cutoff'])
         routes.append((row['decision_date'], row['data_cutoff'], row['target_trade_date'], row['source'],
                        prediction['source'], prediction.get('frozen_prefix_cutoff'), prediction.get('database_suffix_start')))
     # Only canonical DB routes have a verified runtime identity in validate_source_plan.
     if uses_db and policy['universe_key'] != CANONICAL_PIT_UNIVERSE_KEY:
         return None
+    pit_identity = plan['runtime_pit_identity'] if uses_db else None
+    if uses_db and pit_window is not None:
+        # A prior-session data cutoff is also part of the effective PIT scope.
+        start = min(date.fromisoformat(str(run['start_trade_date'])), *(date.fromisoformat(day) for day in db_cutoffs))
+        end = date.fromisoformat(str(run['end_trade_date']))
+        pit_identity = pit_window.identity(pit_identity, start, end)
+        if pit_identity is None:
+            return None
     return (plan['mode'], policy['universe_key'], policy['rule_version'], membership,
-            file_end, prediction_end, routes, plan['runtime_pit_identity'] if uses_db else None)
+            file_end, prediction_end, routes, pit_identity)
 
 
-def group_key(run):
+def group_key(run, *, pit_window=None):
     keys = ('dataset_sha256', 'ordered_trade_dates_hash', 'list_semantics_hash', 'selection_semantics_hash',
             'start_trade_date', 'end_trade_date', 'trade_date_count')
     if not all(run.get(k) for k in keys):
         return None
     try:
-        source = _source_identity(run)
+        source = _source_identity(run, pit_window=pit_window)
     except (KeyError, TypeError, ValueError, AttributeError, StopIteration):
         # Keep unverifiable archives visible, but never group them together.
         return None
@@ -98,10 +113,10 @@ def _public_run(run):
     return {key: value for key, value in run.items() if key != 'source_plan'}
 
 
-def selection(runs, requested):
+def selection(runs, requested, *, pit_window=None):
     if not runs or len(runs) != len(requested) or {r['range_run_id'] for r in runs} != set(requested):
         raise WorkbenchError('RANGE_RUN_UNAVAILABLE', '所选回放运行不存在或已被替代。')
-    groups = {group_key(r) for r in runs}
+    groups = {group_key(r, pit_window=pit_window) for r in runs}
     if None in groups or len(groups) != 1:
         raise WorkbenchError('RANGE_SOURCE_MISMATCH', '比较需要相同的数据版本、交易日历及名单规则。')
     if len({r['package_id'] for r in runs}) != len(runs):
@@ -174,11 +189,12 @@ class RangeComparison:
     def options(self):
         with ReadRepository().transaction() as repo:
             runs = repo.rows(RUN_SQL + ' ORDER BY b.end_trade_date DESC,b.created_at DESC,r.range_run_id')
-        return [dict(**_public_run(run), group_id=group_key(run)) for run in runs]
+            pit_window = ComparisonPitWindow(rows=repo.rows)
+            return [dict(**_public_run(run), group_id=group_key(run, pit_window=pit_window)) for run in runs]
 
     def get(self, run_ids):
         ids = run_ids.split(',')
         with ReadRepository().transaction() as repo:
             runs = repo.rows(RUN_SQL + ' AND r.range_run_id=ANY(%s) ORDER BY name,r.range_run_id', (ids,))
-            selection(runs, ids)
+            selection(runs, ids, pit_window=ComparisonPitWindow(rows=repo.rows))
             return build_report(repo, ComparisonMarketReader(), runs, reporting_cutoff(datetime.now(CN)))
