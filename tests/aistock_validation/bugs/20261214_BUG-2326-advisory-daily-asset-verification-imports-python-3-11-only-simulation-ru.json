@@ -30,19 +30,19 @@
   "expected": "Asset verification imports and runs under Python3.10 without loading simulation runtime; real blockers remain fail closed.",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261214_BUG-2326-advisory-daily-asset-verification-imports-python-3-11-only-simulation-ru.json",
       "backend/services/selection_center/models.py",
       "backend/services/strategy_package/asset_eligibility.py",
-      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2326-advisory-daily-asset-verification-imports-python-3-11-only-simulation-ru.json"
     ],
     "added_files": [
       "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
     ],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261214_BUG-2326-advisory-daily-asset-verification-imports-python-3-11-only-simulation-ru.json",
       "backend/services/selection_center/models.py",
       "backend/services/strategy_package/asset_eligibility.py",
-      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py"
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py",
+      "tests/aistock_validation/bugs/20261214_BUG-2326-advisory-daily-asset-verification-imports-python-3-11-only-simulation-ru.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -103,24 +103,70 @@
   },
   "first_seen_at": "2026-12-14T02:21:58.721389Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "5efbcf688f517e223f31571c837afa188735c351",
+  "fixed_at": "2026-12-14T02:50:05Z",
   "github_issue_number": 7616,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7616",
+  "implementation_summary": "Use TYPE_CHECKING for annotation-only BrokerBackendId; retain all runtime admission/PIT checks. Use equivalent timezone.utc in Selection domain model timestamp defaults, allowing multi-alpha artifact readback on Python3.10. No shared replay/LocalSIM source changes.",
   "last_seen_at": "2026-12-14T02:21:58.721389Z",
   "module": "strategy_package",
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7617",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
+  "related_diagnostics": {
+    "cache": {
+      "acceptance": "X:/AIstock_temp/ADVISORY/wrapup-20261214/cache-isolated-acceptance.json",
+      "inventory": "X:/AIstock_temp/ADVISORY/wrapup-20261214/cache-inventory.json",
+      "plan": "X:/AIstock_temp/ADVISORY/wrapup-20261214/cache-cleanup-and-acceptance-plan.json",
+      "production_deleted_files": 0,
+      "production_speedup": "UNVERIFIED"
+    },
+    "singlealpha": {
+      "manifest_sha256": "80d2e782e43aae5cb2687df2197ef4d443e0b434376350310a7a82ceaf736318",
+      "owner": "strategy_package asset admission",
+      "package_id": "pkg_378eb9c91e104c64935404e257e932ee",
+      "pit_resolution_reached": false,
+      "production_fix_applied": false,
+      "reason_code": "strategy_package_runtime_asset_admission_missing",
+      "receipt": "X:/AIstock_temp/ADVISORY/wrapup-20261214/package-readonly-snapshot.json"
+    }
+  },
   "repository_allocator_persistence": "omitted_from_fix_pr_global_reservation_is_authoritative",
   "reproduce_command": "n/a",
   "required_verification": [
     "l0",
     "paper_v2_backend"
   ],
+  "review": {
+    "actor": "active_agent",
+    "design_compliance_001": {
+      "no_new_gates": "PASS; no new gate/RBAC/manual approval",
+      "no_partial_success_claim": "PASS; source compatibility only, publication/cache throughput pending",
+      "no_silent_errors": "PASS; missing admission, retired and changed-manifest remain blocked",
+      "no_unapproved_business_change": "PASS; same UTC timestamps and original eligibility/PIT checks"
+    },
+    "independent_review": false,
+    "rounds": [
+      {
+        "finding": "WSL real-manifest probe found second UTC import via multi-alpha artifact reader after first type-only edge was removed.",
+        "kind": "correctness",
+        "resolution": "Equivalent timezone.utc in selection_center.models, scoped before editing."
+      },
+      {
+        "kind": "completeness_and_regression",
+        "result": "134 targeted tests; real Python3.10 fresh process with sealed manifests and existing artifacts: six admitted, SingleAlpha correctly blocked; source hashes and snapshot digest retained."
+      }
+    ],
+    "source_sha256": {
+      "backend/services/selection_center/models.py": "02a2a113cc1011f2728fa45667776aed42b4914d262ca52b8c83f5911e9540b8",
+      "backend/services/strategy_package/asset_eligibility.py": "91d3d373fe2c3871ff330dc4304441249d00010972d070741f03f87d89f9f76a",
+      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py": "f645fd8f2ad98374ca29102f45b6eee76ef31aa7e07f64dd4a9ff048e8101d70"
+    }
+  },
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
@@ -136,6 +182,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -148,7 +195,29 @@
   "schema_version": "aistock_validation_bug_v1",
   "scope_expansion_reason": "Real WSL Python3.10 probe revealed a second datetime.UTC import through multi-alpha asset eligibility -> selection_artifact -> prospective_evidence -> selection_center.models. Make only the equivalent timezone.utc compatibility change; no LocalSIM/shared replay files.",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2326",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "917dd9222659ae1e",
+    "recorded_at": "2026-12-14T02:51:03.291145Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "1e120acbefcdcd79a1dd79a9cb32220f2cbf1bfe",
+    "source_merge_commit": "5efbcf688f517e223f31571c837afa188735c351",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7617",
+    "validation_evidence": [
+      "python -m nox -s l0 --no-venv -> passed",
+      "python -m pytest backend/tests/strategy_package/test_asset_eligibility_import_boundary.py backend/tests/strategy_package/test_runtime_package_assets_batch2.py backend/tests/strategy_package/test_governance_eligibility.py backend/tests/test_daily_data_integrity_inputs.py -q -x -> 134 passed"
+    ],
+    "validation_evidence_digest": "7f78e41c8d4350fa34e58a5944ad1315bac0de2441f2c2fc3d76eaa32c15a813"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "strategy_package"
   ],
@@ -157,6 +226,10 @@
     "fingerprint": "a4a7293e050987142301013d",
     "source_event_id": "FE-20261214-a4a7293e0509"
   },
+  "validation_evidence": [
+    "python -m nox -s l0 --no-venv -> passed",
+    "python -m pytest backend/tests/strategy_package/test_asset_eligibility_import_boundary.py backend/tests/strategy_package/test_runtime_package_assets_batch2.py backend/tests/strategy_package/test_governance_eligibility.py backend/tests/test_daily_data_integrity_inputs.py -q -x -> 134 passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
@@ -263,51 +336,6 @@
       ],
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-45%"
-    }
-  },
-  "implementation_summary": "Use TYPE_CHECKING for annotation-only BrokerBackendId; retain all runtime admission/PIT checks. Use equivalent timezone.utc in Selection domain model timestamp defaults, allowing multi-alpha artifact readback on Python3.10. No shared replay/LocalSIM source changes.",
-  "review": {
-    "actor": "active_agent",
-    "independent_review": false,
-    "rounds": [
-      {
-        "kind": "correctness",
-        "finding": "WSL real-manifest probe found second UTC import via multi-alpha artifact reader after first type-only edge was removed.",
-        "resolution": "Equivalent timezone.utc in selection_center.models, scoped before editing."
-      },
-      {
-        "kind": "completeness_and_regression",
-        "result": "134 targeted tests; real Python3.10 fresh process with sealed manifests and existing artifacts: six admitted, SingleAlpha correctly blocked; source hashes and snapshot digest retained."
-      }
-    ],
-    "design_compliance_001": {
-      "no_partial_success_claim": "PASS; source compatibility only, publication/cache throughput pending",
-      "no_silent_errors": "PASS; missing admission, retired and changed-manifest remain blocked",
-      "no_unapproved_business_change": "PASS; same UTC timestamps and original eligibility/PIT checks",
-      "no_new_gates": "PASS; no new gate/RBAC/manual approval"
-    },
-    "source_sha256": {
-      "backend/services/strategy_package/asset_eligibility.py": "91d3d373fe2c3871ff330dc4304441249d00010972d070741f03f87d89f9f76a",
-      "backend/services/selection_center/models.py": "02a2a113cc1011f2728fa45667776aed42b4914d262ca52b8c83f5911e9540b8",
-      "backend/tests/strategy_package/test_asset_eligibility_import_boundary.py": "f645fd8f2ad98374ca29102f45b6eee76ef31aa7e07f64dd4a9ff048e8101d70"
-    }
-  },
-  "related_diagnostics": {
-    "singlealpha": {
-      "package_id": "pkg_378eb9c91e104c64935404e257e932ee",
-      "manifest_sha256": "80d2e782e43aae5cb2687df2197ef4d443e0b434376350310a7a82ceaf736318",
-      "reason_code": "strategy_package_runtime_asset_admission_missing",
-      "owner": "strategy_package asset admission",
-      "pit_resolution_reached": false,
-      "production_fix_applied": false,
-      "receipt": "X:/AIstock_temp/ADVISORY/wrapup-20261214/package-readonly-snapshot.json"
-    },
-    "cache": {
-      "inventory": "X:/AIstock_temp/ADVISORY/wrapup-20261214/cache-inventory.json",
-      "acceptance": "X:/AIstock_temp/ADVISORY/wrapup-20261214/cache-isolated-acceptance.json",
-      "plan": "X:/AIstock_temp/ADVISORY/wrapup-20261214/cache-cleanup-and-acceptance-plan.json",
-      "production_deleted_files": 0,
-      "production_speedup": "UNVERIFIED"
     }
   }
 }
