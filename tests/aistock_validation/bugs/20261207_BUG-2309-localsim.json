@@ -186,8 +186,8 @@
   },
   "first_seen_at": "2026-12-07T07:28:13.080728Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "596050d98d4ccb22325ca360f456803fb3218646",
+  "fixed_at": "2026-12-07T11:19:06Z",
   "github_issue_number": 7558,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7558",
   "last_seen_at": "2026-12-07T07:28:13.080728Z",
@@ -195,6 +195,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7561",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -222,6 +223,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -233,7 +235,32 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2309",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "321b086b62d9aa19",
+    "recorded_at": "2026-12-07T11:20:17.058809Z",
+    "runtime_contract_digest": "c94ac0338459456f3b6aeb65240229427c0b03a8c754344750504fdfa23d10ce",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "a131a8c25e980a417ef7338be163f80e3cd7a7cc",
+    "source_merge_commit": "596050d98d4ccb22325ca360f456803fb3218646",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7561",
+    "validation_evidence": [
+      "nox -s l0 localsim_successor_core_dev_db -> 7 passed and l0 passed",
+      "pytest backend/tests/simulation_runtime/test_localsim_workbench.py backend/tests/simulation_runtime/test_localsim_workbench_metrics.py -q -> 73 passed",
+      "rtk ruff check backend/services/simulation_runtime/localsim_workbench.py backend/services/simulation_runtime/successor_repository.py backend/tests/simulation_runtime/test_localsim_workbench.py -> passed",
+      "git diff --check -> passed",
+      "pytest backend/tests/simulation_runtime/test_strategy_package_selection_service.py -q -p no:cacheprovider --tb=short -> 34 passed"
+    ],
+    "validation_evidence_digest": "13feb7564f2d22af5de8a1fdf7108a2afba1e33231c53e27cf556f0d1df1001f"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "simulation_runtime"
   ],
@@ -275,6 +302,13 @@
     ],
     "visual_acceptance_required": true
   },
+  "validation_evidence": [
+    "nox -s l0 localsim_successor_core_dev_db -> 7 passed and l0 passed",
+    "pytest backend/tests/simulation_runtime/test_localsim_workbench.py backend/tests/simulation_runtime/test_localsim_workbench_metrics.py -q -> 73 passed",
+    "rtk ruff check backend/services/simulation_runtime/localsim_workbench.py backend/services/simulation_runtime/successor_repository.py backend/tests/simulation_runtime/test_localsim_workbench.py -> passed",
+    "git diff --check -> passed",
+    "pytest backend/tests/simulation_runtime/test_strategy_package_selection_service.py -q -p no:cacheprovider --tb=short -> 34 passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
