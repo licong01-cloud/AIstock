@@ -322,7 +322,7 @@ def build_historical_range_outcome_application_service(
     outcome_contract_version: str,
     subject_input_provider: HistoricalRangeOutcomeSubjectInputProvider | None = None,
     summary_coordinator: HistoricalRangeSummaryCoordinator | None = None,
-    file_source_provider: FileHistoricalRangeOutcomeSourceProvider | None = None,
+    file_source_provider: FileHistoricalRangeOutcomeSourceProvider | PostgresHistoricalRangeOutcomeSourceProvider | None = None,
     artifact_read_cache: HistoricalRangeOutcomeReadCache | None = None,
 ) -> HistoricalRangeOutcomeApplicationService:
     """Compose the real R4 read/write boundary from explicit dependencies.
@@ -774,19 +774,25 @@ def build_explicit_historical_range_r5_runtime_factory(
             source = None
             subject = None
             context = None
-            if request.file_source_binding is not None:
+            if request.file_source_binding is not None or request.database_source_binding is not None:
+                if request.database_source_binding is not None:
+                    source = PostgresHistoricalRangeOutcomeSourceProvider(
+                        conn_factory=historical_read_only_connection_factory(conn_factory),
+                        database_source_binding=request.database_source_binding,
+                    )
                 inputs = FrozenHistoricalRangeOutcomeInputs(
                     conn_factory=historical_read_only_connection_factory(conn_factory),
                     artifact_store=read_cache,
                     range_run_ids=request.range_run_ids,
                 )
-                source = FileHistoricalRangeOutcomeSourceProvider(
-                    binding=request.file_source_binding,
-                    start_trade_date=inputs.start_trade_date,
-                    label_as_of_trade_date=request.label_as_of_trade_date,
-                    verification_session=file_verification,
-                    context_only=request.summary_mode == "ONLY",
-                )
+                if request.file_source_binding is not None:
+                    source = FileHistoricalRangeOutcomeSourceProvider(
+                        binding=request.file_source_binding,
+                        start_trade_date=inputs.start_trade_date,
+                        label_as_of_trade_date=request.label_as_of_trade_date,
+                        verification_session=file_verification,
+                        context_only=request.summary_mode == "ONLY",
+                    )
                 projection = FileHistoricalRangeCandidateProjectionLoader(
                     inputs=inputs, artifact_store=read_cache, policy_provider=policy_provider,
                 )
@@ -794,9 +800,10 @@ def build_explicit_historical_range_r5_runtime_factory(
                     inputs=inputs, source_provider=source, policy_provider=policy_provider,
                     candidate_projection_loader=projection,
                 )
-                context = FileHistoricalRangeSummaryContextProvider(
-                    inputs=inputs, artifact_store=read_cache, source_provider=source,
-                )
+                if request.file_source_binding is not None:
+                    context = FileHistoricalRangeSummaryContextProvider(
+                        inputs=inputs, artifact_store=read_cache, source_provider=source,
+                    )
             summary = build_historical_range_summary_coordinator(
                 conn_factory=conn_factory,
                 artifact_root=artifact_root,

@@ -144,6 +144,15 @@ class HistoricalRangeR5PolicyRegistry:
         for ref in refs:
             self._provider.register(str(ref.payload_sha256), ref)
 
+    def freeze_database_outcome_binding(self, *, batch_id, label_as_of_trade_date, file_binding, file_calendar):
+        from .outcome_source import freeze_database_outcome_binding
+
+        batch = self._query.get_batch(batch_id)
+        return freeze_database_outcome_binding(
+            conn_factory=self._conn_factory, batch=batch, label_as_of_trade_date=label_as_of_trade_date,
+            file_binding=file_binding, file_calendar=file_calendar,
+        )
+
     def resolve(
         self, *, batch_id: str, requested_run_ids: Sequence[str]
     ) -> tuple[tuple[str, HistoricalRangeOutcomePolicyResolutionV1], ...]:
@@ -212,6 +221,17 @@ class HistoricalRangeR5OutcomeRequestFactory:
         )
         requests = []
         file_binding = self._file_binding_factory() if self._file_binding_factory is not None else None
+        database_binding = None
+        if file_binding is not None:
+            from .outcome_file_source import verified_outcome_file_calendar
+
+            file_calendar = verified_outcome_file_calendar(file_binding)
+            if request.label_as_of_trade_date > file_calendar[-1]:
+                database_binding = self._policy_registry.freeze_database_outcome_binding(
+                    batch_id=batch_id, label_as_of_trade_date=request.label_as_of_trade_date,
+                    file_binding=file_binding, file_calendar=file_calendar,
+                )
+                file_binding = None
         for run_id, resolution in resolutions:
             unsupported = sorted(set(request.horizons) - set(resolution.bundle.horizons))
             if unsupported:
@@ -250,6 +270,7 @@ class HistoricalRangeR5OutcomeRequestFactory:
                     max_parallel_runs=1,
                     lease_seconds=900,
                     file_source_binding=file_binding,
+                    database_source_binding=database_binding,
                     summary_mode=request.summary_mode,
                 )
             )

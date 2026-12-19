@@ -10,12 +10,14 @@ import pytest
 
 from backend.services.advisory_historical_range import input_source_plan
 from backend.services.advisory_historical_range.canonical import canonical_json_sha256
+from backend.services.advisory_historical_range.pit_comparison_identity import ComparisonPitWindow
 from backend.services.advisory_workbench import stitched_comparison
 from backend.services.advisory_list_transition import SIGNAL_RECOMMENDATION_POLICY
 from backend.services.advisory_program import normalize_advisory_review_policy
 from backend.services.advisory_workbench.projection import WorkbenchError
 from backend.services.advisory_workbench.range_comparison import build_report, group_key, selection
 from backend.services.canonical_equity_pit import CANONICAL_PIT_AUTHORITY_ID, canonical_rule_parameters_digest
+from backend.services.canonical_pit_inference_boundary import resolve_inference_pit_identity
 from backend.tests.advisory_historical_range.test_input_source_plan import CALENDAR, _canonical_policy, _snapshot
 from backend.tests.paper_trading_v2.fixtures_dev_db import _dev_dsn
 
@@ -123,6 +125,49 @@ def test_mixed_source_requires_the_same_database_pit(planned_run, override):
     assert group_key(a) != group_key(b)
     with pytest.raises(WorkbenchError, match="数据版本"):
         selection([a, b], ["a", "b"])
+
+
+def test_group_ignores_only_proven_pit_tail_extensions(planned_run):
+    a = planned_run("a")
+    extended = planned_run("b", state_source_digest="d" * 64, coverage_end="2026-01-23")
+    revised = planned_run("c", state_source_digest="e" * 64, coverage_end="2026-01-23")
+    current = resolve_inference_pit_identity(extended["source_plan"]["runtime_pit_identity"], version_tag="historical").binding
+    current_members = [{"ts_code": "A", "eligible_start": a["start_trade_date"], "eligible_end": a["end_trade_date"]}]
+    proofs = []
+    verified_predecessors = {"b" * 64}
+
+    class Authority:
+        def resolve_live_binding(self):
+            return current
+
+        def verifies_rolling_predecessor(self, **kwargs):
+            proofs.append(kwargs["source_digest"])
+            return kwargs["source_digest"] in verified_predecessors
+
+    def rows(sql, params):
+        assert "greatest(eligible_start" in sql and "least(eligible_end" in sql
+        assert params[0:2] == (a["start_trade_date"], a["end_trade_date"])
+        return current_members
+
+    window = ComparisonPitWindow(rows=rows, authority_resolver=Authority())
+    group = group_key(a, pit_window=window)
+    assert group and group == group_key(extended, pit_window=window)
+    selection([a, extended], ["a", "b"], pit_window=window)
+    assert group != group_key(revised, pit_window=window)
+    with pytest.raises(WorkbenchError):
+        selection([a, revised], ["a", "c"], pit_window=window)
+    assert proofs == ["b" * 64, "e" * 64]
+    later = planned_run("late", state_source_digest="f" * 64, coverage_end="2026-01-24")
+    current = resolve_inference_pit_identity(later["source_plan"]["runtime_pit_identity"], version_tag="historical").binding
+    verified_predecessors.add("d" * 64)
+    next_window = ComparisonPitWindow(rows=rows, authority_resolver=Authority())
+    assert group_key(a, pit_window=next_window) == group_key(extended, pit_window=next_window) == group
+    assert group_key(later, pit_window=next_window) == group
+    # A change within the window changes the signature even at equal coverage.
+    current = resolve_inference_pit_identity(revised["source_plan"]["runtime_pit_identity"], version_tag="historical").binding
+    current_members = [{**current_members[0], "ts_code": "B"}]
+    changed = ComparisonPitWindow(rows=rows, authority_resolver=Authority())
+    assert group_key(revised, pit_window=changed) != group
 
 
 def test_same_execution_and_pit_but_different_prediction_source_is_not_comparable(planned_run):
@@ -243,6 +288,46 @@ _LEDGER = """
         VALUES ('v1','a','ENTER'), ('v6','b','WATCH'), ('v9','a','HOLD')
     )
 """
+
+
+@pytest.mark.skipif(os.getenv("AISTOCK_DEV_DB_E2E") != "1", reason="requires the existing DEV PostgreSQL instance")
+def test_range_run_sql_supersedes_only_the_matching_sibling():
+    from backend.services.advisory_workbench.range_comparison import RUN_SQL
+
+    fixture = """
+    WITH advisory_historical_range_batch(batch_id,supersedes_batch_id,status,canonical_batch_id) AS (
+      VALUES ('parent',NULL,'PARTIAL',NULL), ('child','parent','COMPLETED',NULL),
+        ('cancelled','parent','CANCELLED',NULL), ('queued','parent','PLANNING',NULL),
+        ('full-parent',NULL,'PARTIAL',NULL), ('full-child','full-parent','COMPLETED',NULL),
+        ('grandchild','child','COMPLETED',NULL)
+    ), source_runs(range_run_id,batch_id,package_id,research_program_id,status) AS (
+      VALUES ('p-lgb','parent','LGB','lgb','PARTIAL'), ('p-tcn','parent','TCN','tcn','COMPLETED'),
+        ('p-other','parent','LGB','other-lgb','COMPLETED'), ('p-lstm','parent','LSTM','lstm','PARTIAL'),
+        ('c-lgb','child','LGB','lgb','COMPLETED'), ('cancel-lstm','cancelled','LSTM','lstm','CANCELLED'),
+        ('g-lgb','grandchild','LGB','lgb','COMPLETED'), ('fp-a','full-parent','A','a','PARTIAL'),
+        ('fp-b','full-parent','B','b','PARTIAL'), ('fc-a','full-child','A','a','COMPLETED'),
+        ('fc-b','full-child','B','b','COMPLETED')
+    ), advisory_historical_range_run AS (
+      SELECT *, '1'::text AS package_version, 'manifest'::text AS manifest_sha256,
+        NULL::text AS source_program_id, NULL::text AS source_binding_version_id,
+        1 AS completed_day_count, '{}'::jsonb AS frozen_program_json FROM source_runs
+    ), batches AS (
+      SELECT *, DATE '2026-01-05' AS start_trade_date, DATE '2026-12-04' AS end_trade_date,
+        223 AS trade_date_count, 'days'::text AS ordered_trade_dates_hash,
+        'selection'::text AS selection_semantics_hash, 'list'::text AS list_semantics_hash
+      FROM advisory_historical_range_batch
+    ), advisory_program(program_id,program_name) AS (SELECT NULL::text,NULL::text WHERE FALSE),
+    advisory_historical_range_summary(range_run_id) AS (SELECT NULL::text WHERE FALSE)
+    """
+    # The SQL uses the production columns, with an isolated CTE in place of the
+    # actual batch/run tables. No data is inserted or changed in DEV.
+    sql = RUN_SQL.replace("app.", "").replace("advisory_historical_range_batch", "batches")
+    with closing(psycopg2.connect(**_dev_dsn())) as conn:
+        conn.set_session(readonly=True)
+        with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute(fixture + sql)
+            visible = {row["range_run_id"] for row in cursor.fetchall()}
+    assert visible == {"p-tcn", "p-other", "p-lstm", "g-lgb", "fc-a", "fc-b"}
 
 
 @pytest.mark.skipif(os.getenv("AISTOCK_DEV_DB_E2E") != "1", reason="requires the existing DEV PostgreSQL instance")

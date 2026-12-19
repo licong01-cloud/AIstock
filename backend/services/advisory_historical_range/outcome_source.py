@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -27,6 +28,51 @@ class HistoricalRangeOutcomeSourceError(RuntimeError):
         super().__init__(message)
         self.reason_code = reason_code
         self.context = context or {}
+
+
+def _database_calendar(conn_factory, start: date, end: date) -> tuple[date, ...]:
+    """Require a complete dated calendar and observed market partitions through label-as-of."""
+    with conn_factory() as conn:
+        conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT c.cal_date, c.is_trading,
+                       CASE WHEN c.is_trading THEN EXISTS (
+                         SELECT 1 FROM market.kline_daily_raw p WHERE p.trade_date=c.cal_date
+                       ) ELSE TRUE END AS market_present
+                FROM market.trading_calendar c
+                WHERE c.cal_date BETWEEN %s AND %s ORDER BY c.cal_date
+            """, (start, end))
+            rows = tuple(cur.fetchall())
+        conn.rollback()
+    expected = tuple(start + timedelta(days=offset) for offset in range((end - start).days + 1))
+    if not expected or tuple(row[0] for row in rows) != expected or any(not row[2] for row in rows):
+        raise HistoricalRangeOutcomeSourceError("ADVISORY_HR_OUTCOME_SOURCE_UNAVAILABLE",
+            "canonical DB calendar or market partition does not cover the outcome window")
+    trading = tuple(row[0] for row in rows if row[1])
+    if not trading or trading[0] != start:
+        raise HistoricalRangeOutcomeSourceError("ADVISORY_HR_OUTCOME_SOURCE_UNAVAILABLE", "invalid DB outcome start date")
+    return trading
+
+
+def freeze_database_outcome_binding(*, conn_factory, batch, label_as_of_trade_date, file_binding, file_calendar):
+    """Register a full DB pricing route only for a verified file-calendar shortfall."""
+    start = date.fromisoformat(str(batch["start_trade_date"]))
+    end = date.fromisoformat(str(batch["end_trade_date"]))
+    if label_as_of_trade_date <= file_calendar[-1]:
+        raise ValueError("database outcome fallback requires a calendar shortfall")
+    dates = _database_calendar(conn_factory, start, label_as_of_trade_date)
+    overlap = tuple(day for day in dates if file_calendar[0] <= day <= file_calendar[-1])
+    if overlap != tuple(day for day in file_calendar if start <= day <= label_as_of_trade_date):
+        raise HistoricalRangeOutcomeSourceError("ADVISORY_HR_OUTCOME_SOURCE_UNAVAILABLE", "DB and frozen file calendars differ in their overlap")
+    if label_as_of_trade_date >= end and canonical_json_sha256(
+            [day.isoformat() for day in dates if day <= end]) != batch["ordered_trade_dates_hash"]:
+        raise HistoricalRangeOutcomeSourceError("ADVISORY_HR_OUTCOME_SOURCE_UNAVAILABLE", "DB calendar differs from the frozen replay grid")
+    body = {"schema_version": "advisory_outcome_database_v1", "start_trade_date": start.isoformat(),
+            "label_as_of_trade_date": label_as_of_trade_date.isoformat(),
+            "trading_dates": [day.isoformat() for day in dates],
+            "file_binding_hash": file_binding["binding_hash"], "file_calendar_end": file_calendar[-1].isoformat()}
+    return {**body, "binding_hash": canonical_json_sha256(body)}
 
 
 class HistoricalRangeSymbolPathRequestV1(BaseModel):
@@ -105,6 +151,7 @@ class HistoricalRangeOutcomeSourceProvider:
         self._active_operation_hash: str | None = None
         self._operation_row_cache: dict[tuple[str, date, date], tuple[dict[str, Any], ...]] = {}
         self._source_revision_context: dict[str, Any] = {}
+        self._database_source_context: dict[str, Any] = {}
 
     def begin_operation(self, request_hash: str) -> None:
         """Scope historical row reuse to one exact refresh request."""
@@ -229,6 +276,8 @@ class HistoricalRangeOutcomeSourceProvider:
         }
         if self._source_revision_context:
             partition["file_source"] = self._source_revision_context
+        if self._database_source_context:
+            partition["database_source"] = self._database_source_context
         parameter_hash = canonical_json_sha256(partition)
         cutoff_hash = canonical_json_sha256({"predicate": "trade_date <= label_as_of_trade_date", "version": "r4_v1"})
         hashes = _source_partition_hashes(rows)
@@ -341,11 +390,54 @@ class HistoricalRangeOutcomeSourceProvider:
 class PostgresHistoricalRangeOutcomeSourceProvider(HistoricalRangeOutcomeSourceProvider):
     """Legacy DB adapter; file consumption never calls this adapter's SQL."""
 
-    def __init__(self, *, conn_factory: Callable[[], Any]) -> None:
+    def __init__(self, *, conn_factory: Callable[[], Any], database_source_binding: dict[str, Any] | None = None) -> None:
         super().__init__()
         if conn_factory is None:
             raise ValueError("conn_factory is required; database settings cannot be guessed")
         self._conn_factory = conn_factory
+        self._bound_calendar = None
+        if database_source_binding is not None:
+            binding = database_source_binding
+            if (binding.get("schema_version") != "advisory_outcome_database_v1"
+                    or canonical_json_sha256({k: v for k, v in binding.items() if k != "binding_hash"}) != binding.get("binding_hash")):
+                raise HistoricalRangeOutcomeSourceError("ADVISORY_HR_OUTCOME_SOURCE_REVISION_CONFLICT", "DB outcome binding differs")
+            self._bound_start = date.fromisoformat(binding["start_trade_date"])
+            self._bound_end = date.fromisoformat(binding["label_as_of_trade_date"])
+            self._bound_calendar = _database_calendar(conn_factory, self._bound_start, self._bound_end)
+            if [day.isoformat() for day in self._bound_calendar] != binding["trading_dates"]:
+                raise HistoricalRangeOutcomeSourceError("ADVISORY_HR_OUTCOME_SOURCE_REVISION_CONFLICT", "DB outcome calendar changed after registration")
+            self._database_source_context = {"adapter": binding["schema_version"], "binding_hash": binding["binding_hash"],
+                                             "calendar_sha256": canonical_json_sha256(binding["trading_dates"])}
+            self._operation_row_cache = OrderedDict()
+
+    def _load_symbol_rows_as_of(self, *, symbol, start_trade_date, end_trade_date, label_as_of_trade_date):
+        if self._bound_calendar is None:
+            return super()._load_symbol_rows_as_of(symbol=symbol, start_trade_date=start_trade_date,
+                end_trade_date=end_trade_date, label_as_of_trade_date=label_as_of_trade_date)
+        if (label_as_of_trade_date != self._bound_end or start_trade_date < self._bound_start
+                or end_trade_date > label_as_of_trade_date):
+            raise HistoricalRangeOutcomeSourceError("ADVISORY_HR_OUTCOME_SOURCE_UNAVAILABLE", "DB path exceeds registered outcome window")
+        # Read a bounded symbol window once. Check the requested path rather than
+        # pre-listing or post-horizon dates outside that subject's valuation.
+        key = (symbol.upper(), self._bound_start, self._bound_end)
+        if key not in self._operation_row_cache:
+            self._operation_row_cache[key] = self._load_symbol_rows(symbol=symbol, start_trade_date=self._bound_start,
+                                                                  end_trade_date=self._bound_end)
+            if len(self._operation_row_cache) > 512:
+                self._operation_row_cache.popitem(last=False)
+        self._operation_row_cache.move_to_end(key)
+        rows = tuple(row for row in self._operation_row_cache[key] if start_trade_date <= row["trade_date"] <= end_trade_date)
+        if tuple(row["trade_date"] for row in rows) != self._trading_dates(start_trade_date, end_trade_date):
+            raise HistoricalRangeOutcomeSourceError("ADVISORY_HR_OUTCOME_SOURCE_UNAVAILABLE", "DB symbol calendar is incomplete or duplicated")
+        for row in rows:
+            if row["suspended"]:
+                continue
+            if (any(row.get(field) is None for field in ("open_li", "high_li", "low_li", "close_li", "adj_factor", "up_limit", "down_limit"))
+                    or row["adj_factor"] <= 0 or not row["adjustment_present"] or not row["limit_present"]):
+                raise HistoricalRangeOutcomeSourceError("ADVISORY_HR_OUTCOME_SOURCE_UNAVAILABLE",
+                    "ordinary tradable stock has missing DB price, adjustment or limits",
+                    context={"symbol": symbol, "trade_date": row["trade_date"].isoformat()})
+        return rows
 
     def _load_symbol_rows(
         self,
@@ -354,6 +446,26 @@ class PostgresHistoricalRangeOutcomeSourceProvider(HistoricalRangeOutcomeSourceP
         start_trade_date: date,
         end_trade_date: date,
     ) -> tuple[dict[str, Any], ...]:
+        if self._bound_calendar is not None:
+            with self._conn_factory() as conn:
+                conn.set_session(readonly=True, autocommit=False)
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute("""
+                        SELECT c.cal_date AS trade_date, price.open_li, price.high_li, price.low_li, price.close_li,
+                               adjustment.adj_factor, (adjustment.adj_factor IS NOT NULL) AS adjustment_present,
+                               EXISTS (SELECT 1 FROM market.suspend_d s WHERE s.ts_code=%s AND s.trade_date=c.cal_date
+                                   AND s.suspend_type='S' AND (s.suspend_timing IS NULL OR trim(s.suspend_timing)='')) AS suspended,
+                               limits.up_limit, limits.down_limit,
+                               (limits.up_limit IS NOT NULL AND limits.down_limit IS NOT NULL) AS limit_present
+                        FROM market.trading_calendar c
+                        LEFT JOIN market.kline_daily_raw price ON price.ts_code=%s AND price.trade_date=c.cal_date
+                        LEFT JOIN market.adj_factor adjustment ON adjustment.ts_code=%s AND adjustment.trade_date=c.cal_date
+                        LEFT JOIN market.stk_limit limits ON limits.ts_code=%s AND limits.trade_date=c.cal_date
+                        WHERE c.is_trading=TRUE AND c.cal_date BETWEEN %s AND %s ORDER BY c.cal_date
+                    """, (symbol.upper(), symbol.upper(), symbol.upper(), symbol.upper(), start_trade_date, end_trade_date))
+                    rows = tuple(dict(row) for row in cur.fetchall())
+                conn.rollback()
+            return rows
         with self._conn_factory() as conn:
             conn.set_session(readonly=True, autocommit=False)
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -451,6 +563,8 @@ class PostgresHistoricalRangeOutcomeSourceProvider(HistoricalRangeOutcomeSourceP
         )
 
     def _trading_dates(self, start: date, end: date) -> tuple[date, ...]:
+        if self._bound_calendar is not None:
+            return tuple(day for day in self._bound_calendar if start <= day <= end)
         with self._conn_factory() as conn:
             conn.set_session(readonly=True, autocommit=False)
             with conn.cursor() as cur:
