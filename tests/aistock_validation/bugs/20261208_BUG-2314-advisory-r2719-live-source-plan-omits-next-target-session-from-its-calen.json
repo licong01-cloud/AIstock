@@ -37,19 +37,19 @@
   "expected": "Official target and decision calendar metadata resolve without reading target-day prices; frozen input window remains at cutoff.",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261208_BUG-2314-advisory-r2719-live-source-plan-omits-next-target-session-from-its-calen.json",
       "backend/services/advisory_account_decision/source_plan.py",
       "backend/services/data_integrity/consumers.py",
-      "backend/tests/advisory_model_first/test_account_live_source_plan.py"
+      "backend/tests/advisory_model_first/test_account_live_source_plan.py",
+      "tests/aistock_validation/bugs/20261208_BUG-2314-advisory-r2719-live-source-plan-omits-next-target-session-from-its-calen.json"
     ],
     "added_files": [
       "backend/tests/advisory_model_first/test_account_live_source_plan.py"
     ],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261208_BUG-2314-advisory-r2719-live-source-plan-omits-next-target-session-from-its-calen.json",
       "backend/services/advisory_account_decision/source_plan.py",
       "backend/services/data_integrity/consumers.py",
-      "backend/tests/advisory_model_first/test_account_live_source_plan.py"
+      "backend/tests/advisory_model_first/test_account_live_source_plan.py",
+      "tests/aistock_validation/bugs/20261208_BUG-2314-advisory-r2719-live-source-plan-omits-next-target-session-from-its-calen.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -103,8 +103,8 @@
   },
   "first_seen_at": "2026-12-08T03:30:07.912820Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "36b0e6d431152483ddaf267566baa954b30a279a",
+  "fixed_at": "2026-12-08T03:43:27Z",
   "github_issue_number": 7576,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7576",
   "last_seen_at": "2026-12-08T03:30:07.912820Z",
@@ -112,6 +112,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7577",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -138,6 +139,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -149,7 +151,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2314",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "4d682d7d343b47cb",
+    "recorded_at": "2026-12-08T03:44:07.184407Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "3d595f3822da4a1aa3a182d8f8814de90ea83dc1",
+    "source_merge_commit": "36b0e6d431152483ddaf267566baa954b30a279a",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7577",
+    "validation_evidence": [
+      "validation-receipt: id=d8558285927d5357 commit=3d595f3822da4a1aa3a182d8f8814de90ea83dc1 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`",
+      "validation-receipt: id=2699cb95bb032948 commit=3d595f3822da4a1aa3a182d8f8814de90ea83dc1 kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/advisory_model_first/test_account_live_source_plan.py backend/tests/advisory_account_decision/test_service_contracts.py backend/tests/advisory_account_decision/test_forward.py -q` result=`17 passed; dependency regressions 2 passed; lint/compile passed; fresh process actual full source-window binding PASS`"
+    ],
+    "validation_evidence_digest": "4e189f879fee6f20db500cdf8e22d40435acddb0f13c701930121167d87d22f9"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "advisory"
   ],
@@ -158,6 +182,10 @@
     "fingerprint": "0f73eee9084b9098d7470eb7",
     "source_event_id": "FE-20261208-0f73eee9084b"
   },
+  "validation_evidence": [
+    "validation-receipt: id=d8558285927d5357 commit=3d595f3822da4a1aa3a182d8f8814de90ea83dc1 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`",
+    "validation-receipt: id=2699cb95bb032948 commit=3d595f3822da4a1aa3a182d8f8814de90ea83dc1 kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/advisory_model_first/test_account_live_source_plan.py backend/tests/advisory_account_decision/test_service_contracts.py backend/tests/advisory_account_decision/test_forward.py -q` result=`17 passed; dependency regressions 2 passed; lint/compile passed; fresh process actual full source-window binding PASS`"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
