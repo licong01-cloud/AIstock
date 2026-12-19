@@ -36,17 +36,17 @@
   "expected": "Normal symbols without events remain non-suspended using queried absence evidence; actual events use shared projection and unknown states block.",
   "file_scope_contract": {
     "actual_changed_files": [
-      "tests/aistock_validation/bugs/20261208_BUG-2315-advisory-native-signal-market-marks-crash-for-symbols-without-suspension.json",
       "backend/services/advisory_program.py",
-      "backend/tests/advisory_model_first/test_signal_market_mark_suspension.py"
+      "backend/tests/advisory_model_first/test_signal_market_mark_suspension.py",
+      "tests/aistock_validation/bugs/20261208_BUG-2315-advisory-native-signal-market-marks-crash-for-symbols-without-suspension.json"
     ],
     "added_files": [
       "backend/tests/advisory_model_first/test_signal_market_mark_suspension.py"
     ],
     "changed_files": [
-      "tests/aistock_validation/bugs/20261208_BUG-2315-advisory-native-signal-market-marks-crash-for-symbols-without-suspension.json",
       "backend/services/advisory_program.py",
-      "backend/tests/advisory_model_first/test_signal_market_mark_suspension.py"
+      "backend/tests/advisory_model_first/test_signal_market_mark_suspension.py",
+      "tests/aistock_validation/bugs/20261208_BUG-2315-advisory-native-signal-market-marks-crash-for-symbols-without-suspension.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -98,8 +98,8 @@
   },
   "first_seen_at": "2026-12-08T03:50:58.295012Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "f0a03bfcc623f941528d01e22df6ef12895d8154",
+  "fixed_at": "2026-12-08T03:59:23Z",
   "github_issue_number": 7579,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7579",
   "last_seen_at": "2026-12-08T03:50:58.295012Z",
@@ -107,6 +107,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7580",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -133,6 +134,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -144,7 +146,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2315",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "5f18e51a54163357",
+    "recorded_at": "2026-12-08T03:59:58.010894Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "a10329d3417c672f750e5077abc79e176f8baaa1",
+    "source_merge_commit": "f0a03bfcc623f941528d01e22df6ef12895d8154",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7580",
+    "validation_evidence": [
+      "validation-receipt: id=5b070691243c3810 commit=a10329d3417c672f750e5077abc79e176f8baaa1 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`",
+      "validation-receipt: id=e5a9f32a847a72ef commit=a10329d3417c672f750e5077abc79e176f8baaa1 kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/advisory_model_first/test_signal_market_mark_suspension.py -q` result=`5 passed; ruff/compile passed; actual 4949-symbol read-only marks PASS`"
+    ],
+    "validation_evidence_digest": "00cee09da3d47d11d996857944c19713831bb2106c8ae9329774b5258f67afc0"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "advisory"
   ],
@@ -153,6 +177,10 @@
     "fingerprint": "0511b642d40b2c07e719cf96",
     "source_event_id": "FE-20261208-0511b642d40b"
   },
+  "validation_evidence": [
+    "validation-receipt: id=5b070691243c3810 commit=a10329d3417c672f750e5077abc79e176f8baaa1 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`",
+    "validation-receipt: id=e5a9f32a847a72ef commit=a10329d3417c672f750e5077abc79e176f8baaa1 kind=pytest plan=direct status=passed command=`python -m pytest backend/tests/advisory_model_first/test_signal_market_mark_suspension.py -q` result=`5 passed; ruff/compile passed; actual 4949-symbol read-only marks PASS`"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
