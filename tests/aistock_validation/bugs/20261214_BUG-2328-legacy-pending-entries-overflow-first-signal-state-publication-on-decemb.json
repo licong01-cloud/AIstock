@@ -88,8 +88,8 @@
   },
   "first_seen_at": "2026-12-14T10:38:46.847615Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "b86fdd17371b1ff78b70eedabefa7d9e9b60fd5c",
+  "fixed_at": "2026-12-14T17:02:06Z",
   "github_issue_number": 7620,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7620",
   "last_seen_at": "2026-12-14T10:38:46.847615Z",
@@ -97,6 +97,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7624",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -121,6 +122,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -132,7 +134,28 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2328",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "9e9a9482f6962318",
+    "recorded_at": "2026-12-14T17:25:35.028305Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "bd8326ad19e199321745a721ea95ce262bf6c13d",
+    "source_merge_commit": "b86fdd17371b1ff78b70eedabefa7d9e9b60fd5c",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7624",
+    "validation_evidence": [
+      "GitHub AIstock CI SUCCESS (l0); test_signal_recommendation_lifecycle.py 9 passed; CODE_AUDITOR R1 PASS"
+    ],
+    "validation_evidence_digest": "a420eac5938d42fd4f66b6fd1f792bb06d44e8ae3975a0d757e6c61b936f3b74"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "watchlist"
   ],
@@ -141,6 +164,9 @@
     "fingerprint": "457d450f5f49e00b523c30ed",
     "source_event_id": "FE-20261214-457d450f5f49"
   },
+  "validation_evidence": [
+    "GitHub AIstock CI SUCCESS (l0); test_signal_recommendation_lifecycle.py 9 passed; CODE_AUDITOR R1 PASS"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
