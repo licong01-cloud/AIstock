@@ -8,6 +8,7 @@ approved state machines only.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -143,20 +144,27 @@ class _ReadOnlyList(list):
 
 def sealed_json_view(value: Any) -> Any:
     """Seal nested JSON without changing lists, numbers or canonical identity."""
+    if type(value) in (str, int, bool, float) or value is None:
+        return value
     if isinstance(value, (_ReadOnlyDict, _ReadOnlyList)):
         return value
     if isinstance(value, dict):
-        return _ReadOnlyDict({key: sealed_json_view(item) for key, item in value.items()})
+        return _ReadOnlyDict({key: item if type(item) in (str, int, bool, float) or item is None
+                              else sealed_json_view(item) for key, item in value.items()})
     if isinstance(value, list):
-        return _ReadOnlyList(sealed_json_view(item) for item in value)
+        return _ReadOnlyList(item if type(item) in (str, int, bool, float) or item is None
+                             else sealed_json_view(item) for item in value)
     if isinstance(value, tuple):
         return tuple(sealed_json_view(item) for item in value)
     return value
 
 
+_SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+
+
 def require_sha256(value: str, *, field_name: str) -> str:
     normalized = str(value or "").strip().lower()
-    if len(normalized) != 64 or any(character not in "0123456789abcdef" for character in normalized):
+    if _SHA256_PATTERN.fullmatch(normalized) is None:
         raise ValueError(f"{field_name} must be a 64-character lowercase sha256")
     return normalized
 

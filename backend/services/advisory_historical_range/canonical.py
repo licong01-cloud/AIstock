@@ -16,6 +16,30 @@ class HistoricalRangeCanonicalJSONError(ValueError):
     """Phase 1R canonical serializer rejected a non-deterministic value."""
 
 
+_JSON_SCALAR_TYPES = {str, int, bool, type(None)}
+
+
+def _is_plain_json_tree(value: Any) -> bool:
+    """Recognize values already in the canonical JSON representation."""
+    kind = type(value)
+    if kind in _JSON_SCALAR_TYPES:
+        return True
+    if kind is dict:
+        if set(map(type, value)) - {str}:
+            return False
+        children = value.values()
+    elif kind is list or kind is tuple:
+        children = value
+    else:
+        return False
+    child_types = set(map(type, children))
+    if child_types <= _JSON_SCALAR_TYPES:
+        return True
+    if child_types - _JSON_SCALAR_TYPES - {dict, list, tuple}:
+        return False
+    return all(_is_plain_json_tree(child) for child in children if type(child) not in _JSON_SCALAR_TYPES)
+
+
 def _decimal_scale_for_key(key: str | None) -> int:
     normalized = (key or "").lower()
     if "price" in normalized or normalized.endswith("_px"):
@@ -45,9 +69,11 @@ def _normalize(value: Any, *, key: str | None, sorted_mappings: bool) -> Any:
         return value
     if kind is dict:
         items = sorted(value.items(), key=lambda item: str(item[0])) if sorted_mappings else value.items()
-        return {str(k): _normalize(v, key=str(k), sorted_mappings=sorted_mappings) for k, v in items}
+        return {str(k): v if type(v) in (str, int, bool) or v is None
+                else _normalize(v, key=str(k), sorted_mappings=sorted_mappings) for k, v in items}
     if kind is list or kind is tuple:
-        return [_normalize(item, key=key, sorted_mappings=sorted_mappings) for item in value]
+        return [item if type(item) in (str, int, bool) or item is None
+                else _normalize(item, key=key, sorted_mappings=sorted_mappings) for item in value]
     if isinstance(value, BaseModel):
         return _normalize(value.model_dump(mode="python", exclude_none=False),
                           key=key, sorted_mappings=sorted_mappings)
@@ -66,9 +92,11 @@ def _normalize(value: Any, *, key: str | None, sorted_mappings: bool) -> Any:
         return value.isoformat()
     if isinstance(value, dict):
         items = sorted(value.items(), key=lambda item: str(item[0])) if sorted_mappings else value.items()
-        return {str(k): _normalize(v, key=str(k), sorted_mappings=sorted_mappings) for k, v in items}
+        return {str(k): v if type(v) in (str, int, bool) or v is None
+                else _normalize(v, key=str(k), sorted_mappings=sorted_mappings) for k, v in items}
     if isinstance(value, (list, tuple)):
-        return [_normalize(item, key=key, sorted_mappings=sorted_mappings) for item in value]
+        return [item if type(item) in (str, int, bool) or item is None
+                else _normalize(item, key=key, sorted_mappings=sorted_mappings) for item in value]
     if isinstance(value, set):
         normalized = [_normalize(item, key=key, sorted_mappings=sorted_mappings) for item in value]
         return sorted(normalized, key=canonical_json_text)
@@ -78,7 +106,9 @@ def _normalize(value: Any, *, key: str | None, sorted_mappings: bool) -> Any:
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
-    normalized = _normalize(payload, key=None, sorted_mappings=False)
+    # A verified artifact's JSON primitives have already been normalized.
+    # Reuse that tree only when every key and leaf meets the same contract.
+    normalized = payload if _is_plain_json_tree(payload) else _normalize(payload, key=None, sorted_mappings=False)
     try:
         # All decimals/floats have already been normalized by the historical
         # contract. orjson only encodes and sorts the same primitives.
