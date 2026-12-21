@@ -20,7 +20,7 @@ from typing import Any
 
 import psycopg2.extras
 
-from backend.services.advisory_historical_range.canonical import canonical_json_sha256, canonicalize
+from backend.services.advisory_historical_range.canonical import canonical_json_sha256, canonical_json_text, canonicalize
 from backend.services.advisory_historical_range.artifact_store import HistoricalRangeArtifactStore
 from backend.services.advisory_historical_range.source_roles import select_day_source_roles
 from backend.services.advisory_historical_range.models import (
@@ -295,8 +295,10 @@ class PostgresHistoricalRangeRepository:
         self._artifact_store = artifact_store
         self._verified_success_days: OrderedDict[str, HistoricalRangeSuccessfulDayAnchor] = OrderedDict()
         self._success_day_lock = RLock()
-        self._validated_upstream_closures: OrderedDict[tuple, tuple] = OrderedDict()
-        self._outcome_subject_identities: OrderedDict[tuple[str, str, str], tuple[str, str, str | None]] = OrderedDict()
+        self._validated_upstream_closures: OrderedDict[tuple, tuple] = getattr(
+            artifact_store, "outcome_closure_cache", OrderedDict(),
+        )
+        self._outcome_subject_identities: OrderedDict[tuple[str, str, HistoricalRangeArtifactRefV1], tuple[str, str, str | None]] = OrderedDict()
 
     def find_existing_source_planning_batch(
         self, *, request, accept_previous_database_default: bool = False,
@@ -4577,6 +4579,9 @@ class PostgresHistoricalRangeRepository:
         )
         if outcome_envelope.producer_contract_version != fact.outcome_contract_version:
             raise ValueError("outcome artifact contract version differs from durable fact")
+        remember = getattr(self._artifact_store, "remember_typed_root", None)
+        if remember is not None:
+            remember(fact.outcome_artifact_ref)
 
     def append_outcome(self, fact: HistoricalRangeOutcomeFactV1) -> bool:
         return self.append_outcomes((fact,))[0]
@@ -4590,20 +4595,13 @@ class PostgresHistoricalRangeRepository:
         identities = tuple((item.outcome_logical_id, item.outcome_input_hash) for item in ordered)
         if len(identities) != len(set(identities)):
             raise ValueError("outcome append slice contains duplicate exact identities")
+        self._preload_outcome_subject_identities(ordered)
         for fact in ordered:
             self._validate_outcome_artifact(fact)
         with self._conn_factory() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                return tuple(self._append_outcome_with_cursor(cur=cur, fact=fact) for fact in ordered)
-
-    def _append_outcome_with_cursor(
-        self,
-        *,
-        cur: Any,
-        fact: HistoricalRangeOutcomeFactV1,
-    ) -> bool:
-        cur.execute(
-            """
+                inserted_rows = psycopg2.extras.execute_values(
+                    cur, """
                     INSERT INTO app.advisory_historical_range_outcome (
                         outcome_version_id, outcome_logical_id, outcome_version,
                         subject_type, subject_id, projection, evaluation_window_type,
@@ -4619,72 +4617,79 @@ class PostgresHistoricalRangeRepository:
                         calculation_evidence_ref, calculation_evidence_hash,
                         outcome_artifact_ref, outcome_artifact_hash,
                         outcome_json, outcome_content_hash
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s, %s, %s
+                    ) VALUES %s
+                    ON CONFLICT DO NOTHING RETURNING outcome_version_id
+                    """,
+                    [self._outcome_insert_values(fact) for fact in ordered],
+                    page_size=len(ordered), fetch=True,
+                )
+                inserted = {row["outcome_version_id"] for row in inserted_rows}
+                logical_ids, input_hashes = zip(*identities, strict=True)
+                cur.execute("""
+                    SELECT outcome.outcome_logical_id, outcome.outcome_version_id, outcome.outcome_version,
+                           outcome.outcome_content_hash, outcome.outcome_input_hash, outcome.source_revision_set_hash,
+                           outcome.outcome_artifact_ref, outcome.outcome_artifact_hash
+                    FROM UNNEST(%s::text[], %s::text[]) AS requested(logical_id, input_hash)
+                    JOIN app.advisory_historical_range_outcome outcome
+                      ON outcome.outcome_logical_id = requested.logical_id
+                     AND outcome.outcome_input_hash = requested.input_hash
+                """, (list(logical_ids), list(input_hashes)))
+                by_identity = {(row["outcome_logical_id"], row["outcome_input_hash"]): row for row in cur.fetchall()}
+                for fact in ordered:
+                    self._verify_outcome_insert_readback(
+                        fact, by_identity.get((fact.outcome_logical_id, fact.outcome_input_hash)),
                     )
-                    ON CONFLICT DO NOTHING
-                    """,
-            (
-                fact.outcome_version_id,
-                fact.outcome_logical_id,
-                fact.outcome_version,
-                fact.subject_type.value,
-                fact.subject_id,
-                fact.projection.value,
-                fact.evaluation_window_type.value,
-                fact.horizon_trade_days,
-                fact.historical_range_policy_bundle_hash,
-                fact.outcome_input_hash,
-                fact.revision_reason.value,
-                fact.producer_code_hash,
-                fact.outcome_contract_version,
-                fact.historical_range_policy_bundle_hash,
-                fact.source_revision_set_hash,
-                fact.predecessor_outcome_version_id,
-                fact.predecessor_outcome_hash,
-                psycopg2.extras.Json(fact.revision_evidence_ref.model_dump(mode="json"))
-                if fact.revision_evidence_ref is not None
-                else None,
-                fact.revision_evidence_hash,
-                fact.maturity_status.value,
-                fact.label_as_of_trade_date,
-                fact.next_refresh_trade_date,
-                psycopg2.extras.Json(fact.entry_execution_evidence_json)
-                if fact.entry_execution_evidence_json is not None
-                else None,
-                psycopg2.extras.Json(fact.exit_execution_evidence_json)
-                if fact.exit_execution_evidence_json is not None
-                else None,
-                fact.benchmark_hash,
-                fact.cost_policy_hash,
-                fact.corporate_action_hash,
-                psycopg2.extras.Json(fact.calculation_evidence_ref.model_dump(mode="json"))
-                if fact.calculation_evidence_ref is not None
-                else None,
-                fact.calculation_evidence_ref.semantic_content_hash
-                if fact.calculation_evidence_ref is not None
-                else None,
-                psycopg2.extras.Json(fact.outcome_artifact_ref.model_dump(mode="json")),
-                fact.outcome_artifact_ref.semantic_content_hash,
-                psycopg2.extras.Json(fact.outcome_json),
-                fact.outcome_content_hash,
-            ),
+                return tuple(fact.outcome_version_id not in inserted for fact in ordered)
+
+    @staticmethod
+    def _outcome_insert_values(fact: HistoricalRangeOutcomeFactV1) -> tuple:
+        return (
+            fact.outcome_version_id,
+            fact.outcome_logical_id,
+            fact.outcome_version,
+            fact.subject_type.value,
+            fact.subject_id,
+            fact.projection.value,
+            fact.evaluation_window_type.value,
+            fact.horizon_trade_days,
+            fact.historical_range_policy_bundle_hash,
+            fact.outcome_input_hash,
+            fact.revision_reason.value,
+            fact.producer_code_hash,
+            fact.outcome_contract_version,
+            fact.historical_range_policy_bundle_hash,
+            fact.source_revision_set_hash,
+            fact.predecessor_outcome_version_id,
+            fact.predecessor_outcome_hash,
+            psycopg2.extras.Json(fact.revision_evidence_ref.model_dump(mode="json"))
+            if fact.revision_evidence_ref is not None
+            else None,
+            fact.revision_evidence_hash,
+            fact.maturity_status.value,
+            fact.label_as_of_trade_date,
+            fact.next_refresh_trade_date,
+            psycopg2.extras.Json(fact.entry_execution_evidence_json)
+            if fact.entry_execution_evidence_json is not None
+            else None,
+            psycopg2.extras.Json(fact.exit_execution_evidence_json)
+            if fact.exit_execution_evidence_json is not None
+            else None,
+            fact.benchmark_hash,
+            fact.cost_policy_hash,
+            fact.corporate_action_hash,
+            psycopg2.extras.Json(fact.calculation_evidence_ref.model_dump(mode="json"))
+            if fact.calculation_evidence_ref is not None
+            else None,
+            fact.calculation_evidence_ref.semantic_content_hash
+            if fact.calculation_evidence_ref is not None
+            else None,
+            psycopg2.extras.Json(fact.outcome_artifact_ref.model_dump(mode="json")),
+            fact.outcome_artifact_ref.semantic_content_hash,
+            psycopg2.extras.Json(fact.outcome_json),
+            fact.outcome_content_hash,
         )
-        inserted = cur.rowcount == 1
-        cur.execute(
-            """
-                    SELECT outcome_version_id, outcome_version, outcome_content_hash,
-                           outcome_input_hash, source_revision_set_hash,
-                           outcome_artifact_ref, outcome_artifact_hash
-                    FROM app.advisory_historical_range_outcome
-                    WHERE outcome_logical_id = %s
-                      AND outcome_input_hash = %s
-                    """,
-            (fact.outcome_logical_id, fact.outcome_input_hash),
-        )
-        row = cur.fetchone()
+
+    def _verify_outcome_insert_readback(self, fact: HistoricalRangeOutcomeFactV1, row: Mapping[str, Any] | None) -> None:
         if (
             row is None
             or row["outcome_version_id"] != fact.outcome_version_id
@@ -4701,7 +4706,6 @@ class PostgresHistoricalRangeRepository:
                 outcome_logical_id=fact.outcome_logical_id,
                 outcome_version=fact.outcome_version,
             )
-        return not inserted
 
     def append_summary(self, fact: HistoricalRangeSummaryFactV1) -> bool:
         range_run_id, resolved_request_hash = self._get_run_artifact_identity(fact.range_run_id)
@@ -4722,6 +4726,9 @@ class PostgresHistoricalRangeRepository:
             expected_payload=fact.summary_json,
             exact_upstream_refs=expected_summary_upstream,
         )
+        remember = getattr(self._artifact_store, "remember_typed_root", None)
+        if remember is not None:
+            remember(fact.summary_artifact_ref)
         with self._conn_factory() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
@@ -4802,6 +4809,47 @@ class PostgresHistoricalRangeRepository:
                 row = cur.fetchone()
             conn.rollback()
         return self._outcome_fact_from_row(row) if row is not None else None
+
+    def load_latest_outcomes(self, outcome_logical_ids: Sequence[str]) -> dict[str, HistoricalRangeOutcomeFactV1]:
+        keys = sorted(set(outcome_logical_ids))
+        if not keys:
+            return {}
+        with self._conn_factory() as conn:
+            conn.set_session(readonly=True, autocommit=False)
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT DISTINCT ON (outcome_logical_id) *
+                    FROM app.advisory_historical_range_outcome
+                    WHERE outcome_logical_id = ANY(%s)
+                    ORDER BY outcome_logical_id, outcome_version DESC
+                """, (keys,))
+                rows = cur.fetchall()
+            conn.rollback()
+        return {str(row["outcome_logical_id"]): self._outcome_fact_from_row(row) for row in rows}
+
+    def find_outcomes_by_inputs(
+        self, identities: Sequence[tuple[str, str]],
+    ) -> dict[tuple[str, str], HistoricalRangeOutcomeFactV1]:
+        keys = sorted(set(identities))
+        if not keys:
+            return {}
+        for _, input_hash in keys:
+            require_sha256(input_hash, field_name="outcome_input_hash")
+        logical_ids, input_hashes = zip(*keys, strict=True)
+        with self._conn_factory() as conn:
+            conn.set_session(readonly=True, autocommit=False)
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT outcome.*
+                    FROM UNNEST(%s::text[], %s::text[]) AS requested(logical_id, input_hash)
+                    JOIN app.advisory_historical_range_outcome outcome
+                      ON outcome.outcome_logical_id = requested.logical_id
+                     AND outcome.outcome_input_hash = requested.input_hash
+                """, (list(logical_ids), list(input_hashes)))
+                rows = cur.fetchall()
+            conn.rollback()
+        return {(str(row["outcome_logical_id"]), str(row["outcome_input_hash"])):
+                self._outcome_fact_from_row(row) for row in rows}
 
     def find_outcome_by_input(
         self,
@@ -5002,79 +5050,66 @@ class PostgresHistoricalRangeRepository:
         return tuple(self._outcome_fact_from_row(row) for row in rows)
 
     def list_outcomes_for_summary(
-        self,
-        *,
-        range_run_id: str,
-        label_as_of_trade_date: date,
+        self, *, range_run_id: str, label_as_of_trade_date: date,
     ) -> tuple[HistoricalRangeOutcomeFactV1, ...]:
         """Read the deterministic latest outcome version for each logical identity."""
+        return tuple(self.iter_outcomes_for_summary(
+            range_run_id=range_run_id, label_as_of_trade_date=label_as_of_trade_date,
+        ))
 
+    def iter_outcomes_for_summary(
+        self, *, range_run_id: str, label_as_of_trade_date: date, page_size: int = 256,
+    ):
+        """One scoped latest-version query, streamed in deterministic logical-ID order."""
+        if page_size < 1:
+            raise ValueError("summary outcome page size must be positive")
         with self._conn_factory() as conn:
-            conn.set_session(readonly=True, autocommit=False)
-            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                cur.execute(
-                    """
-                    WITH scoped AS (
-                        SELECT outcome.*,
-                               CASE outcome.subject_type
-                                   WHEN 'CANDIDATE' THEN (
-                                       SELECT day.range_run_id
-                                       FROM app.advisory_historical_range_candidate candidate
-                                       JOIN app.advisory_historical_range_day_run day
-                                         ON day.day_run_id = candidate.day_run_id
-                                       WHERE candidate.candidate_id = outcome.subject_id
-                                         AND candidate.artifact_ref = outcome.outcome_json->'subject_ref'
-                                   )
-                                   WHEN 'EPISODE' THEN (
-                                       SELECT episode.range_run_id
-                                       FROM app.advisory_historical_range_episode_snapshot episode
-                                       JOIN app.advisory_historical_range_list_version list
-                                         ON list.list_version_id = episode.list_version_id
-                                       JOIN app.advisory_historical_range_day_run day
-                                         ON day.day_run_id = list.day_run_id
-                                       WHERE episode.episode_id = outcome.subject_id
-                                         AND day.day_receipt_ref = outcome.outcome_json->'subject_ref'
-                                   )
-                                   WHEN 'LIST_VERSION' THEN (
-                                       SELECT list.range_run_id
-                                       FROM app.advisory_historical_range_list_version list
-                                       JOIN app.advisory_historical_range_day_run day
-                                         ON day.day_run_id = list.day_run_id
-                                       WHERE list.list_version_id = outcome.subject_id
-                                         AND day.day_receipt_ref = outcome.outcome_json->'subject_ref'
-                                   )
-                                   WHEN 'RANGE' THEN (
-                                       SELECT run.range_run_id
-                                       FROM app.advisory_historical_range_run run
-                                       WHERE run.range_run_id = outcome.subject_id
-                                         AND run.final_receipt_ref = outcome.outcome_json->'subject_ref'
-                                   )
-                               END AS resolved_range_run_id
-                        FROM app.advisory_historical_range_outcome outcome
-                    )
-                    , ranked AS (
-                        SELECT scoped.*,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY scoped.outcome_logical_id
-                                   ORDER BY scoped.outcome_version DESC
-                               ) AS version_rank
+            conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
+            try:
+                with conn.cursor(name="ahr_summary_outcomes", cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.itersize = page_size
+                    cur.execute("""
+                        WITH subjects AS (
+                            SELECT 'CANDIDATE' AS subject_type, candidate.candidate_id AS subject_id, candidate.artifact_ref AS subject_ref
+                            FROM app.advisory_historical_range_day_run day
+                            JOIN app.advisory_historical_range_candidate candidate ON candidate.day_run_id=day.day_run_id
+                            WHERE day.range_run_id=%s
+                            UNION ALL
+                            SELECT 'EPISODE', episode.episode_id, day.day_receipt_ref
+                            FROM app.advisory_historical_range_episode_snapshot episode
+                            JOIN app.advisory_historical_range_list_version list ON list.list_version_id=episode.list_version_id
+                            JOIN app.advisory_historical_range_day_run day ON day.day_run_id=list.day_run_id
+                            WHERE episode.range_run_id=%s
+                            UNION ALL
+                            SELECT 'LIST_VERSION', list.list_version_id, day.day_receipt_ref
+                            FROM app.advisory_historical_range_list_version list
+                            JOIN app.advisory_historical_range_day_run day ON day.day_run_id=list.day_run_id
+                            WHERE list.range_run_id=%s
+                            UNION ALL
+                            SELECT 'RANGE', run.range_run_id, run.final_receipt_ref
+                            FROM app.advisory_historical_range_run run WHERE run.range_run_id=%s
+                        ), scoped AS (
+                            SELECT outcome.*,
+                                   COUNT(*) OVER (PARTITION BY outcome.outcome_version_id) AS subject_match_count
+                            FROM subjects
+                            JOIN app.advisory_historical_range_outcome outcome
+                              ON outcome.subject_type=subjects.subject_type
+                             AND outcome.subject_id=subjects.subject_id
+                             AND outcome.outcome_json->'subject_ref'=subjects.subject_ref
+                            WHERE outcome.label_as_of_trade_date IS NULL
+                               OR outcome.label_as_of_trade_date <= %s
+                        )
+                        SELECT DISTINCT ON (outcome_logical_id) *,
+                               MAX(subject_match_count) OVER (PARTITION BY outcome_logical_id) AS max_subject_match_count
                         FROM scoped
-                        WHERE scoped.resolved_range_run_id = %s
-                          AND (
-                              scoped.label_as_of_trade_date IS NULL
-                              OR scoped.label_as_of_trade_date <= %s
-                          )
-                    )
-                    SELECT *
-                    FROM ranked
-                    WHERE ranked.version_rank = 1
-                    ORDER BY outcome_logical_id, outcome_version
-                    """,
-                    (range_run_id, label_as_of_trade_date),
-                )
-                rows = tuple(cur.fetchall())
-            conn.rollback()
-        return tuple(self._outcome_fact_from_row(row) for row in rows)
+                        ORDER BY outcome_logical_id, outcome_version DESC
+                    """, (range_run_id,)*4 + (label_as_of_trade_date,))
+                    for row in cur:
+                        if int(row["max_subject_match_count"]) != 1:
+                            raise ValueError("summary outcome subject ref is ambiguous")
+                        yield self._outcome_fact_from_row(row)
+            finally:
+                conn.rollback()
 
     def list_child_outcomes_for_aggregate(self, *, work_item: Any) -> tuple[HistoricalRangeOutcomeFactV1, ...]:
         return self.list_child_outcomes_for_identity(
@@ -5442,6 +5477,98 @@ class PostgresHistoricalRangeRepository:
             raise self._repository_error("operation does not exist", operation_id=operation_id)
         return HistoricalRangeOperationType(str(row["operation_type"]))
 
+    _OUTCOME_SUBJECT_RELATIONS = {
+        "CANDIDATE": (
+            "app.advisory_historical_range_candidate AS subject "
+            "JOIN app.advisory_historical_range_day_run AS day ON day.day_run_id = subject.day_run_id",
+            "subject.candidate_id",
+            "day.range_run_id",
+            "day.day_run_id",
+            "subject.artifact_ref",
+        ),
+        "EPISODE": (
+            "app.advisory_historical_range_episode_snapshot AS subject "
+            "JOIN app.advisory_historical_range_list_version AS list ON list.list_version_id = subject.list_version_id "
+            "JOIN app.advisory_historical_range_day_run AS day ON day.day_run_id = list.day_run_id",
+            "subject.episode_id",
+            "day.range_run_id",
+            "day.day_run_id",
+            "day.day_receipt_ref",
+        ),
+        "LIST_VERSION": (
+            "app.advisory_historical_range_list_version AS subject "
+            "JOIN app.advisory_historical_range_day_run AS day ON day.day_run_id = subject.day_run_id",
+            "subject.list_version_id",
+            "day.range_run_id",
+            "day.day_run_id",
+            "day.day_receipt_ref",
+        ),
+        "RANGE": (
+            "app.advisory_historical_range_run AS subject",
+            "subject.range_run_id",
+            "subject.range_run_id",
+            "NULL::TEXT",
+            "subject.final_receipt_ref",
+        ),
+    }
+
+    def _preload_outcome_subject_identities(self, facts: Sequence[HistoricalRangeOutcomeFactV1]) -> None:
+        keys = tuple(dict.fromkeys(
+            (fact.subject_type.value, fact.subject_id, fact.validated_artifact.subject_ref)
+            for fact in facts
+        ))
+        missing = tuple(key for key in keys if key not in self._outcome_subject_identities)
+        if not missing:
+            return
+        queries = []
+        for subject_type, relation in self._OUTCOME_SUBJECT_RELATIONS.items():
+            from_sql, key_sql, range_sql, day_sql, ref_sql = relation
+            queries.append(f"""
+                SELECT requested.ordinality, {range_sql} AS range_run_id, {day_sql} AS day_run_id,
+                       batch.request_payload_sha256
+                FROM {from_sql}
+                JOIN requested ON requested.subject_type='{subject_type}'
+                  AND requested.subject_id={key_sql} AND requested.subject_ref::jsonb={ref_sql}
+                JOIN app.advisory_historical_range_run AS run ON run.range_run_id={range_sql}
+                JOIN app.advisory_historical_range_batch AS batch ON batch.batch_id=run.batch_id
+            """)
+        subject_types, subject_ids, refs = zip(*missing, strict=True)
+        with self._conn_factory() as conn:
+            conn.set_session(readonly=True, autocommit=False)
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("""
+                    WITH requested AS (
+                        SELECT * FROM UNNEST(%s::text[], %s::text[], %s::text[]) WITH ORDINALITY
+                            AS keys(subject_type, subject_id, subject_ref, ordinality)
+                    )
+                """ + " UNION ALL ".join(queries), (
+                    list(subject_types), list(subject_ids),
+                    [canonical_json_text(ref.model_dump(mode="json")) for ref in refs],
+                ))
+                rows = cur.fetchall()
+            conn.rollback()
+        by_ordinal = {}
+        for row in rows:
+            index = int(row["ordinality"]) - 1
+            if index in by_ordinal:
+                raise self._repository_error(
+                    "outcome subject exact ref is unavailable or ambiguous",
+                    subject_type=missing[index][0], subject_id=missing[index][1],
+                )
+            by_ordinal[index] = (
+                str(row["range_run_id"]), str(row["request_payload_sha256"]),
+                str(row["day_run_id"]) if row["day_run_id"] is not None else None,
+            )
+        for index, key in enumerate(missing):
+            if index not in by_ordinal:
+                raise self._repository_error(
+                    "outcome subject exact ref is unavailable or ambiguous",
+                    subject_type=key[0], subject_id=key[1],
+                )
+        self._outcome_subject_identities.update((key, by_ordinal[index]) for index, key in enumerate(missing))
+        while len(self._outcome_subject_identities) > 4096:
+            self._outcome_subject_identities.popitem(last=False)
+
     def _get_outcome_subject_identity(
         self,
         *,
@@ -5449,45 +5576,12 @@ class PostgresHistoricalRangeRepository:
         subject_id: str,
         subject_ref: HistoricalRangeArtifactRefV1,
     ) -> tuple[str, str, str | None]:
-        cache_key = (subject_type, subject_id, canonical_json_sha256(subject_ref.model_dump(mode="json")))
+        cache_key = (subject_type, subject_id, subject_ref)
         cached = self._outcome_subject_identities.get(cache_key)
         if cached is not None:
             self._outcome_subject_identities.move_to_end(cache_key)
             return cached
-        relation = {
-            "CANDIDATE": (
-                "app.advisory_historical_range_candidate AS subject "
-                "JOIN app.advisory_historical_range_day_run AS day ON day.day_run_id = subject.day_run_id",
-                "subject.candidate_id",
-                "day.range_run_id",
-                "day.day_run_id",
-                "subject.artifact_ref",
-            ),
-            "EPISODE": (
-                "app.advisory_historical_range_episode_snapshot AS subject "
-                "JOIN app.advisory_historical_range_list_version AS list ON list.list_version_id = subject.list_version_id "
-                "JOIN app.advisory_historical_range_day_run AS day ON day.day_run_id = list.day_run_id",
-                "subject.episode_id",
-                "day.range_run_id",
-                "day.day_run_id",
-                "day.day_receipt_ref",
-            ),
-            "LIST_VERSION": (
-                "app.advisory_historical_range_list_version AS subject "
-                "JOIN app.advisory_historical_range_day_run AS day ON day.day_run_id = subject.day_run_id",
-                "subject.list_version_id",
-                "day.range_run_id",
-                "day.day_run_id",
-                "day.day_receipt_ref",
-            ),
-            "RANGE": (
-                "app.advisory_historical_range_run AS subject",
-                "subject.range_run_id",
-                "subject.range_run_id",
-                "NULL::TEXT",
-                "subject.final_receipt_ref",
-            ),
-        }.get(subject_type)
+        relation = self._OUTCOME_SUBJECT_RELATIONS.get(subject_type)
         if relation is None:
             raise ValueError("unsupported outcome subject_type")
         from_sql, key_sql, range_sql, day_sql, ref_sql = relation
@@ -5644,15 +5738,23 @@ class PostgresHistoricalRangeRepository:
                     envelope=envelope,
                     expected_refs=tuple((*receipt.outcome_refs, *receipt.summary_refs)),
                 )
+                verified = getattr(self._artifact_store, "verified_typed_root", None)
+                remember = getattr(self._artifact_store, "remember_typed_root", None)
                 for outcome_ref in receipt.outcome_refs:
-                    outcome_envelope = self._artifact_store.load(outcome_ref)
+                    if verified is not None and verified(outcome_ref):
+                        continue
+                    outcome_envelope = self._artifact_store.load_readonly(outcome_ref)
                     outcome = HistoricalRangeOutcomeArtifactV2.model_validate(outcome_envelope.payload)
                     self._require_exact_upstream_refs(
                         envelope=outcome_envelope,
                         expected_refs=outcome.direct_upstream_refs,
                     )
+                    if remember is not None:
+                        remember(outcome_ref)
                 for summary_ref in receipt.summary_refs:
-                    summary_envelope = self._artifact_store.load(summary_ref)
+                    if verified is not None and verified(summary_ref):
+                        continue
+                    summary_envelope = self._artifact_store.load_readonly(summary_ref)
                     summary = HistoricalRangeSummaryArtifactV2.model_validate(summary_envelope.payload)
                     self._require_exact_upstream_refs(
                         envelope=summary_envelope,
@@ -5665,6 +5767,8 @@ class PostgresHistoricalRangeRepository:
                             ),
                         ),
                     )
+                    if remember is not None:
+                        remember(summary_ref)
                 self._assert_upstream_snapshot_unchanged()
             elif operation_type is HistoricalRangeOperationType.BUILD_DATASET_BRIDGE or (
                 operation_type is HistoricalRangeOperationType.BUILD_DATASET_BRIDGE_RUN
@@ -6719,7 +6823,7 @@ class PostgresHistoricalRangeRepository:
                 typed_predecessor_day_run_id = str(predecessor.day_run_id)
         for upstream_ref in envelope.upstream_refs:
             closure_key = (
-                canonical_json_sha256(upstream_ref.model_dump(mode="json")),
+                upstream_ref,
                 resolved_request_hash,
                 range_run_id,
                 day_run_id,
@@ -6732,7 +6836,8 @@ class PostgresHistoricalRangeRepository:
                     raise ValueError("sealed upstream artifact changed after closure verification")
                 self._validated_upstream_closures.move_to_end(closure_key)
                 continue
-            upstream = self._artifact_store.load_readonly(upstream_ref)
+            load_header = getattr(self._artifact_store, "load_upstream_header", self._artifact_store.load_readonly)
+            upstream = load_header(upstream_ref)
             if self._upstream_file_stamp(upstream_ref) != stamp:
                 raise ValueError("sealed upstream artifact changed during closure verification")
             if upstream.resolved_request_hash != resolved_request_hash:
@@ -6805,7 +6910,7 @@ class PostgresHistoricalRangeRepository:
 
     def _remember_upstream_closure(self, key: tuple, stamp: tuple) -> None:
         self._validated_upstream_closures[key] = stamp
-        while len(self._validated_upstream_closures) > 65_536:
+        while len(self._validated_upstream_closures) > getattr(self._artifact_store, "outcome_closure_limit", 65_536):
             self._validated_upstream_closures.popitem(last=False)
 
     def _assert_upstream_snapshot_unchanged(self) -> None:

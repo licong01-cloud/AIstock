@@ -173,6 +173,14 @@ class _Repository:
     def load_latest_outcome(self, *, outcome_logical_id):
         return self.outcomes.get(outcome_logical_id)
 
+    def find_outcomes_by_inputs(self, identities):
+        return {(logical_id, input_hash): fact for logical_id, input_hash in identities
+                if (fact := self.find_outcome_by_input(outcome_logical_id=logical_id, outcome_input_hash=input_hash)) is not None}
+
+    def load_latest_outcomes(self, outcome_logical_ids):
+        return {logical_id: fact for logical_id in outcome_logical_ids
+                if (fact := self.load_latest_outcome(outcome_logical_id=logical_id)) is not None}
+
     def append_outcome(self, fact):
         self.outcomes[fact.outcome_logical_id] = fact
         self.append_count += 1

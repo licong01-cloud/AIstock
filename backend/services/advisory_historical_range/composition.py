@@ -80,6 +80,13 @@ from .outcome_service import (
     HistoricalRangeSummaryCoordinator,
 )
 from .outcome_source import PostgresHistoricalRangeOutcomeSourceProvider
+from .outcome_perf import (
+    BatchedDatabaseOutcomeSourceProvider,
+    BatchedDatabaseSummaryContextProvider,
+    BatchedOutcomeSeedProvider,
+    OutcomePerformanceReadCache,
+    StreamingSummaryOutcomeSetLoader,
+)
 from .outcome_policy_provider import (
     ArtifactHistoricalRangeOutcomePolicyProvider,
 )
@@ -104,7 +111,6 @@ from .summary_service import (
     HistoricalRangeSummaryCoordinatorService,
     PostgresHistoricalRangeRecallDenominatorProvider,
     PostgresHistoricalRangeSummaryContextProvider,
-    PostgresHistoricalRangeSummaryOutcomeSetLoader,
 )
 from .outcome_policy_catalog import (
     R4_DEFAULT_HORIZONS,
@@ -335,7 +341,7 @@ def build_historical_range_outcome_application_service(
         raise ValueError("R4 outcome composition requires explicit DB and artifact dependencies")
     if policy_provider is None:
         raise ValueError("R4 outcome composition requires a frozen policy provider")
-    artifact_store = artifact_read_cache or HistoricalRangeOutcomeReadCache(root=artifact_root)
+    artifact_store = artifact_read_cache or OutcomePerformanceReadCache(root=artifact_root)
     repository = PostgresHistoricalRangeRepository(
         conn_factory=conn_factory,
         artifact_store=artifact_store,
@@ -365,8 +371,9 @@ def build_historical_range_outcome_application_service(
             artifact_store=artifact_store,
         ),
     )
+    seed_provider = BatchedOutcomeSeedProvider(repository)
     planner = HistoricalRangeOutcomePlanner(
-        subject_provider=repository,
+        subject_provider=seed_provider,
         calendar=PolicyBackedHistoricalRangeOutcomeCalendar(policy_provider),
         producer_code_hash=producer_code_hash,
         outcome_contract_version=outcome_contract_version,
@@ -374,9 +381,7 @@ def build_historical_range_outcome_application_service(
             source_provider=source_provider,
             aggregate_provider=repository,
         ),
-        latest_outcome=lambda outcome_logical_id: repository.load_latest_outcome(
-            outcome_logical_id=outcome_logical_id
-        ),
+        latest_outcome=seed_provider.latest_outcome,
     )
     return HistoricalRangeOutcomeApplicationService(
         repository=repository,
@@ -406,7 +411,7 @@ def build_historical_range_summary_coordinator(
 ) -> HistoricalRangeSummaryCoordinatorService:
     """Compose exact-outcome summary refresh with decision-T-only context reads."""
 
-    artifact_store = artifact_read_cache or HistoricalRangeOutcomeReadCache(root=artifact_root)
+    artifact_store = artifact_read_cache or OutcomePerformanceReadCache(root=artifact_root)
     repository = PostgresHistoricalRangeRepository(
         conn_factory=conn_factory,
         artifact_store=artifact_store,
@@ -452,7 +457,7 @@ def build_historical_range_summary_coordinator(
     return HistoricalRangeSummaryCoordinatorService(
         repository=repository,
         artifact_store=artifact_store,
-        outcome_set_loader=PostgresHistoricalRangeSummaryOutcomeSetLoader(
+        outcome_set_loader=StreamingSummaryOutcomeSetLoader(
             repository=repository,
             artifact_store=artifact_store,
             context_provider=context_provider,
@@ -699,7 +704,7 @@ def build_explicit_historical_range_r5_runtime_factory(
 
     def runtime() -> HistoricalRangeRuntime:
         query = PostgresHistoricalRangeQueryRepository(conn_factory=conn_factory)
-        parent_artifact_store = HistoricalRangeOutcomeReadCache(root=artifact_root)
+        parent_artifact_store = OutcomePerformanceReadCache(root=artifact_root)
         repository = PostgresHistoricalRangeRepository(
             conn_factory=conn_factory,
             artifact_store=parent_artifact_store,
@@ -770,21 +775,27 @@ def build_explicit_historical_range_r5_runtime_factory(
         )
 
         def outcome_service_factory(request: Any) -> HistoricalRangeOutcomeApplicationService:
-            read_cache = HistoricalRangeOutcomeReadCache(root=artifact_root)
+            read_cache = parent_artifact_store
             source = None
             subject = None
             context = None
             if request.file_source_binding is not None or request.database_source_binding is not None:
-                if request.database_source_binding is not None:
-                    source = PostgresHistoricalRangeOutcomeSourceProvider(
-                        conn_factory=historical_read_only_connection_factory(conn_factory),
-                        database_source_binding=request.database_source_binding,
-                    )
                 inputs = FrozenHistoricalRangeOutcomeInputs(
                     conn_factory=historical_read_only_connection_factory(conn_factory),
                     artifact_store=read_cache,
                     range_run_ids=request.range_run_ids,
                 )
+                if request.database_source_binding is not None:
+                    source = BatchedDatabaseOutcomeSourceProvider(
+                        conn_factory=historical_read_only_connection_factory(conn_factory),
+                        database_source_binding=request.database_source_binding,
+                    )
+                    if request.summary_mode != "ONLY":
+                        source.preload_symbols(
+                            request_hash=str(request.request_hash),
+                            symbols=(metadata["symbol"] for metadata in inputs._metadata.values()
+                                     if metadata.get("symbol") is not None),
+                        )
                 if request.file_source_binding is not None:
                     source = FileHistoricalRangeOutcomeSourceProvider(
                         binding=request.file_source_binding,
@@ -803,6 +814,11 @@ def build_explicit_historical_range_r5_runtime_factory(
                 if request.file_source_binding is not None:
                     context = FileHistoricalRangeSummaryContextProvider(
                         inputs=inputs, artifact_store=read_cache, source_provider=source,
+                    )
+                elif request.database_source_binding is not None:
+                    context = BatchedDatabaseSummaryContextProvider(
+                        conn_factory=historical_read_only_connection_factory(conn_factory),
+                        artifact_store=read_cache, source_provider=source, range_run_ids=request.range_run_ids,
                     )
             summary = build_historical_range_summary_coordinator(
                 conn_factory=conn_factory,

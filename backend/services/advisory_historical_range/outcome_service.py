@@ -75,6 +75,10 @@ class HistoricalRangeOutcomeRepository(Protocol):
         self, *, outcome_logical_id: str, outcome_input_hash: str
     ) -> HistoricalRangeOutcomeFactV1 | None: ...
     def load_latest_outcome(self, *, outcome_logical_id: str) -> HistoricalRangeOutcomeFactV1 | None: ...
+    def find_outcomes_by_inputs(
+        self, identities: tuple[tuple[str, str], ...],
+    ) -> dict[tuple[str, str], HistoricalRangeOutcomeFactV1]: ...
+    def load_latest_outcomes(self, outcome_logical_ids: tuple[str, ...]) -> dict[str, HistoricalRangeOutcomeFactV1]: ...
     def append_outcome(self, fact: HistoricalRangeOutcomeFactV1) -> bool: ...
 
     def append_outcomes(self, facts: tuple[HistoricalRangeOutcomeFactV1, ...]) -> tuple[bool, ...]: ...
@@ -251,6 +255,12 @@ class HistoricalRangeOutcomeApplicationService:
                     cursor=cursor,
                     limit=request.max_items_per_slice,
                 )
+                identities = tuple((str(item.outcome_logical_id), str(item.outcome_input_hash)) for item in planned.items)
+                exact_outcomes = self._repository.find_outcomes_by_inputs(identities)
+                predecessors = self._repository.load_latest_outcomes(tuple(
+                    logical_id for logical_id, input_hash in identities
+                    if (logical_id, input_hash) not in exact_outcomes
+                ))
                 pending_outcomes: list[tuple[Any, HistoricalRangeArtifactRefV1]] = []
 
                 def flush_pending_outcomes() -> None:
@@ -268,14 +278,12 @@ class HistoricalRangeOutcomeApplicationService:
                     lease.check()
                     current_item = item
                     touched_runs.add(item.range_run_id)
-                    existing = self._repository.find_outcome_by_input(
-                        outcome_logical_id=str(item.outcome_logical_id),
-                        outcome_input_hash=str(item.outcome_input_hash),
-                    )
+                    logical_id = str(item.outcome_logical_id)
+                    existing = exact_outcomes.get((logical_id, str(item.outcome_input_hash)))
                     if existing is not None:
                         remember_outcome(existing.outcome_artifact_ref)
                         continue
-                    predecessor = self._repository.load_latest_outcome(outcome_logical_id=str(item.outcome_logical_id))
+                    predecessor = predecessors.get(logical_id)
                     try:
                         result = self._evaluator.evaluate(item)
                     except HistoricalRangeOutcomeSourceError:
