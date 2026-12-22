@@ -3,6 +3,7 @@ from datetime import date
 
 import pytest
 
+from backend.services.advisory_historical_range.canonical import canonical_json_sha256
 from backend.services.advisory_historical_range.models import (
     HistoricalRangeArtifactEnvelopeV1,
     HistoricalRangeArtifactKind,
@@ -12,6 +13,7 @@ from backend.services.advisory_historical_range.models import (
     HistoricalRangeOutcomeRefreshReceiptV2,
     HistoricalRangeOutcomeSubjectType,
     HistoricalRangeSummaryArtifactV3,
+    HistoricalRangeSummaryArtifactV4,
     HistoricalRangeSummaryPolicyV1,
     parse_summary_artifact,
 )
@@ -21,10 +23,13 @@ from backend.services.advisory_historical_range.outcome_ref_set import (
     iter_outcome_refs, iter_summary_outcome_refs, make_refresh_receipt, parse_refresh_receipt,
 )
 from backend.services.advisory_historical_range.summary_service import (
+    HistoricalRangeSummaryCoordinatorService, HistoricalRangeSummaryError,
     HistoricalRangeSummaryService, PostgresHistoricalRangeSummaryOutcomeSetLoader,
 )
 from backend.tests.advisory_historical_range.test_r4_outcome_service import _Evaluator, _work_item
-from backend.tests.advisory_historical_range.test_r4_summary_service import _ContextProvider, _OutcomeRepository
+from backend.tests.advisory_historical_range.test_r4_summary_service import (
+    _ContextProvider, _OutcomeRepository, _OutcomeSetLoader, _SummaryRepository,
+)
 
 
 def _envelope(logical_id):
@@ -73,7 +78,8 @@ def test_compact_receipt_full_bundle_and_mixed_legacy_subset(tmp_path):
             tuple(iter_outcome_refs(store, bad))
 
 
-def test_compact_summary_metric_and_covered_hash_parity(tmp_path):
+@pytest.mark.parametrize("compact_first", [False, True])
+def test_compact_summary_metric_and_covered_hash_parity(tmp_path, monkeypatch, compact_first):
     store = OutcomePerformanceReadCache(root=tmp_path)
     item = _work_item()
     result = _Evaluator().evaluate(item)
@@ -117,6 +123,54 @@ def test_compact_summary_metric_and_covered_hash_parity(tmp_path):
     assert compact.covered_outcome_set_hash == legacy.covered_outcome_set_hash
     assert compact.summary_input_hash == legacy.summary_input_hash
     assert tuple(iter_summary_outcome_refs(store, parse_summary_artifact(compact.model_dump(mode="json")))) == legacy.covered_outcome_refs
+
+    assert isinstance(compact, HistoricalRangeSummaryArtifactV4)
+    assert compact.missing_recall_metric_count > 0
+    summary_repository = _SummaryRepository()
+    loader = _OutcomeSetLoader(rows.rows)
+
+    def coordinator(compact_outcomes):
+        return HistoricalRangeSummaryCoordinatorService(
+            repository=summary_repository, artifact_store=store,
+            outcome_set_loader=loader, policy=policy,
+            label_as_of_trade_date=date(2026, 7, 10), producer_code_hash="d" * 64,
+            compact_outcomes=compact_outcomes,
+        )
+
+    original = coordinator(compact_first).refresh(range_run_id="run-1")
+    retry = coordinator(not compact_first)
+    assert retry.refresh(range_run_id="run-1") == original
+    assert len(summary_repository.summaries) == 1
+
+    calculate = retry._calculator.calculate
+
+    def changed_calculation(*args, **kwargs):
+        payload = calculate(*args, **kwargs).model_dump(mode="json")
+        payload["metrics"][0]["value"] = "999.000000000000"
+        payload["metrics_hash"] = canonical_json_sha256(payload["metrics"])
+        return parse_summary_artifact(payload)
+
+    def changed_unavailable(*args, **kwargs):
+        calculated = calculate(*args, **kwargs)
+        payload = calculated.model_dump(mode="json")
+        if isinstance(calculated, HistoricalRangeSummaryArtifactV4):
+            for dimension in payload["missing_recall_dimensions"]:
+                dimension[4] += 1000
+            descriptor = {key: payload[key] for key in (
+                "missing_recall_condition_sets", "missing_recall_dimensions",
+                "missing_recall_metric_count",
+            )}
+            payload["missing_recall_descriptor_hash"] = canonical_json_sha256(descriptor)
+        else:
+            payload["unavailable_metrics"][0]["metric_key"] += ":changed"
+        return parse_summary_artifact(payload)
+
+    for changed in (changed_calculation, changed_unavailable):
+        with monkeypatch.context() as patch:
+            patch.setattr(retry._calculator, "calculate", changed)
+            with pytest.raises(HistoricalRangeSummaryError, match="exact retry payload differs"):
+                retry.refresh(range_run_id="run-1")
+        assert len(summary_repository.summaries) == 1
 
 
 def test_bundle_single_fsync_and_single_immutable_file(tmp_path, monkeypatch):

@@ -1526,10 +1526,17 @@ class HistoricalRangeSummaryCoordinatorService:
             )
             retry_artifact = parse_summary_artifact(retry_payload)
             excluded = {"schema_version", "covered_outcome_refs", "covered_bundle_refs",
-                        "covered_outcome_count", "covered_outcome_merkle_sha256"}
-            if canonicalize(existing_artifact.model_dump(mode="json", exclude=excluded)) != canonicalize(
-                retry_artifact.model_dump(mode="json", exclude=excluded)
-            ):
+                        "covered_outcome_count", "covered_outcome_merkle_sha256",
+                        "missing_recall_condition_sets", "missing_recall_dimensions",
+                        "missing_recall_metric_count", "missing_recall_descriptor_hash"}
+
+            def logical_payload(summary):
+                payload = summary.model_dump(mode="json", exclude=excluded)
+                if isinstance(summary, HistoricalRangeSummaryArtifactV4):
+                    payload["unavailable_metrics"] = list(summary.expanded_unavailable_metrics())
+                return canonicalize(payload)
+
+            if logical_payload(existing_artifact) != logical_payload(retry_artifact):
                 raise HistoricalRangeSummaryError("summary exact retry payload differs")
             return existing.summary_artifact_ref
         predecessor = self._repository.load_latest_summary(range_run_id=range_run_id)
