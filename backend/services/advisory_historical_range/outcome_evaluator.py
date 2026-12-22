@@ -19,7 +19,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from backend.services.advisory_historical_range.models import (
     HistoricalRangeEvaluationWindowType,
-    HistoricalRangeOutcomeArtifactV2,
     HistoricalRangeOutcomeFactV1,
     HistoricalRangeOutcomeProjection,
     HistoricalRangeOutcomeRevisionReason,

@@ -29,7 +29,7 @@ from backend.services.advisory_historical_range.models import (
     HistoricalRangeOutcomeStatus,
     HistoricalRangeOutcomeSubjectType,
     HistoricalRangeSummaryArtifactV2,
-    HistoricalRangeSummaryArtifactV3, HistoricalRangeSummaryArtifactV4,
+    HistoricalRangeSummaryArtifactV4,
     parse_summary_artifact,
     HistoricalRangeSummaryFactV1,
     HistoricalRangeSummaryPolicyV1,

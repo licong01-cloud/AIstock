@@ -13,7 +13,7 @@ import orjson
 import psycopg2.extras
 from .outcome_fast_contract import PublishedOutcomeFact
 
-from .canonical import canonical_json_sha256, canonical_sequence_sha256
+from .canonical import canonical_sequence_sha256
 from .models import (
     HistoricalRangeArtifactKind,
     HistoricalRangeArtifactRefV1,
