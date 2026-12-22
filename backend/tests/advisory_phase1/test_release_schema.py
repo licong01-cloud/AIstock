@@ -62,7 +62,7 @@ def test_registry_is_full_frozen_contract_with_phase1r_r4_bridge_step() -> None:
     assert len(contract.required_functions) == 39
     assert len(contract.required_triggers) == 76
     assert len(contract.required_comments) == 246
-    assert [item.order for item in contract.managed_migrations] == [10, 20, 30, 40, 50, 55, 60, 70, 80, 90, 100]
+    assert [item.order for item in contract.managed_migrations] == [10, 20, 30, 40, 50, 55, 60, 70, 80, 90, 100, 110]
     assert [item.transaction_mode.value for item in contract.managed_migrations] == [
         "EXECUTOR_MANAGED",
         "EXECUTOR_MANAGED",
@@ -75,6 +75,7 @@ def test_registry_is_full_frozen_contract_with_phase1r_r4_bridge_step() -> None:
         "EXECUTOR_MANAGED",
         "EXECUTOR_MANAGED",
         "FILE_WRAPPED",
+        "FILE_WRAPPED",
     ]
     assert [item.executor_action.value for item in contract.managed_migrations] == [
         "SQL_FILE",
@@ -86,6 +87,7 @@ def test_registry_is_full_frozen_contract_with_phase1r_r4_bridge_step() -> None:
         "SQL_FILE",
         "CREATE_PARTITIONS",
         "CUTOVER",
+        "SQL_FILE",
         "SQL_FILE",
         "SQL_FILE",
     ]
@@ -109,6 +111,7 @@ def test_registry_is_full_frozen_contract_with_phase1r_r4_bridge_step() -> None:
         ("comment:app.advisory_capture_gap.__table__", (90,)),
         ("comment:app.advisory_selection_stage_trace_outbox.__table__", (90,)),
         ("constraint:app.advisory_source_revision_member.advisory_source_revision_member_check2", (55,)),
+        ("function:app.advisory_historical_range_artifact_ref_is_valid(value jsonb, expected_kind text, expected_hash text)", (110,)),
         ("function:app.verify_advisory_source_revision_member_event()", (20,)),
     ]
     assert contract.predecessor_contract is not None
@@ -147,7 +150,8 @@ def test_registry_is_full_frozen_contract_with_phase1r_r4_bridge_step() -> None:
         automatic_retry=False,
     )
 
-    order_90 = contract.managed_migrations[-2]
+    migrations_by_order = {item.order: item for item in contract.managed_migrations}
+    order_90 = migrations_by_order[90]
     assert order_90.depends_on_orders == (80,)
     assert order_90.transaction_group == "trace_identity_scope"
     assert order_90.declared_object_ids == (
@@ -179,12 +183,21 @@ def test_registry_is_full_frozen_contract_with_phase1r_r4_bridge_step() -> None:
         item.object_id for item in contract.repairable_unexpected_objects if item.repairable_by_orders == (90,)
     } == old_objects
 
-    order_100 = contract.managed_migrations[-1]
+    order_100 = migrations_by_order[100]
     assert order_100.depends_on_orders == (90,)
     assert order_100.transaction_mode.value == "FILE_WRAPPED"
     assert order_100.file_sha256 == "a0f99cd4bca07dcf74ac5f74da0900e589d8cf6dc9d4a114135f9b9ab4e67142"
     assert "constraint:app.advisory_phase1_r4_capture_union" not in order_100.declared_object_ids
     assert "constraint:app.advisory_capture_batch.ck_advisory_phase1_r4_capture_union" in order_100.declared_object_ids
+
+    order_110 = migrations_by_order[110]
+    assert order_110.depends_on_orders == (100,)
+    assert order_110.transaction_mode.value == "FILE_WRAPPED"
+    assert order_110.executor_action.value == "SQL_FILE"
+    assert order_110.file_sha256 == "85c6e7d86ba4255e85c58877e3c39b0996a99f22cde06f82a2cdba8e4b1b7c85"
+    assert order_110.declared_object_ids == (
+        "function:app.advisory_historical_range_artifact_ref_is_valid(value jsonb, expected_kind text, expected_hash text)",
+    )
 
 
 def test_frozen_migration_loader_accepts_checkout_line_endings_but_rejects_content_tamper(

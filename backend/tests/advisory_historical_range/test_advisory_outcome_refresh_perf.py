@@ -108,13 +108,19 @@ def test_subject_identity_prefetch_checks_all_exact_refs_with_one_query(tmp_path
     repo = PostgresHistoricalRangeRepository(
         conn_factory=lambda: conn, artifact_store=HistoricalRangeArtifactStore(root=tmp_path),
     )
-    repo._preload_outcome_subject_identities(facts)
+    snapshot = repo._preload_outcome_subject_identities(facts)
     for fact in facts:
         assert repo._get_outcome_subject_identity(
             subject_type=fact.subject_type.value, subject_id=fact.subject_id, subject_ref=item.subject_ref,
         ) == ("run-1", "9" * 64, "day-1")
     assert len(calls) == 1
     assert "UNNEST" in calls[0].upper()
+    # A concurrent prefetch can rotate the bounded repository cache. The
+    # prepared append must keep the exact identities for its own slice.
+    repo._outcome_subject_identities.clear()
+    assert len(snapshot) == len(facts)
+    assert all(snapshot[(fact.subject_type.value, fact.subject_id, item.subject_ref)]
+               == ("run-1", "9" * 64, "day-1") for fact in facts)
 
 
 def test_streamed_summary_preserves_exact_metrics_and_hashes(tmp_path):

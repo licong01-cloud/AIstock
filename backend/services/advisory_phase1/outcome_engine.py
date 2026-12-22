@@ -1751,8 +1751,7 @@ class PositionPathValuationCore:
             "terminal_value_yuan": terminal_value,
             "action_source_available": action_available,
         }
-        persisted_fields = {key: value for key, value in payload.items() if key != "action_source_available"}
-        return CashflowResult(**persisted_fields, cost_breakdown_hash=canonical_json_sha256(payload))
+        return self._cashflow_result(payload, evidence_only_field="action_source_available")
 
     def _cash_only_cashflow(
         self,
@@ -1778,7 +1777,15 @@ class PositionPathValuationCore:
             "terminal_value_yuan": terminal_value,
             "cash_retention_rule": request.policies.cash_return.policy_id.value,
         }
-        persisted = {key: value for key, value in payload.items() if key != "cash_retention_rule"}
+        return self._cashflow_result(payload, evidence_only_field="cash_retention_rule")
+
+    def _cashflow_result(self, payload: dict[str, Any], *, evidence_only_field: str) -> CashflowResult:
+        """Construct the public result after the shared cashflow calculation.
+
+        Historical range consumers can serialize the same computed values
+        directly through this boundary, retaining the frozen evidence digest.
+        """
+        persisted = {key: value for key, value in payload.items() if key != evidence_only_field}
         return CashflowResult(**persisted, cost_breakdown_hash=canonical_json_sha256(payload))
 
     def _max_lot_quantity(self, notional: Decimal, buy_price: Decimal, request: OutcomeCalculationRequest) -> Decimal:

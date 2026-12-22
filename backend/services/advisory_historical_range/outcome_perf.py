@@ -1,23 +1,38 @@
 """Operation-local transport optimizations for the unchanged R4 outcome semantics."""
-from bisect import bisect_left, bisect_right
+from backend.services.historical_storage_core.batch_market_index import MarketPath
 from collections import OrderedDict, defaultdict
+from bisect import bisect_left
 from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any, NamedTuple
 from itertools import islice
+from hashlib import sha256
+from functools import lru_cache
+import orjson
 import psycopg2.extras
+from .outcome_fast_contract import PublishedOutcomeFact
 
-from .canonical import canonical_json_sha256
+from .canonical import canonical_json_sha256, canonical_sequence_sha256
 from .models import (
     HistoricalRangeArtifactKind,
     HistoricalRangeArtifactRefV1,
     HistoricalRangeEvaluationWindowType,
     HistoricalRangeOutcomeSubjectType,
+    HistoricalRangeOutcomeFactV1,
+    HistoricalRangeOutcomeBundleRefV2,
+    HistoricalRangeOutcomeStatus,
     derive_outcome_logical_id,
 )
 from .outcome_file_inputs import HistoricalRangeOutcomeReadCache
+from .outcome_source_fast import CompactMarketHashIndex
 from .outcome_source import (
     HistoricalRangeOutcomeSourceError,
     PostgresHistoricalRangeOutcomeSourceProvider,
 )
+from .outcome_projection import map_historical_range_maturity
+from backend.services.advisory_phase1.outcome_engine import EntryStatus, MaturityStatus, OutcomeEventStatus
+from backend.services.advisory_phase1.label_policy import Projection
 from .summary_service import (
     HistoricalRangeRecallDenominatorSetV1,
     HistoricalRangeSummaryError,
@@ -48,13 +63,21 @@ class BatchedDatabaseOutcomeSourceProvider(PostgresHistoricalRangeOutcomeSourceP
         self._symbols_per_query = symbols_per_query
         self._symbol_paths = {}
         self._bundle_cache = OrderedDict()
+        self._compact_bundle_cache = OrderedDict()
+        self._market_hash_indexes = {}
         self._path_cache = OrderedDict()
+        self._partition_cache = OrderedDict()
+        self._calendar_slices = {}
 
     def begin_operation(self, request_hash):
         if request_hash != self._active_operation_hash:
             self._symbol_paths.clear()
             self._bundle_cache.clear()
+            self._compact_bundle_cache.clear()
+            self._market_hash_indexes.clear()
             self._path_cache.clear()
+            self._partition_cache.clear()
+            self._calendar_slices.clear()
         super().begin_operation(request_hash)
 
     def preload_symbols(self, *, request_hash, symbols):
@@ -113,7 +136,7 @@ class BatchedDatabaseOutcomeSourceProvider(PostgresHistoricalRangeOutcomeSourceP
                 conn.rollback()
             for symbol in chunk:
                 rows = tuple(grouped[symbol])
-                paths[symbol] = (tuple(row[0] for row in rows), rows)
+                paths[symbol] = MarketPath.from_rows(rows)
         self._symbol_paths = paths
 
     def _load_symbol_rows_as_of(self, *, symbol, start_trade_date, end_trade_date, label_as_of_trade_date):
@@ -124,14 +147,14 @@ class BatchedDatabaseOutcomeSourceProvider(PostgresHistoricalRangeOutcomeSourceP
             )
         if symbol.upper() not in self._symbol_paths:
             raise ValueError("outcome symbol is outside the preloaded frozen roster")
-        dates, values = self._symbol_paths[symbol.upper()]
-        start = bisect_left(dates, start_trade_date)
-        end = bisect_right(dates, end_trade_date)
-        if dates[start:end] != self._trading_dates(start_trade_date, end_trade_date):
+        path = self._symbol_paths[symbol.upper()]
+        try:
+            values = path.window(start_trade_date, end_trade_date, expected_dates=self._trading_dates(start_trade_date, end_trade_date))
+        except ValueError as exc:
             raise HistoricalRangeOutcomeSourceError(
                 "ADVISORY_HR_OUTCOME_SOURCE_UNAVAILABLE", "DB symbol calendar is incomplete or duplicated",
-            )
-        rows = tuple(dict(zip(_PATH_COLUMNS, row, strict=True)) for row in values[start:end])
+            ) from exc
+        rows = tuple(dict(zip(_PATH_COLUMNS, row, strict=True)) for row in values)
         # As in the bound legacy adapter, missing data outside this exact
         # requested window must not invalidate an otherwise valid subject.
         for row in rows:
@@ -145,6 +168,28 @@ class BatchedDatabaseOutcomeSourceProvider(PostgresHistoricalRangeOutcomeSourceP
                 )
         return rows
 
+    def _trading_dates(self, start, end):
+        key = (start, end)
+        if key not in self._calendar_slices:
+            self._calendar_slices[key] = super()._trading_dates(start, end)
+        return self._calendar_slices[key]
+
+    def _partition_hashes(self, rows, key):
+        # Source rows cannot change after the operation's exact symbol/calendar
+        # preload. Reuse the identical canonical partition hashes between
+        # planning and valuation.
+        if key not in self._partition_cache:
+            symbol, start, end, _ = key
+            index = self._market_hash_indexes.get(symbol)
+            if index is None:
+                index = CompactMarketHashIndex.create(self._symbol_paths[symbol], _PATH_COLUMNS)
+                self._market_hash_indexes[symbol] = index
+            self._partition_cache[key] = index.hashes(start, end)
+            if len(self._partition_cache) > 3500:
+                self._partition_cache.popitem(last=False)
+        self._partition_cache.move_to_end(key)
+        return self._partition_cache[key]
+
     def resolve_source_revision_bundle(self, *, symbol, start_trade_date, end_trade_date, label_as_of_ts):
         key = (symbol.upper(), start_trade_date, end_trade_date, label_as_of_ts)
         if key not in self._bundle_cache:
@@ -152,16 +197,36 @@ class BatchedDatabaseOutcomeSourceProvider(PostgresHistoricalRangeOutcomeSourceP
                 symbol=symbol, start_trade_date=start_trade_date, end_trade_date=end_trade_date,
                 label_as_of_ts=label_as_of_ts,
             )
-            if len(self._bundle_cache) > 4096:
+            if len(self._bundle_cache) > 3500:
                 self._bundle_cache.popitem(last=False)
         self._bundle_cache.move_to_end(key)
         return self._bundle_cache[key]
+
+    def resolve_compact_source_revision_bundle(self, *, symbol, start_trade_date, end_trade_date, label_as_of_ts):
+        key = (symbol.upper(), start_trade_date, end_trade_date, label_as_of_ts)
+        if key not in self._compact_bundle_cache:
+            self._compact_bundle_cache[key] = super().resolve_compact_source_revision_bundle(
+                symbol=symbol, start_trade_date=start_trade_date, end_trade_date=end_trade_date, label_as_of_ts=label_as_of_ts,
+            )
+            if len(self._compact_bundle_cache) > 3500:
+                self._compact_bundle_cache.popitem(last=False)
+        self._compact_bundle_cache.move_to_end(key)
+        return self._compact_bundle_cache[key]
+
+    def release_valuation_sources(self):
+        # The immutable preloaded roster supports a later exact retry of this
+        # service. Only derived valuation/window caches are disposable.
+        self._bundle_cache.clear()
+        self._compact_bundle_cache.clear()
+        self._market_hash_indexes.clear()
+        self._path_cache.clear()
+        self._partition_cache.clear()
 
     def load_symbol_path(self, request):
         # Both outer projections may consume the very same frozen bars and
         # source bindings. Preserve the native path validation on the first
         # read and reuse it only for the complete typed request identity.
-        key = canonical_json_sha256(request.model_dump(mode="json"))
+        key = tuple(getattr(request, name) for name in type(request).model_fields)
         if key not in self._path_cache:
             self._path_cache[key] = super().load_symbol_path(request)
             if len(self._path_cache) > 512:
@@ -173,14 +238,59 @@ class BatchedDatabaseOutcomeSourceProvider(PostgresHistoricalRangeOutcomeSourceP
 class BatchedOutcomeSeedProvider:
     """Load latest facts once per native subject page before planning its items."""
 
-    def __init__(self, repository):
+    def __init__(self, repository, frozen_inputs=None):
         self._repository = repository
+        self._frozen_inputs = frozen_inputs
         self._latest = {}
         self._request_hash = None
+        self._seed_cache = ()
+        self._seed_keys = ()
+        self._seed_cache_complete = False
+        self._initial_request_hash = None
+        self._initial_roster = None
+        self._initial_keys = ()
+
+    def list_initial_candidate_seeds(self, *, request, after_key, limit):
+        if (self._frozen_inputs is None or len(request.range_run_ids) != 1
+                or HistoricalRangeOutcomeSubjectType.CANDIDATE not in request.requested_subject_types
+                or (after_key is not None and after_key[1] != "CANDIDATE")):
+            return None
+        if self._initial_request_hash != request.request_hash or after_key is None:
+            self._initial_request_hash = request.request_hash
+            self._initial_roster = None
+            if not self._repository.has_candidate_outcomes(request.range_run_ids[0]):
+                self._initial_roster = self._frozen_inputs.initial_candidate_seeds(request)
+                self._initial_keys = tuple((seed.range_run_id, seed.subject_type.value, seed.subject_id)
+                                           for seed in self._initial_roster)
+        if self._initial_roster is None:
+            return None
+        offset = bisect_left(self._initial_keys, after_key) if after_key is not None else 0
+        seeds = self._initial_roster[offset:offset + limit]
+        self._repository.remember_frozen_candidate_seeds(seeds, self._frozen_inputs)
+        return seeds
 
     def list_subject_seeds(self, *, request, after_key, limit):
-        seeds = self._repository.list_subject_seeds(request=request, after_key=after_key, limit=limit)
-        if self._request_hash != request.request_hash or not request.requested_outcome_logical_ids:
+        new_request = self._request_hash != request.request_hash
+        if new_request:
+            self._seed_cache = ()
+            self._seed_keys = ()
+            self._seed_cache_complete = False
+        if request.requested_outcome_logical_ids or not request.range_run_ids:
+            seeds = self._repository.list_subject_seeds(request=request, after_key=after_key, limit=limit)
+        else:
+            offset = bisect_left(self._seed_keys, after_key) if after_key is not None else 0
+            cache_covers = bool(self._seed_keys) and after_key is not None and after_key >= self._seed_keys[0]
+            if not cache_covers or (len(self._seed_cache) - offset < limit and not self._seed_cache_complete):
+                page_size = max(limit, 2000)
+                self._seed_cache = self._repository.list_subject_seeds(
+                    request=request, after_key=after_key, limit=page_size,
+                )
+                self._seed_keys = tuple((seed.range_run_id, seed.subject_type.value, seed.subject_id)
+                                        for seed in self._seed_cache)
+                self._seed_cache_complete = len(self._seed_cache) < page_size
+                offset = 0
+            seeds = self._seed_cache[offset:offset + limit]
+        if new_request or not request.requested_outcome_logical_ids:
             self._latest.clear()
             self._request_hash = request.request_hash
         targeted = set(request.requested_outcome_logical_ids)
@@ -209,6 +319,44 @@ class BatchedOutcomeSeedProvider:
         return self._repository.load_latest_outcome(outcome_logical_id=outcome_logical_id)
 
 
+class BatchedAggregateOutcomeProvider:
+    def __init__(self, repository):
+        self._repository = repository
+        self._key = None
+        self._groups = {}
+
+    def begin_snapshot(self):
+        self._key = None
+        self._groups = {}
+
+    def list_child_outcomes_for_identity(self, *, range_run_id, subject_type, subject_id, projection,
+                                         evaluation_window_type, horizon_trade_days, policy_bundle_hash,
+                                         label_as_of_trade_date):
+        key = (range_run_id, subject_type, policy_bundle_hash, label_as_of_trade_date)
+        if self._key != key:
+            self._groups = self._repository.load_aggregate_child_groups(
+                range_run_id=range_run_id, subject_type=subject_type, policy_bundle_hash=policy_bundle_hash,
+                label_as_of_trade_date=label_as_of_trade_date,
+            )
+            self._key = key
+        if self._groups is None:
+            return self._repository.list_child_outcomes_for_identity(
+                range_run_id=range_run_id, subject_type=subject_type, subject_id=subject_id,
+                projection=projection, evaluation_window_type=evaluation_window_type,
+                horizon_trade_days=horizon_trade_days, policy_bundle_hash=policy_bundle_hash,
+                label_as_of_trade_date=label_as_of_trade_date,
+            )
+        return self._groups.get((subject_id, projection.value, evaluation_window_type.value, horizon_trade_days), ())
+
+    def list_child_outcomes_for_aggregate(self, *, work_item):
+        return self.list_child_outcomes_for_identity(
+            range_run_id=work_item.range_run_id, subject_type=work_item.subject_type,
+            subject_id=work_item.subject_id, projection=work_item.projection,
+            evaluation_window_type=work_item.evaluation_window_type, horizon_trade_days=work_item.horizon_trade_days,
+            policy_bundle_hash=work_item.policy_bundle_hash, label_as_of_trade_date=work_item.label_as_of_trade_date,
+        )
+
+
 @dataclass(frozen=True)
 class VerifiedUpstreamHeader:
     artifact_kind: HistoricalRangeArtifactKind
@@ -217,6 +365,16 @@ class VerifiedUpstreamHeader:
     day_run_id: str | None
     payload_schema_version: str
     upstream_refs: tuple[HistoricalRangeArtifactRefV1, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CommittedOutcomeBundle:
+    descriptor: HistoricalRangeOutcomeBundleRefV2
+    members: tuple
+    refs: frozenset
+    stamp: tuple
+    resolved_request_hash: str
+    range_run_id: str
 
 
 class OutcomePerformanceReadCache(HistoricalRangeOutcomeReadCache):
@@ -233,11 +391,224 @@ class OutcomePerformanceReadCache(HistoricalRangeOutcomeReadCache):
         self.outcome_closure_cache = OrderedDict()
         self.outcome_closure_limit = 350_000
         self._typed_roots = OrderedDict()
+        self._compact_outcomes = OrderedDict()
+        self._bundle_reader_limit = 12
+        self._bundle_reader_record_limit = 36_000
+        self._committed_outcome_bundles = OrderedDict()
+        self._committed_bundle_records = 0
+        self._committed_reference_sets = OrderedDict()
+
+    def remember_committed_outcomes(self, facts, stored, *, seal=None, stamp=None):
+        grouped = defaultdict(list)
+        for fact, item in zip(facts, stored, strict=True):
+            grouped[item.ref.file_sha256].append((fact, item))
+        for file_sha, group in grouped.items():
+            first = group[0][1].envelope
+            if any(item.envelope.resolved_request_hash != first.resolved_request_hash
+                   or item.envelope.range_run_id != first.range_run_id for _fact, item in group):
+                continue
+            if seal is not None:
+                if seal.manifest_sha256 != file_sha or seal.record_count != len(group):
+                    raise ValueError("committed candidate bundle differs from its admitted manifest")
+                count, ordered_hash, bundle_stamp = seal.record_count, seal.ordered_stream_sha256, stamp
+            else:
+                reader = self._bundle_reader(file_sha)
+                if len(group) != len(reader.entries):
+                    continue
+                count, ordered_hash = len(reader.entries), reader.ordered_record_sha256
+                bundle_stamp = self.bundle_stamp(group[0][1].ref)
+            members = tuple(sorted(((fact.outcome_logical_id, item.ref) for fact, item in group),
+                                   key=lambda value: (value[0], value[1].payload_sha256, value[1].semantic_content_hash)))
+            refs = frozenset(ref for _logical, ref in members)
+            if len(refs) != count or any(
+                self._typed_roots.get(ref) != (bundle_stamp, first.resolved_request_hash, first.range_run_id)
+                for ref in refs
+            ):
+                continue
+            descriptor = HistoricalRangeOutcomeBundleRefV2(
+                manifest_sha256=file_sha, record_count=count, ordered_stream_sha256=ordered_hash,
+            )
+            if file_sha in self._committed_outcome_bundles:
+                self._committed_bundle_records -= self._committed_outcome_bundles.pop(file_sha).descriptor.record_count
+            self._committed_outcome_bundles[file_sha] = CommittedOutcomeBundle(
+                descriptor, members, refs, bundle_stamp, first.resolved_request_hash, first.range_run_id,
+            )
+            self._committed_bundle_records += count
+            while self._committed_bundle_records > 150_000:
+                _file, evicted = self._committed_outcome_bundles.popitem(last=False)
+                self._committed_bundle_records -= evicted.descriptor.record_count
+                self._committed_reference_sets.clear()
+
+    def _committed_set_proof(self, descriptors):
+        key = tuple(descriptors)
+        proof = self._committed_reference_sets.get(key)
+        if proof is None:
+            members = tuple(sorted(
+                (entry for descriptor in descriptors
+                 for entry in self._committed_outcome_bundles[descriptor.manifest_sha256].members),
+                key=lambda value: (value[0], value[1].payload_sha256, value[1].semantic_content_hash),
+            ))
+            if len({ref.semantic_content_hash for _logical, ref in members}) != len(members):
+                raise ValueError("committed bundle set contains duplicate outcome artifacts")
+            stream_digest = canonical_sequence_sha256((logical, ref.payload_sha256) for logical, ref in members)
+            covered_hash = canonical_sequence_sha256(
+                ref.model_dump(mode="json") for ref in sorted((ref for _logical, ref in members),
+                                                              key=lambda ref: ref.semantic_content_hash)
+            )
+            proof = (stream_digest, covered_hash, len(members))
+            self._committed_reference_sets[key] = proof
+            if len(self._committed_reference_sets) > 8:
+                self._committed_reference_sets.popitem(last=False)
+        return proof
+
+    def describe_committed_outcome_refs(self, refs):
+        if not refs:
+            return None
+        groups = defaultdict(set)
+        for ref in refs:
+            if not self.is_bundle_ref(ref):
+                return None
+            groups[ref.file_sha256].add(ref)
+        if sum(len(group) for group in groups.values()) != len(refs):
+            return None
+        descriptors = []
+        for file_sha, group in groups.items():
+            bundle = self._committed_outcome_bundles.get(file_sha)
+            if bundle is None or group != bundle.refs:
+                return None
+            descriptors.append(bundle.descriptor)
+        descriptors = tuple(sorted(descriptors, key=lambda descriptor: descriptor.manifest_sha256))
+        digest, _coverage, count = self._committed_set_proof(descriptors)
+        if not self.verify_committed_reference_set(descriptors, digest, count=count):
+            return None
+        return descriptors, digest
+
+    def verify_committed_reference_set(self, descriptors, digest, *, count, resolved_request_hash=None,
+                                       range_run_id=None, covered_hash=None):
+        from backend.services.historical_storage_core.bundle_cas import _stamp
+
+        if not descriptors:
+            return False
+        for descriptor in descriptors:
+            proof = self._committed_outcome_bundles.get(descriptor.manifest_sha256)
+            if (proof is None or descriptor != proof.descriptor
+                    or (resolved_request_hash is not None and proof.resolved_request_hash != resolved_request_hash)
+                    or (range_run_id is not None and proof.range_run_id != range_run_id)):
+                return False
+            path, expected, bundle_path, bundle_stamp = proof.stamp
+            if _stamp(path) != expected or _stamp(bundle_path) != bundle_stamp:
+                raise ValueError("committed outcome bundle changed after validation")
+        actual_digest, actual_coverage, actual_count = self._committed_set_proof(descriptors)
+        if (actual_digest != digest or actual_count != count
+                or (covered_hash is not None and actual_coverage != covered_hash)):
+            raise ValueError("committed outcome reference set differs from receipt or summary")
+        return True
+
+    def committed_coverage_hash(self, descriptors):
+        return self._committed_set_proof(descriptors)[1]
+
+    def release_compact_outcomes(self):
+        self._compact_outcomes.clear()
+
+    def remember_compact_outcome(self, fact):
+        """Only called after the application's evaluated fact is durably appended."""
+        ref = fact.outcome_artifact_ref
+        if not self.is_bundle_ref(ref):
+            return
+        artifact = fact.validated_artifact
+        calculations = tuple(raw if isinstance(raw, CompactCalculation) else CompactCalculation.from_payload(raw)
+                             for raw in artifact.calculation_results)
+        db_hash = None
+        if not isinstance(fact, PublishedOutcomeFact):
+            db_fields = fact.model_dump(mode="json", exclude={"outcome_json"})
+            db_fields["outcome_json"] = self.compact_outcome_payload(ref, fact.outcome_json)
+            db_hash = _compact_db_hash(db_fields)
+        proof = CompactOutcome(
+            artifact.subject_ref, fact.outcome_artifact_ref, fact.outcome_logical_id,
+            fact.outcome_version, fact.subject_type, fact.subject_id, fact.projection,
+            fact.evaluation_window_type, fact.horizon_trade_days, fact.historical_range_policy_bundle_hash,
+            fact.maturity_status, calculations, db_hash,
+            fact.outcome_version_id, fact.outcome_content_hash,
+        )
+        key = (ref.semantic_content_hash, ref.file_sha256)
+        self._compact_outcomes[key] = proof
+        self._compact_outcomes.move_to_end(key)
+        while len(self._compact_outcomes) > 150_000:
+            self._compact_outcomes.popitem(last=False)
+
+    def has_compact_outcomes(self):
+        return bool(self._compact_outcomes)
+
+    def compact_roster_digest(self, *, range_run_id):
+        proofs = sorted(
+            (proof for proof in self._compact_outcomes.values()
+             if self._typed_roots.get(proof.outcome_artifact_ref, (None, None, None))[2] == range_run_id),
+            key=lambda proof: proof.outcome_logical_id,
+        )
+        if not proofs or len({proof.outcome_logical_id for proof in proofs}) != len(proofs):
+            return None
+        digest = sha256()
+        for proof in proofs:
+            ref = proof.outcome_artifact_ref
+            values = (
+                proof.outcome_logical_id, str(proof.outcome_version), proof.outcome_version_id,
+                proof.outcome_content_hash, ref.semantic_content_hash, proof.subject_type.value, proof.subject_id,
+                ref.schema_version, ref.artifact_kind.value, ref.relative_path, ref.producer_contract_version,
+                ref.payload_schema_version, ref.semantic_content_hash, ref.payload_sha256, ref.file_sha256,
+            )
+            encoded = "".join(f"{len(value)}:{value}" for value in values).encode("utf-8")
+            digest.update(sha256(encoded).digest())
+        return proofs, digest.hexdigest()
+
+    def compact_outcome_from_identity(self, row, *, range_run_id, bundle_stamps):
+        raw_ref = row["outcome_artifact_ref"]
+        proof = self._compact_outcomes.get((raw_ref["semantic_content_hash"], raw_ref["file_sha256"]))
+        if proof is None:
+            return None
+        ref = proof.outcome_artifact_ref
+        if (raw_ref != ref.model_dump(mode="json") or row["outcome_artifact_hash"] != ref.semantic_content_hash
+                or row["outcome_version_id"] != proof.outcome_version_id or row["outcome_version"] != proof.outcome_version
+                or row["outcome_logical_id"] != proof.outcome_logical_id or row["outcome_content_hash"] != proof.outcome_content_hash
+                or row["subject_type"] != proof.subject_type.value or row["subject_id"] != proof.subject_id):
+            raise ValueError("stored outcome identity differs from the committed immutable proof")
+        if not self.verified_typed_root(ref, range_run_id=range_run_id, bundle_stamps=bundle_stamps):
+            return None
+        return proof
+
+    def consume_compact_outcome(self, proof):
+        ref = proof.outcome_artifact_ref
+        self._compact_outcomes.pop((ref.semantic_content_hash, ref.file_sha256), None)
+
+    def compact_outcome_from_row(self, row, ref=None, *, range_run_id, bundle_stamps, consume=False):
+        raw_ref = row["outcome_artifact_ref"]
+        key = (raw_ref["semantic_content_hash"], raw_ref["file_sha256"])
+        proof = self._compact_outcomes.get(key)
+        if proof is None:
+            return None
+        if proof.db_hash is None:
+            # The worker proof and narrow DB identity are sufficient for the
+            # streaming path. A caller asking for the full DB row still uses
+            # the archive reader's native complete-payload validation.
+            return None
+        exact_ref = proof.outcome_artifact_ref
+        if ref is not None and ref != exact_ref:
+            raise ValueError("stored outcome ref differs from the committed compact proof")
+        if not self.verified_typed_root(exact_ref, range_run_id=range_run_id, bundle_stamps=bundle_stamps):
+            return None
+        fields = {name: row[name] for name in HistoricalRangeOutcomeFactV1.model_fields}
+        if _compact_db_hash(fields) != proof.db_hash:
+            raise ValueError("stored outcome columns differ from the committed compact proof")
+        if consume:
+            self._compact_outcomes.pop(key)
+        return proof
 
     def load_upstream_header(self, ref):
-        if ref.artifact_kind is HistoricalRangeArtifactKind.DAY_RECEIPT:
+        candidate_proof = self.verified_candidate_header(ref)
+        if candidate_proof is not None:
+            return VerifiedUpstreamHeader(**candidate_proof[1])
+        if self.is_bundle_ref(ref) or ref.artifact_kind is HistoricalRangeArtifactKind.DAY_RECEIPT:
             return self.load_readonly(ref)
-        key = canonical_json_sha256(ref.model_dump(mode="json"))
+        key = ref
         cached = self._cache.get(key)
         verified = self._verified_headers.get(key)
         if cached is not None or verified is None:
@@ -252,23 +623,50 @@ class OutcomePerformanceReadCache(HistoricalRangeOutcomeReadCache):
         self._verified_headers.move_to_end(key)
         return VerifiedUpstreamHeader(**{name: fields[name] for name in VerifiedUpstreamHeader.__dataclass_fields__})
 
-    def remember_typed_root(self, ref):
-        path = (self.root / ref.relative_path).resolve(strict=True)
-        self._typed_roots[ref] = self._file_stamp(path)
+    def remember_typed_root(self, ref, envelope=None, *, bundle_stamps=None):
+        if self.is_bundle_ref(ref):
+            stamp = bundle_stamps.get(ref.file_sha256) if bundle_stamps is not None else None
+            if stamp is None:
+                stamp = self.bundle_stamp(ref)
+                if bundle_stamps is not None:
+                    bundle_stamps[ref.file_sha256] = stamp
+        else:
+            stamp = self._file_stamp((self.root / ref.relative_path).resolve(strict=True))
+        request_hash = envelope.resolved_request_hash if envelope is not None else None
+        run_id = envelope.range_run_id if envelope is not None else None
+        self._typed_roots[ref] = (stamp, request_hash, run_id)
         self._typed_roots.move_to_end(ref)
         if len(self._typed_roots) > 150_000:
             self._typed_roots.popitem(last=False)
 
-    def verified_typed_root(self, ref):
-        stamp = self._typed_roots.get(ref)
-        if stamp is None:
+    def verified_typed_root(self, ref, *, resolved_request_hash=None, range_run_id=None, bundle_stamps=None):
+        proof = self._typed_roots.get(ref)
+        if proof is None:
             return False
-        path = (self.root / ref.relative_path).resolve(strict=True)
-        if self._file_stamp(path) != stamp:
-            raise ValueError("sealed typed outcome artifact changed after verification")
-        self.verify_ref_bytes(ref)
-        if self._file_stamp(path) != stamp:
-            raise ValueError("sealed typed outcome artifact changed during verification")
+        stamp, request_hash, run_id = proof
+        if resolved_request_hash is not None and request_hash != resolved_request_hash:
+            return False
+        if range_run_id is not None and run_id != range_run_id:
+            return False
+        if self.is_bundle_ref(ref):
+            observed = bundle_stamps.get(ref.file_sha256) if bundle_stamps is not None else None
+            if observed is None:
+                # The exact member/index and file bytes were verified at root
+                # admission. Recheck the physical immutable bundle stamp once;
+                # opening an evicted BundleReader would hash the whole file again.
+                from backend.services.historical_storage_core.bundle_cas import _stamp
+                observed = (stamp[0], _stamp(stamp[0]), stamp[2], _stamp(stamp[2]))
+                if bundle_stamps is not None:
+                    bundle_stamps[ref.file_sha256] = observed
+            if observed != stamp:
+                raise ValueError("sealed typed outcome bundle changed after verification")
+        else:
+            path = (self.root / ref.relative_path).resolve(strict=True)
+            if self._file_stamp(path) != stamp:
+                raise ValueError("sealed typed outcome artifact changed after verification")
+            self.verify_ref_bytes(ref)
+            if self._file_stamp(path) != stamp:
+                raise ValueError("sealed typed outcome artifact changed during verification")
         self._typed_roots.move_to_end(ref)
         return True
 
@@ -371,6 +769,8 @@ class BatchedDatabaseSummaryContextProvider(PostgresHistoricalRangeSummaryContex
         for ref, stamp in evidence:
             if self._regime_stamp(ref) != stamp:
                 raise HistoricalRangeSummaryError("sealed regime evidence changed during verification")
+        if self._regime_snapshot is not None:
+            self._regime_snapshot.update(evidence)
         self._regime_cache[key] = (regime, tuple(evidence))
         while len(self._regime_cache) > 8192:
             self._regime_cache.popitem(last=False)
@@ -413,8 +813,165 @@ class _SummaryOutcomePage:
         return self.resolved_request_hash
 
 
+def _compact_db_hash(fields):
+    return sha256(orjson.dumps(fields, option=orjson.OPT_SORT_KEYS)).hexdigest()
+
+
+@lru_cache(maxsize=1024)
+def _summary_date(value):
+    return date.fromisoformat(value)
+
+
+@lru_cache(maxsize=1024)
+def _summary_timestamp_date(value):
+    return datetime.fromisoformat(value).date()
+
+
+@lru_cache(maxsize=32768)
+def _summary_string(value):
+    return value
+
+
+@lru_cache(maxsize=512)
+def _summary_reasons(values):
+    return values
+
+
+class CompactCalculation(NamedTuple):
+    projection: Projection
+    maturity_status: HistoricalRangeOutcomeStatus
+    projection_value_decimal: Decimal | None
+    observed_holding_trading_days: int | None
+    symbol: str | None
+    decision_trade_date: date
+    canonical_signal_id: str | None
+    aggregate: bool
+    horizon_trading_days: int
+    next_refresh_trade_date: date | None
+    reason_codes: tuple[str, ...]
+
+    @classmethod
+    def from_payload(cls, raw):
+        aggregate = raw.get("calculation_kind") == "AGGREGATE_COHORT"
+        if aggregate:
+            maturity = HistoricalRangeOutcomeStatus(raw["maturity_status"])
+            symbol = signal_id = holding = None
+            next_date = raw["next_refresh_trade_date"]
+            refresh = _summary_date(next_date) if next_date else None
+        else:
+            from types import SimpleNamespace
+            maturity = map_historical_range_maturity(SimpleNamespace(
+                maturity_status=MaturityStatus(raw["maturity_status"]),
+                outcome_event_status=OutcomeEventStatus(raw["outcome_event_status"]),
+                entry_status=EntryStatus(raw["entry_status"]),
+                missing_source_receipt_hash=raw["missing_source_receipt_hash"],
+            ))
+            owner = raw["owner"]
+            symbol = _summary_string(owner["symbol"].upper())
+            signal_id = _summary_string(owner.get("canonical_signal_id"))
+            holding = raw["observed_holding_trading_days"]
+            refresh = _summary_timestamp_date(raw["scheduled_maturity_ts"])
+        value = raw["projection_value_decimal"]
+        return cls(Projection(raw["projection"]), maturity, Decimal(value) if value is not None else None,
+                   holding, symbol, _summary_date(raw["decision_trade_date"]), signal_id, aggregate,
+                   raw["horizon_trading_days"], refresh, _summary_reasons(tuple(raw["reason_codes"])))
+
+
+class CompactOutcome(NamedTuple):
+    subject_ref: HistoricalRangeArtifactRefV1
+    outcome_artifact_ref: HistoricalRangeArtifactRefV1
+    outcome_logical_id: str
+    outcome_version: int
+    subject_type: Any
+    subject_id: str
+    projection: Any
+    evaluation_window_type: Any
+    horizon_trade_days: int
+    historical_range_policy_bundle_hash: str
+    maturity_status: HistoricalRangeOutcomeStatus
+    calculations: tuple[CompactCalculation, ...]
+    db_hash: str | None
+    outcome_version_id: str
+    outcome_content_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class CompactSubjectIdentity:
+    range_run_id: str
+    subject_type: Any
+    subject_id: str
+
+
+class CompactSummaryRow(NamedTuple):
+    outcome_ref: HistoricalRangeArtifactRefV1
+    outcome_logical_id: str
+    canonical_signal_id: str
+    subject_type: Any
+    subject_id: str
+    projection_group: Any
+    projection: str
+    evaluation_window_type: Any
+    horizon_trade_days: int
+    decision_trade_date: date
+    list_version_id: str | None
+    symbol: str | None
+    strategy_rank: int | None
+    maturity_status: Any
+    value: Decimal | None
+    observed_holding_trading_days: int | None
+    episode_closed: bool | None
+    industry_at_t: str | None
+    market_regime_at_t: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompactSummaryOutcomeSet:
+    range_run_id: str
+    label_as_of_trade_date: date
+    resolved_request_hash: str
+    rows: tuple[CompactSummaryRow, ...]
+    recall_denominator_set: HistoricalRangeRecallDenominatorSetV1
+
+
 class StreamingSummaryOutcomeSetLoader(PostgresHistoricalRangeSummaryOutcomeSetLoader):
-    """Reuse the native row conversion, releasing full outcome facts per page."""
+    """Use committed compact proofs, falling back to native archived validation."""
+
+    def __init__(self, *, compact_rows=False, **kwargs):
+        super().__init__(**kwargs)
+        self._compact_rows = compact_rows
+
+    def _compact_summary_rows(self, fact, range_run_id, policy, context_cache):
+        if (fact.subject_type not in policy.subject_types or fact.projection not in policy.projection_groups
+                or fact.evaluation_window_type not in policy.evaluation_window_types
+                or fact.horizon_trade_days not in policy.horizons
+                or fact.historical_range_policy_bundle_hash != policy.outcome_policy_bundle_hash):
+            return ()
+        first = fact.calculations[0] if fact.calculations else None
+        if first is not None and any(item.aggregate != first.aggregate for item in fact.calculations):
+            raise HistoricalRangeSummaryError("one outcome artifact cannot mix aggregate and position calculations")
+        symbol = first.symbol if first else None
+        decision_date = first.decision_trade_date if first and not first.aggregate else None
+        signal_id = (first.canonical_signal_id if first else None) or f"range-subject:{fact.subject_type.value}:{fact.subject_id}"
+        key = (fact.subject_type, fact.subject_id, fact.subject_ref, symbol, decision_date, signal_id)
+        context = context_cache.get(key)
+        if context is None:
+            identity = CompactSubjectIdentity(range_run_id, fact.subject_type, fact.subject_id)
+            context = self._context_provider.load_fields(
+                fact=identity, subject_ref=fact.subject_ref, symbol=symbol,
+                decision_date=decision_date, canonical_signal_id=signal_id,
+            )
+            context_cache[key] = context
+        return tuple(CompactSummaryRow(
+            fact.outcome_artifact_ref, fact.outcome_logical_id, context.canonical_signal_id,
+            fact.subject_type, fact.subject_id, fact.projection, calculation.projection.value if calculation else "OUTER_GROUP",
+            fact.evaluation_window_type, fact.horizon_trade_days, context.decision_trade_date,
+            context.list_version_id, context.symbol, context.strategy_rank,
+            calculation.maturity_status if calculation else fact.maturity_status,
+            calculation.projection_value_decimal if calculation and calculation.maturity_status in (
+                HistoricalRangeOutcomeStatus.COMPLETE, HistoricalRangeOutcomeStatus.TERMINAL) else None,
+            calculation.observed_holding_trading_days if calculation else None,
+            context.episode_closed, context.industry_at_t, context.market_regime_at_t,
+        ) for calculation in (fact.calculations or (None,)))
 
     def load(self, *, range_run_id, label_as_of_trade_date, policy):
         resolved = self._repository.load_run_resolved_request_hash(range_run_id=range_run_id)
@@ -422,22 +979,42 @@ class StreamingSummaryOutcomeSetLoader(PostgresHistoricalRangeSummaryOutcomeSetL
         native = PostgresHistoricalRangeSummaryOutcomeSetLoader(
             repository=page, artifact_store=self._artifact_store, context_provider=self._context_provider,
         )
+        native._bundle_facts_verified = self._compact_rows
         rows = []
+        context_cache = {}
+        compact = self._compact_rows and hasattr(self._context_provider, "load_fields")
+        options = {"compact": True} if compact else {}
         facts = self._repository.iter_outcomes_for_summary(
-            range_run_id=range_run_id, label_as_of_trade_date=label_as_of_trade_date,
+            range_run_id=range_run_id, label_as_of_trade_date=label_as_of_trade_date, **options,
         )
+        begin_snapshot = getattr(self._context_provider, "begin_regime_snapshot", None)
+        finish_snapshot = getattr(self._context_provider, "finish_regime_snapshot", None)
+        if begin_snapshot is not None:
+            begin_snapshot()
         try:
             while batch := tuple(islice(facts, 256)):
-                page.facts = batch
-                rows.extend(native.load(range_run_id=range_run_id, label_as_of_trade_date=label_as_of_trade_date,
-                                        policy=policy).rows)
+                page.facts = tuple(fact for fact in batch if not isinstance(fact, CompactOutcome))
+                for fact in batch:
+                    if isinstance(fact, CompactOutcome):
+                        rows.extend(self._compact_summary_rows(fact, range_run_id, policy, context_cache))
+                if not page.facts:
+                    continue
+                native_rows = native.load(range_run_id=range_run_id, label_as_of_trade_date=label_as_of_trade_date,
+                                          policy=policy).rows
+                if self._compact_rows:
+                    rows.extend(CompactSummaryRow(**row.__dict__) for row in native_rows)
+                else:
+                    rows.extend(native_rows)
                 page.facts = ()
         finally:
             facts.close()
+            if finish_snapshot is not None:
+                finish_snapshot()
         materialized = tuple(rows)
         denominator = (self._denominator_provider.load(range_run_id=range_run_id, rows=materialized, policy=policy)
                        if self._denominator_provider is not None else HistoricalRangeRecallDenominatorSetV1.not_configured())
-        return HistoricalRangeSummaryOutcomeSetV1(
+        outcome_set = CompactSummaryOutcomeSet if self._compact_rows else HistoricalRangeSummaryOutcomeSetV1
+        return outcome_set(
             range_run_id=range_run_id, label_as_of_trade_date=label_as_of_trade_date,
             resolved_request_hash=resolved, rows=materialized, recall_denominator_set=denominator,
         )

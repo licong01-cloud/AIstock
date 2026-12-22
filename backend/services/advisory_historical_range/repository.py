@@ -16,12 +16,18 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
+from io import BytesIO, StringIO
 from typing import Any
 
+import orjson
 import psycopg2.extras
 
 from backend.services.advisory_historical_range.canonical import canonical_json_sha256, canonical_json_text, canonicalize
 from backend.services.advisory_historical_range.artifact_store import HistoricalRangeArtifactStore
+from backend.services.advisory_historical_range.outcome_ref_set import (
+    iter_outcome_refs, parse_refresh_receipt, receipt_upstream_refs,
+    iter_summary_outcome_refs, summary_upstream_refs,
+)
 from backend.services.advisory_historical_range.source_roles import select_day_source_roles
 from backend.services.advisory_historical_range.models import (
     DAY_TRANSITIONS,
@@ -69,7 +75,7 @@ from backend.services.advisory_historical_range.models import (
     HistoricalRangeOperationType,
     HistoricalRangeOutcomeArtifactV2,
     HistoricalRangeOutcomeFactV1,
-    HistoricalRangeOutcomeRefreshReceiptV1,
+    HistoricalRangeOutcomeRefreshReceiptV2,
     HistoricalRangeProgramStatus,
     HistoricalRangePlanningArtifactBindingsV1,
     HistoricalRangeResolvedRequestArtifactPayloadV1,
@@ -80,7 +86,8 @@ from backend.services.advisory_historical_range.models import (
     HistoricalRangeCatalogPhase,
     HistoricalRangeSourceRevisionCatalogV1,
     HistoricalRangeSummaryFactV1,
-    HistoricalRangeSummaryArtifactV2,
+    HistoricalRangeSummaryArtifactV3,
+    parse_summary_artifact,
     HistoricalRangeDatasetBridgeReceiptV1,
     ResolvedHistoricalRangeRequestV1,
     build_candidate_input_hash,
@@ -133,6 +140,17 @@ class DayCommitResult:
     list_version_id: str
     day_receipt_hash: str
     idempotent: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedCandidateAppend:
+    published: tuple
+    metrics: dict
+    copy_data: bytes
+    seal: Any
+    bundle_stamp: tuple
+    facts: tuple
+    upstream_stamps: tuple
 
 
 @dataclass(frozen=True)
@@ -299,6 +317,8 @@ class PostgresHistoricalRangeRepository:
             artifact_store, "outcome_closure_cache", OrderedDict(),
         )
         self._outcome_subject_identities: OrderedDict[tuple[str, str, HistoricalRangeArtifactRefV1], tuple[str, str, str | None]] = OrderedDict()
+        self._outcome_subject_identity_lock = RLock()
+        self._candidate_closure_groups = OrderedDict()
 
     def find_existing_source_planning_batch(
         self, *, request, accept_previous_database_default: bool = False,
@@ -4547,13 +4567,19 @@ class PostgresHistoricalRangeRepository:
                     idempotent=False,
                 )
 
-    def _validate_outcome_artifact(self, fact: HistoricalRangeOutcomeFactV1) -> None:
+    def _validate_outcome_artifact(
+        self, fact: HistoricalRangeOutcomeFactV1, *,
+        verified_envelope: HistoricalRangeArtifactEnvelopeV1 | None = None,
+        stamp_cache=None, bundle_stamps=None, subject_identity=None,
+    ) -> None:
         outcome_artifact = fact.validated_artifact
-        range_run_id, resolved_request_hash, subject_day_run_id = self._get_outcome_subject_identity(
-            subject_type=fact.subject_type.value,
-            subject_id=fact.subject_id,
-            subject_ref=outcome_artifact.subject_ref,
-        )
+        if subject_identity is None:
+            subject_identity = self._get_outcome_subject_identity(
+                subject_type=fact.subject_type.value,
+                subject_id=fact.subject_id,
+                subject_ref=outcome_artifact.subject_ref,
+            )
+        range_run_id, resolved_request_hash, subject_day_run_id = subject_identity
         required_upstream: tuple[HistoricalRangeArtifactRefV1, ...] = (
             outcome_artifact.subject_ref,
             *((fact.revision_evidence_ref,) if fact.revision_evidence_ref is not None else ()),
@@ -4576,34 +4602,154 @@ class PostgresHistoricalRangeRepository:
             expected_payload=fact.outcome_json,
             required_upstream_refs=required_upstream,
             exact_upstream_refs=outcome_artifact.direct_upstream_refs,
+            verified_envelope=verified_envelope,
+            upstream_stamp_cache=stamp_cache, upstream_bundle_stamps=bundle_stamps,
         )
         if outcome_envelope.producer_contract_version != fact.outcome_contract_version:
             raise ValueError("outcome artifact contract version differs from durable fact")
         remember = getattr(self._artifact_store, "remember_typed_root", None)
         if remember is not None:
-            remember(fact.outcome_artifact_ref)
+            remember(fact.outcome_artifact_ref, outcome_envelope, bundle_stamps=bundle_stamps)
 
     def append_outcome(self, fact: HistoricalRangeOutcomeFactV1) -> bool:
         return self.append_outcomes((fact,))[0]
 
+    def append_published_outcomes(self, facts, stored_batch) -> tuple[bool, ...]:
+        from .outcome_fast_contract import PublishedOutcomeEnvelope, PublishedOutcomeFact
+
+        if len(facts) != len(stored_batch):
+            raise ValueError("outcome batch and publication proof counts differ")
+        verified = {}
+        envelopes = self._artifact_store.verify_published_outcomes(stored_batch)
+        for fact, stored, envelope in zip(facts, stored_batch, envelopes, strict=True):
+            if fact.outcome_artifact_ref != stored.ref:
+                raise ValueError("outcome fact differs from publication proof")
+            if isinstance(envelope, PublishedOutcomeEnvelope):
+                envelope.verify_fact(fact)
+            elif isinstance(fact, PublishedOutcomeFact):
+                raise ValueError("transported outcome must accompany its sealed worker proof")
+            verified[stored.ref] = envelope
+        result = self._append_outcomes(facts, verified=verified)
+        remember = getattr(self._artifact_store, "remember_committed_outcomes", None)
+        if remember is not None:
+            remember(facts, stored_batch)
+        return result
+
     def append_outcomes(self, facts: Sequence[HistoricalRangeOutcomeFactV1]) -> tuple[bool, ...]:
+        from .outcome_fast_contract import PublishedOutcomeFact
+
+        if any(isinstance(fact, PublishedOutcomeFact) for fact in facts):
+            raise ValueError("transported outcome requires its immutable publication proof")
+        return self._append_outcomes(facts, verified={})
+
+    def append_candidate_transport(self, transport):
+        """Commit one complete worker-sealed initial candidate slice."""
+        return self.commit_candidate_append(self.prepare_candidate_append(transport))
+
+    def prepare_candidate_append(self, transport):
+        """Validate an immutable slice before its ordered database transaction."""
+        from .outcome_parallel import CandidateBatchTransport, verify_candidate_transport
+
+        if not isinstance(transport, CandidateBatchTransport):
+            raise ValueError("candidate append requires the sealed controller transport")
+        published, metrics, csv, seal = verify_candidate_transport(transport)
+        facts, stored = zip(*published, strict=True)
+        stamp = self._artifact_store.admit_candidate_bundle(published, seal)
+        verified = {item.ref: item.envelope for item in stored}
+        ordered, stamps = self._validate_outcome_append(
+            facts, verified=verified, admitted_bundle_stamps={seal.manifest_sha256: stamp},
+        )
+        return PreparedCandidateAppend(published, metrics, csv, seal, stamp, ordered, stamps)
+
+    def commit_candidate_append(self, prepared: PreparedCandidateAppend):
+        if not isinstance(prepared, PreparedCandidateAppend):
+            raise ValueError("candidate commit requires a validated append slice")
+        self._write_validated_outcomes(prepared.facts, bundle_verified=True, prebuilt_csv=prepared.copy_data,
+                                       stamps=prepared.upstream_stamps)
+        remember = getattr(self._artifact_store, "remember_committed_outcomes", None)
+        if remember is not None:
+            stored = tuple(item for _fact, item in prepared.published)
+            remember(prepared.facts, stored, seal=prepared.seal, stamp=prepared.bundle_stamp)
+        return prepared.published, prepared.metrics
+
+    def _append_outcomes(self, facts, *, verified, prebuilt_csv=None, admitted_bundle_stamps=None) -> tuple[bool, ...]:
         """Validate one stable slice, then append it in one DB transaction."""
+        ordered, stamps = self._validate_outcome_append(
+            facts, verified=verified, admitted_bundle_stamps=admitted_bundle_stamps,
+        )
+        return self._write_validated_outcomes(ordered, bundle_verified=bool(verified),
+                                              prebuilt_csv=prebuilt_csv, stamps=stamps)
+
+    def _validate_outcome_append(self, facts, *, verified, admitted_bundle_stamps=None):
+        from .outcome_fast_contract import PublishedOutcomeEnvelope
+        from .models import HistoricalRangeOutcomeRevisionReason, HistoricalRangeOutcomeSubjectType
 
         ordered = tuple(facts)
         if not ordered:
-            return ()
+            return (), ()
         identities = tuple((item.outcome_logical_id, item.outcome_input_hash) for item in ordered)
         if len(identities) != len(set(identities)):
             raise ValueError("outcome append slice contains duplicate exact identities")
-        self._preload_outcome_subject_identities(ordered)
+        subject_identities = self._preload_outcome_subject_identities(ordered)
+        stamp_cache = {} if verified else None
+        bundle_stamps = dict(admitted_bundle_stamps or {}) if verified else None
+        validated_candidate_groups = set()
         for fact in ordered:
-            self._validate_outcome_artifact(fact)
+            envelope = verified.get(fact.outcome_artifact_ref)
+            artifact = fact.validated_artifact
+            identity = subject_identities[(fact.subject_type.value, fact.subject_id, artifact.subject_ref)]
+            if isinstance(envelope, PublishedOutcomeEnvelope):
+                # The worker's exact sealed record and fact transport were
+                # checked against the index above. Initial candidate outcomes
+                # with identical direct refs share the same immutable upstream
+                # closure; verify its scope once while checking every subject.
+                if (fact.subject_type is not HistoricalRangeOutcomeSubjectType.CANDIDATE
+                        or fact.revision_reason is not HistoricalRangeOutcomeRevisionReason.INITIAL
+                        or fact.predecessor_outcome_version_id is not None
+                        or fact.calculation_evidence_ref is not None or fact.revision_evidence_ref is not None):
+                    raise ValueError("candidate publication proof may only represent initial candidate facts")
+                range_run_id, resolved_request_hash, subject_day = identity
+                group = (range_run_id, resolved_request_hash, subject_day, artifact.subject_ref,
+                         envelope.upstream_refs, artifact.direct_upstream_refs)
+                cached_group = self._candidate_closure_groups.get(group)
+                if cached_group is not None:
+                    if group not in validated_candidate_groups:
+                        stamp_cache.update(cached_group)
+                        validated_candidate_groups.add(group)
+                    if (envelope.resolved_request_hash != resolved_request_hash
+                            or envelope.range_run_id != range_run_id or envelope.day_run_id is not None
+                            or envelope.producer_contract_version != fact.outcome_contract_version
+                            or envelope.payload != fact.outcome_json):
+                        raise ValueError("initial outcome differs from its certified candidate closure")
+                    remember = getattr(self._artifact_store, "remember_typed_root", None)
+                    if remember is not None:
+                        remember(fact.outcome_artifact_ref, envelope, bundle_stamps=bundle_stamps)
+                    continue
+                group_stamps = {}
+                self._validate_outcome_artifact(fact, verified_envelope=envelope,
+                                                stamp_cache=group_stamps, bundle_stamps=bundle_stamps,
+                                                subject_identity=identity)
+                self._candidate_closure_groups[group] = group_stamps
+                if len(self._candidate_closure_groups) > 4096:
+                    self._candidate_closure_groups.popitem(last=False)
+                stamp_cache.update(group_stamps)
+                validated_candidate_groups.add(group)
+                continue
+            self._validate_outcome_artifact(fact, verified_envelope=envelope,
+                                            stamp_cache=stamp_cache, bundle_stamps=bundle_stamps,
+                                            subject_identity=identity)
+        stamps = ((*stamp_cache.values(), *(("bundle", *stamp) for stamp in bundle_stamps.values()))
+                  if stamp_cache is not None else ())
+        return ordered, stamps
+
+    def _write_validated_outcomes(self, ordered, *, bundle_verified, prebuilt_csv, stamps):
+        if not ordered:
+            return ()
+        if stamps:
+            self._assert_stamps_unchanged(stamps)
         with self._conn_factory() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                inserted_rows = psycopg2.extras.execute_values(
-                    cur, """
-                    INSERT INTO app.advisory_historical_range_outcome (
-                        outcome_version_id, outcome_logical_id, outcome_version,
+                columns = """outcome_version_id, outcome_logical_id, outcome_version,
                         subject_type, subject_id, projection, evaluation_window_type,
                         horizon_trade_days, historical_range_policy_bundle_hash,
                         outcome_input_hash, revision_reason, producer_code_hash,
@@ -4616,15 +4762,61 @@ class PostgresHistoricalRangeRepository:
                         cost_policy_hash, corporate_action_hash,
                         calculation_evidence_ref, calculation_evidence_hash,
                         outcome_artifact_ref, outcome_artifact_hash,
-                        outcome_json, outcome_content_hash
-                    ) VALUES %s
-                    ON CONFLICT DO NOTHING RETURNING outcome_version_id
-                    """,
-                    [self._outcome_insert_values(fact) for fact in ordered],
-                    page_size=len(ordered), fetch=True,
-                )
+                        outcome_json, outcome_content_hash"""
+                if bundle_verified:
+                    # Stage the exact same typed column values in the current transaction.
+                    # COPY never bypasses the target table's constraints or triggers.
+                    if prebuilt_csv is not None:
+                        stream = BytesIO(prebuilt_csv)
+                    else:
+                        stream = StringIO()
+                        for fact in ordered:
+                            stream.write(self._outcome_copy_line(self._outcome_insert_values(fact)))
+                    stream.seek(0)
+                    cur.execute("SAVEPOINT ahr_outcome_copy")
+                    try:
+                        cur.copy_expert(f"COPY app.advisory_historical_range_outcome ({columns}) FROM STDIN WITH (FORMAT csv)", stream)
+                    except psycopg2.errors.UniqueViolation:
+                        # A concurrent exact append may have won the unique key.
+                        # Roll back the entire COPY before the existing conflict
+                        # readback path; no partially inserted fact can escape.
+                        cur.execute("ROLLBACK TO SAVEPOINT ahr_outcome_copy")
+                        cur.execute("RELEASE SAVEPOINT ahr_outcome_copy")
+                        stream.seek(0)
+                    else:
+                        if cur.rowcount != len(ordered):
+                            raise ValueError("outcome COPY row count differs from the validated batch")
+                        cur.execute("RELEASE SAVEPOINT ahr_outcome_copy")
+                        return (False,) * len(ordered)
+                    cur.execute(f"""
+                        CREATE TEMP TABLE ahr_outcome_append_stage ON COMMIT DROP AS
+                        SELECT {columns} FROM app.advisory_historical_range_outcome WITH NO DATA
+                    """)
+                    cur.copy_expert("COPY ahr_outcome_append_stage FROM STDIN WITH (FORMAT csv)", stream)
+                    cur.execute(f"""
+                        INSERT INTO app.advisory_historical_range_outcome ({columns})
+                        SELECT {columns} FROM ahr_outcome_append_stage
+                        ON CONFLICT DO NOTHING RETURNING outcome_version_id
+                    """)
+                    inserted_rows = cur.fetchall()
+                else:
+                    inserted_rows = psycopg2.extras.execute_values(
+                        cur, f"""
+                        INSERT INTO app.advisory_historical_range_outcome ({columns}) VALUES %s
+                        ON CONFLICT DO NOTHING RETURNING outcome_version_id
+                        """,
+                        [self._outcome_insert_values(fact) for fact in ordered],
+                        page_size=min(4000, len(ordered)), fetch=True,
+                    )
                 inserted = {row["outcome_version_id"] for row in inserted_rows}
-                logical_ids, input_hashes = zip(*identities, strict=True)
+                # New rows have already passed database checks; only conflicting
+                # identities need a readback to establish exact idempotency.
+                conflicts = tuple(fact for fact in ordered if fact.outcome_version_id not in inserted)
+                if not conflicts:
+                    return (False,) * len(ordered)
+                logical_ids, input_hashes = zip(*(
+                    (fact.outcome_logical_id, fact.outcome_input_hash) for fact in conflicts
+                ), strict=True)
                 cur.execute("""
                     SELECT outcome.outcome_logical_id, outcome.outcome_version_id, outcome.outcome_version,
                            outcome.outcome_content_hash, outcome.outcome_input_hash, outcome.source_revision_set_hash,
@@ -4635,11 +4827,27 @@ class PostgresHistoricalRangeRepository:
                      AND outcome.outcome_input_hash = requested.input_hash
                 """, (list(logical_ids), list(input_hashes)))
                 by_identity = {(row["outcome_logical_id"], row["outcome_input_hash"]): row for row in cur.fetchall()}
-                for fact in ordered:
+                for fact in conflicts:
                     self._verify_outcome_insert_readback(
                         fact, by_identity.get((fact.outcome_logical_id, fact.outcome_input_hash)),
                     )
                 return tuple(fact.outcome_version_id not in inserted for fact in ordered)
+
+    @staticmethod
+    def _outcome_copy_line(values: tuple) -> str:
+        # In PostgreSQL CSV, an unquoted empty field is NULL. Quote every
+        # non-NULL value so empty text, commas and embedded quotes are exact.
+        fields = []
+        for value in values:
+            if value is None:
+                fields.append("")
+                continue
+            if isinstance(value, psycopg2.extras.Json):
+                value = orjson.dumps(value.adapted).decode("utf-8")
+            else:
+                value = str(value)
+            fields.append('"' + value.replace('"', '""') + '"')
+        return ','.join(fields) + '\n'
 
     @staticmethod
     def _outcome_insert_values(fact: HistoricalRangeOutcomeFactV1) -> tuple:
@@ -4685,7 +4893,8 @@ class PostgresHistoricalRangeRepository:
             else None,
             psycopg2.extras.Json(fact.outcome_artifact_ref.model_dump(mode="json")),
             fact.outcome_artifact_ref.semantic_content_hash,
-            psycopg2.extras.Json(fact.outcome_json),
+            psycopg2.extras.Json(HistoricalRangeArtifactStore.compact_outcome_payload(
+                fact.outcome_artifact_ref, fact.outcome_json)),
             fact.outcome_content_hash,
         )
 
@@ -4707,18 +4916,39 @@ class PostgresHistoricalRangeRepository:
                 outcome_version=fact.outcome_version,
             )
 
+    def _validate_compact_summary_outcomes(self, artifact, resolved_request_hash):
+        verify_set = getattr(self._artifact_store, "verify_committed_reference_set", None)
+        if verify_set is not None and verify_set(
+            artifact.covered_bundle_refs, artifact.covered_outcome_merkle_sha256,
+            count=artifact.covered_outcome_count, covered_hash=artifact.covered_outcome_set_hash,
+            resolved_request_hash=resolved_request_hash, range_run_id=artifact.range_run_id,
+        ):
+            return
+        verified = getattr(self._artifact_store, "verified_typed_root", None)
+        remember = getattr(self._artifact_store, "remember_typed_root", None)
+        bundle_stamps = {}
+        for ref in iter_summary_outcome_refs(self._artifact_store, artifact):
+            if verified is not None and verified(
+                ref, resolved_request_hash=resolved_request_hash,
+                range_run_id=artifact.range_run_id, bundle_stamps=bundle_stamps,
+            ):
+                continue
+            envelope = self._load_artifact(
+                ref, expected_kind=HistoricalRangeArtifactKind.OUTCOME,
+                resolved_request_hash=resolved_request_hash, range_run_id=artifact.range_run_id,
+            )
+            outcome = HistoricalRangeOutcomeArtifactV2.model_validate(envelope.payload)
+            self._require_exact_upstream_refs(envelope=envelope, expected_refs=outcome.direct_upstream_refs)
+            if remember is not None:
+                remember(ref, envelope)
+
     def append_summary(self, fact: HistoricalRangeSummaryFactV1) -> bool:
         range_run_id, resolved_request_hash = self._get_run_artifact_identity(fact.range_run_id)
-        summary_artifact = HistoricalRangeSummaryArtifactV2.model_validate(fact.summary_json)
-        expected_summary_upstream = tuple(
-            (*summary_artifact.covered_outcome_refs,)
-            + (
-                (summary_artifact.predecessor_summary_ref,)
-                if summary_artifact.predecessor_summary_ref is not None
-                else ()
-            )
-        )
-        self._load_artifact(
+        summary_artifact = parse_summary_artifact(fact.summary_json)
+        expected_summary_upstream = summary_upstream_refs(summary_artifact)
+        if isinstance(summary_artifact, HistoricalRangeSummaryArtifactV3):
+            self._validate_compact_summary_outcomes(summary_artifact, resolved_request_hash)
+        summary_envelope = self._load_artifact(
             fact.summary_artifact_ref,
             expected_kind=HistoricalRangeArtifactKind.SUMMARY,
             resolved_request_hash=resolved_request_hash,
@@ -4728,7 +4958,7 @@ class PostgresHistoricalRangeRepository:
         )
         remember = getattr(self._artifact_store, "remember_typed_root", None)
         if remember is not None:
-            remember(fact.summary_artifact_ref)
+            remember(fact.summary_artifact_ref, summary_envelope)
         with self._conn_factory() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
@@ -4850,6 +5080,32 @@ class PostgresHistoricalRangeRepository:
             conn.rollback()
         return {(str(row["outcome_logical_id"]), str(row["outcome_input_hash"])):
                 self._outcome_fact_from_row(row) for row in rows}
+
+    def has_candidate_outcomes(self, range_run_id: str) -> bool:
+        with self._conn_factory() as conn:
+            conn.set_session(readonly=True, autocommit=False)
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM app.advisory_historical_range_outcome outcome
+                        JOIN app.advisory_historical_range_candidate candidate ON candidate.candidate_id=outcome.subject_id
+                        JOIN app.advisory_historical_range_day_run day ON day.day_run_id=candidate.day_run_id
+                        WHERE outcome.subject_type='CANDIDATE' AND day.range_run_id=%s
+                    )
+                """, (range_run_id,))
+                result = bool(cur.fetchone()[0])
+            conn.rollback()
+        return result
+
+    def remember_frozen_candidate_seeds(self, seeds, frozen_inputs):
+        identities = tuple(((seed.subject_type.value, seed.subject_id, seed.subject_ref),
+                            frozen_inputs.candidate_seed_identity(seed)) for seed in seeds)
+        with self._outcome_subject_identity_lock:
+            for key, identity in identities:
+                self._outcome_subject_identities[key] = identity
+                self._outcome_subject_identities.move_to_end(key)
+            while len(self._outcome_subject_identities) > 4096:
+                self._outcome_subject_identities.popitem(last=False)
 
     def find_outcome_by_input(
         self,
@@ -5053,26 +5309,135 @@ class PostgresHistoricalRangeRepository:
         self, *, range_run_id: str, label_as_of_trade_date: date,
     ) -> tuple[HistoricalRangeOutcomeFactV1, ...]:
         """Read the deterministic latest outcome version for each logical identity."""
-        return tuple(self.iter_outcomes_for_summary(
+        return tuple(sorted(self.iter_outcomes_for_summary(
             range_run_id=range_run_id, label_as_of_trade_date=label_as_of_trade_date,
-        ))
+        ), key=lambda fact: fact.outcome_logical_id))
 
     def iter_outcomes_for_summary(
         self, *, range_run_id: str, label_as_of_trade_date: date, page_size: int = 256,
+        compact: bool = False,
     ):
         """One scoped latest-version query, streamed in deterministic logical-ID order."""
         if page_size < 1:
             raise ValueError("summary outcome page size must be positive")
+        has_compact = getattr(self._artifact_store, "has_compact_outcomes", None)
+        if compact and has_compact is not None and has_compact():
+            roster = getattr(self._artifact_store, "compact_roster_digest", None)
+            candidate = roster(range_run_id=range_run_id) if roster is not None else None
+            if candidate is not None:
+                proofs, digest = candidate
+                stream = self._iter_summary_latest_rows(
+                    range_run_id, label_as_of_trade_date, 1, identity_only=True, digest_only=True,
+                )
+                try:
+                    observed = next(stream, None)
+                finally:
+                    stream.close()
+                if (observed is not None and observed["unambiguous"]
+                        and int(observed["record_count"]) == len(proofs)
+                        and observed["roster_sha256"] == digest):
+                    stamps = {}
+                    for proof in proofs:
+                        if not self._artifact_store.verified_typed_root(
+                            proof.outcome_artifact_ref, range_run_id=range_run_id, bundle_stamps=stamps,
+                        ):
+                            raise ValueError("summary roster lacks its exact committed bundle proof")
+                    for index, proof in enumerate(proofs):
+                        self._artifact_store.consume_compact_outcome(proof)
+                        proofs[index] = None
+                        yield proof
+                    return
+            lookup = self._artifact_store.compact_outcome_from_identity
+            proofs = []
+            stamps = {}
+            complete = True
+            stream = self._iter_summary_latest_rows(range_run_id, label_as_of_trade_date, 2000, identity_only=True)
+            try:
+                for row in stream:
+                    proof = lookup(row, range_run_id=range_run_id, bundle_stamps=stamps)
+                    if proof is None:
+                        complete = False
+                        break
+                    proofs.append(proof)
+            finally:
+                stream.close()
+            if complete:
+                for index, proof in enumerate(proofs):
+                    self._artifact_store.consume_compact_outcome(proof)
+                    proofs[index] = None
+                    yield proof
+                return
+        bundle_stamps = {}
+        lookup = getattr(self._artifact_store, "compact_outcome_from_row", None) if compact else None
+        for row in self._iter_summary_latest_rows(range_run_id, label_as_of_trade_date, max(page_size, 2000) if compact else page_size):
+            proof = lookup(row, range_run_id=range_run_id, bundle_stamps=bundle_stamps, consume=True) if lookup is not None else None
+            yield proof if proof is not None else self._outcome_fact_from_row(row)
+
+    def _iter_summary_latest_rows(self, range_run_id, label_as_of_trade_date, page_size, *, identity_only=False, digest_only=False):
+        # The narrow path only consumes facts whose complete DB columns and
+        # immutable payload were already verified by this very operation.
+        selected_fields = ("outcome.outcome_logical_id, outcome.outcome_version, outcome.outcome_version_id, "
+                           "outcome.outcome_content_hash, outcome.outcome_artifact_ref, outcome.outcome_artifact_hash, "
+                           "outcome.subject_type, outcome.subject_id" if identity_only else "outcome.*")
+        match_field = ", COUNT(*) OVER (PARTITION BY outcome.outcome_version_id) AS subject_match_count"
+        latest_cte = """, latest AS (
+            SELECT DISTINCT ON (outcome_logical_id) *,
+                MAX(subject_match_count) OVER (PARTITION BY outcome_logical_id) AS max_subject_match_count
+            FROM scoped ORDER BY outcome_logical_id, outcome_version DESC
+        )"""
+        final_query = "SELECT * FROM latest ORDER BY outcome_artifact_ref->>'relative_path', outcome_logical_id"
+        candidate_source = """FROM app.advisory_historical_range_day_run day
+                            JOIN app.advisory_historical_range_candidate candidate ON candidate.day_run_id=day.day_run_id"""
+        exact_subject_match = "outcome.outcome_json->'subject_ref'=subjects.subject_ref"
+        if digest_only:
+            # A complete freshly appended roster consists solely of version
+            # one facts. A duplicate subject match, older version or extra
+            # outcome changes the counted, ordered identity stream and sends
+            # the caller through the full latest-version reader.
+            match_field = ""
+            latest_cte = ""
+            # Select only candidate subjects with outcomes before accessing their
+            # wide immutable refs. The exact JSON comparison remains a join
+            # filter, avoiding a hash table of over a million large JSON refs.
+            candidate_source = """FROM (
+                                SELECT DISTINCT subject_id FROM app.advisory_historical_range_outcome
+                                WHERE subject_type='CANDIDATE'
+                            ) ids
+                            JOIN LATERAL (
+                                SELECT candidate_id, day_run_id, artifact_ref
+                                FROM app.advisory_historical_range_candidate
+                                WHERE candidate_id=ids.subject_id OFFSET 0
+                            ) candidate ON TRUE
+                            JOIN app.advisory_historical_range_day_run day ON candidate.day_run_id=day.day_run_id"""
+            exact_subject_match = "CASE WHEN outcome.outcome_json->'subject_ref'=subjects.subject_ref THEN TRUE ELSE FALSE END"
+            digest_fields = (
+                "outcome_logical_id", "outcome_version::text", "outcome_version_id",
+                "outcome_content_hash", "outcome_artifact_hash", "subject_type", "subject_id",
+                *(f"outcome_artifact_ref->>'{key}'" for key in (
+                    "schema_version", "artifact_kind", "relative_path", "producer_contract_version",
+                    "payload_schema_version", "semantic_content_hash", "payload_sha256", "file_sha256",
+                )),
+            )
+            encoded = " || ".join(f"length(({field}))::text || ':' || ({field})" for field in digest_fields)
+            final_query = f"""SELECT COUNT(*) AS record_count,
+                BOOL_AND(outcome_version=1) AS unambiguous,
+                encode(sha256(COALESCE(string_agg(sha256(convert_to(({encoded}), 'UTF8')), ''::bytea
+                       ORDER BY outcome_logical_id), ''::bytea)), 'hex') AS roster_sha256
+                FROM scoped"""
         with self._conn_factory() as conn:
             conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
             try:
+                if digest_only:
+                    # Bound this one read transaction's sort/hash workspace to
+                    # avoid spilling the compact roster comparison to disk.
+                    with conn.cursor() as settings:
+                        settings.execute("SET LOCAL work_mem = '64MB'")
                 with conn.cursor(name="ahr_summary_outcomes", cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                     cur.itersize = page_size
-                    cur.execute("""
+                    cur.execute(f"""
                         WITH subjects AS (
                             SELECT 'CANDIDATE' AS subject_type, candidate.candidate_id AS subject_id, candidate.artifact_ref AS subject_ref
-                            FROM app.advisory_historical_range_day_run day
-                            JOIN app.advisory_historical_range_candidate candidate ON candidate.day_run_id=day.day_run_id
+                            {candidate_source}
                             WHERE day.range_run_id=%s
                             UNION ALL
                             SELECT 'EPISODE', episode.episode_id, day.day_receipt_ref
@@ -5089,27 +5454,83 @@ class PostgresHistoricalRangeRepository:
                             SELECT 'RANGE', run.range_run_id, run.final_receipt_ref
                             FROM app.advisory_historical_range_run run WHERE run.range_run_id=%s
                         ), scoped AS (
-                            SELECT outcome.*,
-                                   COUNT(*) OVER (PARTITION BY outcome.outcome_version_id) AS subject_match_count
+                            SELECT {selected_fields}{match_field}
                             FROM subjects
                             JOIN app.advisory_historical_range_outcome outcome
                               ON outcome.subject_type=subjects.subject_type
                              AND outcome.subject_id=subjects.subject_id
-                             AND outcome.outcome_json->'subject_ref'=subjects.subject_ref
+                             AND {exact_subject_match}
                             WHERE outcome.label_as_of_trade_date IS NULL
                                OR outcome.label_as_of_trade_date <= %s
-                        )
-                        SELECT DISTINCT ON (outcome_logical_id) *,
-                               MAX(subject_match_count) OVER (PARTITION BY outcome_logical_id) AS max_subject_match_count
-                        FROM scoped
-                        ORDER BY outcome_logical_id, outcome_version DESC
+                        ){latest_cte}
+                        {final_query}
                     """, (range_run_id,)*4 + (label_as_of_trade_date,))
                     for row in cur:
-                        if int(row["max_subject_match_count"]) != 1:
+                        if not digest_only and int(row["max_subject_match_count"]) != 1:
                             raise ValueError("summary outcome subject ref is ambiguous")
-                        yield self._outcome_fact_from_row(row)
+                        yield row
             finally:
                 conn.rollback()
+
+    def load_aggregate_child_groups(self, *, range_run_id, subject_type, policy_bundle_hash, label_as_of_trade_date):
+        """Capture the same latest-child membership for every aggregate in one read snapshot.
+
+        Only committed operation-local proofs are retained. Historical or mixed
+        archives retain the original bounded per-aggregate read and validation.
+        """
+        lookup = getattr(self._artifact_store, "compact_outcome_from_identity", None)
+        if lookup is None:
+            return None
+        if subject_type.value == "LIST_VERSION":
+            subjects = """
+                SELECT list.list_version_id AS parent_subject_id, candidate.candidate_id AS child_subject_id
+                FROM app.advisory_historical_range_list_version list
+                JOIN app.advisory_historical_range_list_item item
+                  ON item.list_version_id=list.list_version_id AND item.action IN ('ENTER', 'HOLD')
+                JOIN app.advisory_historical_range_candidate candidate
+                  ON candidate.day_run_id=list.day_run_id AND candidate.symbol=item.symbol
+                WHERE list.range_run_id=%s
+            """
+            child_type = "CANDIDATE"
+        elif subject_type.value == "RANGE":
+            subjects = """
+                SELECT list.range_run_id AS parent_subject_id, list.list_version_id AS child_subject_id
+                FROM app.advisory_historical_range_list_version list WHERE list.range_run_id=%s
+            """
+            child_type = "LIST_VERSION"
+        else:
+            raise ValueError("aggregate child selection requires LIST_VERSION or RANGE subject")
+        groups = {}
+        stamps = {}
+        with self._conn_factory() as conn:
+            conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
+            try:
+                with conn.cursor(name="ahr_aggregate_children", cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.itersize = 1000
+                    cur.execute(f"""
+                        WITH subjects AS ({subjects}), latest AS (
+                            SELECT DISTINCT ON (subject.parent_subject_id, outcome.outcome_logical_id)
+                                subject.parent_subject_id, outcome.outcome_logical_id, outcome.outcome_version,
+                                outcome.outcome_version_id, outcome.outcome_content_hash, outcome.outcome_artifact_ref,
+                                outcome.outcome_artifact_hash, outcome.subject_type, outcome.subject_id,
+                                outcome.projection, outcome.evaluation_window_type, outcome.horizon_trade_days
+                            FROM subjects subject JOIN app.advisory_historical_range_outcome outcome
+                              ON outcome.subject_id=subject.child_subject_id
+                            WHERE outcome.subject_type=%s AND outcome.historical_range_policy_bundle_hash=%s
+                              AND outcome.label_as_of_trade_date<=%s
+                            ORDER BY subject.parent_subject_id, outcome.outcome_logical_id, outcome.outcome_version DESC
+                        )
+                        SELECT * FROM latest ORDER BY parent_subject_id, outcome_logical_id
+                    """, (range_run_id, child_type, policy_bundle_hash, label_as_of_trade_date))
+                    for row in cur:
+                        fact = lookup(row, range_run_id=range_run_id, bundle_stamps=stamps)
+                        if fact is None:
+                            return None
+                        key = (row["parent_subject_id"], row["projection"], row["evaluation_window_type"], row["horizon_trade_days"])
+                        groups.setdefault(key, []).append(fact)
+            finally:
+                conn.rollback()
+        return {key: tuple(facts) for key, facts in groups.items()}
 
     def list_child_outcomes_for_aggregate(self, *, work_item: Any) -> tuple[HistoricalRangeOutcomeFactV1, ...]:
         return self.list_child_outcomes_for_identity(
@@ -5232,7 +5653,8 @@ class PostgresHistoricalRangeRepository:
                                NULL::DATE AS intended_entry_trade_date,
                                NULL::DATE AS earliest_sell_trade_date,
                                NULL::DATE AS exit_trade_date,
-                               FALSE AS episode_closed
+                               FALSE AS episode_closed,
+                               day.day_run_id AS subject_day_run_id
                           FROM app.advisory_historical_range_candidate candidate
                           JOIN app.advisory_historical_range_day_run day
                             ON day.day_run_id = candidate.day_run_id
@@ -5249,7 +5671,8 @@ class PostgresHistoricalRangeRepository:
                                NULL::DATE,
                                NULL::DATE,
                                COALESCE(episode.exit_decision_trade_date, episode.decision_trade_date),
-                               (episode.recommendation_state = 'EXITED')
+                               (episode.recommendation_state = 'EXITED'),
+                               day.day_run_id
                           FROM (
                                SELECT DISTINCT ON (range_run_id, episode_id) *
                                FROM app.advisory_historical_range_episode_snapshot
@@ -5276,7 +5699,8 @@ class PostgresHistoricalRangeRepository:
                                NULL::DATE,
                                NULL::DATE,
                                NULL::DATE,
-                               FALSE
+                               FALSE,
+                               day.day_run_id
                           FROM app.advisory_historical_range_list_version list
                           JOIN app.advisory_historical_range_day_run day
                             ON day.day_run_id = list.day_run_id
@@ -5294,13 +5718,14 @@ class PostgresHistoricalRangeRepository:
                                NULL::DATE,
                                NULL::DATE,
                                NULL::DATE,
-                               FALSE
+                               FALSE,
+                               NULL::TEXT
                           FROM app.advisory_historical_range_run run
                          WHERE run.final_receipt_ref IS NOT NULL
-                    )
+                    ), selected AS (
                     SELECT range_run_id, subject_type, subject_id, subject_ref, symbol,
                            decision_trade_date, intended_entry_trade_date,
-                           earliest_sell_trade_date, exit_trade_date, episode_closed,
+                           earliest_sell_trade_date, exit_trade_date, episode_closed, subject_day_run_id,
                            jsonb_build_array(source_ref, day_ref) AS source_refs
                       FROM seeds
                      WHERE range_run_id = ANY(%s)
@@ -5308,6 +5733,12 @@ class PostgresHistoricalRangeRepository:
                        AND (range_run_id, subject_type, subject_id) >= (%s, %s, %s)
                      ORDER BY range_run_id, subject_type, subject_id
                      LIMIT %s
+                    )
+                    SELECT selected.*, batch.request_payload_sha256
+                      FROM selected
+                      JOIN app.advisory_historical_range_run run ON run.range_run_id=selected.range_run_id
+                      JOIN app.advisory_historical_range_batch batch ON batch.batch_id=run.batch_id
+                     ORDER BY selected.range_run_id, selected.subject_type, selected.subject_id
                     """,
                     (
                         list(request.range_run_ids) if request.range_run_ids else self._all_requested_range_runs(conn),
@@ -5336,8 +5767,7 @@ class PostgresHistoricalRangeRepository:
                     subject_type=row["subject_type"],
                     subject_id=row["subject_id"],
                 )
-            seeds.append(
-                HistoricalRangeOutcomeSubjectSeedV1(
+            seed = HistoricalRangeOutcomeSubjectSeedV1(
                     range_run_id=str(row["range_run_id"]),
                     subject_type=str(row["subject_type"]),
                     subject_id=str(row["subject_id"]),
@@ -5351,7 +5781,15 @@ class PostgresHistoricalRangeRepository:
                     exit_trade_date=row["exit_trade_date"],
                     episode_closed=bool(row["episode_closed"]),
                 )
-            )
+            seeds.append(seed)
+            if seed.subject_type.value == "CANDIDATE":
+                key = (seed.subject_type.value, seed.subject_id, seed.subject_ref)
+                identity = (seed.range_run_id, str(row["request_payload_sha256"]), str(row["subject_day_run_id"]))
+                with self._outcome_subject_identity_lock:
+                    self._outcome_subject_identities[key] = identity
+                    self._outcome_subject_identities.move_to_end(key)
+                    if len(self._outcome_subject_identities) > 4096:
+                        self._outcome_subject_identities.popitem(last=False)
         return tuple(seeds)
 
     @staticmethod
@@ -5512,14 +5950,17 @@ class PostgresHistoricalRangeRepository:
         ),
     }
 
-    def _preload_outcome_subject_identities(self, facts: Sequence[HistoricalRangeOutcomeFactV1]) -> None:
+    def _preload_outcome_subject_identities(self, facts: Sequence[HistoricalRangeOutcomeFactV1]) -> dict:
         keys = tuple(dict.fromkeys(
             (fact.subject_type.value, fact.subject_id, fact.validated_artifact.subject_ref)
             for fact in facts
         ))
-        missing = tuple(key for key in keys if key not in self._outcome_subject_identities)
+        with self._outcome_subject_identity_lock:
+            snapshot = {key: self._outcome_subject_identities[key] for key in keys
+                        if key in self._outcome_subject_identities}
+        missing = tuple(key for key in keys if key not in snapshot)
         if not missing:
-            return
+            return snapshot
         queries = []
         for subject_type, relation in self._OUTCOME_SUBJECT_RELATIONS.items():
             from_sql, key_sql, range_sql, day_sql, ref_sql = relation
@@ -5565,9 +6006,14 @@ class PostgresHistoricalRangeRepository:
                     "outcome subject exact ref is unavailable or ambiguous",
                     subject_type=key[0], subject_id=key[1],
                 )
-        self._outcome_subject_identities.update((key, by_ordinal[index]) for index, key in enumerate(missing))
-        while len(self._outcome_subject_identities) > 4096:
-            self._outcome_subject_identities.popitem(last=False)
+        with self._outcome_subject_identity_lock:
+            self._outcome_subject_identities.update((key, by_ordinal[index]) for index, key in enumerate(missing))
+            while len(self._outcome_subject_identities) > 4096:
+                self._outcome_subject_identities.popitem(last=False)
+        # Subsequent candidate prefetch can evict the shared LRU while this
+        # slice is being validated. Retain its exact subject identities locally.
+        snapshot.update((key, by_ordinal[index]) for index, key in enumerate(missing))
+        return snapshot
 
     def _get_outcome_subject_identity(
         self,
@@ -5577,10 +6023,11 @@ class PostgresHistoricalRangeRepository:
         subject_ref: HistoricalRangeArtifactRefV1,
     ) -> tuple[str, str, str | None]:
         cache_key = (subject_type, subject_id, subject_ref)
-        cached = self._outcome_subject_identities.get(cache_key)
-        if cached is not None:
-            self._outcome_subject_identities.move_to_end(cache_key)
-            return cached
+        with self._outcome_subject_identity_lock:
+            cached = self._outcome_subject_identities.get(cache_key)
+            if cached is not None:
+                self._outcome_subject_identities.move_to_end(cache_key)
+                return cached
         relation = self._OUTCOME_SUBJECT_RELATIONS.get(subject_type)
         if relation is None:
             raise ValueError("unsupported outcome subject_type")
@@ -5617,9 +6064,10 @@ class PostgresHistoricalRangeRepository:
             str(row["request_payload_sha256"]),
             (str(row["day_run_id"]) if row["day_run_id"] is not None else None),
         )
-        self._outcome_subject_identities[cache_key] = result
-        if len(self._outcome_subject_identities) > 4096:
-            self._outcome_subject_identities.popitem(last=False)
+        with self._outcome_subject_identity_lock:
+            self._outcome_subject_identities[cache_key] = result
+            if len(self._outcome_subject_identities) > 4096:
+                self._outcome_subject_identities.popitem(last=False)
         return result
 
     def _validate_day_attempt_artifacts(
@@ -5724,7 +6172,7 @@ class PostgresHistoricalRangeRepository:
                 HistoricalRangeOperationType.REFRESH_OUTCOMES,
                 HistoricalRangeOperationType.REFRESH_OUTCOMES_RUN,
             }:
-                receipt = HistoricalRangeOutcomeRefreshReceiptV1.model_validate(envelope.payload)
+                receipt = parse_refresh_receipt(envelope.payload)
                 if (
                     receipt.operation_id != attempt.operation_id
                     or receipt.request_hash != attempt.input_hash
@@ -5736,39 +6184,52 @@ class PostgresHistoricalRangeRepository:
                     raise ValueError("outcome refresh receipt differs from its durable attempt")
                 self._require_exact_upstream_refs(
                     envelope=envelope,
-                    expected_refs=tuple((*receipt.outcome_refs, *receipt.summary_refs)),
+                    expected_refs=receipt_upstream_refs(receipt),
                 )
                 verified = getattr(self._artifact_store, "verified_typed_root", None)
                 remember = getattr(self._artifact_store, "remember_typed_root", None)
-                for outcome_ref in receipt.outcome_refs:
-                    if verified is not None and verified(outcome_ref):
+                bundle_stamps = {}
+                verify_set = getattr(self._artifact_store, "verify_committed_reference_set", None)
+                complete_set = (isinstance(receipt, HistoricalRangeOutcomeRefreshReceiptV2)
+                                and verify_set is not None and verify_set(
+                                    receipt.bundle_refs, receipt.outcome_set_merkle_sha256,
+                                    count=receipt.processed_count, resolved_request_hash=resolved_request_hash,
+                                ))
+                for outcome_ref in (() if complete_set else iter_outcome_refs(self._artifact_store, receipt)):
+                    if verified is not None and verified(
+                        outcome_ref, resolved_request_hash=resolved_request_hash, bundle_stamps=bundle_stamps,
+                    ):
                         continue
                     outcome_envelope = self._artifact_store.load_readonly(outcome_ref)
                     outcome = HistoricalRangeOutcomeArtifactV2.model_validate(outcome_envelope.payload)
+                    if outcome_envelope.resolved_request_hash != resolved_request_hash:
+                        raise ValueError("outcome receipt contains another request's artifact")
+                    if isinstance(receipt, HistoricalRangeOutcomeRefreshReceiptV2):
+                        self._load_upstream_closure(
+                            envelope=outcome_envelope, resolved_request_hash=resolved_request_hash,
+                            range_run_id=outcome_envelope.range_run_id, day_run_id=None,
+                            visited={outcome_ref.semantic_content_hash},
+                        )
                     self._require_exact_upstream_refs(
                         envelope=outcome_envelope,
                         expected_refs=outcome.direct_upstream_refs,
                     )
                     if remember is not None:
-                        remember(outcome_ref)
+                        remember(outcome_ref, outcome_envelope)
                 for summary_ref in receipt.summary_refs:
-                    if verified is not None and verified(summary_ref):
+                    if verified is not None and verified(summary_ref, resolved_request_hash=resolved_request_hash):
                         continue
                     summary_envelope = self._artifact_store.load_readonly(summary_ref)
-                    summary = HistoricalRangeSummaryArtifactV2.model_validate(summary_envelope.payload)
+                    summary = parse_summary_artifact(summary_envelope.payload)
+                    if summary_envelope.resolved_request_hash != resolved_request_hash:
+                        raise ValueError("outcome receipt summary differs from its request")
                     self._require_exact_upstream_refs(
-                        envelope=summary_envelope,
-                        expected_refs=(
-                            *summary.covered_outcome_refs,
-                            *(
-                                (summary.predecessor_summary_ref,)
-                                if summary.predecessor_summary_ref is not None
-                                else ()
-                            ),
-                        ),
+                        envelope=summary_envelope, expected_refs=summary_upstream_refs(summary),
                     )
+                    if isinstance(summary, HistoricalRangeSummaryArtifactV3):
+                        self._validate_compact_summary_outcomes(summary, resolved_request_hash)
                     if remember is not None:
-                        remember(summary_ref)
+                        remember(summary_ref, summary_envelope)
                 self._assert_upstream_snapshot_unchanged()
             elif operation_type is HistoricalRangeOperationType.BUILD_DATASET_BRIDGE or (
                 operation_type is HistoricalRangeOperationType.BUILD_DATASET_BRIDGE_RUN
@@ -6723,10 +7184,12 @@ class PostgresHistoricalRangeRepository:
         allow_ancestor_identity: bool = False,
         allow_direct_predecessor_day_run_id: str | None = None,
         validate_recursive_upstream: bool = True,
+        verified_envelope: HistoricalRangeArtifactEnvelopeV1 | None = None,
+        upstream_stamp_cache=None, upstream_bundle_stamps=None,
     ) -> HistoricalRangeArtifactEnvelopeV1:
         if ref.artifact_kind is not expected_kind:
             raise ValueError(f"artifact ref must reference {expected_kind.value}")
-        envelope = self._artifact_store.load_readonly(ref)
+        envelope = verified_envelope if verified_envelope is not None else self._artifact_store.load_readonly(ref)
         if envelope.resolved_request_hash != resolved_request_hash:
             raise ValueError("artifact resolved_request_hash differs from the repository request")
         if allow_ancestor_identity:
@@ -6734,7 +7197,7 @@ class PostgresHistoricalRangeRepository:
                 raise ValueError("artifact range/day identity differs from the repository operation")
         elif envelope.range_run_id != range_run_id or envelope.day_run_id != day_run_id:
             raise ValueError("artifact range/day identity differs from the repository operation")
-        if expected_payload is not None and envelope.payload != canonicalize(expected_payload):
+        if expected_payload is not None and envelope.payload != expected_payload and envelope.payload != canonicalize(expected_payload):
             raise ValueError("artifact payload differs from the canonical repository facts")
         upstream_by_identity = {
             (item.artifact_kind, item.semantic_content_hash, item.relative_path): item
@@ -6766,6 +7229,7 @@ class PostgresHistoricalRangeRepository:
                 day_run_id=day_run_id,
                 visited={ref.semantic_content_hash},
                 allow_direct_predecessor_day_run_id=allow_direct_predecessor_day_run_id,
+                stamp_cache=upstream_stamp_cache, bundle_stamps=upstream_bundle_stamps,
             )
         else:
             allowed_day_ids = {None, day_run_id, allow_direct_predecessor_day_run_id}
@@ -6788,6 +7252,7 @@ class PostgresHistoricalRangeRepository:
         day_run_id: str | None,
         visited: set[str],
         allow_direct_predecessor_day_run_id: str | None = None,
+        stamp_cache=None, bundle_stamps=None,
     ) -> None:
         typed_predecessor_day_run_id: str | None = None
         if (
@@ -6829,7 +7294,25 @@ class PostgresHistoricalRangeRepository:
                 day_run_id,
                 allow_direct_predecessor_day_run_id,
             )
-            stamp = self._upstream_file_stamp(upstream_ref)
+            # A freshly committed range OUTCOME already passed exact payload,
+            # request and full upstream-closure validation. Reuse that proof
+            # at aggregate boundaries and keep its physical stamp in this closure.
+            verified_root = getattr(self._artifact_store, "verified_typed_root", None)
+            if (bundle_stamps is not None and verified_root is not None and day_run_id is None
+                    and upstream_ref.artifact_kind is HistoricalRangeArtifactKind.OUTCOME
+                    and HistoricalRangeArtifactStore.is_bundle_ref(upstream_ref)
+                    and verified_root(upstream_ref, resolved_request_hash=resolved_request_hash,
+                                      range_run_id=range_run_id, bundle_stamps=bundle_stamps)):
+                stamp = ("bundle", *bundle_stamps[upstream_ref.file_sha256])
+                if stamp_cache is not None:
+                    stamp_cache[upstream_ref] = stamp
+                self._remember_upstream_closure(closure_key, stamp)
+                continue
+            stamp = stamp_cache.get(upstream_ref) if stamp_cache is not None else None
+            if stamp is None:
+                stamp = self._upstream_file_stamp(upstream_ref)
+                if stamp_cache is not None:
+                    stamp_cache[upstream_ref] = stamp
             cached_stamp = self._validated_upstream_closures.get(closure_key)
             if cached_stamp is not None:
                 if cached_stamp != stamp:
@@ -6898,10 +7381,14 @@ class PostgresHistoricalRangeRepository:
                 day_run_id=next_day_run_id,
                 visited=visited,
                 allow_direct_predecessor_day_run_id=next_predecessor_day_run_id,
+                stamp_cache=stamp_cache, bundle_stamps=bundle_stamps,
             )
             self._remember_upstream_closure(closure_key, stamp)
 
     def _upstream_file_stamp(self, ref: HistoricalRangeArtifactRefV1) -> tuple:
+        if HistoricalRangeArtifactStore.is_bundle_ref(ref):
+            manifest, manifest_stamp, bundle, bundle_stamp = self._artifact_store.bundle_stamp(ref)
+            return ("bundle", manifest, manifest_stamp, bundle, bundle_stamp)
         path = (self._artifact_store.root / ref.relative_path).resolve(strict=True)
         if not path.is_relative_to(self._artifact_store.root):
             raise ValueError("upstream artifact escapes its registered root")
@@ -6917,7 +7404,16 @@ class PostgresHistoricalRangeRepository:
         # Scan small fingerprints, not giant payloads, once at finalization.
         # A cached parent must not conceal a changed descendant. Do not do
         # this O(V) scan on every one of the O(V) financial fact appends.
-        for stamp in set(self._validated_upstream_closures.values()):
+        self._assert_stamps_unchanged(self._validated_upstream_closures.values())
+
+    @staticmethod
+    def _assert_stamps_unchanged(stamps):
+        for stamp in set(stamps):
+            if stamp[0] == "bundle":
+                from backend.services.historical_storage_core.bundle_cas import _stamp
+                if _stamp(stamp[1]) != stamp[2] or _stamp(stamp[3]) != stamp[4]:
+                    raise ValueError("sealed outcome bundle changed before finalization")
+                continue
             path = Path(stamp[0])
             stat = path.stat()
             observed = (str(path.resolve(strict=True)), stat.st_size, stat.st_mtime_ns, stat.st_ino)
@@ -7261,8 +7757,9 @@ class PostgresHistoricalRangeRepository:
             finished_at=row["finished_at"],
         )
 
-    @staticmethod
-    def _outcome_fact_from_row(row: Mapping[str, Any]) -> HistoricalRangeOutcomeFactV1:
+    def _outcome_fact_from_row(self, row: Mapping[str, Any]) -> HistoricalRangeOutcomeFactV1:
+        ref = HistoricalRangeArtifactRefV1.model_validate(row["outcome_artifact_ref"])
+        payload = self._artifact_store.restore_outcome_payload(ref, dict(row["outcome_json"]))
         return HistoricalRangeOutcomeFactV1(
             outcome_version_id=str(row["outcome_version_id"]),
             outcome_logical_id=str(row["outcome_logical_id"]),
@@ -7299,8 +7796,8 @@ class PostgresHistoricalRangeRepository:
                 if row.get("calculation_evidence_ref") is not None
                 else None
             ),
-            outcome_artifact_ref=HistoricalRangeArtifactRefV1.model_validate(row["outcome_artifact_ref"]),
-            outcome_json=dict(row["outcome_json"]),
+            outcome_artifact_ref=ref,
+            outcome_json=payload,
             outcome_content_hash=str(row["outcome_content_hash"]),
         )
 

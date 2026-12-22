@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from functools import lru_cache
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -13,6 +14,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from backend.services.advisory_historical_range.canonical import canonical_json_sha256
 from backend.services.advisory_historical_range.models import require_sha256
+from .outcome_source_fast import (
+    CompactDailyBar, CompactPricePath, CompactPathReceipt, CompactSymbolPathRequest, compact_source_bundle,
+)
 from backend.services.advisory_phase1.outcome_engine import DailyPriceBar, PricePath, SourceMemberBinding
 from backend.services.advisory_phase1.source_revision import (
     AvailabilityRequirement,
@@ -28,6 +32,19 @@ class HistoricalRangeOutcomeSourceError(RuntimeError):
         super().__init__(message)
         self.reason_code = reason_code
         self.context = context or {}
+
+
+_SOURCE_CUTOFF_HASH = canonical_json_sha256({"predicate": "trade_date <= label_as_of_trade_date", "version": "r4_v1"})
+
+
+@lru_cache(maxsize=16)
+def _query_template_hash(template, role):
+    return canonical_json_sha256({"query_template_id": f"{template}_symbol_path", "role": role, "version": "1"})
+
+
+@lru_cache(maxsize=4)
+def _query_registry_hash(template):
+    return canonical_json_sha256({role: _query_template_hash(template,role) for role in ("PRICE_PATH","ADJUSTMENT_PATH","TRADABILITY_PATH")})
 
 
 def _database_calendar(conn_factory, start: date, end: date) -> tuple[date, ...]:
@@ -161,15 +178,43 @@ class HistoricalRangeOutcomeSourceProvider:
             self._operation_row_cache.clear()
             self._active_operation_hash = request_hash
 
+    def _partition_hashes(self, rows, key):
+        return _source_partition_hashes(rows)
+
+    def frozen_worker_window(self, *, symbol, start_trade_date, end_trade_date, label_as_of_trade_date):
+        """Capture one exact bounded input window for independent candidate horizons."""
+        rows = self._load_symbol_rows_as_of(
+            symbol=symbol, start_trade_date=start_trade_date, end_trade_date=end_trade_date,
+            label_as_of_trade_date=label_as_of_trade_date,
+        )
+        dates = self._trading_dates(start_trade_date, end_trade_date)
+        return (rows, dates, dict(self._source_revision_context), dict(self._database_source_context))
+
     def load_symbol_path(self, request: HistoricalRangeSymbolPathRequestV1) -> HistoricalRangeSymbolPathReceiptV1:
-        request_hash = canonical_json_sha256(request.model_dump(mode="json"))
+        request_hash, bar_inputs, missing_dates = self._symbol_path_inputs(request)
+        if isinstance(request, CompactSymbolPathRequest):
+            bars = tuple(CompactDailyBar.create(**values) for values in bar_inputs)
+            return CompactPathReceipt(request_hash, request.expected_source_revision_set_hash,
+                                      CompactPricePath.create(request.symbol, bars), missing_dates, len(bars))
+        bars = tuple(DailyPriceBar(**values) for values in bar_inputs)
+        return HistoricalRangeSymbolPathReceiptV1(
+            request_hash=request_hash, source_revision_set_hash=request.expected_source_revision_set_hash,
+            price_path=PricePath(symbol=request.symbol, bars=bars), missing_trade_dates=missing_dates,
+            row_count=len(bars),
+        )
+
+    def _symbol_path_inputs(self, request):
+        request_hash = (request.request_hash if isinstance(request, CompactSymbolPathRequest)
+                        else canonical_json_sha256(request.model_dump(mode="json")))
         rows = self._load_symbol_rows_as_of(
             symbol=request.symbol,
             start_trade_date=request.start_trade_date,
             end_trade_date=request.end_trade_date,
             label_as_of_trade_date=request.label_as_of_trade_date,
         )
-        hashes = _source_partition_hashes(rows)
+        hashes = self._partition_hashes(
+            rows, (request.symbol, request.start_trade_date, request.end_trade_date, request.label_as_of_trade_date),
+        )
         bindings = {
             "PRICE_PATH": request.price_source,
             "ADJUSTMENT_PATH": request.adjustment_source,
@@ -201,7 +246,7 @@ class HistoricalRangeOutcomeSourceProvider:
                 },
             )
 
-        bars: list[DailyPriceBar] = []
+        bar_inputs = []
         for row in rows:
             open_li = _decimal(row.get("open_li"))
             up_limit = _decimal(row.get("up_limit"))
@@ -210,8 +255,8 @@ class HistoricalRangeOutcomeSourceProvider:
             open_yuan = open_li / Decimal("1000") if open_li is not None else None
             entry_executable = not suspended and open_yuan is not None and (up_limit is None or open_yuan < up_limit)
             sell_executable = not suspended and open_yuan is not None and (down_limit is None or open_yuan > down_limit)
-            bars.append(
-                DailyPriceBar(
+            bar_inputs.append(
+                dict(
                     trade_date=row["trade_date"],
                     open_li=open_li,
                     high_li=_decimal(row.get("high_li")),
@@ -226,7 +271,7 @@ class HistoricalRangeOutcomeSourceProvider:
                     tradability_source=request.tradability_source,
                 )
             )
-        if not bars:
+        if not bar_inputs:
             raise HistoricalRangeOutcomeSourceError(
                 "ADVISORY_HR_OUTCOME_SOURCE_UNAVAILABLE",
                 "historical price path is unavailable",
@@ -236,19 +281,13 @@ class HistoricalRangeOutcomeSourceProvider:
                     "end": request.end_trade_date.isoformat(),
                 },
             )
-        actual_dates = {item.trade_date for item in bars}
+        actual_dates = {item["trade_date"] for item in bar_inputs}
         missing_dates = tuple(
             item
             for item in self._trading_dates(request.start_trade_date, request.end_trade_date)
             if item not in actual_dates
         )
-        return HistoricalRangeSymbolPathReceiptV1(
-            request_hash=request_hash,
-            source_revision_set_hash=request.expected_source_revision_set_hash,
-            price_path=PricePath(symbol=request.symbol, bars=tuple(bars)),
-            missing_trade_dates=missing_dates,
-            row_count=len(bars),
-        )
+        return request_hash, tuple(bar_inputs), missing_dates
 
     def resolve_source_revision_bundle(
         self,
@@ -258,6 +297,41 @@ class HistoricalRangeOutcomeSourceProvider:
         end_trade_date: date,
         label_as_of_ts: datetime,
     ) -> HistoricalRangeOutcomeSourceRevisionBundleV1:
+        member_inputs, registry_hash = self._source_revision_inputs(
+            symbol=symbol, start_trade_date=start_trade_date, end_trade_date=end_trade_date, label_as_of_ts=label_as_of_ts,
+        )
+        members = [SourceRevisionMemberInput(**values) for values in member_inputs]
+        source_set = build_source_revision_set(
+            query_registry_hash=registry_hash,
+            requested_source_cutoff=label_as_of_ts,
+            label_as_of_ts=label_as_of_ts,
+            research_only=True,
+            members=members,
+        )
+        by_role = {member.source_role: member for member in source_set.members}
+
+        def binding(role: str) -> SourceMemberBinding:
+            member = by_role[role]
+            return SourceMemberBinding(
+                source_role=role,
+                source_member_key=member.member_key,
+                partition_content_hash=member.partition_content_hash,
+            )
+
+        return HistoricalRangeOutcomeSourceRevisionBundleV1(
+            source_revision_set=source_set,
+            price_source=binding("PRICE_PATH"),
+            adjustment_source=binding("ADJUSTMENT_PATH"),
+            tradability_source=binding("TRADABILITY_PATH"),
+        )
+
+    def resolve_compact_source_revision_bundle(self, *, symbol, start_trade_date, end_trade_date, label_as_of_ts):
+        member_inputs, registry_hash = self._source_revision_inputs(
+            symbol=symbol, start_trade_date=start_trade_date, end_trade_date=end_trade_date, label_as_of_ts=label_as_of_ts,
+        )
+        return compact_source_bundle(member_inputs=member_inputs, query_registry_hash=registry_hash, label_as_of_ts=label_as_of_ts)
+
+    def _source_revision_inputs(self, *, symbol, start_trade_date, end_trade_date, label_as_of_ts):
         """Freeze exact retrospective DB partitions before outcome calculation."""
 
         if label_as_of_ts.tzinfo is None or label_as_of_ts.utcoffset() is None:
@@ -279,8 +353,10 @@ class HistoricalRangeOutcomeSourceProvider:
         if self._database_source_context:
             partition["database_source"] = self._database_source_context
         parameter_hash = canonical_json_sha256(partition)
-        cutoff_hash = canonical_json_sha256({"predicate": "trade_date <= label_as_of_trade_date", "version": "r4_v1"})
-        hashes = _source_partition_hashes(rows)
+        cutoff_hash = _SOURCE_CUTOFF_HASH
+        hashes = self._partition_hashes(
+            rows, (symbol.upper(), start_trade_date, end_trade_date, label_as_of_ts.date()),
+        )
         role_specs = (
             ("PRICE_PATH", "market.kline_daily_raw"),
             ("ADJUSTMENT_PATH", "market.adj_factor"),
@@ -299,13 +375,11 @@ class HistoricalRangeOutcomeSourceProvider:
             "ADJUSTMENT_PATH": sum(1 for row in rows if row.get("adjustment_present") or row.get("suspended")),
             "TRADABILITY_PATH": sum(1 for row in rows if row.get("suspended") or row.get("limit_present")),
         }
-        members: list[SourceRevisionMemberInput] = []
+        member_inputs = []
         for role, dataset in role_specs:
-            query_hash = canonical_json_sha256(
-                {"query_template_id": f"{template}_symbol_path", "role": role, "version": "1"}
-            )
-            members.append(
-                SourceRevisionMemberInput(
+            query_hash = _query_template_hash(template, role)
+            member_inputs.append(
+                dict(
                     source_role=role,
                     dataset_name=dataset,
                     query_template_id=f"{template}_{role.lower()}",
@@ -333,31 +407,8 @@ class HistoricalRangeOutcomeSourceProvider:
                     research_only=True,
                 )
             )
-        source_set = build_source_revision_set(
-            query_registry_hash=canonical_json_sha256(
-                {member.source_role: member.query_template_hash for member in members}
-            ),
-            requested_source_cutoff=label_as_of_ts,
-            label_as_of_ts=label_as_of_ts,
-            research_only=True,
-            members=members,
-        )
-        by_role = {member.source_role: member for member in source_set.members}
-
-        def binding(role: str) -> SourceMemberBinding:
-            member = by_role[role]
-            return SourceMemberBinding(
-                source_role=role,
-                source_member_key=member.member_key,
-                partition_content_hash=member.partition_content_hash,
-            )
-
-        return HistoricalRangeOutcomeSourceRevisionBundleV1(
-            source_revision_set=source_set,
-            price_source=binding("PRICE_PATH"),
-            adjustment_source=binding("ADJUSTMENT_PATH"),
-            tradability_source=binding("TRADABILITY_PATH"),
-        )
+        registry_hash = _query_registry_hash(template)
+        return member_inputs, registry_hash
 
     def _load_symbol_rows_as_of(
         self,

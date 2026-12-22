@@ -324,7 +324,7 @@ class PostgresHistoricalRangeQueryRepository:
                        ) END AS metric_total_count,
                        CASE WHEN latest.summary_json ? 'unavailable_metrics' THEN jsonb_array_length(
                            COALESCE(latest.summary_json->'unavailable_metrics', '[]'::jsonb)
-                       ) END AS unavailable_metric_total_count
+                       ) + COALESCE((latest.summary_json->>'missing_recall_metric_count')::integer, 0) END AS unavailable_metric_total_count
                 FROM app.advisory_historical_range_summary latest
                 WHERE latest.range_run_id = run.range_run_id
                 ORDER BY latest.summary_version DESC, latest.summary_id DESC

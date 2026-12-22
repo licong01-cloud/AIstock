@@ -8,26 +8,35 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+
+import orjson
 from collections import OrderedDict
+from dataclasses import dataclass
+from datetime import date
 from hashlib import sha256
 from typing import Any
 
 import psycopg2.extras
 
 from .artifact_store import HistoricalRangeArtifactStore
-from .canonical import canonical_json_sha256, canonical_json_text
+from .canonical import canonical_json_bytes, canonical_json_sha256, canonical_json_text
 from .models import (
     HistoricalRangeArtifactRefV1,
     HistoricalRangeArtifactKind,
     HistoricalRangeArtifactEnvelopeV1,
     HistoricalRangeContractError,
     HistoricalRangeCandidateArtifactPayloadV2,
+    HistoricalRangeCandidateFactV1,
+    HistoricalRangeAlphaMode,
+    HistoricalRangeSourceRevisionRefV1,
     HistoricalRangeDayReceiptPayloadV2,
+    HistoricalRangeOutcomeSubjectType,
     REASON_ARTIFACT_TAMPERED,
     sealed_json_view,
 )
 from .outcome_evaluator import PostgresHistoricalRangeOutcomeSubjectInputProvider
 from .retrospective_projection import PostgresHistoricalRangeCandidateProjectionLoader
+from backend.services.advisory_phase0a.policy import canonical_json_sha256 as phase1_sha256
 from .summary_service import PostgresHistoricalRangeSummaryContextProvider
 
 
@@ -51,12 +60,143 @@ class HistoricalRangeOutcomeReadCache(HistoricalRangeArtifactStore):
         self._verified_bytes = 0
         self._max_verified_bytes = max_verified_bytes
         self._max_verified_entries = max_verified_entries
+        self._frozen_candidate_headers = {}
+
+    def load_frozen_candidate_inputs(self, ref):
+        """Read an exact committed R3 candidate ref for outcome-only consumption.
+
+        The entire envelope, payload digest and raw file digest are closed
+        against the durable R3 ref. Only included rows are materialized as typed
+        facts because excluded rows cannot become outcome subjects.
+        """
+        if ref.artifact_kind is not HistoricalRangeArtifactKind.CANDIDATE_ARTIFACT:
+            raise ValueError("frozen candidate projection requires a candidate artifact")
+        path = self.root / ref.relative_path
+        before = self._file_stamp(path)
+        raw = self._read_ref_bytes(ref)
+        # Canonical R3 envelopes place the payload between fixed outer keys.
+        # The SHA of all bytes is already checked above. Keep the exclusion
+        # universe out of Python objects while decoding the committed roster.
+        payload_key = b',"payload":'
+        payload_start = raw.find(payload_key) + len(payload_key)
+        payload_end = raw.rfind(b'},"payload_schema_version":') + 1
+        if payload_start <= len(payload_key) or payload_end <= payload_start:
+            return self._load_full_candidate_inputs(ref)
+        try:
+            doc = orjson.loads(raw[:payload_start] + b'{}' + raw[payload_end:])
+            doc.pop("payload")
+            candidate_key = b',"candidates":['
+            candidate_start = raw.find(candidate_key, payload_start, payload_end) + len(candidate_key)
+            candidate_end = raw.rfind(b'],"code_release_hash":', payload_start, payload_end)
+            if candidate_start <= payload_start or candidate_end < candidate_start:
+                raise ValueError("candidate array has no canonical boundary")
+            stage_key = b',"stage_trace":'
+            stage_start = raw.find(stage_key, candidate_end, payload_end) + len(stage_key)
+            stage_end = raw.rfind(b',"universe_count":', candidate_end, payload_end)
+            if stage_start <= candidate_end or stage_end <= stage_start:
+                raise ValueError("candidate stage trace lacks its canonical boundary")
+            payload = orjson.loads(
+                raw[payload_start:candidate_start] + raw[candidate_end:stage_start] + b'{}' + raw[stage_end:payload_end]
+            )
+            stage_raw = raw[stage_start:stage_end]
+            if sha256(stage_raw).hexdigest() != payload["stage_closure_hash"]:
+                raise ValueError("candidate stage trace SHA differs from frozen identity")
+            stage_trace = _compact_stage_trace(orjson.loads(stage_raw), canonical_raw=True)
+            candidate_marker = b'{"advisory_model_rank":'
+            included_marker = b'"membership_status":"INCLUDED"'
+            count = raw.count(candidate_marker, candidate_start, candidate_end)
+            included_count = raw.count(included_marker, candidate_start, candidate_end)
+            if (count != payload["raw_inference_receipt"]["score_count"]
+                    or included_count != stage_trace["selection_effective"]["output_count"]):
+                raise ValueError("candidate array layout differs from committed stage counts")
+            included_rows = []
+            offset = candidate_start
+            while (position := raw.find(included_marker, offset, candidate_end)) >= 0:
+                first = raw.rfind(candidate_marker, candidate_start, position)
+                last = raw.find(b',' + candidate_marker, position, candidate_end)
+                if first < candidate_start:
+                    raise ValueError("included candidate lacks its canonical record boundary")
+                row = orjson.loads(raw[first:last if last >= 0 else candidate_end])
+                if row["membership_status"] != "INCLUDED":
+                    raise ValueError("included candidate marker is ambiguous")
+                included_rows.append(row)
+                offset = position + len(included_marker)
+        except (ValueError, KeyError, TypeError):
+            # Any alternate historical layout uses the original full validator.
+            return self._load_full_candidate_inputs(ref)
+
+        # Reconstruct and validate the exact canonical envelope header, retaining
+        # the original payload bytes for both cryptographic identity checks.
+        declared_payload = doc.pop("payload_sha256")
+        declared_semantic = doc.pop("semantic_content_hash")
+        header = HistoricalRangeArtifactEnvelopeV1.model_validate({**doc, "payload": {}})
+        fields = header.model_dump(mode="json")
+        fields.update(payload_sha256=declared_payload, semantic_content_hash=declared_semantic, payload=None)
+        prefix, marker, suffix = canonical_json_bytes(fields).partition(b'"payload":null')
+        if not marker or not raw.startswith(prefix + b'"payload":') or not raw.endswith(suffix + b"\n"):
+            raise ValueError("frozen candidate envelope header differs from canonical bytes")
+        payload_bytes = memoryview(raw)[len(prefix) + len(b'"payload":'):-len(suffix)-1]
+        if sha256(payload_bytes).hexdigest() != ref.payload_sha256 or declared_payload != ref.payload_sha256:
+            raise ValueError("frozen candidate payload SHA differs")
+        fields.pop("semantic_content_hash")
+        prefix, marker, suffix = canonical_json_bytes(fields).partition(b'"payload":null')
+        digest = sha256(prefix + b'"payload":')
+        digest.update(payload_bytes)
+        digest.update(suffix)
+        if (not marker or digest.hexdigest() != ref.semantic_content_hash
+                or declared_semantic != ref.semantic_content_hash
+                or header.artifact_kind != ref.artifact_kind
+                or header.producer_contract_version != ref.producer_contract_version
+                or header.payload_schema_version != ref.payload_schema_version):
+            raise ValueError("frozen candidate envelope identity differs")
+        included = {}
+        for row in included_rows:
+            fact = HistoricalRangeCandidateFactV1.model_validate(row)
+            if fact.candidate_id in included:
+                raise ValueError("frozen included candidate identity is duplicated")
+            included[fact.candidate_id] = fact
+        compact = FrozenCandidateOwnerInputs(
+            range_run_id=payload["range_run_id"], day_run_id=payload["day_run_id"],
+            decision_trade_date=date.fromisoformat(payload["decision_trade_date"]),
+            package_id=payload["package_id"], manifest_sha256=payload["manifest_sha256"],
+            code_release_hash=payload["code_release_hash"], alpha_mode=HistoricalRangeAlphaMode(payload["alpha_mode"]),
+            selection_semantics_hash=payload["selection_semantics_hash"], runtime_profile_hash=payload["runtime_profile_hash"],
+            candidate_input_hash=payload["candidate_input_hash"], stage_closure_hash=payload["stage_closure_hash"],
+            source_read_receipt_hashes=tuple(payload["source_read_receipt_hashes"]),
+            source_revision_refs=tuple(HistoricalRangeSourceRevisionRefV1.model_validate(item) for item in payload["source_revision_refs"]),
+            stage_trace=stage_trace, universe_identity_hash=payload["universe_identity_hash"],
+            included=included,
+        )
+        if (len(included) != included_count or header.range_run_id != compact.range_run_id or header.day_run_id != compact.day_run_id
+                or before != self._file_stamp(path)):
+            raise ValueError("frozen candidate source changed or stage identity differs")
+        # Store exact header metadata, not a truncated candidate envelope.
+        self._frozen_candidate_headers[ref] = (
+            before, {name: getattr(header, name) for name in (
+                "artifact_kind", "resolved_request_hash", "range_run_id", "day_run_id",
+                "payload_schema_version", "upstream_refs",
+            )}, compact.stage_trace,
+        )
+        return compact
+
+    def _load_full_candidate_inputs(self, ref):
+        envelope = self.load_readonly(ref)
+        payload = HistoricalRangeCandidateArtifactPayloadV2.model_validate(envelope.payload)
+        return FrozenCandidateOwnerInputs.from_validated_payload(payload)
+
+    def verified_candidate_header(self, ref):
+        proof = self._frozen_candidate_headers.get(ref)
+        if proof is not None and self._file_stamp(self.root / ref.relative_path) != proof[0]:
+            raise ValueError("sealed candidate input changed after verification")
+        return proof
 
     def load(self, ref):
         return self.load_readonly(ref).model_copy(deep=True)
 
     def load_readonly(self, ref):
-        key = canonical_json_sha256(ref.model_dump(mode="json"))
+        if self.is_bundle_ref(ref):
+            return super().load_readonly(ref)
+        key = ref
         path = (self.root / ref.relative_path).resolve()
         if not path.is_relative_to(self.root):
             raise ValueError("outcome artifact escapes its registered root")
@@ -178,6 +318,52 @@ def publish_frozen_outcome_command(*, store, batch_id, api_request, plan, resolv
     return stored.ref
 
 
+def _compact_stage_trace(stage_trace, *, canonical_raw=False):
+    """Keep the stage's exact semantic hash and only the fields used by R4."""
+    compact = {"metadata": sealed_json_view(stage_trace.get("metadata", {}))}
+    for name in ("alpha_raw", "hmm_adjusted", "risk_policy_adjusted", "selection_effective"):
+        receipt = stage_trace[name]
+        # The supplied canonical JSON was pinned by the full R3 payload hash.
+        # The Phase1 serializer has the same byte ordering for canonical JSON
+        # primitives. Full legacy validation uses the native Phase1 serializer.
+        stage_hash = (sha256(orjson.dumps(receipt, option=orjson.OPT_SORT_KEYS)).hexdigest()
+                      if canonical_raw else phase1_sha256(receipt))
+        compact[name] = {
+            "stage": receipt["stage"], "status": receipt["status"],
+            "output_count": receipt["output_count"], "reason_codes": receipt.get("reason_codes", ()),
+            "semantic_hash": stage_hash,
+        }
+    return sealed_json_view(compact)
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenCandidateOwnerInputs:
+    """Only the verified day context and included candidate facts used by valuation."""
+    range_run_id: str
+    day_run_id: str
+    decision_trade_date: Any
+    package_id: str
+    manifest_sha256: str
+    code_release_hash: str
+    alpha_mode: Any
+    selection_semantics_hash: str
+    runtime_profile_hash: str
+    candidate_input_hash: str
+    stage_closure_hash: str
+    source_read_receipt_hashes: tuple
+    source_revision_refs: tuple
+    stage_trace: dict
+    universe_identity_hash: str
+    included: dict
+
+    @classmethod
+    def from_validated_payload(cls, payload):
+        header = {name: getattr(payload, name) for name in cls.__dataclass_fields__ if name not in {"included", "stage_trace"}}
+        header["stage_trace"] = _compact_stage_trace(payload.stage_trace)
+        included = {item.candidate_id: item for item in payload.candidates if item.membership_status == "INCLUDED"}
+        return cls(**header, included=included)
+
+
 class FrozenHistoricalRangeOutcomeInputs:
     def __init__(self, *, conn_factory, artifact_store: HistoricalRangeArtifactStore, range_run_ids: tuple[str, ...]) -> None:
         if not range_run_ids:
@@ -185,7 +371,7 @@ class FrozenHistoricalRangeOutcomeInputs:
         self._metadata: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         self._candidate_rows: dict[tuple[str, str], dict[str, Any]] = {}
         self._store = artifact_store
-        self._candidate_payloads: dict[str, HistoricalRangeCandidateArtifactPayloadV2] = {}
+        self._candidate_payloads: dict[str, FrozenCandidateOwnerInputs] = {}
         starts = []
         for run_id in range_run_ids:
             with conn_factory() as conn:
@@ -194,7 +380,7 @@ class FrozenHistoricalRangeOutcomeInputs:
                     cur.execute("""
                         SELECT run.frozen_program_json, run.final_receipt_ref,
                                batch.request_artifact_ref AS historical_range_request_ref,
-                               batch.start_trade_date, batch.end_trade_date
+                               batch.start_trade_date, batch.end_trade_date, batch.request_payload_sha256
                         FROM app.advisory_historical_range_run run
                         JOIN app.advisory_historical_range_batch batch ON batch.batch_id = run.batch_id
                         WHERE run.range_run_id = %s
@@ -211,12 +397,23 @@ class FrozenHistoricalRangeOutcomeInputs:
                         ORDER BY decision_trade_date, day_run_id
                     """, (run_id,))
                     days = tuple(dict(row) for row in cur.fetchall())
+                    cur.execute("""
+                        SELECT c.candidate_id, c.candidate_content_hash, c.artifact_ref, c.day_run_id
+                        FROM app.advisory_historical_range_candidate c
+                        JOIN app.advisory_historical_range_day_run d ON d.day_run_id=c.day_run_id
+                        WHERE d.range_run_id=%s AND d.status IN ('COMPLETE','VALID_NO_CANDIDATE')
+                          AND c.membership_status='INCLUDED'
+                    """, (run_id,))
+                    roster = {row["candidate_id"]: (row["candidate_content_hash"], row["artifact_ref"], row["day_run_id"])
+                              for row in cur.fetchall()}
                 conn.rollback()
             if not days:
                 raise ValueError("frozen outcome run has no successful day artifacts")
             starts.append(header["start_trade_date"])
             for day in days:
-                self._index_day(run_id, header, day)
+                self._index_day(run_id, header, day, roster)
+            if roster:
+                raise ValueError("DB included roster has candidates absent from the frozen day artifacts")
             if header["final_receipt_ref"] is not None:
                 self._put(run_id, "RANGE", run_id, HistoricalRangeArtifactRefV1.model_validate(header["final_receipt_ref"]), {
                     "symbol": None, "decision_trade_date": min(day["decision_trade_date"] for day in days),
@@ -225,8 +422,8 @@ class FrozenHistoricalRangeOutcomeInputs:
         self.start_trade_date = min(starts)
 
     @staticmethod
-    def _ref_key(ref: HistoricalRangeArtifactRefV1) -> str:
-        return canonical_json_sha256(ref.model_dump(mode="json"))
+    def _ref_key(ref: HistoricalRangeArtifactRefV1) -> HistoricalRangeArtifactRefV1:
+        return ref
 
     def _put(self, run_id, kind, subject_id, ref, metadata) -> None:
         key = (run_id, kind, subject_id, self._ref_key(ref))
@@ -234,9 +431,14 @@ class FrozenHistoricalRangeOutcomeInputs:
             raise ValueError("conflicting frozen outcome subject metadata")
         self._metadata[key] = metadata
 
-    def _index_day(self, run_id, header, day) -> None:
+    def _index_day(self, run_id, header, day, roster) -> None:
         ref = HistoricalRangeArtifactRefV1.model_validate(day["candidate_artifact_ref"])
-        payload = HistoricalRangeCandidateArtifactPayloadV2.model_validate(self._store.load_readonly(ref).payload)
+        fast_load = getattr(self._store, "load_frozen_candidate_inputs", None)
+        if fast_load is None:
+            full = HistoricalRangeCandidateArtifactPayloadV2.model_validate(self._store.load_readonly(ref).payload)
+            payload = FrozenCandidateOwnerInputs.from_validated_payload(full)
+        else:
+            payload = fast_load(ref)
         day_ref = HistoricalRangeArtifactRefV1.model_validate(day["day_receipt_ref"])
         receipt = HistoricalRangeDayReceiptPayloadV2.model_validate(self._store.load_readonly(day_ref).payload)
         if (payload.range_run_id != run_id or payload.day_run_id != day["day_run_id"] or
@@ -245,13 +447,16 @@ class FrozenHistoricalRangeOutcomeInputs:
             raise ValueError("frozen outcome run/day/candidate identity differs")
         self._candidate_payloads[ref.semantic_content_hash] = payload
         active_symbols = {item.symbol for item in receipt.items if item.action.value in {"ENTER", "HOLD"}}
-        for candidate in payload.candidates:
-            if candidate.membership_status != "INCLUDED":
-                continue
+        ref_payload = ref.model_dump(mode="json")
+        for candidate in payload.included.values():
+            if roster.pop(candidate.candidate_id, None) != (
+                candidate.candidate_content_hash, ref_payload, day["day_run_id"],
+            ):
+                raise ValueError("exact frozen candidate differs from the committed included roster")
             key = (run_id, candidate.candidate_id)
             if key in self._candidate_rows:
                 raise ValueError("duplicate candidate identity across frozen days")
-            self._candidate_rows[key] = {**header, **day, "candidate_artifact_ref": ref.model_dump(mode="json")}
+            self._candidate_rows[key] = {**header, **day, "candidate_artifact_ref": ref_payload}
             self._put(run_id, "CANDIDATE", candidate.candidate_id, ref, {
                 "symbol": candidate.symbol, "end_decision_trade_date": day["decision_trade_date"],
                 "decision_trade_date": day["decision_trade_date"], "episode_closed": False,
@@ -276,6 +481,38 @@ class FrozenHistoricalRangeOutcomeInputs:
             raise ValueError("outcome subject does not belong to the exact frozen run/day/ref")
         return dict(self._metadata[key])
 
+    def initial_candidate_seeds(self, request):
+        from .outcome_planner import HistoricalRangeOutcomeSubjectSeedV1
+
+        seeds = []
+        by_day = {}
+        for (run_id, subject_id), row in sorted(self._candidate_rows.items()):
+            if run_id not in request.range_run_ids:
+                continue
+            day_key = row["day_run_id"]
+            refs = by_day.get(day_key)
+            if refs is None:
+                candidate_ref = HistoricalRangeArtifactRefV1.model_validate(row["candidate_artifact_ref"])
+                day_ref = HistoricalRangeArtifactRefV1.model_validate(row["day_receipt_ref"])
+                refs = (candidate_ref, day_ref)
+                by_day[day_key] = refs
+            candidate_ref, day_ref = refs
+            metadata = self.metadata(range_run_id=run_id, subject_type=HistoricalRangeOutcomeSubjectType.CANDIDATE,
+                                     subject_id=subject_id, subject_ref=candidate_ref)
+            seeds.append(HistoricalRangeOutcomeSubjectSeedV1(
+                range_run_id=run_id, subject_type=HistoricalRangeOutcomeSubjectType.CANDIDATE,
+                subject_id=subject_id, subject_ref=candidate_ref, symbol=metadata["symbol"],
+                decision_trade_date=metadata["decision_trade_date"], label_as_of_trade_date=request.label_as_of_trade_date,
+                source_revision_refs=(candidate_ref, day_ref),
+            ))
+        return tuple(seeds)
+
+    def candidate_seed_identity(self, seed):
+        row = self._candidate_rows[(seed.range_run_id, seed.subject_id)]
+        if row["candidate_artifact_ref"] != seed.subject_ref.model_dump(mode="json"):
+            raise ValueError("frozen candidate seed does not match its exact DB ref")
+        return seed.range_run_id, str(row["request_payload_sha256"]), str(row["day_run_id"])
+
 
 class FileHistoricalRangeCandidateProjectionLoader(PostgresHistoricalRangeCandidateProjectionLoader):
     """Use exactly the native observation/owner projection; replace metadata IO only."""
@@ -283,10 +520,20 @@ class FileHistoricalRangeCandidateProjectionLoader(PostgresHistoricalRangeCandid
     def __init__(self, *, inputs, artifact_store, policy_provider) -> None:
         super().__init__(conn_factory=None, artifact_store=artifact_store, policy_provider=policy_provider)
         self._inputs = inputs
-        self._candidate_payload_cache = inputs._candidate_payloads
+
+    def _candidate_payload(self, candidate_ref, *, owner_only=False):
+        if owner_only:
+            return self._inputs._candidate_payloads[candidate_ref.semantic_content_hash]
+        return super()._candidate_payload(candidate_ref, owner_only=False)
+
+    def _candidate_matches(self, candidate_payload, candidate_id):
+        if not isinstance(candidate_payload, FrozenCandidateOwnerInputs):
+            return super()._candidate_matches(candidate_payload, candidate_id)
+        fact = candidate_payload.included.get(candidate_id)
+        return (fact,) if fact is not None else ()
 
     def _load_row(self, *, candidate_id, range_run_id):
-        return dict(self._inputs._candidate_rows[(range_run_id, candidate_id)])
+        return self._inputs._candidate_rows[(range_run_id, candidate_id)]
 
 
 class FileHistoricalRangeOutcomeSubjectInputProvider(PostgresHistoricalRangeOutcomeSubjectInputProvider):

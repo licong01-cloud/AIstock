@@ -1942,6 +1942,21 @@
       ],
       "executor_action": "SQL_FILE",
       "partition_parent_relations": []
+    },
+    {
+      "order": 110,
+      "relative_path": "backend/db/migrations/add_advisory_historical_range_outcome_bundle_v2_20261222.sql",
+      "file_sha256": "85c6e7d86ba4255e85c58877e3c39b0996a99f22cde06f82a2cdba8e4b1b7c85",
+      "depends_on_orders": [
+        100
+      ],
+      "transaction_group": "advisory_outcome_bundle_v2_locator",
+      "transaction_mode": "FILE_WRAPPED",
+      "declared_object_ids": [
+        "function:app.advisory_historical_range_artifact_ref_is_valid(value jsonb, expected_kind text, expected_hash text)"
+      ],
+      "executor_action": "SQL_FILE",
+      "partition_parent_relations": []
     }
   ],
   "repairable_drift_variants": [
@@ -1964,6 +1979,13 @@
       "actual_payload_sha256": "e0f864362c5b7af260a3394eb3b24282da4f7c4572ecfcb47165628476ece5f2",
       "repairable_by_orders": [
         55
+      ]
+    },
+    {
+      "object_id": "function:app.advisory_historical_range_artifact_ref_is_valid(value jsonb, expected_kind text, expected_hash text)",
+      "actual_payload_sha256": "b289ea2f3c923983f6e5e7d6a462e4cf6878d1c83183f108b762ae41c72512d8",
+      "repairable_by_orders": [
+        110
       ]
     },
     {
@@ -19152,9 +19174,9 @@
       "language": "plpgsql",
       "volatility": "i",
       "security_definer": false,
-      "body_sha256": "9de054c613a37ae4e8feb52464a0c85c017d4c54b1aea42fb8f1bc86300218fb",
+      "body_sha256": "3ca85a3066268d22757c08c5e880146a85ee75b9b8d0d3c7e1879c7535c300d0",
       "repairable_by_orders": [
-        100
+        110
       ]
     },
     {
@@ -23197,5 +23219,5 @@
       ]
     }
   ],
-  "contract_content_hash": "eb44a5917e90f3a53800ff0b7ca9c03f20654a92d79a91a040584535dba5ad97"
+  "contract_content_hash": "79dce46115d2b7b35e3a1d1df9219349397fbc5312053020e64adbf644cf2ba0"
 }

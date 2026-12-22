@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+import logging
+import multiprocessing
+from hashlib import sha256
 
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, time
@@ -17,6 +22,7 @@ from backend.services.advisory_historical_range.models import (
     HistoricalRangeOutcomeArtifactV2,
     HistoricalRangeOutcomeFactV1,
     HistoricalRangeOutcomeProjection,
+    HistoricalRangeOutcomeRevisionReason,
     HistoricalRangeOutcomeStatus,
     HistoricalRangeOutcomeSubjectType,
     HistoricalRangeOutcomeWorkItemV1,
@@ -25,11 +31,17 @@ from backend.services.advisory_historical_range.artifact_store import Historical
 from backend.services.advisory_historical_range.outcome_projection import (
     EpisodeLifecycleOutcomeEngine,
     ExecutablePathOutcomeEngine,
+    CompactAggregateCalculation,
+    CompactProjectionResult,
     HistoricalRangeAggregateCalculationResultV1,
+    HistoricalRangeBatchValuationCore,
     HistoricalRangeProjectionResultV1,
     RecommendationPathOutcomeEngine,
     map_historical_range_maturity,
 )
+from .outcome_source_fast import CompactSourceRevisionSet, CompactSymbolPathRequest
+from .outcome_parallel import CandidateBatchTransport, publish_candidate_batch
+from .outcome_fast_contract import primitive_bytes
 from backend.services.advisory_historical_range.outcome_source import (
     HistoricalRangeOutcomeSourceError,
     HistoricalRangeSymbolPathReceiptV1,
@@ -38,7 +50,9 @@ from backend.services.advisory_historical_range.outcome_source import (
 )
 from backend.services.advisory_historical_range.outcome_planner import (
     HistoricalRangeOutcomeInputIdentityV1,
+    CompactOutcomeWorkItem, CompactOutcomeInputIdentity,
     HistoricalRangeOutcomeSubjectSeedV1,
+    InitialCandidateWork,
 )
 from backend.services.advisory_historical_range.retrospective_projection import (
     PostgresHistoricalRangeCandidateProjectionLoader,
@@ -70,6 +84,9 @@ from backend.services.advisory_phase1.outcome_engine import (
 )
 from backend.services.advisory_phase1.source_revision import SourceRevisionSet
 from backend.services.advisory_historical_range.models import require_sha256
+
+
+logger = logging.getLogger(__name__)
 
 
 class HistoricalRangeValuationPolicyBundleV1(BaseModel):
@@ -220,7 +237,7 @@ class HistoricalRangeOutcomeCalculationRequestV1(BaseModel):
                 bindings.extend(action.source for action in leg.corporate_actions)
                 if leg.terminal.source is not None:
                     bindings.append(leg.terminal.source)
-        for binding in bindings:
+        for binding in set(bindings):
             member = members.get(binding.source_member_key)
             if member is None or member.source_role != binding.source_role or member.partition_content_hash != binding.partition_content_hash:
                 raise ValueError("range calculation source binding is absent from its frozen revision set")
@@ -238,6 +255,39 @@ class HistoricalRangeOutcomeCalculationRequestV1(BaseModel):
             (item for item in self.missing_source_receipts if item.source_role == source_role),
             None,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class CompactCalculationRequest:
+    """Internal request sharing one verified source/path closure across projections."""
+
+    owner: OutcomeOwner | HistoricalRangeSubjectOwner
+    policies: HistoricalRangeValuationPolicySetV1
+    evaluation_window_type: HistoricalRangeEvaluationWindowType
+    horizon_trading_days: int
+    projection: Projection
+    label_as_of_ts: datetime
+    label_source_revision_set: SourceRevisionSet
+    price_path: PricePath
+    corporate_actions: tuple[CorporateActionEffect, ...]
+    terminal: TerminalResolution
+    benchmark: BenchmarkPortfolio | None
+    missing_source_receipts: tuple[MissingSourceReceipt, ...] = ()
+    model_fields = HistoricalRangeOutcomeCalculationRequestV1.model_fields
+
+    def missing_receipt_for(self, source_role):
+        return HistoricalRangeOutcomeCalculationRequestV1.missing_receipt_for(self, source_role)
+
+    def model_dump(self, *, mode="python"):
+        return {name: getattr(self, name) for name in self.model_fields}
+
+    @classmethod
+    def model_validate(cls, data):
+        # The shared core's exceptional fallback retains the native request
+        # validation path, rather than accepting arbitrary external dictionaries.
+        if isinstance(data, cls):
+            return HistoricalRangeOutcomeCalculationRequestV1._closure(data)
+        return HistoricalRangeOutcomeCalculationRequestV1.model_validate(data)
 
 
 class HistoricalRangeOutcomeSubjectInputV1(BaseModel):
@@ -264,6 +314,22 @@ class HistoricalRangeOutcomeSubjectInputV1(BaseModel):
         return require_sha256(value, field_name="source_artifact_ref_set_hash")
 
 
+@dataclass(frozen=True, slots=True)
+class CompactSubjectInput:
+    owner: Any
+    label_as_of_ts: datetime
+    source_artifact_ref_set_hash: str
+    source_revision_set: CompactSourceRevisionSet
+    price_source: Any
+    adjustment_source: Any
+    tradability_source: Any
+    terminal: TerminalResolution
+    corporate_actions: tuple = ()
+    benchmark: Any = None
+    lifecycle_timeline: tuple | None = None
+    episode_closed: bool = False
+
+
 class HistoricalRangeOutcomeSubjectInputProvider(Protocol):
     def load(
         self, work_item: HistoricalRangeOutcomeWorkItemV1
@@ -285,6 +351,7 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
         self._source_provider = source_provider
         self._policy_provider = policy_provider
         self._candidate_projection_loader = candidate_projection_loader
+        self._ordinary_terminal = TerminalResolution(disposition=TerminalDisposition.NONE)
 
     def load(
         self, work_item: HistoricalRangeOutcomeWorkItemV1
@@ -311,7 +378,10 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
             time(23, 59, 59),
             tzinfo=UTC,
         )
-        source_bundle = self._source_provider.resolve_source_revision_bundle(
+        resolve = self._source_provider.resolve_source_revision_bundle
+        if isinstance(work_item, CompactOutcomeWorkItem) and work_item.subject_type is HistoricalRangeOutcomeSubjectType.CANDIDATE:
+            resolve = getattr(self._source_provider, "resolve_compact_source_revision_bundle", resolve)
+        source_bundle = resolve(
             symbol=metadata["symbol"],
             start_trade_date=timeline[0],
             end_trade_date=min(timeline[3], work_item.label_as_of_trade_date),
@@ -329,7 +399,7 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
                     "subject_id": work_item.subject_id,
                 },
             )
-        terminal = TerminalResolution(disposition=TerminalDisposition.NONE)
+        terminal = self._ordinary_terminal
         if (
             work_item.subject_type is HistoricalRangeOutcomeSubjectType.EPISODE
             and not metadata["episode_closed"]
@@ -343,12 +413,7 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
                 censor_reason_code="RANGE_END_ACTIVE",
             )
         if work_item.subject_type is HistoricalRangeOutcomeSubjectType.CANDIDATE:
-            owner = self._candidate_projection_loader.load(
-                candidate_id=work_item.subject_id,
-                range_run_id=work_item.range_run_id,
-                policy_bundle_ref=work_item.policy_bundle_ref,
-                policy_bundle_hash=work_item.policy_bundle_hash,
-            ).owner
+            owner = self._load_candidate_owner(work_item)
         else:
             owner = HistoricalRangeSubjectOwner(
                 owner_key=work_item.subject_id,
@@ -357,7 +422,8 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
                 symbol=metadata["symbol"],
                 decision_as_of_trade_date=work_item.decision_trade_date,
             )
-        return HistoricalRangeOutcomeSubjectInputV1(
+        subject_type = CompactSubjectInput if isinstance(source_bundle.source_revision_set, CompactSourceRevisionSet) else HistoricalRangeOutcomeSubjectInputV1
+        return subject_type(
             owner=owner,
             label_as_of_ts=label_as_of_ts,
             source_artifact_ref_set_hash=str(
@@ -374,6 +440,30 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
             else None,
             episode_closed=bool(metadata["episode_closed"]),
         )
+
+    def _load_candidate_owner(self, work_item):
+        projection_args = dict(
+            candidate_id=work_item.subject_id, range_run_id=work_item.range_run_id,
+            policy_bundle_ref=work_item.policy_bundle_ref, policy_bundle_hash=work_item.policy_bundle_hash,
+        )
+        load_owner = getattr(self._candidate_projection_loader, "load_owner", None)
+        return (load_owner(**projection_args) if load_owner is not None
+                else self._candidate_projection_loader.load(**projection_args).owner)
+
+    def initial_candidate_owner(self, work_item):
+        metadata = self._metadata(work_item)
+        if (metadata["symbol"] != work_item.seed.symbol
+                or metadata.get("decision_trade_date", metadata["end_decision_trade_date"]) != work_item.timeline[0]):
+            raise ValueError("initial candidate seed differs from its immutable subject metadata")
+        owner = self._load_candidate_owner(work_item)
+        if owner.symbol != work_item.seed.symbol or owner.decision_as_of_trade_date != work_item.timeline[0]:
+            raise ValueError("initial candidate owner differs from the seed")
+        return owner
+
+    def release_valuation_sources(self):
+        release = getattr(self._candidate_projection_loader, "release_valuation_sources", None)
+        if release is not None:
+            release()
 
     def _metadata(self, work_item: HistoricalRangeOutcomeWorkItemV1) -> dict[str, Any]:
         with self._conn_factory() as conn:
@@ -447,12 +537,27 @@ class FrozenHistoricalRangeOutcomeInputFactory:
     ) -> None:
         self._subject_provider = subject_provider
         self._policy_provider = policy_provider
-        self._input_cache: OrderedDict[str, tuple[HistoricalRangeOutcomeSubjectInputV1, HistoricalRangeValuationPolicySetV1]] = OrderedDict()
+        self._input_cache: OrderedDict[tuple, tuple[HistoricalRangeOutcomeSubjectInputV1, HistoricalRangeValuationPolicySetV1]] = OrderedDict()
+        self._source_requests = OrderedDict()
+
+    def release_valuation_sources(self):
+        self._input_cache.clear()
+        self._source_requests.clear()
+        release = getattr(self._subject_provider, "release_valuation_sources", None)
+        if release is not None:
+            release()
+
+    @staticmethod
+    def _valuation_input_key(work_item):
+        if isinstance(work_item, CompactOutcomeWorkItem):
+            return work_item.valuation_input_key
+        return tuple(getattr(work_item, name) for name in type(work_item).model_fields
+                     if name not in {"projection", "outcome_logical_id", "outcome_input_hash"})
 
     def _subject_and_policy(
         self, work_item: HistoricalRangeOutcomeWorkItemV1
     ) -> tuple[HistoricalRangeOutcomeSubjectInputV1, HistoricalRangeValuationPolicySetV1]:
-        key = canonical_json_sha256(work_item.model_dump(mode="json"))
+        key = self._valuation_input_key(work_item)
         cached = self._input_cache.get(key)
         if cached is not None:
             self._input_cache.move_to_end(key)
@@ -474,13 +579,19 @@ class FrozenHistoricalRangeOutcomeInputFactory:
     def source_request(
         self, work_item: HistoricalRangeOutcomeWorkItemV1
     ) -> HistoricalRangeSymbolPathRequestV1:
+        key = self._valuation_input_key(work_item)
+        cached = self._source_requests.get(key)
+        if cached is not None:
+            self._source_requests.move_to_end(key)
+            return cached[0]
         subject, policy = self._subject_and_policy(work_item)
         timeline = self.timeline(work_item)
         # Future bars are intentionally not requested before their label cutoff;
         # the shared core then emits NOT_DUE/MATURING instead of a fabricated value.
         end_trade_date = min(timeline[3], work_item.label_as_of_trade_date)
         observed_at = max(member.available_at_min for member in subject.source_revision_set.members)
-        return HistoricalRangeSymbolPathRequestV1(
+        request_type = CompactSymbolPathRequest if isinstance(subject.source_revision_set, CompactSourceRevisionSet) else HistoricalRangeSymbolPathRequestV1
+        request = request_type(
             symbol=subject.owner.symbol,
             start_trade_date=timeline[0],
             end_trade_date=end_trade_date,
@@ -491,6 +602,11 @@ class FrozenHistoricalRangeOutcomeInputFactory:
             tradability_source=subject.tradability_source,
             expected_source_revision_set_hash=work_item.source_revision_set_hash,
         )
+        request_hash = request.request_hash if isinstance(request, CompactSymbolPathRequest) else canonical_json_sha256(request.model_dump(mode="json"))
+        self._source_requests[key] = (request, request_hash)
+        if len(self._source_requests) > 256:
+            self._source_requests.popitem(last=False)
+        return request
 
     def calculation_requests(
         self,
@@ -498,10 +614,16 @@ class FrozenHistoricalRangeOutcomeInputFactory:
         source: HistoricalRangeSymbolPathReceiptV1,
     ) -> Mapping[Projection, HistoricalRangeOutcomeCalculationRequestV1]:
         subject, policy = self._subject_and_policy(work_item)
-        if source.request_hash != canonical_json_sha256(self.source_request(work_item).model_dump(mode="json")):
+        self.source_request(work_item)
+        request_key = self._valuation_input_key(work_item)
+        if source.request_hash != self._source_requests[request_key][1]:
             raise ValueError("source receipt does not match the frozen source request")
         if source.source_revision_set_hash != work_item.source_revision_set_hash:
             raise ValueError("source receipt revision set differs from the planned work item")
+        return self.build_calculation_requests(work_item, source, subject, policy)
+
+    @staticmethod
+    def build_calculation_requests(work_item, source, subject, policy):
         if work_item.evaluation_window_type is HistoricalRangeEvaluationWindowType.EPISODE_LIFECYCLE:
             allowed = {
                 projection
@@ -528,8 +650,10 @@ class FrozenHistoricalRangeOutcomeInputFactory:
             }
         if not allowed:
             raise ValueError("frozen policy has no calculation projections for the requested group")
-        return {
-            projection: HistoricalRangeOutcomeCalculationRequestV1(
+        compact = isinstance(work_item, CompactOutcomeWorkItem) and work_item.evaluation_window_type is HistoricalRangeEvaluationWindowType.FIXED_HORIZON
+        request_type = CompactCalculationRequest if compact else HistoricalRangeOutcomeCalculationRequestV1
+        requests = {
+            projection: request_type(
                 owner=subject.owner,
                 policies=policy,
                 evaluation_window_type=work_item.evaluation_window_type,
@@ -544,6 +668,7 @@ class FrozenHistoricalRangeOutcomeInputFactory:
             )
             for projection in sorted(allowed, key=lambda item: item.value)
         }
+        return requests
 
     def timeline(
         self, work_item: HistoricalRangeOutcomeWorkItemV1
@@ -608,9 +733,16 @@ class PostgresHistoricalRangeOutcomeInputIdentityResolver:
         *,
         source_provider: PostgresHistoricalRangeOutcomeSourceProvider,
         aggregate_provider: HistoricalRangeAggregateOutcomeProvider,
+        compact_sources: bool = False,
     ) -> None:
         self._source_provider = source_provider
         self._aggregate_provider = aggregate_provider
+        self._compact_sources = compact_sources
+
+    def begin_slice(self):
+        reset = getattr(self._aggregate_provider, "begin_snapshot", None)
+        if reset is not None:
+            reset()
 
     def resolve(
         self,
@@ -634,7 +766,10 @@ class PostgresHistoricalRangeOutcomeInputIdentityResolver:
                 time(23, 59, 59),
                 tzinfo=UTC,
             )
-            bundle = self._source_provider.resolve_source_revision_bundle(
+            resolve = self._source_provider.resolve_source_revision_bundle
+            if self._compact_sources and seed.subject_type is HistoricalRangeOutcomeSubjectType.CANDIDATE:
+                resolve = getattr(self._source_provider, "resolve_compact_source_revision_bundle", resolve)
+            bundle = resolve(
                 symbol=seed.symbol,
                 start_trade_date=timeline[0],
                 end_trade_date=min(timeline[3], request.label_as_of_trade_date),
@@ -660,10 +795,8 @@ class PostgresHistoricalRangeOutcomeInputIdentityResolver:
             source_hash = canonical_json_sha256(
                 [item.model_dump(mode="json") for item in child_refs]
             )
-        return HistoricalRangeOutcomeInputIdentityV1(
-            source_revision_refs=refs,
-            source_revision_set_hash=source_hash,
-        )
+        identity_type = CompactOutcomeInputIdentity if self._compact_sources else HistoricalRangeOutcomeInputIdentityV1
+        return identity_type(source_revision_refs=refs, source_revision_set_hash=source_hash)
 
 
 class HistoricalRangeAggregateOutcomeEvaluator:
@@ -710,8 +843,16 @@ class HistoricalRangeAggregateOutcomeEvaluator:
             )
         fine: dict[Projection, list[tuple[HistoricalRangeOutcomeFactV1, Any]]] = {}
         for child in children:
-            envelope = self._artifact_store.load(child.outcome_artifact_ref)
-            artifact = HistoricalRangeOutcomeArtifactV2.model_validate(envelope.payload)
+            compact = getattr(child, "calculations", None)
+            if compact is not None:
+                for calculation in compact:
+                    fine.setdefault(calculation.projection, []).append((child, calculation))
+                continue
+            artifact = child.validated_artifact
+            if not HistoricalRangeArtifactStore.is_bundle_ref(child.outcome_artifact_ref):
+                envelope = self._artifact_store.load_readonly(child.outcome_artifact_ref)
+                if envelope.payload != child.canonical_outcome_json:
+                    raise ValueError("aggregate child outcome fact differs from its exact artifact")
             for raw in artifact.calculation_results:
                 calculation = (
                     HistoricalRangeAggregateCalculationResultV1.model_validate(raw)
@@ -724,12 +865,20 @@ class HistoricalRangeAggregateOutcomeEvaluator:
             projections = [
                 Projection.RETURN_GROSS
             ]
+        compact_refs = None
+        if isinstance(work_item, CompactOutcomeWorkItem):
+            refs = tuple(sorted((child.outcome_artifact_ref for child in children),
+                                key=lambda ref: ref.semantic_content_hash))
+            if len({ref.semantic_content_hash for ref in refs}) != len(refs):
+                raise ValueError("aggregate child outcome refs must be unique")
+            compact_refs = (refs, [ref.model_dump(mode="json") for ref in refs])
         results = tuple(
             self._aggregate_projection(
                 work_item=work_item,
                 projection=projection,
                 children=children,
                 values=fine.get(projection, []),
+                compact_refs=compact_refs,
             )
             for projection in projections
         )
@@ -744,6 +893,16 @@ class HistoricalRangeAggregateOutcomeEvaluator:
                 item.next_refresh_trade_date
                 for item in results
                 if item.next_refresh_trade_date is not None
+            )
+        if compact_refs is not None:
+            calculation_bytes = primitive_bytes(tuple(item.payload for item in results))
+            reasons = {reason for result in results for reason in result.reason_codes}
+            if not children:
+                reasons.add("VALID_EMPTY_CHILD_OUTCOME_SET")
+            return CompactProjectionResult(
+                work_item.projection, work_item.evaluation_window_type, work_item.horizon_trade_days,
+                maturity, next_refresh, results, sha256(calculation_bytes).hexdigest(),
+                tuple(sorted(reasons)), calculation_bytes,
             )
         return HistoricalRangeProjectionResultV1(
             projection_group=work_item.projection,
@@ -762,6 +921,7 @@ class HistoricalRangeAggregateOutcomeEvaluator:
         projection: Projection,
         children: tuple[HistoricalRangeOutcomeFactV1, ...],
         values: list[tuple[HistoricalRangeOutcomeFactV1, Any]],
+        compact_refs=None,
     ) -> HistoricalRangeAggregateCalculationResultV1:
         expected_refs = {child.outcome_artifact_ref.semantic_content_hash for child in children}
         actual_refs = {child.outcome_artifact_ref.semantic_content_hash for child, _item in values}
@@ -812,7 +972,7 @@ class HistoricalRangeAggregateOutcomeEvaluator:
             maturity = HistoricalRangeOutcomeStatus.CENSORED
         next_dates = [
             item.next_refresh_trade_date
-            if isinstance(item, HistoricalRangeAggregateCalculationResultV1)
+            if isinstance(item.maturity_status, HistoricalRangeOutcomeStatus)
             else item.scheduled_maturity_ts.date()
             for (_child, item), status in zip(values, projection_statuses)
             if status in {HistoricalRangeOutcomeStatus.NOT_DUE, HistoricalRangeOutcomeStatus.MATURING}
@@ -829,16 +989,21 @@ class HistoricalRangeAggregateOutcomeEvaluator:
         decision_dates = [
             getattr(item, "decision_trade_date") for _child, item in values
         ]
-        return HistoricalRangeAggregateCalculationResultV1(
+        fields = dict(
             projection=projection,
             horizon_trading_days=work_item.horizon_trade_days,
             decision_trade_date=min(decision_dates) if decision_dates else work_item.decision_trade_date,
             maturity_status=maturity,
             projection_value_decimal=value,
             next_refresh_trade_date=next_refresh,
-            child_outcome_refs=tuple(child.outcome_artifact_ref for child in children),
             maturity_coverage=counts,
             reason_codes=tuple(sorted({reason for _child, item in values for reason in item.reason_codes})),
+        )
+        if compact_refs is not None:
+            refs, payloads = compact_refs
+            return CompactAggregateCalculation.create(child_outcome_refs=refs, child_ref_payloads=payloads, **fields)
+        return HistoricalRangeAggregateCalculationResultV1(
+            child_outcome_refs=tuple(child.outcome_artifact_ref for child in children), **fields,
         )
 
 
@@ -851,10 +1016,90 @@ class PostgresHistoricalRangeOutcomeEvaluator:
         source_provider: PostgresHistoricalRangeOutcomeSourceProvider,
         input_factory: HistoricalRangeOutcomeInputFactory,
         aggregate_evaluator: HistoricalRangeAggregateOutcomeEvaluator | None = None,
+        compact_results: bool = False,
     ) -> None:
         self._source_provider = source_provider
         self._input_factory = input_factory
         self._aggregate_evaluator = aggregate_evaluator
+        self._compact_results = compact_results
+        self._parallel_pool = None
+        self._parallel_failed = False
+        self.parallel_worker_metrics = []
+
+    def submit_initial_slice(self, items, *, resolved_request_hash, request_hash, artifact_root):
+        """Prepare verified source inputs and submit an independent candidate slice.
+
+        The controller owns leases and all durable database changes.
+        """
+        if (not self._compact_results or self._parallel_failed or len(items) < 500
+                or not all(isinstance(item, InitialCandidateWork)
+                    and item.subject_type is HistoricalRangeOutcomeSubjectType.CANDIDATE
+                    and item.revision_reason is HistoricalRangeOutcomeRevisionReason.INITIAL
+                    for item in items)):
+            return None
+        if self._parallel_pool is None:
+            self._parallel_pool = ProcessPoolExecutor(
+                max_workers=4, mp_context=multiprocessing.get_context("spawn"),
+            )
+        try:
+            self._source_provider.begin_operation(request_hash)
+            grouped = {}
+            for item in items:
+                grouped.setdefault((item.range_run_id, item.subject_id), []).append(item)
+            prepared = []
+            policies = {}
+            for group in grouped.values():
+                first = group[0]
+                policy = policies.get(first.policy_bundle_hash)
+                if policy is None:
+                    policy = self._input_factory._policy_provider.load(first.policy_bundle_hash)
+                    policies[first.policy_bundle_hash] = policy
+                owner = self._input_factory._subject_provider.initial_candidate_owner(first)
+                end = min(max(item.timeline[3] for item in group), first.label_as_of_trade_date)
+                snapshot = self._source_provider.frozen_worker_window(
+                    symbol=first.seed.symbol, start_trade_date=first.timeline[0],
+                    end_trade_date=end, label_as_of_trade_date=first.label_as_of_trade_date,
+                )
+                data = (owner, policy, snapshot, end)
+                prepared.extend((item, data) for item in group)
+            return self._parallel_pool.submit(
+                publish_candidate_batch, tuple(prepared), resolved_request_hash, str(artifact_root),
+            )
+        except Exception:
+            logger.exception("parallel historical candidate preparation failed; retrying the exact slice serially")
+            self._parallel_failed = True
+            return None
+
+    def finish_initial_slice(self, future, items, *, resolved_request_hash):
+        try:
+            return CandidateBatchTransport(future.result(), tuple(items), resolved_request_hash)
+        except Exception:
+            # No worker appends database facts. Retry through the complete
+            # serial calculation and publication path, with the same inputs.
+            logger.exception("parallel historical candidate slice failed; retrying the exact slice serially")
+            self._parallel_failed = True
+            return None
+
+    def close_parallel(self):
+        if self._parallel_pool is not None:
+            self._parallel_pool.shutdown(wait=True, cancel_futures=True)
+            self._parallel_pool = None
+
+    def release_valuation_sources(self):
+        self.close_parallel()
+        self.begin_slice()
+        release_inputs = getattr(self._input_factory, "release_valuation_sources", None)
+        if release_inputs is not None:
+            release_inputs()
+        release = getattr(self._source_provider, "release_valuation_sources", None)
+        if release is not None:
+            release()
+
+    def begin_slice(self):
+        if self._aggregate_evaluator is not None:
+            reset = getattr(self._aggregate_evaluator._provider, "begin_snapshot", None)
+            if reset is not None:
+                reset()
 
     def evaluate(
         self, work_item: HistoricalRangeOutcomeWorkItemV1
@@ -874,20 +1119,20 @@ class PostgresHistoricalRangeOutcomeEvaluator:
             raise ValueError("R4 outcome evaluator received no typed projection requests")
         timeline = self._input_factory.timeline(work_item)
         if work_item.evaluation_window_type is HistoricalRangeEvaluationWindowType.EPISODE_LIFECYCLE:
-            return EpisodeLifecycleOutcomeEngine().calculate(
+            return EpisodeLifecycleOutcomeEngine(valuation_core=HistoricalRangeBatchValuationCore(compact_results=self._compact_results)).calculate(
                 projection_group=work_item.projection,
                 requests=requests,
                 timeline=timeline,
                 episode_closed=self._input_factory.episode_closed(work_item),
             )
         if work_item.projection is HistoricalRangeOutcomeProjection.RECOMMENDATION:
-            return RecommendationPathOutcomeEngine().calculate(
+            return RecommendationPathOutcomeEngine(valuation_core=HistoricalRangeBatchValuationCore(compact_results=self._compact_results)).calculate(
                 requests=requests,
                 timeline=timeline,
                 evaluation_window_type=work_item.evaluation_window_type,
                 horizon_trade_days=work_item.horizon_trade_days,
             )
-        return ExecutablePathOutcomeEngine().calculate(
+        return ExecutablePathOutcomeEngine(valuation_core=HistoricalRangeBatchValuationCore(compact_results=self._compact_results)).calculate(
             requests=requests,
             timeline=timeline,
             evaluation_window_type=work_item.evaluation_window_type,

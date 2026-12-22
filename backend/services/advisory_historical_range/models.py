@@ -9,6 +9,7 @@ approved state machines only.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -20,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator,
 
 from backend.services.strategy_package.models import StrategyPackageCanonicalPitBindingV2
 
-from backend.services.advisory_historical_range.canonical import canonical_json_sha256, canonicalize
+from backend.services.advisory_historical_range.canonical import canonical_json_sha256, canonical_sequence_sha256, canonicalize
 
 
 BATCH_REQUEST_SCHEMA_VERSION = "advisory_historical_range_batch_request_v1"
@@ -3539,7 +3540,7 @@ class HistoricalRangeSummaryFactV1(_StrictContract):
         )
         if self.summary_input_hash != expected_input_hash:
             raise ValueError("summary_input_hash does not close outcome set, policy, and code")
-        artifact = HistoricalRangeSummaryArtifactV2.model_validate(self.summary_json)
+        artifact = parse_summary_artifact(self.summary_json)
         if (
             artifact.range_run_id != self.range_run_id
             or artifact.summary_input_hash != self.summary_input_hash
@@ -3715,8 +3716,13 @@ class HistoricalRangeSummaryArtifactV2(_StrictContract):
         refs = tuple(sorted(self.covered_outcome_refs, key=lambda item: item.semantic_content_hash))
         if len(refs) != len({item.semantic_content_hash for item in refs}):
             raise ValueError("covered outcome refs must be unique")
-        if canonical_json_sha256([item.model_dump(mode="json") for item in refs]) != self.covered_outcome_set_hash:
+        if canonical_sequence_sha256(item.model_dump(mode="json") for item in refs) != self.covered_outcome_set_hash:
             raise ValueError("covered_outcome_set_hash does not match exact refs")
+        object.__setattr__(self, "covered_outcome_refs", refs)
+        self._validate_evidence_and_metrics()
+        return self
+
+    def _validate_evidence_and_metrics(self) -> None:
         recall_evidence_payload = dict(self.recall_denominator_evidence)
         declared_recall_hash = recall_evidence_payload.pop(
             "denominator_set_hash", None
@@ -3751,8 +3757,6 @@ class HistoricalRangeSummaryArtifactV2(_StrictContract):
             raise ValueError(
                 "summary_input_hash does not close outcome, Recall, policy, and code"
             )
-        object.__setattr__(self, "covered_outcome_refs", refs)
-        return self
 
 
 class HistoricalRangeOutcomeRefreshReceiptV1(_StrictContract):
@@ -3810,6 +3814,150 @@ class HistoricalRangeOutcomeRefreshReceiptV1(_StrictContract):
             raise ValueError("non-completed refresh receipt requires reason codes")
         reasons = tuple(sorted(_nonblank(item, field_name="reason_code") for item in self.reason_codes))
         if self.reason_codes != reasons or len(reasons) != len(set(reasons)):
+            raise ValueError("refresh reason codes must be sorted and duplicate-free")
+        digest = canonical_json_sha256(self.model_dump(mode="json", exclude={"receipt_hash"}))
+        if self.receipt_hash is not None and self.receipt_hash != digest:
+            raise ValueError("receipt_hash does not match outcome refresh receipt")
+        object.__setattr__(self, "receipt_hash", digest)
+        return self
+
+
+class HistoricalRangeOutcomeBundleRefV2(_StrictContract):
+    manifest_sha256: str = Field(min_length=64, max_length=64)
+    record_count: int = Field(gt=0)
+    ordered_stream_sha256: str = Field(min_length=64, max_length=64)
+    reference_index: bool = False
+
+    @field_validator("manifest_sha256", "ordered_stream_sha256")
+    @classmethod
+    def _hashes(cls, value: str, info: Any) -> str:
+        return require_sha256(value, field_name=info.field_name)
+
+
+class HistoricalRangeSummaryArtifactV3(HistoricalRangeSummaryArtifactV2):
+    schema_version: Literal["advisory_historical_range_summary_artifact_v3"] = (
+        "advisory_historical_range_summary_artifact_v3"
+    )
+    covered_outcome_refs: tuple[HistoricalRangeArtifactRefV1, ...] = Field(default=(), exclude=True)
+    covered_bundle_refs: tuple[HistoricalRangeOutcomeBundleRefV2, ...]
+    covered_outcome_count: int = Field(ge=0)
+    covered_outcome_merkle_sha256: str = Field(min_length=64, max_length=64)
+
+    @field_validator("covered_outcome_merkle_sha256")
+    @classmethod
+    def _merkle_hash(cls, value):
+        return require_sha256(value, field_name="covered_outcome_merkle_sha256")
+
+    @model_validator(mode="after")
+    def _closure(self):
+        if self.covered_outcome_refs:
+            raise ValueError("compact summary references outcome bundles only")
+        identities = tuple(ref.manifest_sha256 for ref in self.covered_bundle_refs)
+        if identities != tuple(sorted(set(identities))):
+            raise ValueError("summary outcome bundles must be sorted and unique")
+        if self.covered_outcome_count != sum(ref.record_count for ref in self.covered_bundle_refs):
+            raise ValueError("summary bundle counts differ from covered outcomes")
+        self._validate_evidence_and_metrics()
+        return self
+
+
+class HistoricalRangeSummaryArtifactV4(HistoricalRangeSummaryArtifactV3):
+    """Compact, exactly expandable missing daily Recall denominator evidence."""
+
+    schema_version: Literal["advisory_historical_range_summary_artifact_v4"] = (
+        "advisory_historical_range_summary_artifact_v4"
+    )
+    missing_recall_condition_sets: tuple[tuple[str | None, ...], ...] = ()
+    missing_recall_dimensions: tuple[tuple[date, HistoricalRangeOutcomeProjection, str, int, int, int], ...] = ()
+    missing_recall_metric_count: int = Field(ge=0)
+    missing_recall_descriptor_hash: str = Field(min_length=64, max_length=64)
+
+    @model_validator(mode="after")
+    def _missing_recall_identity(self):
+        conditions = self.missing_recall_condition_sets
+        dimensions = self.missing_recall_dimensions
+        if any(not group or tuple(sorted(set(group), key=lambda value: (value is not None, value or ""))) != group
+               for group in conditions) or len(set(conditions)) != len(conditions):
+            raise ValueError("missing Recall condition sets must be nonempty, ordered and unique")
+        if any(value is not None and not value.startswith(("INDUSTRY:", "REGIME:")) for group in conditions for value in group):
+            raise ValueError("missing Recall condition is outside its existing metric contract")
+        keys = tuple((day, group.value, projection, horizon, k) for day, group, projection, horizon, k, _ in dimensions)
+        if keys != tuple(sorted(set(keys))):
+            raise ValueError("missing Recall dimensions must be ordered and unique")
+        if any(horizon < 1 or k < 1 or index < 0 or index >= len(conditions)
+               for _, _, _, horizon, k, index in dimensions):
+            raise ValueError("missing Recall dimension contains an invalid index or horizon")
+        if {index for *_, index in dimensions} != set(range(len(conditions))):
+            raise ValueError("missing Recall condition sets must all be referenced")
+        if self.missing_recall_metric_count != sum(len(conditions[index]) for *_, index in dimensions):
+            raise ValueError("missing Recall metric count differs from its compact dimensions")
+        descriptor = self.model_dump(mode="json", include={"missing_recall_condition_sets", "missing_recall_dimensions", "missing_recall_metric_count"})
+        if canonical_json_sha256(descriptor) != self.missing_recall_descriptor_hash:
+            raise ValueError("missing Recall descriptor hash differs from its compact dimensions")
+        return self
+
+    def expanded_unavailable_metrics(self):
+        expanded = list(self.unavailable_metrics)
+        for day, group, projection, horizon, k, index in self.missing_recall_dimensions:
+            for condition in self.missing_recall_condition_sets[index]:
+                kind = "conditional_recall" if condition is not None else "strategy_recall"
+                metric_key = f"{kind}@{k}:{day}:{group.value}:{projection}:h{horizon}"
+                if condition is not None:
+                    metric_key += f":{condition}"
+                expanded.append({"metric_key": metric_key, "status": "UNAVAILABLE", "value": None,
+                    "reason_code": "PIT_ELIGIBLE_DENOMINATOR_UNAVAILABLE",
+                    "coverage": {"target_set_size": 0, "eligible_universe_ref_count": 0}})
+        return tuple(sorted(expanded, key=lambda item: (item["metric_key"], item.get("group_key") or "")))
+
+
+def parse_summary_artifact(payload):
+    if payload.get("schema_version") == "advisory_historical_range_summary_artifact_v4":
+        return HistoricalRangeSummaryArtifactV4.model_validate(payload)
+    if payload.get("schema_version") == "advisory_historical_range_summary_artifact_v3":
+        return HistoricalRangeSummaryArtifactV3.model_validate(payload)
+    return HistoricalRangeSummaryArtifactV2.model_validate(payload)
+
+
+class HistoricalRangeOutcomeRefreshReceiptV2(_StrictContract):
+    schema_version: Literal["advisory_historical_range_outcome_refresh_receipt_v2"] = (
+        "advisory_historical_range_outcome_refresh_receipt_v2"
+    )
+    operation_id: str = Field(min_length=1, max_length=160)
+    request_hash: str = Field(min_length=64, max_length=64)
+    status: Literal["COMPLETED", "WAITING_INPUT", "RETRYABLE_FAILED", "FAILED"]
+    stable_keyset_cursor: dict[str, Any] | None = None
+    processed_count: int = Field(ge=0)
+    bundle_refs: tuple[HistoricalRangeOutcomeBundleRefV2, ...] = ()
+    outcome_set_merkle_sha256: str = Field(min_length=64, max_length=64)
+    summary_refs: tuple[HistoricalRangeArtifactRefV1, ...] = ()
+    summary_deferred: bool = False
+    reason_codes: tuple[str, ...] = ()
+    receipt_hash: str | None = Field(default=None, min_length=64, max_length=64)
+
+    @field_validator("request_hash", "outcome_set_merkle_sha256", "receipt_hash")
+    @classmethod
+    def _hashes(cls, value: str | None, info: Any) -> str | None:
+        return require_sha256(value, field_name=info.field_name) if value is not None else None
+
+    @model_validator(mode="after")
+    def _identity(self):
+        if self.processed_count != sum(ref.record_count for ref in self.bundle_refs):
+            raise ValueError("outcome refresh bundle count differs from processed count")
+        identities = tuple(ref.manifest_sha256 for ref in self.bundle_refs)
+        if identities != tuple(sorted(set(identities))):
+            raise ValueError("outcome refresh bundles must be sorted and unique")
+        if self.summary_deferred and self.summary_refs:
+            raise ValueError("deferred summary cannot claim SUMMARY artifacts")
+        if any(item.artifact_kind is not HistoricalRangeArtifactKind.SUMMARY for item in self.summary_refs):
+            raise ValueError("outcome refresh receipt can reference only SUMMARY artifacts")
+        if tuple(sorted(set(self.summary_refs), key=lambda item: (item.semantic_content_hash, item.relative_path))) != self.summary_refs:
+            raise ValueError("outcome refresh summary refs must be ordered and unique")
+        if self.status == "COMPLETED" and self.stable_keyset_cursor is not None:
+            raise ValueError("completed refresh receipt cannot retain a cursor")
+        if self.status != "COMPLETED" and not self.reason_codes:
+            raise ValueError("non-completed refresh receipt requires reason codes")
+        reasons = tuple(sorted(set(_nonblank(item, field_name="reason_code") for item in self.reason_codes)))
+        if reasons != self.reason_codes:
             raise ValueError("refresh reason codes must be sorted and duplicate-free")
         digest = canonical_json_sha256(self.model_dump(mode="json", exclude={"receipt_hash"}))
         if self.receipt_hash is not None and self.receipt_hash != digest:
@@ -4800,6 +4948,7 @@ def derive_episode_id(
     )
 
 
+@lru_cache(maxsize=4096)
 def derive_outcome_logical_id(
     subject_type: HistoricalRangeOutcomeSubjectType,
     subject_id: str,
