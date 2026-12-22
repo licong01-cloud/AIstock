@@ -382,6 +382,36 @@ def test_range_native_episode_stays_open_and_zero_sentinel() -> None:
     assert result.maturity_status.value == "CENSORED"
     assert result.horizon_trade_days == 0
     assert {entry.horizon_trading_days for entry in result.calculation_results} == {0}
+    compact = PostgresHistoricalRangeOutcomeEvaluator(
+        source_provider=_SourceProvider(receipt), input_factory=factory, compact_results=True,
+    ).evaluate(item)
+    assert compact.calculation_result_set_hash == result.calculation_result_set_hash
+
+
+def test_compact_closed_episode_preserves_native_holding_evidence() -> None:
+    item = _work_item(
+        subject_type=HistoricalRangeOutcomeSubjectType.EPISODE,
+        projection=HistoricalRangeOutcomeProjection.EXECUTABLE,
+        window=HistoricalRangeEvaluationWindowType.EPISODE_LIFECYCLE,
+        horizon=0,
+    )
+    factory = FrozenHistoricalRangeOutcomeInputFactory(
+        subject_provider=_SubjectProvider(_subject(item, episode_closed=True)),
+        policy_provider=_PolicyProvider(_range_policy(item.policy_bundle_hash)),
+    )
+    request = factory.source_request(item)
+    receipt = HistoricalRangeSymbolPathReceiptV1(
+        request_hash=canonical_json_sha256(request.model_dump(mode="json")),
+        source_revision_set_hash=item.source_revision_set_hash, price_path=_path(),
+        row_count=len(_path().bars),
+    )
+    native = PostgresHistoricalRangeOutcomeEvaluator(
+        source_provider=_SourceProvider(receipt), input_factory=factory,
+    ).evaluate(item)
+    compact = PostgresHistoricalRangeOutcomeEvaluator(
+        source_provider=_SourceProvider(receipt), input_factory=factory, compact_results=True,
+    ).evaluate(item)
+    assert compact.calculation_result_set_hash == native.calculation_result_set_hash
 
 
 def test_range_native_episode_censored_before_entry_preserves_range_end() -> None:

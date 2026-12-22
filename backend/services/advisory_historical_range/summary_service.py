@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from .outcome_ref_set import describe_outcome_refs, summary_upstream_refs
+from .canonical import canonical_sequence_sha256
+
 from collections import OrderedDict, defaultdict
 from datetime import date
 from decimal import Decimal, ROUND_HALF_EVEN
@@ -26,6 +29,8 @@ from backend.services.advisory_historical_range.models import (
     HistoricalRangeOutcomeStatus,
     HistoricalRangeOutcomeSubjectType,
     HistoricalRangeSummaryArtifactV2,
+    HistoricalRangeSummaryArtifactV4,
+    parse_summary_artifact,
     HistoricalRangeSummaryFactV1,
     HistoricalRangeSummaryPolicyV1,
     derive_prefixed_id,
@@ -562,8 +567,8 @@ class PostgresHistoricalRangeRecallDenominatorProvider:
     ) -> HistoricalRangeRecallDenominatorSetV1:
         groups: dict[
             tuple[date, HistoricalRangeOutcomeProjection, str, int],
-            tuple[HistoricalRangeSummaryInputRowV1, ...],
-        ] = {}
+            list[HistoricalRangeSummaryInputRowV1],
+        ] = defaultdict(list)
         for row in rows:
             if (
                 row.subject_type is not HistoricalRangeOutcomeSubjectType.CANDIDATE
@@ -579,10 +584,11 @@ class PostgresHistoricalRangeRecallDenominatorProvider:
                 row.projection,
                 row.horizon_trade_days,
             )
-            groups[key] = (*groups.get(key, ()), row)
+            groups[key].append(row)
 
         denominators: list[HistoricalRangeRecallDenominatorV1] = []
         unavailable_reasons: set[str] = set()
+        snapshot_evidence = {}
         for (decision_date, projection_group, projection, horizon), group in sorted(
             groups.items(), key=lambda item: item[0]
         ):
@@ -600,12 +606,12 @@ class PostgresHistoricalRangeRecallDenominatorProvider:
                 continue
             winner = definitions[0]
             try:
-                refs = self._load_snapshot_evidence(
-                    decision_date=decision_date,
-                    projection=projection,
-                    horizon=horizon,
-                    winner=winner,
-                )
+                evidence_key = (decision_date, projection, horizon, winner.winner_definition_hash)
+                if evidence_key not in snapshot_evidence:
+                    snapshot_evidence[evidence_key] = self._load_snapshot_evidence(
+                        decision_date=decision_date, projection=projection, horizon=horizon, winner=winner,
+                    )
+                refs = snapshot_evidence[evidence_key]
             except (ValueError, psycopg2.Error) as error:
                 unavailable_reasons.add(
                     str(getattr(error, "reason_code", "PIT_SNAPSHOT_EVIDENCE_UNAVAILABLE"))
@@ -655,20 +661,25 @@ class PostgresHistoricalRangeRecallDenominatorProvider:
                         ),
                     )
                 )
+                condition_hash = (
+                    canonical_json_sha256({"condition_key": condition_key,
+                        "row_hashes": [item.canonical_row_hash for item in condition_refs]})
+                    if condition_key is not None else None
+                )
+                eligible = tuple(sorted(item.symbol for item in condition_refs))
+                universe_hash = canonical_json_sha256({
+                    "decision_trade_date": decision_date, "eligible_symbols": eligible,
+                    "eligible_outcome_refs": [item.model_dump(mode="json") for item in condition_refs],
+                })
+                source_hash = canonical_json_sha256({
+                    "snapshot_ids": sorted({item.snapshot_id for item in condition_refs}),
+                    "file_hashes": sorted({item.file_sha256 for item in condition_refs}),
+                })
+                revision_hash = canonical_json_sha256(sorted({
+                    item.label_source_revision_set_hash for item in condition_refs
+                }))
                 for k in policy.recall_k_values:
                     target_symbols = tuple(sorted(ranked_targets[:k]))
-                    condition_hash = (
-                        canonical_json_sha256(
-                            {
-                                "condition_key": condition_key,
-                                "row_hashes": [
-                                    item.canonical_row_hash for item in condition_refs
-                                ],
-                            }
-                        )
-                        if condition_key is not None
-                        else None
-                    )
                     denominators.append(
                         HistoricalRangeRecallDenominatorV1(
                             decision_trade_date=decision_date,
@@ -679,44 +690,15 @@ class PostgresHistoricalRangeRecallDenominatorProvider:
                             k=k,
                             strategy_symbols=condition_strategy,
                             positive_target_symbols=target_symbols,
-                            eligible_universe_symbols=tuple(
-                                sorted(item.symbol for item in condition_refs)
-                            ),
+                            eligible_universe_symbols=eligible,
                             eligible_universe_refs=condition_refs,
-                            eligible_universe_set_hash=canonical_json_sha256(
-                                {
-                                    "decision_trade_date": decision_date,
-                                    "eligible_symbols": tuple(
-                                        sorted(item.symbol for item in condition_refs)
-                                    ),
-                                    "eligible_outcome_refs": [
-                                        item.model_dump(mode="json")
-                                        for item in condition_refs
-                                    ],
-                                }
-                            ),
-                            eligible_universe_source_hash=canonical_json_sha256(
-                                {
-                                    "snapshot_ids": sorted(
-                                        {item.snapshot_id for item in condition_refs}
-                                    ),
-                                    "file_hashes": sorted(
-                                        {item.file_sha256 for item in condition_refs}
-                                    ),
-                                }
-                            ),
+                            eligible_universe_set_hash=universe_hash,
+                            eligible_universe_source_hash=source_hash,
                             label_policy_bundle_hash=condition_refs[0].label_policy_bundle_hash,
                             label_policy_hash=condition_refs[0].label_policy_hash,
                             universe_policy_hash=condition_refs[0].universe_policy_hash,
                             universe_layer=condition_refs[0].universe_layer,
-                            source_revision_set_hash=canonical_json_sha256(
-                                sorted(
-                                    {
-                                        item.label_source_revision_set_hash
-                                        for item in condition_refs
-                                    }
-                                )
-                            ),
+                            source_revision_set_hash=revision_hash,
                             winner_definition=winner,
                             condition_evidence_hash=condition_hash,
                         )
@@ -1003,7 +985,8 @@ class PostgresHistoricalRangeSummaryContextProvider:
         self._source_provider = source_provider
         self._metadata_cache: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         self._industry_cache: dict[tuple[str, date], str | None] = {}
-        self._regime_cache: OrderedDict[str, tuple[str | None, tuple]] = OrderedDict()
+        self._regime_cache: OrderedDict[HistoricalRangeArtifactRefV1, tuple[str | None, tuple]] = OrderedDict()
+        self._regime_snapshot: dict | None = None
 
     def load(
         self,
@@ -1012,53 +995,42 @@ class PostgresHistoricalRangeSummaryContextProvider:
         artifact: HistoricalRangeOutcomeArtifactV2,
         calculation: OutcomeCalculationResult | None,
     ) -> HistoricalRangeSummaryRowContextV1:
+        return self.load_fields(
+            fact=fact, subject_ref=artifact.subject_ref,
+            symbol=str(calculation.owner.symbol).upper() if calculation is not None else None,
+            decision_date=calculation.decision_trade_date if calculation is not None else None,
+            canonical_signal_id=self._canonical_signal_id(fact=fact, calculation=calculation),
+        )
+
+    def load_fields(self, *, fact, subject_ref, symbol, decision_date, canonical_signal_id):
         metadata_key = (
-            fact.range_run_id,
-            fact.subject_type.value,
-            fact.subject_id,
-            canonical_json_sha256(artifact.subject_ref.model_dump(mode="json")),
+            fact.range_run_id, fact.subject_type.value, fact.subject_id, subject_ref,
         )
         metadata = self._metadata_cache.get(metadata_key)
         if metadata is None:
-            metadata = self._subject_metadata(fact, subject_ref=artifact.subject_ref)
+            metadata = self._subject_metadata(fact, subject_ref=subject_ref)
             self._metadata_cache[metadata_key] = metadata
-        symbol = (
-            str(calculation.owner.symbol).upper()
-            if calculation is not None
-            else metadata.get("symbol")
-        )
-        decision_date = (
-            calculation.decision_trade_date
-            if calculation is not None
-            else metadata["decision_trade_date"]
-        )
+        if decision_date is None:
+            symbol = metadata.get("symbol")
+            decision_date = metadata["decision_trade_date"]
         industry = None
         if symbol is not None:
             industry_key = (symbol, decision_date)
             industry = self._industry_cache.get(industry_key)
             if industry_key not in self._industry_cache:
                 industry = self._load_summary_industry_at_t(
-                    symbol=symbol,
-                    decision_trade_date=decision_date,
+                    symbol=symbol, decision_trade_date=decision_date,
                 )
                 self._industry_cache[industry_key] = industry
-        canonical_signal_id = self._canonical_signal_id(
-            fact=fact,
-            calculation=calculation,
-        )
         return HistoricalRangeSummaryRowContextV1(
             canonical_signal_id=canonical_signal_id,
             decision_trade_date=decision_date,
             list_version_id=metadata.get("list_version_id"),
             symbol=symbol,
-            strategy_rank=(
-                int(metadata["strategy_rank"])
-                if metadata.get("strategy_rank") is not None
-                else None
-            ),
+            strategy_rank=int(metadata["strategy_rank"]) if metadata.get("strategy_rank") is not None else None,
             episode_closed=metadata.get("episode_closed"),
             industry_at_t=industry,
-            market_regime_at_t=self._regime_from_subject_ref(artifact.subject_ref),
+            market_regime_at_t=self._regime_from_subject_ref(subject_ref),
         )
 
     @staticmethod
@@ -1231,19 +1203,27 @@ class PostgresHistoricalRangeSummaryContextProvider:
     def _regime_from_subject_ref(
         self, subject_ref: HistoricalRangeArtifactRefV1
     ) -> str | None:
-        key = canonical_json_sha256(subject_ref.model_dump(mode="json"))
+        key = subject_ref
         cached = self._regime_cache.get(key)
         if cached is not None:
             regime, evidence = cached
             for ref, stamp in evidence:
-                if self._regime_stamp(ref) != stamp:
+                if self._regime_snapshot is not None:
+                    previous = self._regime_snapshot.setdefault(ref, stamp)
+                    if previous != stamp:
+                        raise HistoricalRangeSummaryError("sealed regime evidence identity changed")
+                elif self._regime_stamp(ref) != stamp:
                     raise HistoricalRangeSummaryError("sealed regime evidence changed after verification")
             self._regime_cache.move_to_end(key)
             return regime
         before = self._regime_stamp(subject_ref)
-        envelope = self._artifact_store.load_readonly(subject_ref)
+        proof_reader = getattr(self._artifact_store, "verified_candidate_header", None)
+        proof = proof_reader(subject_ref) if proof_reader is not None else None
         evidence = [(subject_ref, before)]
-        payload = envelope.payload
+        if proof is None:
+            payload = self._artifact_store.load_readonly(subject_ref).payload
+        else:
+            payload = {"stage_trace": proof[2]}
         if subject_ref.artifact_kind is HistoricalRangeArtifactKind.DAY_RECEIPT:
             candidate_ref = payload.get("candidate_artifact_ref")
             if isinstance(candidate_ref, dict):
@@ -1251,7 +1231,7 @@ class PostgresHistoricalRangeSummaryContextProvider:
                 if ref.artifact_kind is not HistoricalRangeArtifactKind.CANDIDATE_ARTIFACT:
                     raise HistoricalRangeSummaryError("day regime source must be a candidate artifact")
                 regime = self._regime_from_subject_ref(ref)
-                evidence.extend(self._regime_cache[canonical_json_sha256(ref.model_dump(mode="json"))][1])
+                evidence.extend(self._regime_cache[ref][1])
                 return self._remember_regime(key, regime, evidence)
         trace = payload.get("stage_trace")
         metadata = trace.get("metadata") if isinstance(trace, dict) else None
@@ -1267,6 +1247,16 @@ class PostgresHistoricalRangeSummaryContextProvider:
             raise HistoricalRangeSummaryError("frozen T-date regime evidence is conflicting")
         return self._remember_regime(key, next(iter(values), None), evidence)
 
+    def begin_regime_snapshot(self):
+        self._regime_snapshot = {}
+
+    def finish_regime_snapshot(self):
+        evidence, self._regime_snapshot = self._regime_snapshot, None
+        if evidence is not None:
+            for ref, stamp in evidence.items():
+                if self._regime_stamp(ref) != stamp:
+                    raise HistoricalRangeSummaryError("sealed regime evidence changed during streaming summary")
+
     def _regime_stamp(self, ref: HistoricalRangeArtifactRefV1) -> tuple:
         path = (self._artifact_store.root / ref.relative_path).resolve(strict=True)
         if not path.is_relative_to(self._artifact_store.root):
@@ -1278,6 +1268,8 @@ class PostgresHistoricalRangeSummaryContextProvider:
         for ref, stamp in evidence:
             if self._regime_stamp(ref) != stamp:
                 raise HistoricalRangeSummaryError("sealed regime evidence changed during verification")
+        if self._regime_snapshot is not None:
+            self._regime_snapshot.update(evidence)
         self._regime_cache[key] = (regime, tuple(evidence))
         while len(self._regime_cache) > 256:
             self._regime_cache.popitem(last=False)
@@ -1325,10 +1317,12 @@ class PostgresHistoricalRangeSummaryOutcomeSetLoader:
                 != policy.outcome_policy_bundle_hash
             ):
                 continue
-            envelope = self._artifact_store.load_readonly(fact.outcome_artifact_ref)
             artifact = fact.validated_artifact
-            if envelope.payload != fact.canonical_outcome_json:
-                raise HistoricalRangeSummaryError("outcome DB/artifact payloads differ")
+            if not (getattr(self, "_bundle_facts_verified", False)
+                    and HistoricalRangeArtifactStore.is_bundle_ref(fact.outcome_artifact_ref)):
+                envelope = self._artifact_store.load_readonly(fact.outcome_artifact_ref)
+                if envelope.payload != fact.canonical_outcome_json:
+                    raise HistoricalRangeSummaryError("outcome DB/artifact payloads differ")
             calculations = tuple(
                 HistoricalRangeAggregateCalculationResultV1.model_validate(item)
                 if item.get("calculation_kind") == "AGGREGATE_COHORT"
@@ -1481,6 +1475,7 @@ class HistoricalRangeSummaryCoordinatorService:
         label_as_of_trade_date: date,
         producer_code_hash: str,
         calculator: "HistoricalRangeSummaryService | None" = None,
+        compact_outcomes: bool = False,
     ) -> None:
         self._repository = repository
         self._artifact_store = artifact_store
@@ -1491,6 +1486,7 @@ class HistoricalRangeSummaryCoordinatorService:
             producer_code_hash, field_name="producer_code_hash"
         )
         self._calculator = calculator or HistoricalRangeSummaryService()
+        self._compact_outcomes = compact_outcomes
 
     def refresh(
         self, *, range_run_id: str, assert_active: Callable[[], None] | None = None,
@@ -1514,6 +1510,7 @@ class HistoricalRangeSummaryCoordinatorService:
             policy=self._policy,
             producer_code_hash=self._producer_code_hash,
             recall_denominator_set=frozen.recall_denominator_set,
+            **({"compact_store": self._artifact_store} if self._compact_outcomes else {}),
         )
         check()
         existing = self._repository.find_summary_by_input(
@@ -1522,19 +1519,24 @@ class HistoricalRangeSummaryCoordinatorService:
         )
         if existing is not None:
             envelope = self._artifact_store.load(existing.summary_artifact_ref)
-            existing_artifact = HistoricalRangeSummaryArtifactV2.model_validate(
-                envelope.payload
-            )
+            existing_artifact = parse_summary_artifact(envelope.payload)
             retry_payload = artifact.model_dump(mode="python")
             retry_payload["predecessor_summary_ref"] = (
                 existing_artifact.predecessor_summary_ref
             )
-            retry_artifact = HistoricalRangeSummaryArtifactV2.model_validate(
-                retry_payload
-            )
-            if canonicalize(existing_artifact.model_dump(mode="json")) != canonicalize(
-                retry_artifact.model_dump(mode="json")
-            ):
+            retry_artifact = parse_summary_artifact(retry_payload)
+            excluded = {"schema_version", "covered_outcome_refs", "covered_bundle_refs",
+                        "covered_outcome_count", "covered_outcome_merkle_sha256",
+                        "missing_recall_condition_sets", "missing_recall_dimensions",
+                        "missing_recall_metric_count", "missing_recall_descriptor_hash"}
+
+            def logical_payload(summary):
+                payload = summary.model_dump(mode="json", exclude=excluded)
+                if isinstance(summary, HistoricalRangeSummaryArtifactV4):
+                    payload["unavailable_metrics"] = list(summary.expanded_unavailable_metrics())
+                return canonicalize(payload)
+
+            if logical_payload(existing_artifact) != logical_payload(retry_artifact):
                 raise HistoricalRangeSummaryError("summary exact retry payload differs")
             return existing.summary_artifact_ref
         predecessor = self._repository.load_latest_summary(range_run_id=range_run_id)
@@ -1543,9 +1545,7 @@ class HistoricalRangeSummaryCoordinatorService:
         artifact_payload["predecessor_summary_ref"] = (
             predecessor.summary_artifact_ref if predecessor is not None else None
         )
-        artifact = HistoricalRangeSummaryArtifactV2.model_validate(
-            artifact_payload
-        )
+        artifact = parse_summary_artifact(artifact_payload)
         check()
         stored = self._artifact_store.publish_payload(
             artifact_kind=HistoricalRangeArtifactKind.SUMMARY,
@@ -1554,17 +1554,8 @@ class HistoricalRangeSummaryCoordinatorService:
             resolved_request_hash=frozen.resolved_request_hash,
             payload=artifact.model_dump(mode="json"),
             range_run_id=range_run_id,
-            upstream_refs=tuple(
-                (*artifact.covered_outcome_refs,)
-                + (
-                    (artifact.predecessor_summary_ref,)
-                    if artifact.predecessor_summary_ref is not None
-                    else ()
-                )
-            ),
+            upstream_refs=summary_upstream_refs(artifact),
         )
-        readback = self._artifact_store.load(stored.ref)
-        HistoricalRangeSummaryArtifactV2.model_validate(readback.payload)
         fact = self._calculator.build_fact(
             artifact=artifact,
             summary_artifact_ref=stored.ref,
@@ -1587,12 +1578,17 @@ class HistoricalRangeSummaryService:
         policy: HistoricalRangeSummaryPolicyV1,
         producer_code_hash: str,
         recall_denominator_set: HistoricalRangeRecallDenominatorSetV1 | None = None,
+        compact_store: HistoricalRangeArtifactStore | None = None,
     ) -> HistoricalRangeSummaryArtifactV2:
         producer_code_hash = require_sha256(producer_code_hash, field_name="producer_code_hash")
         materialized = tuple(rows)
         refs_by_hash = {item.outcome_ref.semantic_content_hash: item.outcome_ref for item in materialized}
         refs = tuple(refs_by_hash[key] for key in sorted(refs_by_hash))
-        covered_hash = canonical_json_sha256([item.model_dump(mode="json") for item in refs])
+        describe_committed = getattr(compact_store, "describe_committed_outcome_refs", None)
+        committed_description = describe_committed(refs) if describe_committed is not None else None
+        covered_hash = (compact_store.committed_coverage_hash(committed_description[0])
+                        if committed_description is not None
+                        else canonical_sequence_sha256(item.model_dump(mode="json") for item in refs))
         grouped: dict[tuple[str, str, str, str, int], list[HistoricalRangeSummaryInputRowV1]] = defaultdict(list)
         for row in materialized:
             key = (
@@ -1651,13 +1647,11 @@ class HistoricalRangeSummaryService:
         recall_metrics, recall_missing = _recall_metrics(denominator_rows)
         metrics.extend(recall_metrics)
         unavailable.extend(recall_missing)
-        unavailable.extend(
-            _missing_recall_denominators(
-                rows=materialized,
-                policy=policy,
-                denominators=denominator_rows,
-            )
-        )
+        missing_descriptor = None
+        if compact_store is None:
+            unavailable.extend(_missing_recall_denominators(rows=materialized, policy=policy, denominators=denominator_rows))
+        else:
+            missing_descriptor = _missing_recall_descriptor(rows=materialized, policy=policy, denominators=denominator_rows)
         metrics.sort(key=lambda item: (item["metric_key"], item.get("group_key") or ""))
         unavailable.sort(key=lambda item: (item["metric_key"], item.get("group_key") or ""))
         metrics_tuple = tuple(metrics)
@@ -1671,11 +1665,19 @@ class HistoricalRangeSummaryService:
                 "producer_code_hash": producer_code_hash,
             }
         )
-        return HistoricalRangeSummaryArtifactV2(
+        if compact_store is None:
+            model = HistoricalRangeSummaryArtifactV2
+            coverage_refs = {"covered_outcome_refs": refs}
+        else:
+            model = HistoricalRangeSummaryArtifactV4
+            bundles, digest = committed_description or describe_outcome_refs(compact_store, refs)
+            coverage_refs = {"covered_bundle_refs": bundles, "covered_outcome_count": len(refs),
+                             "covered_outcome_merkle_sha256": digest, **missing_descriptor}
+        return model(
             range_run_id=range_run_id,
             summary_input_hash=summary_input_hash,
             summary_policy_hash=str(policy.summary_policy_hash),
-            covered_outcome_refs=refs,
+            **coverage_refs,
             covered_outcome_set_hash=covered_hash,
             recall_denominator_evidence=recall_evidence.model_dump(mode="json"),
             recall_denominator_set_hash=str(recall_evidence.denominator_set_hash),
@@ -1925,65 +1927,52 @@ def _recall_metrics(
     return metrics, unavailable
 
 
-def _missing_recall_denominators(
-    *,
-    rows: tuple[HistoricalRangeSummaryInputRowV1, ...],
-    policy: HistoricalRangeSummaryPolicyV1,
-    denominators: tuple[HistoricalRangeRecallDenominatorV1, ...],
-) -> list[dict[str, Any]]:
-    supplied = {
-        (
-            item.decision_trade_date,
-            item.projection_group,
-            item.projection,
-            item.horizon_trade_days,
-            item.condition_key,
-            item.k,
-        )
-        for item in denominators
-    }
-    expected: set[tuple[date, HistoricalRangeOutcomeProjection, str, int, str | None, int]] = set()
+def _missing_recall_descriptor(*, rows, policy, denominators):
+    supplied = {(item.decision_trade_date, item.projection_group, item.projection,
+                 item.horizon_trade_days, item.condition_key, item.k) for item in denominators}
+    dimensions = {}
     for row in rows:
-        if (
-            row.subject_type is not HistoricalRangeOutcomeSubjectType.CANDIDATE
-            or row.evaluation_window_type is not HistoricalRangeEvaluationWindowType.FIXED_HORIZON
-            or row.horizon_trade_days < 1
-        ):
+        if (row.subject_type is not HistoricalRangeOutcomeSubjectType.CANDIDATE
+                or row.evaluation_window_type is not HistoricalRangeEvaluationWindowType.FIXED_HORIZON
+                or row.horizon_trade_days < 1):
             continue
-        conditions = {
-            None,
-            f"INDUSTRY:{row.industry_at_t or 'UNKNOWN_AT_T'}",
-        }
+        key = (row.decision_trade_date,row.projection_group,row.projection,row.horizon_trade_days)
+        conditions = dimensions.setdefault(key, {None})
+        conditions.add(f"INDUSTRY:{row.industry_at_t or 'UNKNOWN_AT_T'}")
         if row.market_regime_at_t is not None:
             conditions.add(f"REGIME:{row.market_regime_at_t}")
-        for k in policy.recall_k_values:
-            for condition in conditions:
-                expected.add(
-                    (
-                        row.decision_trade_date,
-                        row.projection_group,
-                        row.projection,
-                        row.horizon_trade_days,
-                        condition,
-                        k,
-                    )
-                )
-    missing: list[dict[str, Any]] = []
-    for day, group, projection, horizon, condition, k in sorted(
-        expected - supplied,
-        key=lambda item: (item[0], item[1].value, item[2], item[3], item[4] or "", item[5]),
-    ):
-        kind = "conditional_recall" if condition is not None else "strategy_recall"
-        metric_key = f"{kind}@{k}:{day}:{group.value}:{projection}:h{horizon}"
-        if condition is not None:
-            metric_key += f":{condition}"
-        missing.append(
-            _unavailable(
-                metric_key,
-                "PIT_ELIGIBLE_DENOMINATOR_UNAVAILABLE",
-                {"target_set_size": 0, "eligible_universe_ref_count": 0},
-            )
-        )
+    condition_sets = []
+    indexes = {}
+    encoded = []
+    count = 0
+    for dimension in sorted(dimensions, key=lambda item:(item[0],item[1].value,item[2],item[3])):
+        for k in sorted(policy.recall_k_values):
+            conditions = tuple(sorted((condition for condition in dimensions[dimension]
+                if (*dimension,condition,k) not in supplied), key=lambda condition:(condition is not None,condition or "")))
+            if not conditions:
+                continue
+            index = indexes.get(conditions)
+            if index is None:
+                index = len(condition_sets)
+                indexes[conditions] = index
+                condition_sets.append(conditions)
+            encoded.append((*dimension,k,index))
+            count += len(conditions)
+    descriptor = {"missing_recall_condition_sets": tuple(condition_sets),
+                  "missing_recall_dimensions": tuple(encoded), "missing_recall_metric_count": count}
+    return {**descriptor, "missing_recall_descriptor_hash": canonical_json_sha256(descriptor)}
+
+
+def _missing_recall_denominators(*, rows, policy, denominators):
+    descriptor = _missing_recall_descriptor(rows=rows, policy=policy, denominators=denominators)
+    missing = []
+    for day, group, projection, horizon, k, index in descriptor["missing_recall_dimensions"]:
+        for condition in descriptor["missing_recall_condition_sets"][index]:
+            kind = "conditional_recall" if condition is not None else "strategy_recall"
+            metric_key = f"{kind}@{k}:{day}:{group.value}:{projection}:h{horizon}"
+            if condition is not None:
+                metric_key += f":{condition}"
+            missing.append(_unavailable(metric_key,"PIT_ELIGIBLE_DENOMINATOR_UNAVAILABLE",{"target_set_size":0,"eligible_universe_ref_count":0}))
     return missing
 
 

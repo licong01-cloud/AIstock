@@ -13,9 +13,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import Any, Sequence
+
+from backend.services.historical_storage_core.bundle_cas import BundleCAS, BundleRecord
 
 from backend.services.advisory_historical_range.canonical import canonical_json_bytes, canonical_json_sha256
+from .outcome_fast_contract import CompactOutcomeEnvelope, PublishedOutcomeEnvelope
 from backend.services.advisory_historical_range.models import (
     REASON_ARTIFACT_COLLISION,
     REASON_ARTIFACT_NOT_FOUND,
@@ -60,7 +63,7 @@ HistoricalRangeStoredEnvelope = HistoricalRangeArtifactEnvelopeV1 | HistoricalRa
 # executor, and repository. A hit still reads and hashes the complete file.
 # Only previously validated, read-only objects are retained, bounded by bytes.
 _READBACK_CACHE_LIMIT = 64 * 1024**2
-_READBACK_CACHE: OrderedDict[tuple[Path, str, str], tuple[int, HistoricalRangeArtifactEnvelopeV1, HistoricalRangeCandidateArtifactPayloadV2 | None]] = OrderedDict()
+_READBACK_CACHE: OrderedDict[tuple[Path, str, str, str], tuple[int, HistoricalRangeArtifactEnvelopeV1, HistoricalRangeCandidateArtifactPayloadV2 | None]] = OrderedDict()
 _READBACK_CACHE_BYTES = 0
 _READBACK_CACHE_LOCK = RLock()
 
@@ -78,6 +81,12 @@ class HistoricalRangeArtifactStore:
 
     def __init__(self, *, root: Path) -> None:
         self._root = _validate_external_root(root)
+        self._bundles = BundleCAS(self._root)
+        self._bundle_readers = OrderedDict()
+        self._bundle_reader_limit = 16
+        self._bundle_reader_record_limit = 150_000
+        self._bundle_reader_records = 0
+        self._bundle_lock = RLock()
         self._root_identity_hash = canonical_json_sha256(
             {
                 "schema_version": "advisory_historical_range_artifact_root_identity_v1",
@@ -110,6 +119,169 @@ class HistoricalRangeArtifactStore:
 
     def publish(self, envelope: HistoricalRangeArtifactEnvelopeV1) -> StoredHistoricalRangeArtifact:
         return self._publish(envelope)
+
+    @staticmethod
+    def is_bundle_ref(ref: HistoricalRangeArtifactRefV1) -> bool:
+        return (
+            ref.artifact_kind is HistoricalRangeArtifactKind.OUTCOME
+            and ref.relative_path == f"outcome-bundles/{ref.file_sha256}.jsonl.zst"
+        )
+
+    def publish_outcome_bundle(
+        self, envelopes: Sequence[HistoricalRangeArtifactEnvelopeV1],
+    ) -> tuple[StoredHistoricalRangeArtifact, ...]:
+        if not envelopes:
+            return ()
+        if any(item.artifact_kind is not HistoricalRangeArtifactKind.OUTCOME for item in envelopes):
+            raise ValueError("outcome bundle may only contain OUTCOME artifacts")
+        ordered = sorted(envelopes, key=lambda item: (
+            item.payload["outcome_logical_id"], item.payload_sha256, item.semantic_content_hash,
+        ))
+        bundle = self._bundles.publish(
+            BundleRecord(
+                item.semantic_content_hash, item.payload["outcome_logical_id"],
+                item.payload_sha256, item.record_bytes if isinstance(item, CompactOutcomeEnvelope)
+                else canonical_json_bytes(item.model_dump(mode="json")) + b"\n",
+                {"producer_contract_version": item.producer_contract_version,
+                 "payload_schema_version": item.payload_schema_version},
+            ) for item in ordered
+        )
+        # Validate the durable compressed file and its complete index once.
+        reader = self._bundle_reader(bundle.manifest_sha256)
+        if set(reader.entries) != {item.semantic_content_hash for item in envelopes}:
+            raise ValueError("published outcome bundle index differs from the batch")
+        return tuple(
+            StoredHistoricalRangeArtifact(
+                ref=HistoricalRangeArtifactRefV1(
+                    artifact_kind=item.artifact_kind,
+                    relative_path=bundle.manifest_path.relative_to(self._root).as_posix(),
+                    producer_contract_version=item.producer_contract_version,
+                    payload_schema_version=item.payload_schema_version,
+                    semantic_content_hash=item.semantic_content_hash,
+                    payload_sha256=item.payload_sha256,
+                    file_sha256=bundle.manifest_sha256,
+                ),
+                path=bundle.manifest_path,
+                idempotent=False,
+                envelope=item,
+            )
+            for item in envelopes
+        )
+
+    def verify_published_outcome(self, stored: StoredHistoricalRangeArtifact) -> HistoricalRangeArtifactEnvelopeV1:
+        return self.verify_published_outcomes((stored,))[0]
+
+    def admit_candidate_bundle(self, published, seal):
+        """Admit a worker-verified immutable manifest without hashing it twice."""
+        from backend.services.historical_storage_core.bundle_cas import _check_namespace, _stamp
+
+        path = self._root / "outcome-bundles" / f"{seal.manifest_sha256}.jsonl.zst"
+        _check_namespace(self._root, path.parent)
+        observed = _stamp(path)
+        if observed != seal.file_stamp or len(published) != seal.record_count:
+            raise ValueError("worker candidate bundle changed after immutable verification")
+        for fact, stored in published:
+            ref, envelope = stored.ref, stored.envelope
+            if (not self.is_bundle_ref(ref) or stored.path != path
+                    or ref.file_sha256 != seal.manifest_sha256
+                    or envelope.semantic_content_hash != ref.semantic_content_hash
+                    or envelope.payload_sha256 != ref.payload_sha256
+                    or envelope.producer_contract_version != ref.producer_contract_version
+                    or envelope.payload_schema_version != ref.payload_schema_version
+                    or envelope.payload["outcome_logical_id"] != fact.outcome_logical_id):
+                raise ValueError("worker bundle contains a different candidate record")
+        return path, observed, path, observed
+
+    def verify_published_outcomes(self, stored_batch):
+        readers = {}
+        verified = []
+        with self._bundle_lock:
+            for stored in stored_batch:
+                ref, envelope = stored.ref, stored.envelope
+                if not self.is_bundle_ref(ref) or not isinstance(envelope, (HistoricalRangeArtifactEnvelopeV1, CompactOutcomeEnvelope, PublishedOutcomeEnvelope)):
+                    raise ValueError("publication proof does not reference an outcome bundle")
+                if (envelope.artifact_kind != ref.artifact_kind or envelope.semantic_content_hash != ref.semantic_content_hash
+                        or envelope.payload_sha256 != ref.payload_sha256 or envelope.producer_contract_version != ref.producer_contract_version
+                        or envelope.payload_schema_version != ref.payload_schema_version):
+                    raise ValueError("publication proof differs from its exact ref")
+                reader = readers.get(ref.file_sha256)
+                if reader is None:
+                    reader = self._bundle_reader(ref.file_sha256)
+                    readers[ref.file_sha256] = reader
+                entry = reader.entries[ref.semantic_content_hash]
+                if isinstance(envelope, PublishedOutcomeEnvelope):
+                    record_sha = envelope.record_sha256
+                elif isinstance(envelope, CompactOutcomeEnvelope):
+                    # The record bytes are the exact published envelope. Its
+                    # mutable in-memory payload must still match those bytes.
+                    record = envelope.verify_record_bytes()
+                    record_sha = hashlib.sha256(record).hexdigest()
+                else:
+                    record = canonical_json_bytes(envelope.model_dump(mode="json")) + b"\n"
+                    record_sha = hashlib.sha256(record).hexdigest()
+                if (entry["record_sha256"] != record_sha
+                        or entry["outcome_logical_id"] != envelope.payload["outcome_logical_id"]
+                        or entry["outcome_content_hash"] != ref.payload_sha256):
+                    raise ValueError("published outcome proof differs from the immutable index")
+                verified.append(envelope)
+            for reader in readers.values():
+                reader.verify_stamp()
+        return tuple(verified)
+
+    @staticmethod
+    def compact_outcome_payload(ref, payload):
+        if not HistoricalRangeArtifactStore.is_bundle_ref(ref):
+            return payload
+        return HistoricalRangeArtifactStore.compact_outcome_identity(payload, ref.semantic_content_hash)
+
+    @staticmethod
+    def compact_outcome_identity(payload, semantic_content_hash):
+        # Preserve every column/subject/predecessor field used by the existing
+        # PostgreSQL guards and indexes. The full typed artifact lives in CAS.
+        keys = (
+            "outcome_logical_id", "outcome_version_id", "outcome_input_hash",
+            "projection_group", "evaluation_window_type", "horizon_trade_days",
+            "policy_bundle_hash", "label_as_of_trade_date", "source_revision_set_hash",
+            "maturity_status", "next_refresh_trade_date", "producer_code_hash",
+            "subject_ref", "predecessor_outcome_ref",
+        )
+        # The exact complete locator is already a separately indexed DB
+        # column. Keep its semantic identity here without storing the same
+        # path and three digests a second time in outcome_json.
+        return {**{key: payload.get(key) for key in keys},
+                "outcome_bundle_ref": semantic_content_hash}
+
+    def restore_outcome_payload(self, ref, payload):
+        if not self.is_bundle_ref(ref):
+            return payload
+        full = self.load_readonly(ref).payload
+        expected = self.compact_outcome_payload(ref, full)
+        if payload != expected and payload != {**expected, "outcome_bundle_ref": ref.model_dump(mode="json")}:
+            raise ValueError("compact outcome DB identity differs from its exact bundle record")
+        return full
+
+    def _bundle_reader(self, manifest_sha256):
+        with self._bundle_lock:
+            reader = self._bundle_readers.get(manifest_sha256)
+            if reader is None:
+                reader = self._bundles.open(manifest_sha256)
+                self._bundle_readers[manifest_sha256] = reader
+                self._bundle_reader_records += len(reader.entries)
+                while len(self._bundle_readers) > 1 and (len(self._bundle_readers) > self._bundle_reader_limit
+                        or self._bundle_reader_records > self._bundle_reader_record_limit):
+                    _, evicted = self._bundle_readers.popitem(last=False)
+                    self._bundle_reader_records -= len(evicted.entries)
+            else:
+                reader.verify_stamp()
+                self._bundle_readers.move_to_end(manifest_sha256)
+            return reader
+
+    def bundle_stamp(self, ref: HistoricalRangeArtifactRefV1) -> tuple:
+        with self._bundle_lock:
+            reader = self._bundle_reader(ref.file_sha256)
+            if ref.semantic_content_hash not in reader.entries:
+                raise ValueError("outcome bundle lacks the exact record")
+            return (reader.manifest_path, reader.manifest_stamp, reader.bundle_path, reader.bundle_stamp)
 
     def publish_planning(
         self,
@@ -268,7 +440,7 @@ class HistoricalRangeArtifactStore:
     ) -> HistoricalRangeStoredEnvelope:
         raw = self._read_ref_bytes(ref)
         file_sha256 = ref.file_sha256
-        key = (self._root, ref.relative_path, file_sha256)
+        key = (self._root, ref.relative_path, file_sha256, ref.semantic_content_hash)
         with _READBACK_CACHE_LOCK:
             cached = _READBACK_CACHE.get(key) if readonly else None
             if cached is not None:
@@ -301,6 +473,18 @@ class HistoricalRangeArtifactStore:
         self._read_ref_bytes(ref)
 
     def _read_ref_bytes(self, ref: HistoricalRangeArtifactRefV1) -> bytes:
+        if self.is_bundle_ref(ref):
+            try:
+                with self._bundle_lock:
+                    reader = self._bundle_reader(ref.file_sha256)
+                    raw = reader.read(ref.semantic_content_hash)
+            except FileNotFoundError as exc:
+                raise HistoricalRangeContractError(REASON_ARTIFACT_NOT_FOUND,
+                    "exact outcome bundle is unavailable") from exc
+            except (ValueError, KeyError, OSError) as exc:
+                raise HistoricalRangeContractError(REASON_ARTIFACT_TAMPERED,
+                    "outcome bundle verification failed") from exc
+            return raw
         destination = self._destination(ref.artifact_kind, ref.semantic_content_hash)
         if ref.relative_path != destination.relative_to(self._root).as_posix():
             raise HistoricalRangeContractError(
@@ -341,7 +525,7 @@ class HistoricalRangeArtifactStore:
         if (envelope.semantic_content_hash != ref.semantic_content_hash
                 or envelope.payload_sha256 != ref.payload_sha256):
             raise ValueError("candidate payload envelope differs from its exact ref")
-        key = (self._root, ref.relative_path, ref.file_sha256)
+        key = (self._root, ref.relative_path, ref.file_sha256, ref.semantic_content_hash)
         with _READBACK_CACHE_LOCK:
             cached = _READBACK_CACHE.get(key)
             if cached is not None and cached[1] is envelope and cached[2] is not None:
@@ -406,7 +590,7 @@ class HistoricalRangeArtifactStore:
         if isinstance(envelope, HistoricalRangeArtifactEnvelopeV1) and envelope.artifact_kind in {
             HistoricalRangeArtifactKind.CANDIDATE_ARTIFACT, HistoricalRangeArtifactKind.REQUEST,
         }:
-            self._remember_readback((self._root, ref.relative_path, ref.file_sha256), len(raw), envelope)
+            self._remember_readback((self._root, ref.relative_path, ref.file_sha256, ref.semantic_content_hash), len(raw), envelope)
         return StoredHistoricalRangeArtifact(ref=ref, path=path, idempotent=idempotent, envelope=envelope)
 
     def _read_bytes(self, path: Path) -> bytes:

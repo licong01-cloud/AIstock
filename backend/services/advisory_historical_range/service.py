@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .outcome_ref_set import iter_outcome_refs, make_refresh_receipt, receipt_upstream_refs
+
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -48,6 +50,7 @@ from .models import (
     HistoricalRangeOperationType,
     HistoricalRangeOutcomeRefreshRequestV1,
     HistoricalRangeOutcomeRefreshReceiptV1,
+    HistoricalRangeOutcomeRefreshReceiptV2,
     HistoricalRangeResearchBatchRequestV1,
     HistoricalRangeSourceCatalogCheckpointV1,
     HistoricalRangeUnresolvedRequirementV1,
@@ -715,8 +718,12 @@ class ResponseBoundHistoricalRangeDispatcher:
                     worker_id=f"{worker_id}-{request.range_run_ids[0][-12:]}",
                 )
                 receipts.append(receipt)
-                for ref in receipt.outcome_refs:
-                    outcome_refs[ref.semantic_content_hash] = ref
+                # A one-child v2 command already owns an exact, validated
+                # bundle set. Retain its descriptor instead of materializing
+                # every child ref a second time in the parent operation.
+                if len(plan.requests) != 1 or not isinstance(receipt, HistoricalRangeOutcomeRefreshReceiptV2):
+                    for ref in iter_outcome_refs(runtime.artifact_store, receipt):
+                        outcome_refs[ref.semantic_content_hash] = ref
                 for ref in receipt.summary_refs:
                     summary_refs[ref.semantic_content_hash] = ref
         except Exception as exc:  # noqa: BLE001 - durable parent receipt owns the boundary.
@@ -758,52 +765,62 @@ class ResponseBoundHistoricalRangeDispatcher:
                 )
             )
         try:
-            aggregate = HistoricalRangeOutcomeRefreshReceiptV1(
-                operation_id=operation_id,
-                request_hash=plan.request_hash,
-                status=receipt_status,
-                processed_count=len(outcome_refs),
-                # Report what children actually produced, not merely the plan.
-                # Legacy receipt contracts predate DEFER and omit this flag.
-                summary_deferred=bool(receipts) and all(
-                    getattr(receipt, "summary_deferred", False) for receipt in receipts
-                ),
-                outcome_refs=tuple(
-                    sorted(
-                        outcome_refs.values(),
-                        key=lambda ref: (
-                            ref.artifact_kind.value,
-                            ref.semantic_content_hash,
-                            ref.relative_path,
-                        ),
-                    )
-                ),
-                summary_refs=tuple(
-                    sorted(
-                        summary_refs.values(),
-                        key=lambda ref: (
-                            ref.artifact_kind.value,
-                            ref.semantic_content_hash,
-                            ref.relative_path,
-                        ),
-                    )
-                ),
-                reason_codes=reasons
-                or (
-                    ()
-                    if receipt_status == "COMPLETED"
-                    else ("ADVISORY_HR_SUB_OPERATION_INCOMPLETE",)
-                ),
-            )
+            if len(plan.requests) == len(receipts) == 1 and isinstance(receipts[0], HistoricalRangeOutcomeRefreshReceiptV2):
+                child = receipts[0]
+                aggregate = HistoricalRangeOutcomeRefreshReceiptV2(
+                    operation_id=operation_id, request_hash=plan.request_hash, status=receipt_status,
+                    processed_count=child.processed_count, bundle_refs=child.bundle_refs,
+                    outcome_set_merkle_sha256=child.outcome_set_merkle_sha256,
+                    summary_refs=child.summary_refs, summary_deferred=child.summary_deferred,
+                    reason_codes=reasons or (() if receipt_status == "COMPLETED" else ("ADVISORY_HR_SUB_OPERATION_INCOMPLETE",)),
+                )
+            else:
+                aggregate = make_refresh_receipt(
+                    runtime.artifact_store,
+                    compact=any(isinstance(receipt, HistoricalRangeOutcomeRefreshReceiptV2) for receipt in receipts),
+                    operation_id=operation_id,
+                    request_hash=plan.request_hash,
+                    status=receipt_status,
+                    processed_count=len(outcome_refs),
+                    # Report what children actually produced, not merely the plan.
+                    # Legacy receipt contracts predate DEFER and omit this flag.
+                    summary_deferred=bool(receipts) and all(
+                        getattr(receipt, "summary_deferred", False) for receipt in receipts
+                    ),
+                    outcome_refs=tuple(
+                        sorted(
+                            outcome_refs.values(),
+                            key=lambda ref: (
+                                ref.artifact_kind.value,
+                                ref.semantic_content_hash,
+                                ref.relative_path,
+                            ),
+                        )
+                    ),
+                    summary_refs=tuple(
+                        sorted(
+                            summary_refs.values(),
+                            key=lambda ref: (
+                                ref.artifact_kind.value,
+                                ref.semantic_content_hash,
+                                ref.relative_path,
+                            ),
+                        )
+                    ),
+                    reason_codes=reasons
+                    or (
+                        ()
+                        if receipt_status == "COMPLETED"
+                        else ("ADVISORY_HR_SUB_OPERATION_INCOMPLETE",)
+                    ),
+                )
             stored = runtime.artifact_store.publish_payload(
                 artifact_kind=HistoricalRangeArtifactKind.OUTCOME_REFRESH_RECEIPT,
                 producer_contract_version="advisory_phase1r_r5_outcome_command_v1",
-                payload_schema_version=OUTCOME_REFRESH_RECEIPT_SCHEMA_VERSION,
+                payload_schema_version=aggregate.schema_version,
                 resolved_request_hash=runtime.query.resolved_request_hash(batch_id),
                 payload=aggregate.model_dump(mode="json"),
-                upstream_refs=tuple(
-                    (*aggregate.outcome_refs, *aggregate.summary_refs)
-                ),
+                upstream_refs=receipt_upstream_refs(aggregate),
             )
         except BaseException:
             parent_heartbeat.stop()
@@ -1205,10 +1222,37 @@ class HistoricalRangeApplicationService:
         return self._query_runtime_factory().query.get_list(range_run_id=range_run_id, **kwargs)
 
     def list_outcomes(self, range_run_id: str, **kwargs: Any) -> dict[str, Any]:
-        return self._query_runtime_factory().query.list_outcomes(range_run_id=range_run_id, **kwargs)
+        runtime = self._query_runtime_factory()
+        result = runtime.query.list_outcomes(range_run_id=range_run_id, **kwargs)
+        for row in result["items"]:
+            payload = row.get("outcome_json")
+            if not isinstance(payload, dict) or "outcome_bundle_ref" not in payload:
+                continue
+            if runtime.artifact_store is None:
+                raise HistoricalRangeServiceError(
+                    "ADVISORY_HR_CONFIGURATION_UNAVAILABLE",
+                    "bundle outcome read requires the explicit historical artifact root",
+                    http_status=503, retryable=True,
+                )
+            ref = HistoricalRangeArtifactRefV1.model_validate(row["outcome_artifact_ref"])
+            row["outcome_json"] = runtime.artifact_store.restore_outcome_payload(ref, payload)
+        return result
 
     def list_summaries(self, range_run_id: str, **kwargs: Any) -> dict[str, Any]:
-        return self._query_runtime_factory().query.list_summaries(range_run_id=range_run_id, **kwargs)
+        from .models import HistoricalRangeSummaryArtifactV4, parse_summary_artifact
+        result = self._query_runtime_factory().query.list_summaries(range_run_id=range_run_id, **kwargs)
+        for row in result["items"]:
+            payload = row.get("summary_json")
+            if not isinstance(payload, dict) or payload.get("schema_version") != "advisory_historical_range_summary_artifact_v4":
+                continue
+            artifact = parse_summary_artifact(payload)
+            if not isinstance(artifact, HistoricalRangeSummaryArtifactV4):
+                raise ValueError("compact summary schema differs from its descriptor")
+            # Keep exact archive bytes addressable, and expose the original
+            # complete logical unavailable-metric view to existing API clients.
+            row["summary_storage_json"] = payload
+            row["summary_json"] = {**payload, "unavailable_metrics": list(artifact.expanded_unavailable_metrics())}
+        return result
 
     def create_batch(
         self,

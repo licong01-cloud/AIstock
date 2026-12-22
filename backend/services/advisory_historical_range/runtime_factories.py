@@ -51,12 +51,19 @@ R5_QUERY_REGISTRY_VERSION = "advisory_hr_r4_query_registry_v1"
 R5_PARTITION_POLICY_ID = "ADVISORY_PHASE1R_RETROSPECTIVE_RANGE_PARTITION_V1"
 
 _OUTCOME_SOURCE_FILES = (
+    "backend/services/advisory_historical_range/models.py",
     "backend/services/advisory_historical_range/outcome_evaluator.py",
     "backend/services/advisory_historical_range/outcome_planner.py",
     "backend/services/advisory_historical_range/outcome_policy_catalog.py",
     "backend/services/advisory_historical_range/outcome_policy_provider.py",
     "backend/services/advisory_historical_range/outcome_projection.py",
     "backend/services/advisory_historical_range/outcome_source.py",
+    "backend/services/advisory_historical_range/outcome_source_fast.py",
+    "backend/services/advisory_historical_range/outcome_fast_contract.py",
+    "backend/services/advisory_historical_range/outcome_parallel.py",
+    "backend/services/advisory_historical_range/outcome_perf.py",
+    "backend/services/historical_storage_core/fast_canonical.py",
+    "backend/services/historical_storage_core/batch_market_index.py",
     "backend/services/advisory_historical_range/outcome_file_source.py",
     "backend/services/advisory_historical_range/outcome_file_inputs.py",
     "backend/services/advisory_historical_range/retrospective_projection.py",
@@ -105,8 +112,12 @@ class HistoricalRangeR5DerivedIdentities:
                 repository_root,
                 (
                     "backend/services/advisory_historical_range/summary_service.py",
+                    "backend/services/advisory_historical_range/models.py",
+                    "backend/services/advisory_historical_range/outcome_perf.py",
+                    "backend/services/advisory_historical_range/outcome_ref_set.py",
                     "backend/services/advisory_historical_range/outcome_file_inputs.py",
                     "backend/services/advisory_historical_range/outcome_file_source.py",
+                    "backend/services/historical_storage_core/fast_canonical.py",
                 ),
             ),
             bridge_builder_hash=_code_set_hash(repository_root, _BRIDGE_BUILDER_SOURCE_FILES),
@@ -266,7 +277,7 @@ class HistoricalRangeR5OutcomeRequestFactory:
                         },
                     ),
                     expected_batch_row_version=request.expected_row_version,
-                    max_items_per_slice=500,
+                    max_items_per_slice=6000,
                     max_parallel_runs=1,
                     lease_seconds=900,
                     file_source_binding=file_binding,
@@ -401,6 +412,7 @@ class HistoricalRangeR5BridgeRequestFactory:
                 )
             refs = _bridge_refs(
                 conn_factory=self._conn_factory,
+                artifact_store=self._artifact_store,
                 range_run_id=run_id,
                 policy_hash=str(resolution.bundle.policy_bundle_hash),
                 horizons=request.requested_horizons,
@@ -486,6 +498,7 @@ def _calendar(
 def _bridge_refs(
     *,
     conn_factory: Callable[[], Any],
+    artifact_store: HistoricalRangeArtifactStore,
     range_run_id: str,
     policy_hash: str,
     horizons: Sequence[int],
@@ -535,7 +548,10 @@ def _bridge_refs(
                 row
                 for row in (dict(item) for item in cur.fetchall())
                 if _eligible_executable_results(
-                    row["outcome_json"],
+                    artifact_store.restore_outcome_payload(
+                        HistoricalRangeArtifactRefV1.model_validate(row["outcome_artifact_ref"]),
+                        row["outcome_json"],
+                    ),
                     requested_maturity_statuses=requested_maturity_statuses,
                 )
             )

@@ -136,6 +136,33 @@ def _seed(
     )
 
 
+def test_fresh_candidate_seed_plan_preserves_identity_and_dependent_boundary():
+    candidate = _seed(HistoricalRangeOutcomeSubjectType.CANDIDATE, "candidate-1",
+                      _ref(HistoricalRangeArtifactKind.CANDIDATE_ARTIFACT, "c"))
+    episode = _seed(HistoricalRangeOutcomeSubjectType.EPISODE, "episode-1",
+                    _ref(HistoricalRangeArtifactKind.DAY_RECEIPT, "d"))
+
+    class FreshSeeds(_Seeds):
+        def list_initial_candidate_seeds(self, *, request, after_key, limit):
+            return tuple(seed for seed in self.list_subject_seeds(request=request, after_key=after_key, limit=limit)
+                         if seed.subject_type is HistoricalRangeOutcomeSubjectType.CANDIDATE)
+
+    planner = HistoricalRangeOutcomePlanner(
+        subject_provider=FreshSeeds((candidate, episode)), calendar=_Calendar(),
+        producer_code_hash="b"*64, outcome_contract_version="r4_v1",
+        aggregate_commit_boundaries=True, compact_work_items=True,
+    )
+    request = _request()
+    native = planner.plan_slice(request=request, cursor=None, limit=100)
+    initial = planner.plan_initial_candidate_slice(request=request, cursor=None, limit=100)
+    assert not initial.exhausted and initial.next_cursor == native.next_cursor
+    for spec, item in zip(initial.items, native.items, strict=True):
+        assert spec.bind_source(item.source_revision_set_hash).model_dump(mode="json") == item.model_dump(mode="json")
+    assert planner.plan_initial_candidate_slice(request=request, cursor=initial.next_cursor, limit=100) is None
+    remainder = planner.plan_slice(request=request, cursor=initial.next_cursor, limit=100)
+    assert all(item.subject_type is HistoricalRangeOutcomeSubjectType.EPISODE for item in remainder.items)
+
+
 def test_closed_episode_recommendation_exit_respects_earliest_sell() -> None:
     day_ref = _ref(HistoricalRangeArtifactKind.DAY_RECEIPT, "d")
     planner = HistoricalRangeOutcomePlanner(

@@ -29,6 +29,8 @@ from backend.services.advisory_historical_range.outcome_source import (
     HistoricalRangeOutcomeSourceProvider,
 )
 
+from .outcome_source_fast import CompactSymbolPathRequest
+
 FILE_SOURCE_VERSION = "advisory_outcome_frozen_files_v1"
 _REQUIRED = (
     "day_calendar", "day_meta_export", "day_selection_universe", "factor_meta",
@@ -178,6 +180,7 @@ class FileHistoricalRangeOutcomeSourceProvider(HistoricalRangeOutcomeSourceProvi
         self._verification_session = verification_session
         self._operation_row_cache = OrderedDict()
         self._revision_cache = OrderedDict()
+        self._compact_revision_cache = OrderedDict()
         body = {key: value for key, value in binding.items() if key != "binding_hash"}
         if body.get("schema_version") != FILE_SOURCE_VERSION or canonical_json_sha256(body) != binding.get("binding_hash"):
             raise _error("frozen file binding hash differs")
@@ -283,8 +286,27 @@ class FileHistoricalRangeOutcomeSourceProvider(HistoricalRangeOutcomeSourceProvi
         self._revision_cache.move_to_end(key)
         return cached.model_copy(deep=True)
 
+    def resolve_compact_source_revision_bundle(self, **kwargs):
+        if self._context_only:
+            raise _error("summary-only context cannot resolve financial price inputs")
+        key = (kwargs["symbol"].upper(), kwargs["start_trade_date"], kwargs["end_trade_date"], kwargs["label_as_of_ts"])
+        cached = self._compact_revision_cache.get(key)
+        if cached is None:
+            cached = super().resolve_compact_source_revision_bundle(**kwargs)
+            self._compact_revision_cache[key] = cached
+            if len(self._compact_revision_cache) > 512:
+                self._compact_revision_cache.popitem(last=False)
+        self._compact_revision_cache.move_to_end(key)
+        return cached
+
+    def release_valuation_sources(self):
+        self._revision_cache.clear()
+        self._compact_revision_cache.clear()
+        self._operation_row_cache.clear()
+
     def load_symbol_path(self, request):
-        bundle = self.resolve_source_revision_bundle(symbol=request.symbol,
+        resolve = self.resolve_compact_source_revision_bundle if isinstance(request, CompactSymbolPathRequest) else self.resolve_source_revision_bundle
+        bundle = resolve(symbol=request.symbol,
             start_trade_date=request.start_trade_date, end_trade_date=request.end_trade_date,
             label_as_of_ts=request.source_available_at)
         if (bundle.source_revision_set.source_revision_set_hash != request.expected_source_revision_set_hash or

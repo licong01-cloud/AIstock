@@ -84,6 +84,7 @@ from .outcome_perf import (
     BatchedDatabaseOutcomeSourceProvider,
     BatchedDatabaseSummaryContextProvider,
     BatchedOutcomeSeedProvider,
+    BatchedAggregateOutcomeProvider,
     OutcomePerformanceReadCache,
     StreamingSummaryOutcomeSetLoader,
 )
@@ -281,6 +282,7 @@ class PolicyBackedHistoricalRangeOutcomeCalendar:
 
     def __init__(self, policy_provider: HistoricalRangeOutcomePolicyProvider) -> None:
         self._policy_provider = policy_provider
+        self._timelines = {}
 
     def timeline(
         self,
@@ -289,11 +291,15 @@ class PolicyBackedHistoricalRangeOutcomeCalendar:
         decision_trade_date: date,
         horizon_trade_days: int,
     ) -> tuple[date, date, date, date]:
-        policy = self._policy_provider.load(policy_bundle_hash)
-        return policy.calendar.timeline(
-            decision_date=decision_trade_date,
-            horizon_trading_days=horizon_trade_days,
-        )
+        key = (policy_bundle_hash, decision_trade_date, horizon_trade_days)
+        if key not in self._timelines:
+            policy = self._policy_provider.load(policy_bundle_hash)
+            if len(self._timelines) >= 4096:
+                self._timelines.clear()
+            self._timelines[key] = policy.calendar.timeline(
+                decision_date=decision_trade_date, horizon_trading_days=horizon_trade_days,
+            )
+        return self._timelines[key]
 
     def next_trading_day(
         self, *, policy_bundle_hash: str, current_trade_date: date
@@ -363,15 +369,17 @@ def build_historical_range_outcome_application_service(
         subject_provider=subject_provider,
         policy_provider=policy_provider,
     )
+    aggregate_provider = BatchedAggregateOutcomeProvider(repository)
     evaluator = PostgresHistoricalRangeOutcomeEvaluator(
         source_provider=source_provider,
         input_factory=input_factory,
+        compact_results=True,
         aggregate_evaluator=HistoricalRangeAggregateOutcomeEvaluator(
-            provider=repository,
+            provider=aggregate_provider,
             artifact_store=artifact_store,
         ),
     )
-    seed_provider = BatchedOutcomeSeedProvider(repository)
+    seed_provider = BatchedOutcomeSeedProvider(repository, frozen_inputs=getattr(subject_provider, "_inputs", None))
     planner = HistoricalRangeOutcomePlanner(
         subject_provider=seed_provider,
         calendar=PolicyBackedHistoricalRangeOutcomeCalendar(policy_provider),
@@ -379,9 +387,12 @@ def build_historical_range_outcome_application_service(
         outcome_contract_version=outcome_contract_version,
         input_identity_resolver=PostgresHistoricalRangeOutcomeInputIdentityResolver(
             source_provider=source_provider,
-            aggregate_provider=repository,
+            aggregate_provider=aggregate_provider,
+            compact_sources=True,
         ),
         latest_outcome=seed_provider.latest_outcome,
+        aggregate_commit_boundaries=True,
+        compact_work_items=True,
     )
     return HistoricalRangeOutcomeApplicationService(
         repository=repository,
@@ -389,6 +400,7 @@ def build_historical_range_outcome_application_service(
         planner=planner,
         evaluator=evaluator,
         summary_coordinator=summary_coordinator,
+        bundle_writes=True,
     )
 
 
@@ -458,6 +470,7 @@ def build_historical_range_summary_coordinator(
         repository=repository,
         artifact_store=artifact_store,
         outcome_set_loader=StreamingSummaryOutcomeSetLoader(
+            compact_rows=True,
             repository=repository,
             artifact_store=artifact_store,
             context_provider=context_provider,
@@ -466,6 +479,7 @@ def build_historical_range_summary_coordinator(
         policy=policy,
         label_as_of_trade_date=label_as_of_trade_date,
         producer_code_hash=producer_code_hash,
+        compact_outcomes=True,
     )
 
 

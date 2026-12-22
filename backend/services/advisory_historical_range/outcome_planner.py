@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from datetime import date
+from dataclasses import dataclass, field
+from hashlib import sha256
+from functools import lru_cache
+import orjson
 from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -11,6 +15,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from backend.services.advisory_historical_range.canonical import canonical_json_sha256
 from backend.services.advisory_historical_range.models import (
     HistoricalRangeArtifactRefV1,
+    HistoricalRangeArtifactKind,
+    OUTCOME_WORK_ITEM_SCHEMA_VERSION,
+    derive_outcome_logical_id,
     HistoricalRangeEvaluationWindowType,
     HistoricalRangeOutcomeFactV1,
     HistoricalRangeOutcomeProjection,
@@ -105,6 +112,19 @@ class HistoricalRangeOutcomeInputIdentityV1(BaseModel):
         return require_sha256(value, field_name="source_revision_set_hash")
 
 
+@dataclass(frozen=True, slots=True)
+class CompactOutcomeInputIdentity:
+    source_revision_refs: tuple[HistoricalRangeArtifactRefV1, ...]
+    source_revision_set_hash: str
+
+    def __post_init__(self):
+        if not self.source_revision_refs:
+            raise ValueError("outcome input artifact refs cannot be empty")
+        refs = HistoricalRangeOutcomeInputIdentityV1._refs(self.source_revision_refs)
+        require_sha256(self.source_revision_set_hash, field_name="source_revision_set_hash")
+        object.__setattr__(self, "source_revision_refs", refs)
+
+
 class HistoricalRangeOutcomeInputIdentityResolver(Protocol):
     def resolve(
         self,
@@ -141,6 +161,175 @@ class SeedArtifactOutcomeInputIdentityResolver:
         )
 
 
+@lru_cache(maxsize=8192)
+def _ref_fields(ref):
+    return tuple(ref.model_dump(mode="json").items())
+
+
+def _ref_json(ref):
+    return dict(_ref_fields(ref))
+
+
+def _plain_hash(value):
+    return sha256(orjson.dumps(value, option=orjson.OPT_SORT_KEYS)).hexdigest()
+
+
+@lru_cache(maxsize=2048)
+def _small_ref_set_identity(refs):
+    ordered = tuple(sorted(refs, key=lambda ref: ref.semantic_content_hash))
+    if not ordered or len(ordered) != len({ref.semantic_content_hash for ref in ordered}):
+        raise ValueError("source revision refs must be unique and non-empty")
+    return ordered, _plain_hash(tuple(_ref_json(ref) for ref in ordered))
+
+
+@dataclass(frozen=True, slots=True)
+class CompactOutcomeWorkItem:
+    """Operation-local work identity derived from the validated request and seed."""
+
+    range_run_id: str
+    subject_type: HistoricalRangeOutcomeSubjectType
+    subject_id: str
+    subject_ref: HistoricalRangeArtifactRefV1
+    policy_bundle_ref: HistoricalRangeArtifactRefV1
+    projection: HistoricalRangeOutcomeProjection
+    evaluation_window_type: HistoricalRangeEvaluationWindowType
+    horizon_trade_days: int
+    policy_bundle_hash: str
+    decision_trade_date: date
+    intended_entry_trade_date: date | None
+    earliest_sell_trade_date: date | None
+    exit_trade_date: date | None
+    label_as_of_trade_date: date
+    source_revision_refs: tuple[HistoricalRangeArtifactRefV1, ...]
+    source_revision_set_hash: str
+    producer_code_hash: str
+    outcome_contract_version: str
+    revision_reason: HistoricalRangeOutcomeRevisionReason
+    predecessor_outcome_ref: HistoricalRangeArtifactRefV1 | None = None
+    revision_evidence_ref: HistoricalRangeArtifactRefV1 | None = None
+    schema_version: str = OUTCOME_WORK_ITEM_SCHEMA_VERSION
+    source_artifact_ref_set_hash: str | None = None
+    outcome_logical_id: str | None = None
+    outcome_input_hash: str | None = None
+    valuation_input_key: tuple = field(init=False, repr=False, compare=False)
+
+    model_fields = HistoricalRangeOutcomeWorkItemV1.model_fields
+
+    def __post_init__(self):
+        if self.policy_bundle_ref.artifact_kind is not HistoricalRangeArtifactKind.REQUEST or self.policy_bundle_ref.payload_sha256 != self.policy_bundle_hash:
+            raise ValueError("work item policy artifact ref/hash pair does not match")
+        if len(self.source_revision_refs) <= 8:
+            refs, refs_hash = _small_ref_set_identity(self.source_revision_refs)
+        else:
+            refs = tuple(sorted(self.source_revision_refs, key=lambda item: item.semantic_content_hash))
+            if len(refs) != len({item.semantic_content_hash for item in refs}):
+                raise ValueError("source revision refs must be unique")
+            refs_hash = _plain_hash(tuple(_ref_json(item) for item in refs))
+        if self.source_artifact_ref_set_hash is not None and self.source_artifact_ref_set_hash != refs_hash:
+            raise ValueError("source_artifact_ref_set_hash does not match exact refs")
+        if self.revision_reason is HistoricalRangeOutcomeRevisionReason.INITIAL:
+            if self.predecessor_outcome_ref is not None or self.revision_evidence_ref is not None:
+                raise ValueError("initial outcome work cannot carry predecessor/correction evidence")
+        elif self.predecessor_outcome_ref is None or self.predecessor_outcome_ref.artifact_kind is not HistoricalRangeArtifactKind.OUTCOME:
+            raise ValueError("non-initial outcome work requires an exact OUTCOME predecessor")
+        if self.revision_reason in (HistoricalRangeOutcomeRevisionReason.SOURCE_CORRECTION,
+                                    HistoricalRangeOutcomeRevisionReason.CALCULATION_CORRECTION) and self.revision_evidence_ref is None:
+            raise ValueError("correction work requires immutable revision evidence")
+        logical_id = derive_outcome_logical_id(self.subject_type, self.subject_id, self.projection,
+                                               self.evaluation_window_type, self.horizon_trade_days, self.policy_bundle_hash)
+        object.__setattr__(self, "source_revision_refs", refs)
+        object.__setattr__(self, "source_artifact_ref_set_hash", refs_hash)
+        payload = self.model_dump(mode="json", exclude={"outcome_logical_id", "outcome_input_hash"})
+        input_hash = _plain_hash(payload)
+        if self.outcome_logical_id is not None and self.outcome_logical_id != logical_id:
+            raise ValueError("outcome_logical_id does not match work identity")
+        if self.outcome_input_hash is not None and self.outcome_input_hash != input_hash:
+            raise ValueError("outcome_input_hash does not match canonical work item")
+        object.__setattr__(self, "outcome_logical_id", logical_id)
+        object.__setattr__(self, "outcome_input_hash", input_hash)
+        object.__setattr__(self, "valuation_input_key", tuple(getattr(self,name) for name in self.model_fields
+            if name not in {"projection", "outcome_logical_id", "outcome_input_hash"}))
+
+    def model_dump(self, *, mode="python", exclude=()):
+        result = {name: getattr(self, name) for name in self.model_fields if name not in exclude}
+        if mode == "json":
+            for name in ("subject_ref", "policy_bundle_ref", "predecessor_outcome_ref", "revision_evidence_ref"):
+                if name in result and result[name] is not None:
+                    result[name] = _ref_json(result[name])
+            if "source_revision_refs" in result:
+                result["source_revision_refs"] = [_ref_json(item) for item in self.source_revision_refs]
+            for name in ("subject_type", "projection", "evaluation_window_type", "revision_reason"):
+                if name in result:
+                    result[name] = result[name].value
+            for name in ("decision_trade_date", "intended_entry_trade_date", "earliest_sell_trade_date", "exit_trade_date", "label_as_of_trade_date"):
+                if name in result and result[name] is not None:
+                    result[name] = result[name].isoformat()
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class InitialCandidateWork:
+    """Stable candidate identity before the worker derives frozen source hashes."""
+
+    seed: HistoricalRangeOutcomeSubjectSeedV1
+    projection: HistoricalRangeOutcomeProjection
+    horizon_trade_days: int
+    timeline: tuple[date, date, date, date]
+    policy_bundle_ref: HistoricalRangeArtifactRefV1
+    policy_bundle_hash: str
+    producer_code_hash: str
+    outcome_contract_version: str
+    outcome_logical_id: str
+    evaluation_window_type = HistoricalRangeEvaluationWindowType.FIXED_HORIZON
+    revision_reason = HistoricalRangeOutcomeRevisionReason.INITIAL
+    subject_type = HistoricalRangeOutcomeSubjectType.CANDIDATE
+
+    @property
+    def range_run_id(self):
+        return self.seed.range_run_id
+
+    @property
+    def subject_id(self):
+        return self.seed.subject_id
+
+    @property
+    def subject_ref(self):
+        return self.seed.subject_ref
+
+    @property
+    def label_as_of_trade_date(self):
+        return self.seed.label_as_of_trade_date
+
+    def bind_source(self, source_revision_set_hash):
+        return CompactOutcomeWorkItem(
+            range_run_id=self.range_run_id, subject_type=self.subject_type,
+            subject_id=self.subject_id, subject_ref=self.subject_ref, policy_bundle_ref=self.policy_bundle_ref,
+            projection=self.projection, evaluation_window_type=self.evaluation_window_type,
+            horizon_trade_days=self.horizon_trade_days, policy_bundle_hash=self.policy_bundle_hash,
+            decision_trade_date=self.timeline[0], intended_entry_trade_date=self.timeline[1],
+            earliest_sell_trade_date=self.timeline[2], exit_trade_date=self.timeline[3],
+            label_as_of_trade_date=self.label_as_of_trade_date,
+            source_revision_refs=(*self.seed.source_revision_refs, self.policy_bundle_ref),
+            source_revision_set_hash=source_revision_set_hash,
+            producer_code_hash=self.producer_code_hash, outcome_contract_version=self.outcome_contract_version,
+            revision_reason=self.revision_reason, outcome_logical_id=self.outcome_logical_id,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CompactOutcomeSlice:
+    items: tuple[CompactOutcomeWorkItem | InitialCandidateWork, ...]
+    next_cursor: dict[str, Any] | None
+    exhausted: bool
+
+    def __post_init__(self):
+        if self.exhausted == (self.next_cursor is not None):
+            raise ValueError("exhausted slice must omit cursor and non-exhausted slice must retain cursor")
+        keys = [_item_key(item) for item in self.items]
+        if keys != sorted(keys) or len(keys) != len(set(keys)):
+            raise ValueError("outcome slice items must be sorted by unique stable key")
+
+
 class HistoricalRangeOutcomePlanner:
     """Expand immutable subjects into one item per projection/window/horizon."""
 
@@ -153,6 +342,8 @@ class HistoricalRangeOutcomePlanner:
         outcome_contract_version: str,
         input_identity_resolver: HistoricalRangeOutcomeInputIdentityResolver | None = None,
         latest_outcome: Callable[[str], HistoricalRangeOutcomeFactV1 | None] | None = None,
+        aggregate_commit_boundaries: bool = False,
+        compact_work_items: bool = False,
     ) -> None:
         self._subject_provider = subject_provider
         self._calendar = calendar
@@ -160,6 +351,8 @@ class HistoricalRangeOutcomePlanner:
         self._outcome_contract_version = outcome_contract_version
         self._input_identity_resolver = input_identity_resolver or SeedArtifactOutcomeInputIdentityResolver()
         self._latest_outcome = latest_outcome or (lambda _logical_id: None)
+        self._aggregate_commit_boundaries = aggregate_commit_boundaries
+        self._compact_work_items = compact_work_items
 
     def plan_slice(
         self,
@@ -167,6 +360,7 @@ class HistoricalRangeOutcomePlanner:
         request: HistoricalRangeOutcomeRefreshRequestV1,
         cursor: dict[str, Any] | None,
         limit: int,
+        candidate_only: bool = False,
     ) -> "HistoricalRangeOutcomeSliceV1":
         if limit < 1:
             raise ValueError("outcome planner limit must be positive")
@@ -174,13 +368,20 @@ class HistoricalRangeOutcomePlanner:
             raise ValueError("planner producer code hash differs from refresh request")
         if request.outcome_contract_version != self._outcome_contract_version:
             raise ValueError("planner outcome contract version differs from refresh request")
+        reset = getattr(self._input_identity_resolver, "begin_slice", None)
+        if reset is not None:
+            reset()
         after_key = _cursor_key(cursor)
         # The provider includes the cursor's subject so any remaining
         # projection/horizon items can be reconstructed after a checkpoint.
         # A subject expands into multiple projection/horizon work items.  Keep
         # subject paging bounded so a 500-item slice cannot precompute and then
         # discard thousands of later-subject source revisions.
-        seed_limit = min(limit + 1, 51)
+        seed_limit = (
+            min(2000, max(1, limit // max(1, len(request.horizons) * len(request.requested_projections)) + 2))
+            if self._aggregate_commit_boundaries else min(limit + 1, 51)
+        )
+        fresh_candidate_roster = False
         if request.requested_outcome_logical_ids:
             seed_pages: list[HistoricalRangeOutcomeSubjectSeedV1] = []
             scan_after = after_key[:3] if after_key is not None else None
@@ -216,15 +417,42 @@ class HistoricalRangeOutcomePlanner:
             seeds = tuple(seed_pages)
             all_seeds_loaded = True
         else:
-            seeds = self._subject_provider.list_subject_seeds(
-                request=request,
-                after_key=after_key[:3] if after_key is not None else None,
-                limit=seed_limit,
-            )
-            all_seeds_loaded = len(seeds) < seed_limit
-        items: list[HistoricalRangeOutcomeWorkItemV1] = []
+            seed_cursor = after_key[:3] if after_key is not None else None
+            initial_loader = getattr(self._subject_provider, "list_initial_candidate_seeds", None)
+            initial_seeds = (initial_loader(request=request, after_key=seed_cursor, limit=seed_limit)
+                             if candidate_only and initial_loader is not None else None)
+            if initial_seeds is not None:
+                if not initial_seeds:
+                    return None
+                seeds = initial_seeds
+                fresh_candidate_roster = True
+                # Other subject types still follow the candidate phase.
+                all_seeds_loaded = (len(seeds) < seed_limit and
+                                    request.requested_subject_types == (HistoricalRangeOutcomeSubjectType.CANDIDATE,))
+            else:
+                seeds = self._subject_provider.list_subject_seeds(
+                    request=request, after_key=seed_cursor, limit=seed_limit,
+                )
+                all_seeds_loaded = len(seeds) < seed_limit
+        items = []
+        item_type = CompactOutcomeWorkItem if self._compact_work_items else HistoricalRangeOutcomeWorkItemV1
         scanned_through = after_key
+        phase = None
         for seed in seeds:
+            if candidate_only and seed.subject_type is not HistoricalRangeOutcomeSubjectType.CANDIDATE:
+                if not items:
+                    return None
+                all_seeds_loaded = False
+                break
+            next_phase = (seed.range_run_id, seed.subject_type)
+            if self._aggregate_commit_boundaries and phase is not None and phase != next_phase and any(
+                after_key is None or _item_key(item) > after_key for item in items
+            ):
+                # A list/range aggregate must resolve its child set from committed
+                # facts, including the final child page crossing this boundary.
+                all_seeds_loaded = False
+                break
+            phase = next_phase
             if seed.label_as_of_trade_date != request.label_as_of_trade_date:
                 raise ValueError("subject seed label-as-of differs from refresh request")
             windows = (
@@ -237,6 +465,10 @@ class HistoricalRangeOutcomePlanner:
                 if window is HistoricalRangeEvaluationWindowType.EPISODE_LIFECYCLE:
                     projections = request.requested_projections
                 for projection in projections:
+                    pre_key = (seed.range_run_id, seed.subject_type.value, seed.subject_id,
+                               projection.value, window.value, horizon)
+                    if after_key is not None and pre_key <= after_key:
+                        continue
                     if window is HistoricalRangeEvaluationWindowType.FIXED_HORIZON:
                         timeline = self._calendar.timeline(
                             policy_bundle_hash=str(request.policy_bundle_hash),
@@ -273,6 +505,19 @@ class HistoricalRangeOutcomePlanner:
                             earliest_sell,
                             exit_date,
                         )
+                    if candidate_only:
+                        logical_id = derive_outcome_logical_id(
+                            seed.subject_type, seed.subject_id, projection, window, horizon, request.policy_bundle_hash,
+                        )
+                        if not fresh_candidate_roster and self._latest_outcome(logical_id) is not None:
+                            return None
+                        items.append(InitialCandidateWork(
+                            seed, projection, horizon, timeline, request.policy_bundle_ref, request.policy_bundle_hash,
+                            self._producer_code_hash, self._outcome_contract_version, logical_id,
+                        ))
+                        if scanned_through is None or pre_key > scanned_through:
+                            scanned_through = pre_key
+                        continue
                     input_identity = self._input_identity_resolver.resolve(
                         request=request,
                         seed=seed,
@@ -281,7 +526,7 @@ class HistoricalRangeOutcomePlanner:
                         horizon_trade_days=horizon,
                         timeline=timeline,
                     )
-                    logical_hint = HistoricalRangeOutcomeWorkItemV1(
+                    logical_hint = item_type(
                         range_run_id=seed.range_run_id,
                         subject_type=seed.subject_type,
                         subject_id=seed.subject_id,
@@ -383,11 +628,13 @@ class HistoricalRangeOutcomePlanner:
                             predecessor_outcome_ref=predecessor.outcome_artifact_ref,
                             revision_evidence_ref=revision_evidence_ref,
                         )
-                        logical_hint = HistoricalRangeOutcomeWorkItemV1.model_validate(payload)
+                        logical_hint = item_type(**payload)
                     items.append(logical_hint)
         items.sort(key=_item_key)
         if after_key is not None:
             items = [item for item in items if _item_key(item) > after_key]
+        if candidate_only and not items:
+            return None
         selected = tuple(items[:limit])
         exhausted = all_seeds_loaded and len(items) <= limit
         next_cursor = None
@@ -400,11 +647,16 @@ class HistoricalRangeOutcomePlanner:
             if continuation is None or (after_key is not None and continuation <= after_key):
                 raise ValueError("outcome subject page did not advance stable key")
             next_cursor = {"key": list(continuation)}
-        return HistoricalRangeOutcomeSliceV1(
+        slice_type = CompactOutcomeSlice if self._compact_work_items else HistoricalRangeOutcomeSliceV1
+        return slice_type(
             items=selected,
             next_cursor=next_cursor,
             exhausted=exhausted,
         )
+
+    def plan_initial_candidate_slice(self, *, request, cursor, limit):
+        """Do not resolve the next dependent subject phase during prefetch."""
+        return self.plan_slice(request=request, cursor=cursor, limit=limit, candidate_only=True)
 
 
 class HistoricalRangeOutcomeSliceV1(BaseModel):

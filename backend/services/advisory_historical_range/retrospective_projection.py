@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import date, datetime, time
+from dataclasses import dataclass
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
@@ -22,13 +23,17 @@ from backend.services.advisory_historical_range.models import (
     HistoricalRangeCandidateFactV1,
     HistoricalRangeLineageIdentity,
 )
+from .outcome_fast_contract import primitive_hash
 from backend.services.advisory_phase1.capture_foundation import (
     RetrospectiveObservationCapturePlan,
 )
 from backend.services.advisory_phase1.observation_capture import (
     Phase1GObservationRowBundle,
     materialize_retrospective_observation_row_bundle,
+    retrospective_observation_payload,
+    _normalized_score_decimal,
 )
+from backend.services.advisory_phase0a.policy import canonical_json_sha256 as phase1_sha256
 from backend.services.advisory_phase1.outcome_engine import (
     OutcomeOwner,
     OwnerType,
@@ -71,6 +76,83 @@ class HistoricalRangeCandidateProjectionV1(BaseModel):
     owner: OutcomeOwner
 
 
+def materialize_frozen_candidate_owner(*, plan, candidate_fact, stage_payload, candidate_id):
+    """Derive the native observation owner from preverified day stage digests.
+
+    The full Phase1 capture path also emits audit rows and rehashes every stage
+    receipt. The owner uses only the semantic stage content hashes and the
+    shared retrospective observation payload. The frozen day loader closes
+    each source stage digest before allowing this projection.
+    """
+    candidate = candidate_fact.model_dump(mode="python")
+    stage_hashes = []
+    for stage in _RANGE_STAGES:
+        receipt = stage_payload[stage]
+        rank, score = candidate[f"{stage}_rank"], candidate[f"{stage}_score"]
+        status = receipt["status"]
+        if receipt["stage"] != stage or status not in {"COMPLETE", "NOT_APPLICABLE"}:
+            raise ValueError("frozen owner requires the four successful stage receipts")
+        included = rank is not None and score is not None
+        not_applicable = status == "NOT_APPLICABLE"
+        membership = "INCLUDED" if included else "EXCLUDED" if not not_applicable else None
+        reasons = tuple(sorted(str(item) for item in receipt.get("reason_codes") or ()))
+        candidate_hash = None
+        if membership is not None:
+            score_decimal = _normalized_score_decimal(score) if included else None
+            candidate_hash = primitive_hash({
+                "symbol": plan.symbol, "membership_status": membership,
+                "rank": int(rank) if included else None, "score_decimal": score_decimal,
+                "input_rank": int(rank) if included else None, "input_score_decimal": score_decimal,
+                "exclusion_reason_code": None if included else reasons[0] if reasons else "R3_STAGE_EXCLUDED",
+                "component_capability": "NOT_APPLICABLE", "component_evidence_schema_version": None,
+                "component_evidence": None, "component_evidence_hash": None, "component_reason_codes": reasons,
+            })
+        stage_hashes.append(primitive_hash({
+            "stage": stage, "capability_status": "NOT_APPLICABLE" if not_applicable else "FULL",
+            "input_count": 0 if not_applicable else 1, "output_count": 1 if included else 0,
+            "excluded_count": 1 if membership == "EXCLUDED" else 0,
+            "observed_max_rank": int(rank) if included else None,
+            "source_artifact_id": plan.lineage.candidate_artifact_ref.relative_path,
+            "source_artifact_hash": plan.lineage.candidate_artifact_ref.semantic_content_hash,
+            "semantic_hash": receipt["semantic_hash"], "score_direction": "DESCENDING_SCORE_ASCENDING_SYMBOL_V1",
+            "tie_break_policy_id": "selection_candidate_rank_v1", "tie_break_policy_hash": _TIE_BREAK_HASH,
+            "reason_codes": reasons, "candidate_content_hash": candidate_hash,
+        }))
+    stage_hashes.append(_ADVISORY_STAGE_HASH)
+    observation_hash = primitive_hash(retrospective_observation_payload(
+        plan=plan, candidate_fact=candidate, stage_evidence_bundle_hash=primitive_hash(stage_hashes),
+    ))
+    observation_id = f"osv_{observation_hash[:20]}"
+    evidence_id = "ase_" + primitive_hash({"observation_version_id": observation_id, "stage": "selection_effective"})[:20]
+    return OutcomeOwner(
+        owner_type=OwnerType.CANDIDATE, owner_key=candidate_id,
+        canonical_signal_id=plan.canonical_signal_id, observation_version_id=observation_id,
+        candidate_stage_evidence_id=evidence_id, symbol=candidate_fact.symbol,
+        decision_as_of_trade_date=plan.decision_as_of_trade_date,
+    )
+
+
+_TIE_BREAK_HASH = phase1_sha256({"policy": "selection_candidate_rank_v1"})
+_ADVISORY_STAGE_HASH = phase1_sha256({
+    "stage": "advisory_model", "capability_status": "NOT_APPLICABLE", "input_count": 0,
+    "output_count": 0, "excluded_count": 0, "observed_max_rank": None, "source_artifact_id": None,
+    "source_artifact_hash": None, "semantic_hash": phase1_sha256({"state": "ADVISORY_MODEL_SHADOW_ONLY"}),
+    "score_direction": "NOT_APPLICABLE", "tie_break_policy_id": "not_applicable",
+    "tie_break_policy_hash": phase1_sha256({"state": "NOT_APPLICABLE"}),
+    "reason_codes": ("ADVISORY_MODEL_SHADOW_ONLY",),
+})
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenOwnerProjectionPlan:
+    symbol: str
+    canonical_signal_id: str
+    canonical_signal_scope_hash: str
+    stage_payload_hash: str
+    lineage: HistoricalRangeLineageProjection
+    decision_as_of_trade_date: date
+
+
 class PostgresHistoricalRangeCandidateProjectionLoader:
     """Load exact R3 refs and derive the same observation owner used by capture."""
 
@@ -86,36 +168,55 @@ class PostgresHistoricalRangeCandidateProjectionLoader:
         self._policy_provider = policy_provider
         self._projection_cache: dict[tuple[str, str, str, str], HistoricalRangeCandidateProjectionV1] = {}
         self._candidate_payload_cache: dict[str, HistoricalRangeCandidateArtifactPayloadV2] = {}
+        self._owner_cache: dict[tuple[str, str, str, str], OutcomeOwner] = {}
+        self._owner_day_contexts = {}
 
-    def load(
+    def release_valuation_sources(self):
+        self._projection_cache.clear()
+        self._candidate_payload_cache.clear()
+        self._owner_cache.clear()
+        self._owner_day_contexts.clear()
+
+    def load_owner(self, **kwargs) -> OutcomeOwner:
+        return self._load_projection(owner_only=True, **kwargs)
+
+    def load(self, **kwargs) -> HistoricalRangeCandidateProjectionV1:
+        return self._load_projection(owner_only=False, **kwargs)
+
+    def _candidate_payload(self, candidate_ref, *, owner_only=False):
+        candidate_payload = self._candidate_payload_cache.get(candidate_ref.semantic_content_hash)
+        if candidate_payload is None:
+            envelope = self._artifact_store.load(candidate_ref)
+            candidate_payload = HistoricalRangeCandidateArtifactPayloadV2.model_validate(envelope.payload)
+            self._candidate_payload_cache[candidate_ref.semantic_content_hash] = candidate_payload
+        return candidate_payload
+
+    def _load_projection(
         self,
         *,
+        owner_only: bool,
         candidate_id: str,
         range_run_id: str,
         policy_bundle_ref: HistoricalRangeArtifactRefV1,
         policy_bundle_hash: str,
-    ) -> HistoricalRangeCandidateProjectionV1:
+    ) -> HistoricalRangeCandidateProjectionV1 | OutcomeOwner:
         cache_key = (
             candidate_id,
             range_run_id,
             policy_bundle_ref.semantic_content_hash,
             policy_bundle_hash,
         )
-        cached = self._projection_cache.get(cache_key)
+        cached = (self._owner_cache if owner_only else self._projection_cache).get(cache_key)
         if cached is not None:
             return cached
         row = self._load_row(candidate_id=candidate_id, range_run_id=range_run_id)
         candidate_ref = HistoricalRangeArtifactRefV1.model_validate(row["candidate_artifact_ref"])
         if candidate_ref.artifact_kind is not HistoricalRangeArtifactKind.CANDIDATE_ARTIFACT:
             raise ValueError("R3 candidate row lacks an exact candidate artifact ref")
-        candidate_payload = self._candidate_payload_cache.get(candidate_ref.semantic_content_hash)
-        if candidate_payload is None:
-            envelope = self._artifact_store.load(candidate_ref)
-            candidate_payload = HistoricalRangeCandidateArtifactPayloadV2.model_validate(envelope.payload)
-            self._candidate_payload_cache[candidate_ref.semantic_content_hash] = candidate_payload
+        candidate_payload = self._candidate_payload(candidate_ref, owner_only=owner_only)
         if candidate_payload.range_run_id != range_run_id or candidate_payload.day_run_id != str(row["day_run_id"]):
             raise ValueError("R3 candidate artifact belongs to another range/day")
-        matches = tuple(item for item in candidate_payload.candidates if item.candidate_id == candidate_id)
+        matches = self._candidate_matches(candidate_payload, candidate_id)
         if len(matches) != 1 or matches[0].membership_status != "INCLUDED":
             raise ValueError("R3 candidate artifact lacks the exact included candidate")
         candidate_fact = matches[0]
@@ -126,6 +227,32 @@ class PostgresHistoricalRangeCandidateProjectionLoader:
             or policy_bundle_ref.payload_sha256 != policy_bundle_hash
         ):
             raise ValueError("range policy provider/ref/hash closure is invalid")
+
+        day_key = (range_run_id, str(row["day_run_id"]), candidate_ref, policy_bundle_ref, policy_bundle_hash)
+        day_identity = (
+            row["historical_range_request_ref"], row["frozen_program_json"].get("artifact_ref"),
+            row["start_trade_date"], row["end_trade_date"], row["day_finished_at"],
+        )
+        day_context = self._owner_day_contexts.get(day_key) if owner_only else None
+        if day_context is not None:
+            frozen_identity, validated_plan, stage_payload = day_context
+            if day_identity != frozen_identity:
+                raise ValueError("candidate owner day identity differs from the validated day context")
+            scope_hash = canonical_json_sha256({
+                "stable_signal_semantics_hash": validated_plan.stable_signal_semantics_hash,
+                "decision_cutoff_ts": validated_plan.decision_cutoff_ts,
+                "target_trade_date": validated_plan.target_trade_date,
+                "symbol": candidate_fact.symbol,
+            })
+            plan = FrozenOwnerProjectionPlan(
+                candidate_fact.symbol, f"acs_{scope_hash[:20]}", scope_hash, validated_plan.stage_payload_hash,
+                validated_plan.lineage, validated_plan.decision_as_of_trade_date,
+            )
+            owner = materialize_frozen_candidate_owner(
+                plan=plan, candidate_fact=candidate_fact, stage_payload=stage_payload, candidate_id=candidate_id,
+            )
+            self._owner_cache[cache_key] = owner
+            return owner
 
         request_ref = HistoricalRangeArtifactRefV1.model_validate(row["historical_range_request_ref"])
         frozen_json = dict(row["frozen_program_json"])
@@ -264,6 +391,13 @@ class PostgresHistoricalRangeCandidateProjectionLoader:
             evidence_available_at=row["day_finished_at"],
             selector_policy_hash=RETROSPECTIVE_SELECTOR_POLICY_HASH,
         )
+        if owner_only and all("semantic_hash" in receipt for receipt in stage_payload.values()):
+            self._owner_day_contexts[day_key] = (day_identity, plan, stage_payload)
+            owner = materialize_frozen_candidate_owner(
+                plan=plan, candidate_fact=candidate_fact, stage_payload=stage_payload, candidate_id=candidate_id,
+            )
+            self._owner_cache[cache_key] = owner
+            return owner
         observation_rows = materialize_retrospective_observation_row_bundle(
             plan=plan,
             stage_payload=stage_payload,
@@ -282,6 +416,9 @@ class PostgresHistoricalRangeCandidateProjectionLoader:
             symbol=candidate_fact.symbol,
             decision_as_of_trade_date=decision_date,
         )
+        if owner_only:
+            self._owner_cache[cache_key] = owner
+            return owner
         projection = HistoricalRangeCandidateProjectionV1(
             candidate_artifact_ref=candidate_ref,
             candidate_payload=candidate_payload,
@@ -294,6 +431,9 @@ class PostgresHistoricalRangeCandidateProjectionLoader:
         )
         self._projection_cache[cache_key] = projection
         return projection
+
+    def _candidate_matches(self, candidate_payload, candidate_id):
+        return tuple(item for item in candidate_payload.candidates if item.candidate_id == candidate_id)
 
     def _load_row(self, *, candidate_id: str, range_run_id: str) -> dict[str, Any]:
         with self._conn_factory() as conn:

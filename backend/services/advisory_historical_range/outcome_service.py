@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Event, Lock, Thread
 from typing import Any, Callable, Protocol
@@ -11,10 +14,14 @@ from uuid import uuid4
 import psycopg2
 
 from backend.services.advisory_historical_range.artifact_store import HistoricalRangeArtifactStore
+from backend.services.advisory_historical_range.outcome_ref_set import (
+    iter_outcome_refs, make_refresh_receipt, parse_refresh_receipt, receipt_upstream_refs,
+)
+from .outcome_fast_contract import CompactOutcomeArtifact, CompactOutcomeEnvelope
 from backend.services.advisory_historical_range.canonical import canonicalize
 from backend.services.advisory_historical_range.models import (
-    OUTCOME_REFRESH_RECEIPT_SCHEMA_VERSION,
     HistoricalRangeArtifactKind,
+    HistoricalRangeArtifactEnvelopeV1,
     HistoricalRangeArtifactRefV1,
     HistoricalRangeContractError,
     HistoricalRangeOperationAttemptV1,
@@ -23,6 +30,7 @@ from backend.services.advisory_historical_range.models import (
     HistoricalRangeOperationType,
     HistoricalRangeOutcomeFactV1,
     HistoricalRangeOutcomeRefreshReceiptV1,
+    HistoricalRangeOutcomeRefreshReceiptV2,
     HistoricalRangeOutcomeRefreshRequestV1,
     HistoricalRangeOutcomeStatus,
     HistoricalRangeOutcomeWorkItemV1,
@@ -163,6 +171,7 @@ class HistoricalRangeOutcomeApplicationService:
         evaluator: HistoricalRangeOutcomeEvaluator,
         summary_coordinator: HistoricalRangeSummaryCoordinator | None = None,
         projection_builder: HistoricalRangeOutcomeProjectionBuilder | None = None,
+        bundle_writes: bool = False,
     ) -> None:
         self._repository = repository
         self._artifact_store = artifact_store
@@ -170,6 +179,7 @@ class HistoricalRangeOutcomeApplicationService:
         self._evaluator = evaluator
         self._summary_coordinator = summary_coordinator
         self._projection_builder = projection_builder or HistoricalRangeOutcomeProjectionBuilder()
+        self._bundle_writes = bundle_writes
 
     def refresh_until_stable_boundary(
         self,
@@ -177,7 +187,7 @@ class HistoricalRangeOutcomeApplicationService:
         request: HistoricalRangeOutcomeRefreshRequestV1,
         resolved_request_hash: str,
         worker_id: str,
-    ) -> tuple[HistoricalRangeOutcomeRefreshReceiptV1, HistoricalRangeArtifactRefV1]:
+    ) -> tuple[HistoricalRangeOutcomeRefreshReceiptV1 | HistoricalRangeOutcomeRefreshReceiptV2, HistoricalRangeArtifactRefV1]:
         if request.summary_mode == "ONLY" and self._summary_coordinator is None:
             raise ValueError("summary-only requires a real summary coordinator")
         operation_request = HistoricalRangeOperationRequestV1(
@@ -207,7 +217,7 @@ class HistoricalRangeOutcomeApplicationService:
         ):
             ref = HistoricalRangeArtifactRefV1.model_validate(operation["result_ref"])
             envelope = self._artifact_store.load(ref)
-            receipt = HistoricalRangeOutcomeRefreshReceiptV1.model_validate(envelope.payload)
+            receipt = parse_refresh_receipt(envelope.payload)
             if receipt.request_hash != request.request_hash:
                 raise ValueError("exact retry receipt differs from refresh request")
             return receipt, ref
@@ -247,14 +257,125 @@ class HistoricalRangeOutcomeApplicationService:
                 outcome_refs[identity] = ref
                 processed_count += 1
 
+        candidate_planner = getattr(self._planner, "plan_initial_candidate_slice", None)
+        candidate_submitter = getattr(self._evaluator, "submit_initial_slice", None)
+        candidate_finisher = getattr(self._evaluator, "finish_initial_slice", None)
+        candidate_prepare = getattr(self._repository, "prepare_candidate_append", None)
+        candidate_commit = getattr(self._repository, "commit_candidate_append", None)
+        split_candidate_append = callable(candidate_prepare) and callable(candidate_commit)
+        parallel_enabled = bool(
+            self._bundle_writes and candidate_planner and candidate_submitter and candidate_finisher
+            and not request.requested_outcome_logical_ids and request.correction_reason is None
+            and request.summary_mode != "ONLY"
+        )
+        parallel_queue = deque()
+        parallel_scan_cursor = cursor
+        parallel_writer = None
+        parallel_preparer = None
+        next_preparation = None
+
+        def queue_candidate_slice():
+            nonlocal parallel_enabled, parallel_scan_cursor
+            if not parallel_enabled:
+                return
+            lease.check()
+            try:
+                planned = candidate_planner(request=request, cursor=parallel_scan_cursor,
+                                            limit=request.max_items_per_slice)
+                if planned is None or not planned.items:
+                    parallel_enabled = False
+                    return
+                # The initial-candidate planner verified that every logical
+                # ID is new in its DB snapshot. The worker derives the source
+                # input hash, and COPY enforces exact concurrent conflicts.
+                future = candidate_submitter(
+                    planned.items, resolved_request_hash=resolved_request_hash, request_hash=str(request.request_hash),
+                    artifact_root=self._artifact_store.root,
+                )
+                if future is None:
+                    parallel_enabled = False
+                    return
+                parallel_queue.append((planned, future))
+                parallel_scan_cursor = planned.next_cursor
+                if planned.exhausted:
+                    parallel_enabled = False
+            except Exception:
+                # Prefetch has no database side effects. The ordinary loop
+                # will encounter and classify the same source/contract error.
+                logger.exception("initial candidate prefetch stopped; continuing the ordered outcome path")
+                parallel_enabled = False
+
+        def append_candidate_slice(transport):
+            lease.check()
+            return self._repository.append_candidate_transport(transport)
+
+        def prepare_candidate_slice(planned, future):
+            lease.check()
+            transport = candidate_finisher(future, planned.items, resolved_request_hash=resolved_request_hash)
+            if transport is None:
+                return None
+            return candidate_prepare(transport) if split_candidate_append else transport
+
+        def commit_candidate_slice(prepared):
+            lease.check()
+            return candidate_commit(prepared) if split_candidate_append else append_candidate_slice(prepared)
+
         try:
             while request.summary_mode != "ONLY":
                 lease.check()
+                if parallel_enabled and not parallel_queue:
+                    for _ in range(4):
+                        queue_candidate_slice()
+                if parallel_queue:
+                    planned, future = parallel_queue.popleft()
+                    current_item = planned.items[0]
+                    if next_preparation is None:
+                        prepared = prepare_candidate_slice(planned, future)
+                    else:
+                        prepared = next_preparation.result()
+                        next_preparation = None
+                    if prepared is not None:
+                        if parallel_writer is None:
+                            parallel_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="advisory-outcome-append")
+                        committed = parallel_writer.submit(commit_candidate_slice, prepared)
+                        # The writer owns the current validated slice. Prepare
+                        # at most one later independent candidate slice while
+                        # its transaction commits; the cursor advances in order.
+                        queue_candidate_slice()
+                        if split_candidate_append and parallel_queue:
+                            if parallel_preparer is None:
+                                parallel_preparer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="advisory-outcome-prepare")
+                            next_planned, next_future = parallel_queue[0]
+                            next_preparation = parallel_preparer.submit(prepare_candidate_slice, next_planned, next_future)
+                        published, metrics = committed.result()
+                        self._evaluator.parallel_worker_metrics.append(metrics)
+                        remember_compact = getattr(self._artifact_store, "remember_compact_outcome", None)
+                        for fact, stored in published:
+                            if remember_compact is not None:
+                                remember_compact(fact)
+                            remember_outcome(stored.ref)
+                            touched_runs.add(stored.envelope.range_run_id)
+                        del prepared, published, committed
+                        cursor = planned.next_cursor
+                        if planned.exhausted:
+                            break
+                        operation = lease.renew(cursor=cursor, update_cursor=True)
+                        if not parallel_enabled and not parallel_queue:
+                            self._evaluator.release_valuation_sources()
+                        continue
+                    parallel_enabled = False
+                    parallel_queue.clear()
+                    close_parallel = getattr(self._evaluator, "close_parallel", None)
+                    if close_parallel is not None:
+                        close_parallel()
                 planned = self._planner.plan_slice(
                     request=request,
                     cursor=cursor,
                     limit=request.max_items_per_slice,
                 )
+                begin_evaluation = getattr(self._evaluator, "begin_slice", None)
+                if begin_evaluation is not None:
+                    begin_evaluation()
                 identities = tuple((str(item.outcome_logical_id), str(item.outcome_input_hash)) for item in planned.items)
                 exact_outcomes = self._repository.find_outcomes_by_inputs(identities)
                 predecessors = self._repository.load_latest_outcomes(tuple(
@@ -262,14 +383,36 @@ class HistoricalRangeOutcomeApplicationService:
                     if (logical_id, input_hash) not in exact_outcomes
                 ))
                 pending_outcomes: list[tuple[Any, HistoricalRangeArtifactRefV1]] = []
+                pending_envelopes = []
 
                 def flush_pending_outcomes() -> None:
-                    if not pending_outcomes:
+                    if not pending_outcomes and not pending_envelopes:
                         return
                     lease.check()
-                    self._repository.append_outcomes(
-                        tuple(fact for fact, _ref in pending_outcomes)
-                    )
+                    if pending_envelopes:
+                        stored_batch = self._artifact_store.publish_outcome_bundle(
+                            tuple(item[-1] for item in pending_envelopes)
+                        )
+                        for offset in range(0, len(pending_envelopes), 5000):
+                            prepared = pending_envelopes[offset:offset + 5000]
+                            published = stored_batch[offset:offset + 5000]
+                            facts = tuple(
+                                self._projection_builder.build_fact_from_payload(
+                                    work_item=work_item, outcome_json=stored.envelope.payload,
+                                    outcome_artifact_ref=stored.ref, outcome_version=version, predecessor=predecessor,
+                                    compact_artifact=compact_artifact,
+                                )
+                                for (work_item, version, predecessor, compact_artifact, _), stored in zip(prepared, published, strict=True)
+                            )
+                            self._repository.append_published_outcomes(facts, published)
+                            remember_compact = getattr(self._artifact_store, "remember_compact_outcome", None)
+                            for fact, stored in zip(facts, published, strict=True):
+                                if remember_compact is not None:
+                                    remember_compact(fact)
+                                remember_outcome(stored.ref)
+                        pending_envelopes.clear()
+                    else:
+                        self._repository.append_outcomes(tuple(fact for fact, _ in pending_outcomes))
                     for _fact, ref in pending_outcomes:
                         remember_outcome(ref)
                     pending_outcomes.clear()
@@ -344,6 +487,28 @@ class HistoricalRangeOutcomeApplicationService:
                         outcome_version=version,
                         predecessor=predecessor,
                     )
+                    if self._bundle_writes:
+                        compact_artifact = artifact if isinstance(artifact, CompactOutcomeArtifact) else None
+                        if compact_artifact is not None:
+                            envelope = CompactOutcomeEnvelope.create(
+                                compact_artifact, producer_contract_version=item.outcome_contract_version,
+                                resolved_request_hash=resolved_request_hash, range_run_id=item.range_run_id,
+                            )
+                            # The fact digest can stream the already published
+                            # envelope's payload segment, without a second retained body.
+                            compact_artifact = replace(compact_artifact, payload_bytes=envelope.payload_view())
+                        else:
+                            envelope = HistoricalRangeArtifactEnvelopeV1(
+                                artifact_kind=HistoricalRangeArtifactKind.OUTCOME,
+                                producer_contract_version=item.outcome_contract_version,
+                                payload_schema_version=artifact.schema_version,
+                                resolved_request_hash=resolved_request_hash,
+                                payload=canonicalize(artifact.model_dump(mode="python")),
+                                range_run_id=item.range_run_id,
+                                upstream_refs=artifact.direct_upstream_refs,
+                            )
+                        pending_envelopes.append((item, version, predecessor, compact_artifact, envelope))
+                        continue
                     stored = self._artifact_store.publish_payload(
                         artifact_kind=HistoricalRangeArtifactKind.OUTCOME,
                         producer_contract_version=item.outcome_contract_version,
@@ -353,7 +518,6 @@ class HistoricalRangeOutcomeApplicationService:
                         range_run_id=item.range_run_id,
                         upstream_refs=artifact.direct_upstream_refs,
                     )
-                    self._artifact_store.load_readonly(stored.ref)
                     fact = self._projection_builder.build_fact(
                         work_item=item,
                         result=result,
@@ -368,6 +532,9 @@ class HistoricalRangeOutcomeApplicationService:
                 if planned.exhausted:
                     break
                 operation = lease.renew(cursor=cursor, update_cursor=True)
+            release_valuation = getattr(self._evaluator, "release_valuation_sources", None)
+            if release_valuation is not None:
+                release_valuation()
             if self._summary_coordinator is not None and request.summary_mode != "DEFER":
                 for range_run_id in sorted(touched_runs):
                     lease.check()
@@ -379,7 +546,7 @@ class HistoricalRangeOutcomeApplicationService:
                         if ref.artifact_kind is not HistoricalRangeArtifactKind.SUMMARY:
                             raise ValueError("summary coordinator returned a non-SUMMARY ref")
                         summary_refs[ref.semantic_content_hash] = ref
-            receipt = HistoricalRangeOutcomeRefreshReceiptV1(
+            receipt = make_refresh_receipt(self._artifact_store, compact=self._bundle_writes,
                 operation_id=operation_request.operation_id,
                 request_hash=str(request.request_hash),
                 status="COMPLETED",
@@ -431,7 +598,7 @@ class HistoricalRangeOutcomeApplicationService:
                 reason_code=REASON_DATABASE_UNAVAILABLE,
             )
         except HistoricalRangeOutcomeSourceError as error:
-            receipt = HistoricalRangeOutcomeRefreshReceiptV1(
+            receipt = make_refresh_receipt(self._artifact_store, compact=self._bundle_writes,
                 operation_id=operation_request.operation_id,
                 request_hash=str(request.request_hash),
                 status="WAITING_INPUT",
@@ -528,7 +695,17 @@ class HistoricalRangeOutcomeApplicationService:
                 error_type=type(error).__name__,
             )
         finally:
+            if parallel_preparer is not None:
+                parallel_preparer.shutdown(wait=True)
+            if parallel_writer is not None:
+                parallel_writer.shutdown(wait=True)
             lease.close()
+            close_parallel = getattr(self._evaluator, "close_parallel", None)
+            if close_parallel is not None:
+                close_parallel()
+            release_compact = getattr(self._artifact_store, "release_compact_outcomes", None)
+            if release_compact is not None:
+                release_compact()
 
     def _load_prior_attempt_outputs(
         self,
@@ -548,14 +725,14 @@ class HistoricalRangeOutcomeApplicationService:
             if ref.artifact_kind is not HistoricalRangeArtifactKind.OUTCOME_REFRESH_RECEIPT:
                 raise ValueError("outcome operation prior attempt has an invalid receipt kind")
             envelope = self._artifact_store.load(ref)
-            receipt = HistoricalRangeOutcomeRefreshReceiptV1.model_validate(envelope.payload)
+            receipt = parse_refresh_receipt(envelope.payload)
             if (
                 envelope.resolved_request_hash != resolved_request_hash
                 or receipt.operation_id != operation_id
                 or receipt.request_hash != request.request_hash
             ):
                 raise ValueError("outcome prior-attempt receipt differs from the exact request")
-            for outcome_ref in receipt.outcome_refs:
+            for outcome_ref in iter_outcome_refs(self._artifact_store, receipt):
                 outcome_refs[outcome_ref.semantic_content_hash] = outcome_ref
             for summary_ref in receipt.summary_refs:
                 summary_refs[summary_ref.semantic_content_hash] = summary_ref
@@ -583,7 +760,7 @@ class HistoricalRangeOutcomeApplicationService:
                     REASON_REPOSITORY_CONFLICT,
                     "REFRESH_OUTCOMES operation already has an active lease",
                 )
-            expired_receipt = HistoricalRangeOutcomeRefreshReceiptV1(
+            expired_receipt = make_refresh_receipt(self._artifact_store, compact=self._bundle_writes,
                 operation_id=str(operation["operation_id"]),
                 request_hash=str(request.request_hash),
                 status="RETRYABLE_FAILED",
@@ -593,11 +770,11 @@ class HistoricalRangeOutcomeApplicationService:
                 summary_refs=tuple(summary_refs[key] for key in sorted(summary_refs)),
                 reason_codes=(REASON_REPOSITORY_CONFLICT,),
             )
-            expired_upstream = tuple((*expired_receipt.outcome_refs, *expired_receipt.summary_refs))
+            expired_upstream = receipt_upstream_refs(expired_receipt)
             stored = self._artifact_store.publish_payload(
                 artifact_kind=HistoricalRangeArtifactKind.OUTCOME_REFRESH_RECEIPT,
                 producer_contract_version="advisory_phase1r_r4_outcome_refresh_v1",
-                payload_schema_version=OUTCOME_REFRESH_RECEIPT_SCHEMA_VERSION,
+                payload_schema_version=expired_receipt.schema_version,
                 resolved_request_hash=resolved_request_hash,
                 payload=expired_receipt.model_dump(mode="json"),
                 upstream_refs=expired_upstream,
@@ -652,7 +829,7 @@ class HistoricalRangeOutcomeApplicationService:
         self,
         *,
         operation: dict[str, Any],
-        receipt: HistoricalRangeOutcomeRefreshReceiptV1,
+        receipt: HistoricalRangeOutcomeRefreshReceiptV1 | HistoricalRangeOutcomeRefreshReceiptV2,
         resolved_request_hash: str,
         worker_id: str,
         lease_token: str,
@@ -663,12 +840,12 @@ class HistoricalRangeOutcomeApplicationService:
         cursor: dict[str, Any] | None,
         error_json: dict[str, Any] | None,
         finalize_lease: Callable[[], dict[str, Any]] | None = None,
-    ) -> tuple[HistoricalRangeOutcomeRefreshReceiptV1, HistoricalRangeArtifactRefV1]:
-        upstream = tuple((*receipt.outcome_refs, *receipt.summary_refs))
+    ) -> tuple[HistoricalRangeOutcomeRefreshReceiptV1 | HistoricalRangeOutcomeRefreshReceiptV2, HistoricalRangeArtifactRefV1]:
+        upstream = receipt_upstream_refs(receipt)
         stored = self._artifact_store.publish_payload(
             artifact_kind=HistoricalRangeArtifactKind.OUTCOME_REFRESH_RECEIPT,
             producer_contract_version="advisory_phase1r_r4_outcome_refresh_v1",
-            payload_schema_version=OUTCOME_REFRESH_RECEIPT_SCHEMA_VERSION,
+            payload_schema_version=receipt.schema_version,
             resolved_request_hash=resolved_request_hash,
             payload=receipt.model_dump(mode="json"),
             upstream_refs=upstream,
@@ -730,7 +907,7 @@ class HistoricalRangeOutcomeApplicationService:
         reason_code: str,
         error_type: str,
         finalize_lease: Callable[[], dict[str, Any]] | None = None,
-    ) -> tuple[HistoricalRangeOutcomeRefreshReceiptV1, HistoricalRangeArtifactRefV1]:
+    ) -> tuple[HistoricalRangeOutcomeRefreshReceiptV1 | HistoricalRangeOutcomeRefreshReceiptV2, HistoricalRangeArtifactRefV1]:
         error_json = {"reason_code": reason_code, "error_type": error_type}
         logger.error(
             "historical_range_outcome_refresh_failed operation_id=%s reason_code=%s error_type=%s",
@@ -738,7 +915,7 @@ class HistoricalRangeOutcomeApplicationService:
             reason_code,
             error_type,
         )
-        receipt = HistoricalRangeOutcomeRefreshReceiptV1(
+        receipt = make_refresh_receipt(self._artifact_store, compact=self._bundle_writes,
             operation_id=str(operation["operation_id"]),
             request_hash=str(request.request_hash),
             status="FAILED",
@@ -779,9 +956,9 @@ class HistoricalRangeOutcomeApplicationService:
         summary_refs: tuple[HistoricalRangeArtifactRefV1, ...],
         reason_code: str,
         finalize_lease: Callable[[], dict[str, Any]] | None = None,
-    ) -> tuple[HistoricalRangeOutcomeRefreshReceiptV1, HistoricalRangeArtifactRefV1]:
+    ) -> tuple[HistoricalRangeOutcomeRefreshReceiptV1 | HistoricalRangeOutcomeRefreshReceiptV2, HistoricalRangeArtifactRefV1]:
         cursor = operation.get("stable_keyset_cursor_json")
-        receipt = HistoricalRangeOutcomeRefreshReceiptV1(
+        receipt = make_refresh_receipt(self._artifact_store, compact=self._bundle_writes,
             operation_id=str(operation["operation_id"]),
             request_hash=str(request.request_hash),
             status="RETRYABLE_FAILED",
@@ -794,10 +971,10 @@ class HistoricalRangeOutcomeApplicationService:
         stored = self._artifact_store.publish_payload(
             artifact_kind=HistoricalRangeArtifactKind.OUTCOME_REFRESH_RECEIPT,
             producer_contract_version="advisory_phase1r_r4_outcome_refresh_v1",
-            payload_schema_version=OUTCOME_REFRESH_RECEIPT_SCHEMA_VERSION,
+            payload_schema_version=receipt.schema_version,
             resolved_request_hash=resolved_request_hash,
             payload=receipt.model_dump(mode="json"),
-            upstream_refs=tuple((*outcome_refs, *summary_refs)),
+            upstream_refs=receipt_upstream_refs(receipt),
         )
         finished_at = datetime.now(UTC)
         error_json = {
