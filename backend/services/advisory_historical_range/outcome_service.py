@@ -190,6 +190,18 @@ class HistoricalRangeOutcomeApplicationService:
     ) -> tuple[HistoricalRangeOutcomeRefreshReceiptV1 | HistoricalRangeOutcomeRefreshReceiptV2, HistoricalRangeArtifactRefV1]:
         if request.summary_mode == "ONLY" and self._summary_coordinator is None:
             raise ValueError("summary-only requires a real summary coordinator")
+        if request.calculation_upgrade_evidence_ref is not None:
+            proof = self._artifact_store.load_readonly(request.calculation_upgrade_evidence_ref)
+            if (proof.resolved_request_hash != resolved_request_hash
+                    or proof.payload_schema_version != "advisory_hr_list_member_calculation_upgrade_v1"
+                    or len(request.range_run_ids) != 1
+                    or proof.payload != {"range_run_id": request.range_run_ids[0],
+                        "policy_bundle_hash": request.policy_bundle_hash,
+                        "predecessor_contract_version": "advisory_phase1r_r4_outcome_v1",
+                        "successor_contract_version": request.outcome_contract_version,
+                        "successor_producer_code_hash": request.producer_code_hash,
+                        "reason": "ADVISORY_HR_HOLD_MEMBER_AND_BENCHMARK_CORRECTION"}):
+                raise ValueError("automatic calculation upgrade evidence differs from the exact refresh scope")
         operation_request = HistoricalRangeOperationRequestV1(
             operation_id=derive_prefixed_id(
                 "ahrop",
@@ -263,11 +275,12 @@ class HistoricalRangeOutcomeApplicationService:
         candidate_prepare = getattr(self._repository, "prepare_candidate_append", None)
         candidate_commit = getattr(self._repository, "commit_candidate_append", None)
         split_candidate_append = callable(candidate_prepare) and callable(candidate_commit)
-        parallel_enabled = bool(
+        parallel_possible = bool(
             self._bundle_writes and candidate_planner and candidate_submitter and candidate_finisher
             and not request.requested_outcome_logical_ids and request.correction_reason is None
             and request.summary_mode != "ONLY"
         )
+        parallel_enabled = parallel_possible
         parallel_queue = deque()
         parallel_scan_cursor = cursor
         parallel_writer = None
@@ -324,7 +337,7 @@ class HistoricalRangeOutcomeApplicationService:
             while request.summary_mode != "ONLY":
                 lease.check()
                 if parallel_enabled and not parallel_queue:
-                    for _ in range(4):
+                    for _ in range(3):
                         queue_candidate_slice()
                 if parallel_queue:
                     planned, future = parallel_queue.popleft()
@@ -532,6 +545,12 @@ class HistoricalRangeOutcomeApplicationService:
                 if planned.exhausted:
                     break
                 operation = lease.renew(cursor=cursor, update_cursor=True)
+                if (parallel_possible and planned.items and not parallel_queue
+                        and planned.items[-1].subject_type.value == "EPISODE"):
+                    # Initial HOLD-member valuation follows the lifecycle phase.
+                    # It is independent of list/range aggregate publication.
+                    parallel_scan_cursor = cursor
+                    parallel_enabled = True
             release_valuation = getattr(self._evaluator, "release_valuation_sources", None)
             if release_valuation is not None:
                 release_valuation()

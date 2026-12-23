@@ -372,6 +372,8 @@ class FrozenHistoricalRangeOutcomeInputs:
         self._candidate_rows: dict[tuple[str, str], dict[str, Any]] = {}
         self._store = artifact_store
         self._candidate_payloads: dict[str, FrozenCandidateOwnerInputs] = {}
+        self.benchmark_rosters = {}
+        self.resolved_request_hashes = {}
         starts = []
         for run_id in range_run_ids:
             with conn_factory() as conn:
@@ -389,6 +391,7 @@ class FrozenHistoricalRangeOutcomeInputs:
                     if header is None:
                         raise ValueError("frozen outcome run identity is unavailable")
                     header = dict(header)
+                    self.resolved_request_hashes[run_id] = header["request_payload_sha256"]
                     cur.execute("""
                         SELECT day_run_id, decision_trade_date, finished_at AS day_finished_at,
                                candidate_artifact_ref, day_receipt_ref
@@ -463,6 +466,20 @@ class FrozenHistoricalRangeOutcomeInputs:
                 "strategy_rank": candidate.selection_effective_rank,
                 "list_version_id": receipt.list_version.list_version_id if candidate.symbol in active_symbols else None,
             })
+        included_symbols = {candidate.symbol for candidate in payload.included.values()}
+        stage = payload.stage_trace["selection_effective"]
+        if len(included_symbols) != stage["output_count"]:
+            raise ValueError("benchmark effective-layer membership differs from the frozen stage count")
+        if day["decision_trade_date"] in self.benchmark_rosters:
+            raise ValueError("benchmark roster is ambiguous across frozen days")
+        self.benchmark_rosters[day["decision_trade_date"]] = (ref, tuple(sorted(included_symbols)))
+        for item in receipt.items:
+            if item.action.value == "HOLD" and item.symbol not in included_symbols:
+                self._put(run_id, "LIST_MEMBER", item.list_item_id, day_ref, {
+                    "symbol": item.symbol, "end_decision_trade_date": day["decision_trade_date"],
+                    "decision_trade_date": day["decision_trade_date"], "episode_closed": False,
+                    "strategy_rank": None, "list_version_id": receipt.list_version.list_version_id,
+                })
         for episode in receipt.episode_snapshots:
             self._put(run_id, "EPISODE", episode.episode_id, day_ref, {
                 "symbol": episode.symbol, "end_decision_trade_date": episode.exit_decision_trade_date or episode.decision_trade_date,

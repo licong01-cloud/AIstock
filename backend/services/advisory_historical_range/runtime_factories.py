@@ -27,6 +27,7 @@ from .canonical import canonical_json_sha256
 from .dataset_bridge import _eligible_executable_results
 from .models import (
     HistoricalRangeArtifactRefV1,
+    HistoricalRangeArtifactKind,
     HistoricalRangeDatasetBridgeRequestV1,
     HistoricalRangeEvaluationWindowType,
     HistoricalRangeOutcomeProjection,
@@ -46,13 +47,18 @@ from .query_repository import PostgresHistoricalRangeQueryRepository
 from .repository import PostgresHistoricalRangeRepository
 
 
-R5_OUTCOME_CONTRACT_VERSION = "advisory_phase1r_r4_outcome_v1"
+R5_OUTCOME_CONTRACT_VERSION = "advisory_phase1r_r4_outcome_v2"
 R5_QUERY_REGISTRY_VERSION = "advisory_hr_r4_query_registry_v1"
 R5_PARTITION_POLICY_ID = "ADVISORY_PHASE1R_RETROSPECTIVE_RANGE_PARTITION_V1"
 
 _OUTCOME_SOURCE_FILES = (
     "backend/services/advisory_historical_range/models.py",
+    "backend/services/advisory_historical_range/repository.py",
+    "backend/services/advisory_historical_range/outcome_service.py",
+    "backend/services/advisory_historical_range/runtime_factories.py",
+    "backend/services/advisory_historical_range/composition.py",
     "backend/services/advisory_historical_range/outcome_evaluator.py",
+    "backend/services/advisory_historical_range/outcome_benchmark.py",
     "backend/services/advisory_historical_range/outcome_planner.py",
     "backend/services/advisory_historical_range/outcome_policy_catalog.py",
     "backend/services/advisory_historical_range/outcome_policy_provider.py",
@@ -69,6 +75,8 @@ _OUTCOME_SOURCE_FILES = (
     "backend/services/advisory_historical_range/retrospective_projection.py",
     "backend/services/advisory_phase1/observation_capture.py",
     "backend/services/advisory_phase1/outcome_engine.py",
+    "backend/services/trading_core/corporate_action_source.py",
+    "backend/services/trading_core/corporate_actions.py",
 )
 _BRIDGE_BUILDER_SOURCE_FILES = (
     "backend/services/advisory_historical_range/dataset_bridge.py",
@@ -163,6 +171,20 @@ class HistoricalRangeR5PolicyRegistry:
             conn_factory=self._conn_factory, batch=batch, label_as_of_trade_date=label_as_of_trade_date,
             file_binding=file_binding, file_calendar=file_calendar,
         )
+
+    def freeze_outcome_calculation_upgrade(self, *, run_id, policy_bundle_hash, producer_code_hash):
+        """Authorize the narrowly versioned V1 member-closure correction in an immutable receipt."""
+        return self._artifact_store.publish_payload(
+            artifact_kind=HistoricalRangeArtifactKind.REQUEST,
+            producer_contract_version=R5_OUTCOME_CONTRACT_VERSION,
+            payload_schema_version="advisory_hr_list_member_calculation_upgrade_v1",
+            resolved_request_hash=self._repository.load_run_resolved_request_hash(range_run_id=run_id),
+            payload={"range_run_id": run_id, "policy_bundle_hash": policy_bundle_hash,
+                     "predecessor_contract_version": "advisory_phase1r_r4_outcome_v1",
+                     "successor_contract_version": R5_OUTCOME_CONTRACT_VERSION,
+                     "successor_producer_code_hash": producer_code_hash,
+                     "reason": "ADVISORY_HR_HOLD_MEMBER_AND_BENCHMARK_CORRECTION"},
+        ).ref
 
     def resolve(
         self, *, batch_id: str, requested_run_ids: Sequence[str]
@@ -268,6 +290,13 @@ class HistoricalRangeR5OutcomeRequestFactory:
                     outcome_contract_version=R5_OUTCOME_CONTRACT_VERSION,
                     correction_reason=request.correction_reason,
                     correction_evidence_ref=request.correction_evidence_ref,
+                    calculation_upgrade_evidence_ref=(
+                        self._policy_registry.freeze_outcome_calculation_upgrade(
+                            run_id=run_id, policy_bundle_hash=str(resolution.bundle.policy_bundle_hash),
+                            producer_code_hash=self._identities.outcome_producer_hash,
+                        ) if request.correction_reason is None and not request.requested_outcome_logical_ids
+                          and request.summary_mode != "ONLY" else None
+                    ),
                     operation_idempotency_key=derive_prefixed_id(
                         "ahroutkey",
                         {

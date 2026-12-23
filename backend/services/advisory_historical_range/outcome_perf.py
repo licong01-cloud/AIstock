@@ -346,7 +346,9 @@ class BatchedAggregateOutcomeProvider:
                 horizon_trade_days=horizon_trade_days, policy_bundle_hash=policy_bundle_hash,
                 label_as_of_trade_date=label_as_of_trade_date,
             )
-        return self._groups.get((subject_id, projection.value, evaluation_window_type.value, horizon_trade_days), ())
+        roster, groups = self._groups
+        facts = groups.get((subject_id, projection.value, evaluation_window_type.value, horizon_trade_days), ())
+        return self._repository.require_aggregate_children(roster, subject_id, facts)
 
     def list_child_outcomes_for_aggregate(self, *, work_item):
         return self.list_child_outcomes_for_identity(
@@ -397,6 +399,18 @@ class OutcomePerformanceReadCache(HistoricalRangeOutcomeReadCache):
         self._committed_outcome_bundles = OrderedDict()
         self._committed_bundle_records = 0
         self._committed_reference_sets = OrderedDict()
+
+    def publish(self, envelope):
+        stored = super().publish(envelope)
+        if stored.ref.payload_schema_version == "advisory_hr_benchmark_windows_v1":
+            # Publication has validated the canonical envelope and readback.
+            # Keep only its header for the later upstream-closure traversal.
+            stamp = self._file_stamp(stored.path)
+            self.verify_ref_bytes(stored.ref)
+            if self._file_stamp(stored.path) != stamp:
+                raise ValueError("sealed benchmark changed during verification")
+            self._remember_verified_header(stored.ref, stamp, stored.envelope)
+        return stored
 
     def remember_committed_outcomes(self, facts, stored, *, seal=None, stamp=None):
         grouped = defaultdict(list)
@@ -707,6 +721,13 @@ class BatchedDatabaseSummaryContextProvider(PostgresHistoricalRangeSummaryContex
                     JOIN app.advisory_historical_range_day_run day ON day.day_run_id=list.day_run_id
                     WHERE day.range_run_id=ANY(%s)
                     UNION ALL
+                    SELECT day.range_run_id, 'LIST_MEMBER', item.list_item_id, day.day_receipt_ref,
+                           item.symbol, NULL::INTEGER, day.decision_trade_date, list.list_version_id, NULL::BOOLEAN
+                    FROM app.advisory_historical_range_list_item item
+                    JOIN app.advisory_historical_range_list_version list ON list.list_version_id=item.list_version_id
+                    JOIN app.advisory_historical_range_day_run day ON day.day_run_id=list.day_run_id
+                    WHERE day.range_run_id=ANY(%s) AND item.action='HOLD'
+                    UNION ALL
                     SELECT day.range_run_id, 'LIST_VERSION', list.list_version_id, day.day_receipt_ref,
                            NULL::TEXT, NULL::INTEGER, day.decision_trade_date, list.list_version_id, NULL::BOOLEAN
                     FROM app.advisory_historical_range_list_version list
@@ -718,7 +739,7 @@ class BatchedDatabaseSummaryContextProvider(PostgresHistoricalRangeSummaryContex
                     FROM app.advisory_historical_range_run run
                     JOIN app.advisory_historical_range_day_run day ON day.range_run_id=run.range_run_id
                     WHERE run.range_run_id=ANY(%s) GROUP BY run.range_run_id, run.final_receipt_ref
-                """, (self._range_run_ids,) * 4)
+                """, (self._range_run_ids,) * 5)
                 rows = cur.fetchall()
                 metadata = {}
                 ambiguous = set()

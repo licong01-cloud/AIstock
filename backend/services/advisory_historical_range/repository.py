@@ -4703,7 +4703,7 @@ class PostgresHistoricalRangeRepository:
                 # checked against the index above. Initial candidate outcomes
                 # with identical direct refs share the same immutable upstream
                 # closure; verify its scope once while checking every subject.
-                if (fact.subject_type is not HistoricalRangeOutcomeSubjectType.CANDIDATE
+                if (fact.subject_type not in {HistoricalRangeOutcomeSubjectType.CANDIDATE, HistoricalRangeOutcomeSubjectType.LIST_MEMBER}
                         or fact.revision_reason is not HistoricalRangeOutcomeRevisionReason.INITIAL
                         or fact.predecessor_outcome_version_id is not None
                         or fact.calculation_evidence_ref is not None or fact.revision_evidence_ref is not None):
@@ -5259,6 +5259,13 @@ class PostgresHistoricalRangeRepository:
                                        WHERE episode.episode_id = outcome.subject_id
                                          AND day.day_receipt_ref = outcome.outcome_json->'subject_ref'
                                    )
+                                   WHEN 'LIST_MEMBER' THEN (
+                                       SELECT list.range_run_id FROM app.advisory_historical_range_list_item item
+                                       JOIN app.advisory_historical_range_list_version list ON list.list_version_id=item.list_version_id
+                                       JOIN app.advisory_historical_range_day_run day ON day.day_run_id=list.day_run_id
+                                       WHERE item.list_item_id=outcome.subject_id AND item.action='HOLD'
+                                         AND day.day_receipt_ref=outcome.outcome_json->'subject_ref'
+                                   )
                                    WHEN 'LIST_VERSION' THEN (
                                        SELECT list.range_run_id
                                        FROM app.advisory_historical_range_list_version list
@@ -5446,6 +5453,12 @@ class PostgresHistoricalRangeRepository:
                             JOIN app.advisory_historical_range_day_run day ON day.day_run_id=list.day_run_id
                             WHERE episode.range_run_id=%s
                             UNION ALL
+                            SELECT 'LIST_MEMBER', item.list_item_id, day.day_receipt_ref
+                            FROM app.advisory_historical_range_list_item item
+                            JOIN app.advisory_historical_range_list_version list ON list.list_version_id=item.list_version_id
+                            JOIN app.advisory_historical_range_day_run day ON day.day_run_id=list.day_run_id
+                            WHERE list.range_run_id=%s AND item.action='HOLD'
+                            UNION ALL
                             SELECT 'LIST_VERSION', list.list_version_id, day.day_receipt_ref
                             FROM app.advisory_historical_range_list_version list
                             JOIN app.advisory_historical_range_day_run day ON day.day_run_id=list.day_run_id
@@ -5464,7 +5477,7 @@ class PostgresHistoricalRangeRepository:
                                OR outcome.label_as_of_trade_date <= %s
                         ){latest_cte}
                         {final_query}
-                    """, (range_run_id,)*4 + (label_as_of_trade_date,))
+                    """, (range_run_id,)*5 + (label_as_of_trade_date,))
                     for row in cur:
                         if not digest_only and int(row["max_subject_match_count"]) != 1:
                             raise ValueError("summary outcome subject ref is ambiguous")
@@ -5472,39 +5485,97 @@ class PostgresHistoricalRangeRepository:
             finally:
                 conn.rollback()
 
-    def load_aggregate_child_groups(self, *, range_run_id, subject_type, policy_bundle_hash, label_as_of_trade_date):
-        """Capture the same latest-child membership for every aggregate in one read snapshot.
+    @staticmethod
+    def _aggregate_subject_sql(subject_type, *, single=False):
+        if subject_type.value == "LIST_VERSION":
+            selector = "list.list_version_id" if single else "list.range_run_id"
+            return f"""
+                SELECT list.list_version_id AS parent_subject_id, list.active_count AS expected_count,
+                       CASE WHEN candidate.candidate_id IS NOT NULL THEN candidate.candidate_id
+                            WHEN item.action='HOLD' THEN item.list_item_id END AS child_subject_id,
+                       CASE WHEN candidate.candidate_id IS NOT NULL THEN 'CANDIDATE'
+                            WHEN item.action='HOLD' THEN 'LIST_MEMBER' END AS child_subject_type,
+                       item.list_item_id AS active_item_id
+                FROM app.advisory_historical_range_list_version list
+                LEFT JOIN app.advisory_historical_range_list_item item
+                  ON item.list_version_id=list.list_version_id AND item.action IN ('ENTER','HOLD')
+                LEFT JOIN app.advisory_historical_range_candidate candidate
+                  ON candidate.day_run_id=list.day_run_id AND candidate.symbol=item.symbol
+                 AND candidate.membership_status='INCLUDED'
+                WHERE {selector}=%s
+            """
+        if subject_type.value == "RANGE":
+            return """
+                SELECT run.range_run_id AS parent_subject_id, run.completed_day_count AS expected_count,
+                       list.list_version_id AS child_subject_id, 'LIST_VERSION' AS child_subject_type,
+                       list.list_version_id AS active_item_id
+                FROM app.advisory_historical_range_run run
+                LEFT JOIN app.advisory_historical_range_list_version list ON list.range_run_id=run.range_run_id
+                WHERE run.range_run_id=%s
+            """
+        raise ValueError("aggregate child selection requires LIST_VERSION or RANGE subject")
 
-        Only committed operation-local proofs are retained. Historical or mixed
-        archives retain the original bounded per-aggregate read and validation.
-        """
+    @staticmethod
+    def _aggregate_member_roster(rows):
+        from .outcome_source import HistoricalRangeOutcomeSourceError
+
+        expected = {}
+        active_items = {}
+        child_ids = {}
+        for row in rows:
+            parent = row["parent_subject_id"]
+            expected[parent] = int(row["expected_count"])
+            members = child_ids.setdefault(parent, set())
+            items = active_items.setdefault(parent, set())
+            if row["active_item_id"] is None:
+                continue
+            if row["child_subject_id"] is None or row["active_item_id"] in items:
+                raise HistoricalRangeOutcomeSourceError(
+                    "ADVISORY_HR_OUTCOME_CHILD_MEMBERSHIP_CONFLICT",
+                    "active aggregate member lacks a unique frozen subject",
+                    context={"subject_id": parent, "active_item_id": row["active_item_id"]},
+                )
+            items.add(row["active_item_id"])
+            members.add((row["child_subject_type"], row["child_subject_id"]))
+        for parent, count in expected.items():
+            if len(active_items[parent]) != count or len(child_ids[parent]) != count:
+                raise HistoricalRangeOutcomeSourceError(
+                    "ADVISORY_HR_OUTCOME_CHILD_MEMBERSHIP_CONFLICT",
+                    "aggregate active count and exact child roster differ",
+                    context={"subject_id": parent, "expected_count": count,
+                             "matched_count": len(child_ids[parent])},
+                )
+        return child_ids
+
+    @staticmethod
+    def require_aggregate_children(roster, subject_id, facts):
+        from .outcome_source import HistoricalRangeOutcomeSourceError
+
+        expected = roster.get(subject_id)
+        actual = {(fact.subject_type.value, fact.subject_id) for fact in facts}
+        if expected is None or actual != expected or len(facts) != len(expected):
+            raise HistoricalRangeOutcomeSourceError(
+                "ADVISORY_HR_OUTCOME_CHILD_MEMBERSHIP_CONFLICT",
+                "aggregate requires exactly one outcome for every frozen member",
+                context={"subject_id": subject_id, "expected_count": len(expected) if expected is not None else None,
+                         "matched_count": len(actual)},
+            )
+        return facts
+
+    def load_aggregate_child_groups(self, *, range_run_id, subject_type, policy_bundle_hash, label_as_of_trade_date):
+        """Return the frozen child roster and committed operation-local outcomes in one snapshot."""
         lookup = getattr(self._artifact_store, "compact_outcome_from_identity", None)
         if lookup is None:
             return None
-        if subject_type.value == "LIST_VERSION":
-            subjects = """
-                SELECT list.list_version_id AS parent_subject_id, candidate.candidate_id AS child_subject_id
-                FROM app.advisory_historical_range_list_version list
-                JOIN app.advisory_historical_range_list_item item
-                  ON item.list_version_id=list.list_version_id AND item.action IN ('ENTER', 'HOLD')
-                JOIN app.advisory_historical_range_candidate candidate
-                  ON candidate.day_run_id=list.day_run_id AND candidate.symbol=item.symbol
-                WHERE list.range_run_id=%s
-            """
-            child_type = "CANDIDATE"
-        elif subject_type.value == "RANGE":
-            subjects = """
-                SELECT list.range_run_id AS parent_subject_id, list.list_version_id AS child_subject_id
-                FROM app.advisory_historical_range_list_version list WHERE list.range_run_id=%s
-            """
-            child_type = "LIST_VERSION"
-        else:
-            raise ValueError("aggregate child selection requires LIST_VERSION or RANGE subject")
+        subjects = self._aggregate_subject_sql(subject_type)
         groups = {}
         stamps = {}
         with self._conn_factory() as conn:
             conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
             try:
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute(subjects, (range_run_id,))
+                    roster = self._aggregate_member_roster(cur.fetchall())
                 with conn.cursor(name="ahr_aggregate_children", cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                     cur.itersize = 1000
                     cur.execute(f"""
@@ -5516,12 +5587,12 @@ class PostgresHistoricalRangeRepository:
                                 outcome.projection, outcome.evaluation_window_type, outcome.horizon_trade_days
                             FROM subjects subject JOIN app.advisory_historical_range_outcome outcome
                               ON outcome.subject_id=subject.child_subject_id
-                            WHERE outcome.subject_type=%s AND outcome.historical_range_policy_bundle_hash=%s
-                              AND outcome.label_as_of_trade_date<=%s
+                             AND outcome.subject_type=subject.child_subject_type
+                            WHERE outcome.historical_range_policy_bundle_hash=%s AND outcome.label_as_of_trade_date<=%s
                             ORDER BY subject.parent_subject_id, outcome.outcome_logical_id, outcome.outcome_version DESC
                         )
                         SELECT * FROM latest ORDER BY parent_subject_id, outcome_logical_id
-                    """, (range_run_id, child_type, policy_bundle_hash, label_as_of_trade_date))
+                    """, (range_run_id, policy_bundle_hash, label_as_of_trade_date))
                     for row in cur:
                         fact = lookup(row, range_run_id=range_run_id, bundle_stamps=stamps)
                         if fact is None:
@@ -5530,7 +5601,7 @@ class PostgresHistoricalRangeRepository:
                         groups.setdefault(key, []).append(fact)
             finally:
                 conn.rollback()
-        return {key: tuple(facts) for key, facts in groups.items()}
+        return roster, {key: tuple(facts) for key, facts in groups.items()}
 
     def list_child_outcomes_for_aggregate(self, *, work_item: Any) -> tuple[HistoricalRangeOutcomeFactV1, ...]:
         return self.list_child_outcomes_for_identity(
@@ -5556,68 +5627,34 @@ class PostgresHistoricalRangeRepository:
         policy_bundle_hash: str,
         label_as_of_trade_date: date,
     ) -> tuple[HistoricalRangeOutcomeFactV1, ...]:
-        if subject_type.value == "LIST_VERSION":
-            subject_sql = """
-                SELECT candidate.candidate_id AS subject_id
-                FROM app.advisory_historical_range_list_version list
-                JOIN app.advisory_historical_range_list_item item
-                  ON item.list_version_id = list.list_version_id
-                 AND item.action IN ('ENTER', 'HOLD')
-                JOIN app.advisory_historical_range_candidate candidate
-                  ON candidate.day_run_id = list.day_run_id
-                 AND candidate.symbol = item.symbol
-                WHERE list.list_version_id = %s
-            """
-            child_type = "CANDIDATE"
-            subject_param = subject_id
-        elif subject_type.value == "RANGE":
-            subject_sql = """
-                SELECT list.list_version_id AS subject_id
-                FROM app.advisory_historical_range_list_version list
-                WHERE list.range_run_id = %s
-            """
-            child_type = "LIST_VERSION"
-            subject_param = range_run_id
-        else:
-            raise ValueError("aggregate child selection requires LIST_VERSION or RANGE subject")
+        subjects = self._aggregate_subject_sql(subject_type, single=True)
+        subject_param = subject_id if subject_type.value == "LIST_VERSION" else range_run_id
         with self._conn_factory() as conn:
-            conn.set_session(readonly=True, autocommit=False)
+            conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(subjects, (subject_param,))
+                roster = self._aggregate_member_roster(cur.fetchall())
                 cur.execute(
                     f"""
-                    WITH child_subjects AS ({subject_sql}),
-                    ranked AS (
-                        SELECT outcome.*,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY outcome.outcome_logical_id
-                                   ORDER BY outcome.outcome_version DESC
-                               ) AS version_rank
+                    WITH child_subjects AS ({subjects}), ranked AS (
+                        SELECT outcome.*, ROW_NUMBER() OVER (
+                            PARTITION BY outcome.outcome_logical_id ORDER BY outcome.outcome_version DESC
+                        ) AS version_rank
                         FROM app.advisory_historical_range_outcome outcome
-                        JOIN child_subjects child ON child.subject_id = outcome.subject_id
-                        WHERE outcome.subject_type = %s
-                          AND outcome.projection = %s
-                          AND outcome.evaluation_window_type = %s
-                          AND outcome.horizon_trade_days = %s
-                          AND outcome.historical_range_policy_bundle_hash = %s
-                          AND outcome.label_as_of_trade_date <= %s
+                        JOIN child_subjects child ON child.child_subject_id=outcome.subject_id
+                            AND child.child_subject_type=outcome.subject_type
+                        WHERE outcome.projection=%s AND outcome.evaluation_window_type=%s
+                          AND outcome.horizon_trade_days=%s AND outcome.historical_range_policy_bundle_hash=%s
+                          AND outcome.label_as_of_trade_date<=%s
                     )
-                    SELECT * FROM ranked
-                    WHERE version_rank = 1
-                    ORDER BY outcome_logical_id
-                    """,
-                    (
-                        subject_param,
-                        child_type,
-                        projection.value,
-                        evaluation_window_type.value,
-                        horizon_trade_days,
-                        policy_bundle_hash,
-                        label_as_of_trade_date,
-                    ),
+                    SELECT * FROM ranked WHERE version_rank=1 ORDER BY outcome_logical_id
+                    """, (subject_param, projection.value, evaluation_window_type.value,
+                           horizon_trade_days, policy_bundle_hash, label_as_of_trade_date),
                 )
                 rows = tuple(cur.fetchall())
             conn.rollback()
-        return tuple(self._outcome_fact_from_row(row) for row in rows)
+        facts = tuple(self._outcome_fact_from_row(row) for row in rows)
+        return self.require_aggregate_children(roster, subject_id, facts)
 
     def list_subject_seeds(
         self,
@@ -5687,6 +5724,18 @@ class PostgresHistoricalRangeRepository:
                           JOIN app.advisory_historical_range_day_run enter_day
                             ON enter_day.range_run_id = episode.range_run_id
                            AND enter_day.decision_trade_date = episode.enter_decision_trade_date
+                        UNION ALL
+                        SELECT list.range_run_id, 'LIST_MEMBER'::TEXT, item.list_item_id,
+                               day.day_receipt_ref, item.symbol, day.decision_trade_date,
+                               day.day_receipt_ref, day.day_receipt_ref,
+                               NULL::DATE, NULL::DATE, NULL::DATE, FALSE, day.day_run_id
+                        FROM app.advisory_historical_range_list_item item
+                        JOIN app.advisory_historical_range_list_version list ON list.list_version_id=item.list_version_id
+                        JOIN app.advisory_historical_range_day_run day ON day.day_run_id=list.day_run_id
+                        WHERE item.action='HOLD' AND NOT EXISTS (
+                            SELECT 1 FROM app.advisory_historical_range_candidate c
+                            WHERE c.day_run_id=day.day_run_id AND c.symbol=item.symbol AND c.membership_status='INCLUDED'
+                        )
                         UNION ALL
                         SELECT list.range_run_id,
                                'LIST_VERSION'::TEXT,
@@ -5782,7 +5831,7 @@ class PostgresHistoricalRangeRepository:
                     episode_closed=bool(row["episode_closed"]),
                 )
             seeds.append(seed)
-            if seed.subject_type.value == "CANDIDATE":
+            if seed.subject_type.value in {"CANDIDATE", "LIST_MEMBER"}:
                 key = (seed.subject_type.value, seed.subject_id, seed.subject_ref)
                 identity = (seed.range_run_id, str(row["request_payload_sha256"]), str(row["subject_day_run_id"]))
                 with self._outcome_subject_identity_lock:
@@ -5932,6 +5981,15 @@ class PostgresHistoricalRangeRepository:
             "day.range_run_id",
             "day.day_run_id",
             "day.day_receipt_ref",
+        ),
+        "LIST_MEMBER": (
+            "app.advisory_historical_range_list_item AS subject "
+            "JOIN app.advisory_historical_range_list_version AS list ON list.list_version_id=subject.list_version_id "
+            "JOIN app.advisory_historical_range_day_run AS day ON day.day_run_id=list.day_run_id "
+            "AND subject.action='HOLD' "
+            "AND NOT EXISTS (SELECT 1 FROM app.advisory_historical_range_candidate c "
+            "WHERE c.day_run_id=day.day_run_id AND c.symbol=subject.symbol AND c.membership_status='INCLUDED')",
+            "subject.list_item_id", "day.range_run_id", "day.day_run_id", "day.day_receipt_ref",
         ),
         "LIST_VERSION": (
             "app.advisory_historical_range_list_version AS subject "

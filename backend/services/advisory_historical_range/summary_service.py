@@ -1157,6 +1157,17 @@ class PostgresHistoricalRangeSummaryContextProvider:
                             psycopg2.extras.Json(subject_ref.model_dump(mode="json")),
                         ),
                     )
+                elif fact.subject_type is HistoricalRangeOutcomeSubjectType.LIST_MEMBER:
+                    cur.execute(
+                        """
+                        SELECT item.symbol, NULL::INTEGER AS strategy_rank, day.decision_trade_date,
+                               list.list_version_id, NULL::BOOLEAN AS episode_closed
+                        FROM app.advisory_historical_range_list_item item
+                        JOIN app.advisory_historical_range_list_version list ON list.list_version_id=item.list_version_id
+                        JOIN app.advisory_historical_range_day_run day ON day.day_run_id=list.day_run_id
+                        WHERE item.list_item_id=%s AND day.day_receipt_ref=%s AND item.action='HOLD'
+                        """, (fact.subject_id, psycopg2.extras.Json(subject_ref.model_dump(mode="json"))),
+                    )
                 elif fact.subject_type is HistoricalRangeOutcomeSubjectType.LIST_VERSION:
                     cur.execute(
                         """

@@ -572,3 +572,72 @@ def test_aggregate_missing_or_duplicate_child_calculation_fails_closed(tmp_path,
             work_item=_cohort_item((child,)), projection=Projection.RETURN_GROSS,
             children=(child,), values=[(child, result.calculation_results[0])] * copies,
         )
+
+
+def test_empty_list_keeps_frozen_projection_catalog_through_range(tmp_path):
+    store = HistoricalRangeArtifactStore(root=tmp_path)
+    empty_item = _cohort_item(())
+    policy = _range_policy(empty_item.policy_bundle_hash)
+    empty = HistoricalRangeAggregateOutcomeEvaluator(
+        provider=_AggregateProvider(()), artifact_store=store, policy_provider=_PolicyProvider(policy),
+    ).evaluate(empty_item)
+    expected = {Projection.RETURN_GROSS, Projection.RETURN_NET_ABSOLUTE, Projection.RETURN_NET_EXCESS,
+                Projection.EXECUTABLE_MFE, Projection.EXECUTABLE_MAE}
+    assert {item.projection for item in empty.calculation_results} == expected
+    assert all(item.maturity_status is HistoricalRangeOutcomeStatus.CENSORED
+               for item in empty.calculation_results)
+    assert all(item.maturity_coverage['eligible_total'] == 0 for item in empty.calculation_results)
+
+
+def test_twenty_carried_holds_are_exact_aggregate_members():
+    from types import SimpleNamespace
+    from backend.services.advisory_historical_range.repository import PostgresHistoricalRangeRepository as Repository
+
+    rows = [{"parent_subject_id": "list-hold", "expected_count": 20, "active_item_id": f"item-{i}",
+             "child_subject_type": "LIST_MEMBER", "child_subject_id": f"item-{i}"} for i in range(20)]
+    roster = Repository._aggregate_member_roster(rows)
+    facts = tuple(SimpleNamespace(subject_type=HistoricalRangeOutcomeSubjectType.LIST_MEMBER,
+                                  subject_id=f"item-{i}") for i in range(20))
+    assert Repository.require_aggregate_children(roster, "list-hold", facts) == facts
+    with pytest.raises(HistoricalRangeOutcomeSourceError, match="every frozen member"):
+        Repository.require_aggregate_children(roster, "list-hold", facts[:-1])
+    with pytest.raises(HistoricalRangeOutcomeSourceError, match="every frozen member"):
+        Repository.require_aggregate_children(roster, "list-hold", (*facts[:-1], facts[0]))
+    with pytest.raises(HistoricalRangeOutcomeSourceError, match="active count"):
+        Repository._aggregate_member_roster(rows[:-1])
+    with pytest.raises(HistoricalRangeOutcomeSourceError, match="unique frozen subject"):
+        Repository._aggregate_member_roster([{**rows[0], "child_subject_id": None}])
+    sql = Repository._aggregate_subject_sql(HistoricalRangeOutcomeSubjectType.LIST_VERSION)
+    assert "LEFT JOIN app.advisory_historical_range_candidate" in sql
+    assert "WHEN item.action='HOLD' THEN item.list_item_id" in sql
+
+
+def test_mixed_empty_and_twenty_hold_range_has_complete_projection_set(tmp_path):
+    store = HistoricalRangeArtifactStore(root=tmp_path)
+    empty_item = _cohort_item(())
+    policy = _range_policy(empty_item.policy_bundle_hash)
+    expected = {Projection.RETURN_GROSS, Projection.RETURN_NET_ABSOLUTE, Projection.RETURN_NET_EXCESS,
+                Projection.EXECUTABLE_MFE, Projection.EXECUTABLE_MAE}
+    empty = HistoricalRangeAggregateOutcomeEvaluator(provider=_AggregateProvider(()), artifact_store=store,
+                 policy_provider=_PolicyProvider(policy)).evaluate(empty_item)
+    empty_fact = _publish_child(store, empty_item, empty)
+    result = ExecutablePathOutcomeEngine().calculate(
+        requests={projection: _calculation_request(projection) for projection in expected}, timeline=None,
+        evaluation_window_type=HistoricalRangeEvaluationWindowType.FIXED_HORIZON, horizon_trade_days=1)
+    facts = []
+    for index in range(20):
+        fields = _child_work_item(subject_id=f"hold-{index}").model_dump(mode="python", exclude={"outcome_logical_id", "outcome_input_hash"})
+        fields.update(subject_type=HistoricalRangeOutcomeSubjectType.LIST_MEMBER,
+                      subject_ref=_ref(HistoricalRangeArtifactKind.DAY_RECEIPT, "a"))
+        facts.append(_publish_child(store, HistoricalRangeOutcomeWorkItemV1.model_validate(fields), result))
+    fields = _cohort_item(tuple(facts)).model_dump(mode="python", exclude={"outcome_logical_id", "outcome_input_hash"})
+    fields["subject_id"] = "nonempty-list"
+    full_item = HistoricalRangeOutcomeWorkItemV1.model_validate(fields)
+    full = HistoricalRangeAggregateOutcomeEvaluator(provider=_AggregateProvider(tuple(facts)), artifact_store=store,
+               policy_provider=_PolicyProvider(policy)).evaluate(full_item)
+    assert all(item.maturity_coverage["eligible_total"] == 20 for item in full.calculation_results)
+    children = (empty_fact, _publish_child(store, full_item, full))
+    aggregate = HistoricalRangeAggregateOutcomeEvaluator(provider=_AggregateProvider(children), artifact_store=store,
+                    policy_provider=_PolicyProvider(policy)).evaluate(_cohort_item(children, HistoricalRangeOutcomeSubjectType.RANGE))
+    assert {item.projection for item in aggregate.calculation_results} == expected
+    assert all(item.maturity_coverage["eligible_total"] == 2 for item in aggregate.calculation_results)

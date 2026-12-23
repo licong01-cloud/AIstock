@@ -59,6 +59,9 @@ class CompactSourceBundle:
     price_source: CompactSourceBinding
     adjustment_source: CompactSourceBinding
     tradability_source: CompactSourceBinding
+    member_inputs: tuple = field(repr=False, compare=False)
+    query_registry_hash: str = field(repr=False, compare=False)
+    benchmark_source: CompactSourceBinding | None = None
 
 
 def compact_source_bundle(*, member_inputs, query_registry_hash, label_as_of_ts):
@@ -96,7 +99,8 @@ def compact_source_bundle(*, member_inputs, query_registry_hash, label_as_of_ts)
             raise ValueError("duplicate frozen source role")
         by_role[role] = CompactSourceBinding(role, key, member.partition_content_hash)
         members.append((member, content))
-    if set(by_role) != {"PRICE_PATH", "ADJUSTMENT_PATH", "TRADABILITY_PATH"}:
+    if set(by_role) not in ({"PRICE_PATH", "ADJUSTMENT_PATH", "TRADABILITY_PATH"},
+                            {"PRICE_PATH", "ADJUSTMENT_PATH", "TRADABILITY_PATH", "BENCHMARK"}):
         raise ValueError("frozen outcome source roles are incomplete")
     members.sort(key=lambda item: item[0].member_key)
     if len({member.member_key for member, _ in members}) != len(members):
@@ -105,7 +109,9 @@ def compact_source_bundle(*, member_inputs, query_registry_hash, label_as_of_ts)
         "query_registry_hash": query_registry_hash, "requested_source_cutoff": label_json,
         "label_as_of_ts": label_json, "research_only": True, "members": [content for _, content in members]})
     source_set = CompactSourceRevisionSet("srs_" + digest[:20], digest, label_as_of_ts, tuple(member for member, _ in members))
-    return CompactSourceBundle(source_set, by_role["PRICE_PATH"], by_role["ADJUSTMENT_PATH"], by_role["TRADABILITY_PATH"])
+    return CompactSourceBundle(source_set, by_role["PRICE_PATH"], by_role["ADJUSTMENT_PATH"],
+                               by_role["TRADABILITY_PATH"], tuple(member_inputs), query_registry_hash,
+                               by_role.get("BENCHMARK"))
 
 
 @dataclass(frozen=True, slots=True)

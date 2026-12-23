@@ -373,3 +373,66 @@ def test_database_fallback_refresh_writes_real_outcome_and_summary_artifacts(tmp
     assert len(receipt.outcome_refs) == len(receipt.summary_refs) == len(summaries.summaries) == 1
     assert store.load(ref).payload["summary_refs"]
     assert summaries.summaries[0].summary_artifact_ref == receipt.summary_refs[0]
+
+
+def test_benchmark_window_binds_market_revision_and_native_result():
+    from datetime import UTC, datetime
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from backend.services.advisory_historical_range.models import HistoricalRangeArtifactRefV1
+    from backend.services.advisory_historical_range.outcome_benchmark import (
+        BenchmarkWindow, FrozenBenchmarkResult, bind_benchmark_source,
+    )
+    from backend.services.advisory_historical_range.outcome_projection import HistoricalRangeBatchValuationCore
+    from backend.services.advisory_phase1.outcome_engine import OutcomeEngine
+    from backend.services.advisory_phase1.label_policy import Projection
+    from backend.tests.advisory_phase1.test_outcome_engine import _request, _benchmark
+    from backend.services.advisory_historical_range.outcome_source import HistoricalRangeOutcomeSourceProvider
+
+    row = _path_row(adjustment_present=True, limit_present=True)
+    class Source(HistoricalRangeOutcomeSourceProvider):
+        def _load_symbol_rows(self, **kwargs):
+            return (row,)
+        def _trading_dates(self, *args):
+            return (row["trade_date"],)
+    provider = Source()
+    label = datetime(2026, 7, 21, 23, 59, 59, tzinfo=UTC)
+    args = dict(symbol="000001.SZ",start_trade_date=row["trade_date"],end_trade_date=row["trade_date"],label_as_of_ts=label)
+    legacy = provider.resolve_source_revision_bundle(**args)
+    compact = provider.resolve_compact_source_revision_bundle(**args)
+    expected = OutcomeEngine().calculate(_request(Projection.RETURN_NET_EXCESS, benchmark=_benchmark()))
+    ref = HistoricalRangeArtifactRefV1(artifact_kind="REQUEST", relative_path="requests/"+"a"*64+".json",
+        producer_contract_version="benchmark_test",payload_schema_version="advisory_hr_benchmark_windows_v1",semantic_content_hash="a"*64,
+        file_sha256="b"*64,payload_sha256="c"*64)
+    window = BenchmarkWindow(date(2026,7,1),date(2026,7,2),date(2026,7,3))
+    frozen = FrozenBenchmarkResult(ref,"d"*64,window,expected.benchmark_net_total_return,
+                                   expected.benchmark_gross_total_return,label,None)
+    native, benchmark = bind_benchmark_source(legacy, frozen)
+    updated, compact_benchmark = bind_benchmark_source(compact, frozen)
+    assert native.source_revision_set.source_revision_set_hash == updated.source_revision_set.source_revision_set_hash
+    assert native.source_revision_set.source_revision_set_hash != legacy.source_revision_set.source_revision_set_hash
+    assert benchmark == compact_benchmark and benchmark.source.partition_content_hash == frozen.window_hash
+    net, gross, closed = HistoricalRangeBatchValuationCore()._benchmark_returns(
+        SimpleNamespace(benchmark=benchmark),window.entry,window.exit)
+    assert (net, gross, closed) == (expected.benchmark_net_total_return, expected.benchmark_gross_total_return, label)
+    assert net is not None and isinstance(net,Decimal)
+    other = FrozenBenchmarkResult(ref,"e"*64,window,frozen.net_return,frozen.gross_return,label,None)
+    changed, _ = bind_benchmark_source(compact,other)
+    assert changed.source_revision_set.source_revision_set_hash != updated.source_revision_set.source_revision_set_hash
+
+
+@pytest.mark.parametrize("notional,entry_executable", [(1000, True), (50, True), (1000, False)])
+def test_compact_benchmark_uses_exact_native_cashflow(notional, entry_executable):
+    from decimal import Decimal
+    from backend.services.advisory_historical_range.outcome_benchmark import BenchmarkValuationCore
+    from backend.services.advisory_phase1.outcome_engine import PositionPathValuationCore
+    from backend.services.advisory_phase1.label_policy import Projection
+    from backend.tests.advisory_phase1.test_outcome_engine import _request, _benchmark, _path, _policies
+
+    request = _request(Projection.RETURN_NET_EXCESS, benchmark=_benchmark(_path(entry_executable=entry_executable)),
+                       policies=_policies(benchmark_notional=Decimal(notional)))
+    _, entry, _, exit_date = request.policies.calendar.timeline(decision_date=request.owner.decision_as_of_trade_date,
+                                                              horizon_trading_days=request.horizon_trading_days)
+    native = PositionPathValuationCore()._benchmark_returns(request, entry, exit_date)
+    optimized = BenchmarkValuationCore()._benchmark_returns(request, entry, exit_date)
+    assert optimized == native

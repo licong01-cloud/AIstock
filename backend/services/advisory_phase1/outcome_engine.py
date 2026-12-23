@@ -145,17 +145,17 @@ class OutcomeOwner(BaseModel):
 
 
 class HistoricalRangeSubjectOwner(BaseModel):
-    """Range-native lifecycle owner, never eligible for a Phase 1 label."""
+    """Range-native lifecycle or list-member owner, excluded from Phase 1 labels."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     owner_type: Literal["HISTORICAL_RANGE_SUBJECT"] = "HISTORICAL_RANGE_SUBJECT"
     owner_key: str = Field(min_length=1, max_length=200)
     range_run_id: str = Field(min_length=1, max_length=160)
-    subject_type: Literal["EPISODE"] = "EPISODE"
+    subject_type: Literal["EPISODE", "LIST_MEMBER"] = "EPISODE"
     subject_ref_hash: str = Field(min_length=64, max_length=64)
-    evaluation_window_type: Literal["EPISODE_LIFECYCLE"] = "EPISODE_LIFECYCLE"
-    horizon_trading_days: Literal[0] = 0
+    evaluation_window_type: Literal["EPISODE_LIFECYCLE", "FIXED_HORIZON"] = "EPISODE_LIFECYCLE"
+    horizon_trading_days: int = Field(default=0, ge=0)
     symbol: str = Field(min_length=1, max_length=32)
     decision_as_of_trade_date: date
     evidence_scope: Literal["RETROSPECTIVE_RESEARCH_ONLY"] = "RETROSPECTIVE_RESEARCH_ONLY"
@@ -164,6 +164,15 @@ class HistoricalRangeSubjectOwner(BaseModel):
     @classmethod
     def _subject_ref_hash(cls, value: str) -> str:
         return _require_sha256(value, field_name="subject_ref_hash")
+
+    @model_validator(mode="after")
+    def _window(self) -> "HistoricalRangeSubjectOwner":
+        if self.subject_type == "EPISODE":
+            if self.evaluation_window_type != "EPISODE_LIFECYCLE" or self.horizon_trading_days != 0:
+                raise ValueError("episode owner requires the lifecycle window")
+        elif self.evaluation_window_type != "FIXED_HORIZON" or self.horizon_trading_days < 1:
+            raise ValueError("list member owner requires a positive fixed horizon")
+        return self
 
 
 class MissingSourceReceipt(BaseModel):

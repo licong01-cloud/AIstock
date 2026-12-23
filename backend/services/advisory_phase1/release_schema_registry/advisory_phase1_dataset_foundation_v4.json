@@ -1957,6 +1957,22 @@
       ],
       "executor_action": "SQL_FILE",
       "partition_parent_relations": []
+    },
+    {
+      "order": 120,
+      "relative_path": "backend/db/migrations/add_advisory_historical_range_list_member_outcome_20261223.sql",
+      "file_sha256": "6624667c099df679dd377733de2a5a0b8724e7afa811948470dedbc3d2b1125a",
+      "depends_on_orders": [
+        110
+      ],
+      "transaction_group": "advisory_list_member_outcome",
+      "transaction_mode": "FILE_WRAPPED",
+      "declared_object_ids": [
+        "constraint:app.advisory_historical_range_outcome.advisory_historical_range_outcome_subject_type_check",
+        "constraint:app.advisory_historical_range_outcome.ck_advisory_hr_r4_outcome_window"
+      ],
+      "executor_action": "SQL_FILE",
+      "partition_parent_relations": []
     }
   ],
   "repairable_drift_variants": [
@@ -1972,6 +1988,20 @@
       "actual_payload_sha256": "187205ceef2ed4dfd41960c2646987eb5c1da48dc757ef7ccf2628ff321a85c8",
       "repairable_by_orders": [
         90
+      ]
+    },
+    {
+      "object_id": "constraint:app.advisory_historical_range_outcome.advisory_historical_range_outcome_subject_type_check",
+      "actual_payload_sha256": "1e2b87cd89afa17244d07b0ea24fbd22e3fc06fa8ae167685e392b13192a0f2d",
+      "repairable_by_orders": [
+        120
+      ]
+    },
+    {
+      "object_id": "constraint:app.advisory_historical_range_outcome.ck_advisory_hr_r4_outcome_window",
+      "actual_payload_sha256": "d05af43118192814a75c9cdcbee498ebb9163696839462017599920003a42950",
+      "repairable_by_orders": [
+        120
       ]
     },
     {
@@ -15608,9 +15638,9 @@
       "deferrable": false,
       "initially_deferred": false,
       "validated": true,
-      "definition": "CHECK (subject_type = ANY (ARRAY['CANDIDATE'::text, 'EPISODE'::text, 'LIST_VERSION'::text, 'RANGE'::text]))",
+      "definition": "CHECK (subject_type = ANY (ARRAY['CANDIDATE'::text, 'EPISODE'::text, 'LIST_MEMBER'::text, 'LIST_VERSION'::text, 'RANGE'::text]))",
       "repairable_by_orders": [
-        100
+        120
       ]
     },
     {
@@ -15647,9 +15677,9 @@
       "deferrable": false,
       "initially_deferred": false,
       "validated": true,
-      "definition": "CHECK (evaluation_window_type = 'FIXED_HORIZON'::text AND (subject_type = ANY (ARRAY['CANDIDATE'::text, 'LIST_VERSION'::text, 'RANGE'::text])) AND horizon_trade_days >= 1 OR evaluation_window_type = 'EPISODE_LIFECYCLE'::text AND subject_type = 'EPISODE'::text AND horizon_trade_days = 0)",
+      "definition": "CHECK (evaluation_window_type = 'FIXED_HORIZON'::text AND (subject_type = ANY (ARRAY['CANDIDATE'::text, 'LIST_MEMBER'::text, 'LIST_VERSION'::text, 'RANGE'::text])) AND horizon_trade_days >= 1 OR evaluation_window_type = 'EPISODE_LIFECYCLE'::text AND subject_type = 'EPISODE'::text AND horizon_trade_days = 0)",
       "repairable_by_orders": [
-        100
+        120
       ]
     },
     {
@@ -23219,5 +23249,5 @@
       ]
     }
   ],
-  "contract_content_hash": "79dce46115d2b7b35e3a1d1df9219349397fbc5312053020e64adbf644cf2ba0"
+  "contract_content_hash": "6cdd438523811ab1573bc44aff99c2ecc0b1fd60123e39671c225217f068ef3d"
 }
