@@ -48,6 +48,7 @@ def reference_portfolio(versions, items, market, start, end, cost, *, benchmark=
                     unknown = 'CALENDAR_UNKNOWN'
                 budget = min(nav * .2, cash)
                 slot = budget / len(symbols) if symbols else 0
+                filled = 0
                 for symbol in symbols:
                     if defer_blocked_exits:
                         reasons['BUY_ATTEMPTS'] = reasons.get('BUY_ATTEMPTS', 0) + 1
@@ -64,9 +65,14 @@ def reference_portfolio(versions, items, market, start, end, cost, *, benchmark=
                     buy = 0 if benchmark else cost['buy_cost_bps'] / 10000
                     units = slot / (price * (1 + buy))
                     positions.append(dict(symbol=symbol, units=units, maturity=maturity, entered=day, mark=price))
-                    cash -= slot
+                    if defer_blocked_exits:
+                        filled += 1
+                    else:
+                        cash -= slot
                     fees += units * price * buy
                     traded += units * price
+                if defer_blocked_exits and symbols:
+                    cash -= budget * (filled / len(symbols))
             else:
                 reasons['NO_PUBLICATION_CASH'] = reasons.get('NO_PUBLICATION_CASH', 0) + 1
         value, remaining = 0.0, []

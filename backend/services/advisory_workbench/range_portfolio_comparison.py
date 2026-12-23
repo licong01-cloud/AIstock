@@ -112,6 +112,7 @@ def list_driven_reference_nav(versions, items, market, days, cost):
         # Equal cash budgets are fixed before attempting orders. Failed slots
         # remain cash, and a HOLD after a failed ENTER is never an extra buy.
         budget = cash / len(entries) if entries else 0.0
+        filled = 0
         for symbol in sorted(entries) if reason is None else ():
             diagnostics['BUY_ATTEMPTS'] += 1
             if symbol in positions:
@@ -129,9 +130,14 @@ def list_driven_reference_nav(versions, items, market, days, cost):
                 break
             units = budget / (price * (1 + buy_fee))
             positions[symbol] = dict(units=units, entered=day, mark=price)
-            cash -= budget
+            filled += 1
             fees += units * price * buy_fee
             traded += units * price
+        if entries:
+            # Apply the executed fraction of the original cash once. Repeated
+            # subtraction could leave a positive rounding residual and create
+            # a fictitious dust holding when every available slot was spent.
+            cash *= (len(entries) - filled) / len(entries)
 
         invested = 0.0
         for symbol, position in positions.items() if reason is None else ():

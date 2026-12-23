@@ -102,6 +102,21 @@ def test_non_suspended_missing_price_is_not_carried_and_pending_exit_observation
     assert [point['nav'] for point in result['series'][1:]] == [None, None]
 
 
+def test_rounding_residual_does_not_open_a_holding_without_cash():
+    _, days = market_fixture(count=3)
+    market, _ = market_fixture(count=3, suspended={('A', days[1])})
+    for day in days:
+        market.prices['D', day] = {**market.prices['C', day], 'symbol': 'D'}
+    versions, items = lists(days, [[('A', 'ENTER'), ('B', 'ENTER'), ('C', 'ENTER')],
+                                   [('A', 'EXIT'), ('B', 'HOLD'), ('C', 'HOLD'), ('D', 'ENTER')],
+                                   [('B', 'HOLD'), ('C', 'HOLD'), ('D', 'HOLD')]])
+    report = list_driven_reference_nav(versions, items, market, days, cost_contract(10, 20))
+    assert report['series'][0]['cash'] == 0
+    assert report['series'][1]['turnover'] == 0
+    assert report['diagnostics']['NO_CASH_BUDGET'] == 1
+    assert report['holding_days'] == [3, 3, 3]
+
+
 def test_common_calendar_60_120_all_and_synchronized_benchmark():
     market, days = market_fixture(count=140)
     for window, expected in [('ALL', days[2:]), ('120', days[-120:]), ('60', days[-60:])]:
