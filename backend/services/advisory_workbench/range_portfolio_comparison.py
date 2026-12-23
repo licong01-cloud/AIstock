@@ -12,6 +12,7 @@ from .comparison_portfolio import reference_portfolio, valuation_mark
 LIST_DRIVEN = 'LIST_DRIVEN_REFERENCE_NAV'
 FIVE_TRANCHES = 'FINITE_CAPITAL_5_TRANCHES_REFERENCE_NOT_ACCOUNT'
 ANNUAL_SESSIONS = 242
+RESUMED_EXIT_REASONS = {'RESUMED_NOT_SELECTED', 'RESUMED_EXIT_SIGNAL'}
 
 
 def common_window(publications, market, cutoff, window):
@@ -73,6 +74,12 @@ def list_driven_reference_nav(versions, items, market, days, cost):
         actions = {action: {row['symbol'] for row in roster if row['action'] == action}
                    for action in ('ENTER', 'HOLD', 'EXIT')}
         active = actions['ENTER'] | actions['HOLD']
+        # A paused symbol was already removed from the active roster. The
+        # frozen upstream lifecycle may publish a second EXIT on resumption;
+        # it is a valid exit instruction but not a new active-roster removal.
+        resumed_exits = {row['symbol'] for row in roster if row['action'] == 'EXIT'
+                         and isinstance(row.get('reason_codes_json'), (list, tuple))
+                         and any(isinstance(code, str) and code in RESUMED_EXIT_REASONS for code in row['reason_codes_json'])}
         if (not list_identity_valid(version, roster) or sum(map(len, actions.values())) != len(roster)
                 or len(active) != version['active_count']
                 or len(actions['ENTER']) != version['entered_count']
@@ -81,7 +88,8 @@ def list_driven_reference_nav(versions, items, market, days, cost):
             reason = 'LIST_IDENTITY_UNKNOWN'
         elif previous_active is not None and (actions['HOLD'] != previous_active & active
                                                or actions['ENTER'] != active - previous_active
-                                               or actions['EXIT'] != previous_active - active):
+                                               or actions['EXIT'] - resumed_exits != previous_active - active
+                                               or resumed_exits & (previous_active | active)):
             reason = 'LIST_TRANSITION_UNKNOWN'
         if reason is not None:
             series.append(_unavailable_point(day, reason))
@@ -92,6 +100,13 @@ def list_driven_reference_nav(versions, items, market, days, cost):
         entries = active if previous_active is None else actions['ENTER']
         previous_active = active
         pending_exits.update(actions['EXIT'] & positions.keys())
+        # A newly active symbol replaces its earlier pending exit. It remains
+        # the same held position even if it becomes sellable at today's open.
+        pending_exits.difference_update(active)
+        reentered = entries & positions.keys()
+        if reentered:
+            diagnostics['ENTRY_ALREADY_LOCKED'] += len(reentered)
+        entries = entries - reentered
         traded = 0.0
         for symbol in sorted(pending_exits):
             price, state = market.price(symbol, day, 'open', execution=True, side='SELL')
@@ -115,9 +130,6 @@ def list_driven_reference_nav(versions, items, market, days, cost):
         filled = 0
         for symbol in sorted(entries) if reason is None else ():
             diagnostics['BUY_ATTEMPTS'] += 1
-            if symbol in positions:
-                diagnostics['ENTRY_ALREADY_LOCKED'] += 1
-                continue
             if budget <= 0:
                 diagnostics['NO_CASH_BUDGET'] += 1
                 continue

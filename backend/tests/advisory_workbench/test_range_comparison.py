@@ -195,7 +195,7 @@ def test_missing_or_inconsistent_frozen_source_is_not_comparable(planned_run, fi
         selection([row], ["a"])
 
 
-def report(*, bad_count=False, missing_quote=False, calendar_change=None, grid=GRID):
+def report(*, bad_count=False, missing_quote=False, calendar_change=None, grid=GRID, window_days='ALL'):
     runs = [run('a', completed_day_count=2), run('b')]
     friday = runs[0]['start_trade_date']
     dates = [friday + timedelta(days=i) for i in range(12)]
@@ -208,7 +208,7 @@ def report(*, bad_count=False, missing_quote=False, calendar_change=None, grid=G
     lists = [dict(range_run_id=rid, decision_trade_date=dates[n], list_version_id=rid + str(n),
                   entered_count=1, held_count=0, exit_count=0, active_count=2 if bad_count else 1)
              for rid, n in [('a', 0), ('a', 3), ('b', 0)]]
-    items = [dict(list_version_id=v['list_version_id'], symbol=v['range_run_id'], action='ENTER') for v in lists]
+    items = [dict(list_version_id=v['list_version_id'], symbol=v['range_run_id'], action='ENTER', reason_codes_json=[]) for v in lists]
     repo = SimpleNamespace(calendar=lambda start, end: calendar,
                            rows=lambda sql, args: items if 'list_item' in sql else lists)
 
@@ -221,7 +221,7 @@ def report(*, bad_count=False, missing_quote=False, calendar_change=None, grid=G
         return dict(calendar=calendar, prices=prices, suspended=set(),
                     benchmark=[dict(trade_date=d, open=100, close=101) for d in dates])
 
-    return build_report(repo, SimpleNamespace(load=load), runs, dates[-1])
+    return build_report(repo, SimpleNamespace(load=load), runs, dates[-1], window_days)
 
 
 def test_partial_run_compares_only_shared_day_from_next_session_open():
@@ -233,6 +233,18 @@ def test_partial_run_compares_only_shared_day_from_next_session_open():
     for row in result['items']:
         assert row['common']['net']['avg_return_bps'] == pytest.approx(expected)
         assert row['common']['excess']['avg_return_bps'] == pytest.approx(expected - 100)
+
+
+@pytest.mark.parametrize('window_days', ['60', '120'])
+def test_short_window_build_report_aligns_partial_runs_and_keeps_common_reference_date(window_days):
+    result = report(window_days=window_days)
+    reference = result['reference_portfolio']
+    assert reference['window'] == window_days and reference['window_trade_days'] == 1
+    assert reference['trading_dates'] == ['2026-01-12']
+    assert [point['date'] for point in reference['benchmark']['series']] == reference['trading_dates']
+    assert all(view['status'] == 'READY' and [point['date'] for point in view['series']] == reference['trading_dates']
+               for views in reference['portfolios'].values() for view in views.values())
+    assert [r['own']['net']['sample_count'] for r in result['items']] == [1, 1]
 
 
 def test_missing_quote_preserves_unknown_and_excludes_common_date():
@@ -284,8 +296,8 @@ _LEDGER = """
                (day_run_id IN ('d1','d9'))::int AS active_count,(day_run_id='d1')::int AS enter_count,
                (day_run_id='d9')::int AS hold_count, 0 AS exit_count
         FROM advisory_historical_range_day_run WHERE day_run_id<>'d7'
-    ), advisory_historical_range_list_item(list_version_id,symbol,action) AS (
-        VALUES ('v1','a','ENTER'), ('v6','b','WATCH'), ('v9','a','HOLD')
+    ), advisory_historical_range_list_item(list_version_id,symbol,action,reason_codes_json) AS (
+        VALUES ('v1','a','ENTER','[]'::jsonb), ('v6','b','WATCH','[]'::jsonb), ('v9','a','HOLD','[]'::jsonb)
     )
 """
 

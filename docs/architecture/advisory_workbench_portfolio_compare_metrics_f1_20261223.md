@@ -36,13 +36,15 @@ Research Hub `ENG_ADVISORY_WORKBENCH_PORTFOLIO_COMPARE_METRICS`，已批准的�
 | F-002 | range_portfolio_comparison.py, comparison_portfolio.py | pytest backend/tests/advisory_workbench/test_range_portfolio_comparison.py | PASS | - |
 | F-003 | range_comparison.py, comparison_portfolio.py | pytest backend/tests/advisory_workbench/test_range_comparison.py | PASS | - |
 | F-004 | range_portfolio_comparison.py | pytest backend/tests/advisory_workbench/test_range_portfolio_comparison.py | PASS | - |
-| F-005 | RangeComparison.tsx, RangePortfolioComparison.tsx, advisoryWorkbench.ts | npm run build, artifact: X:/AIstock-CI/advisory-mocked-DH0Dxa/results.json | PASS | - |
+| F-005 | RangeComparison.tsx, RangePortfolioComparison.tsx, advisoryWorkbench.ts | npm run build, artifact: X:/AIstock-CI/advisory-mocked-YVQieK/results.json | PASS | - |
 
-实际验收已使用同一生产 REPEATABLE READ READ ONLY 快照读取 7/7 个原冻结 223 日名单，统一 group_id 4ffb129709bcc2bed859aa19246e1eb0947e524c1660675aafa43c720eacf5fd，ALL/120/60 日双口径 42/42 READY，沪深300日期逐日相等。原 ALL 5TD 统计所有旧字段与 base d7e0ecb8a 精确相等，原共同可评价 153 日。真实计算墙钟 4.88/3.32/2.44 秒，验收收据 X:/AIstock_temp/ADVISORY/portfolio-compare-live-readonly-rounding-20261223.json（SHA256 6242a92ca32fb5ebb093a62512b8b50a167423274e27b524c6ed0c1913d463d9）。后端 206 passed（含既有 DEV DB 只读 CTE），Ruff 0，TypeScript 0 错误，Next build exit 0（90/90 静态页面，已有无关 lint/CSS warnings）。
+实际验收已使用同一生产 REPEATABLE READ READ ONLY 快照读取 7/7 个原冻结 223 日名单，统一 group_id 4ffb129709bcc2bed859aa19246e1eb0947e524c1660675aafa43c720eacf5fd，ALL/120/60 日双口径 42/42 READY，沪深300日期逐日相等。原 ALL 5TD 统计所有旧字段与 base d7e0ecb8a 精确相等，原共同可评价 153 日。真实计算墙钟 4.90/3.25/2.58 秒，验收收据 X:/AIstock_temp/ADVISORY/portfolio-compare-live-readonly-r2-20261223.json（SHA256 89128c2ee4d644decaeccad64b8faa3622635ccd9dc46dbabdee4f37878905e2）。后端 218 passed（含既有 DEV DB 只读 CTE），Ruff 0，TypeScript 0 错误，Next build exit 0（90/90 静态页面，已有无关 lint/CSS warnings）。
 
-X 盘既有隔离 Playwright 工作流以实际七包只读响应验证三个窗口、两口径、曲线、表格、矩阵（1 passed，收据 SHA256 9a486db218102b1a3d0c3982b9ca7d9c388db8aa0a47dfc360e5b7f691a7b270）；既有两个独立回放页面测试复跑 2 passed（收据 SHA256 b868017c0926fd11b81fcd84eca61f4509c4ae6cd88770d57c58c8581491b537）。截图 X:/AIstock_temp/ADVISORY/portfolio-compare-60-5td-ui-rounding-20261223.png。首轮因临时目录大小写解析导致 Next Missing ActionQueueContext，改用 X:/AIstock-CI 后通过。
+X 盘既有隔离 Playwright 工作流以实际七包只读响应验证三个窗口、两口径、曲线、表格、矩阵（1 passed，收据 SHA256 48d6d1c036ecbff6fca5e8868fc1c7461fb831b8e1d6386c2f508077e7848299）；既有两个独立回放页面测试复跑 2 passed（收据 SHA256 b868017c0926fd11b81fcd84eca61f4509c4ae6cd88770d57c58c8581491b537）。截图 X:/AIstock_temp/ADVISORY/portfolio-compare-60-5td-ui-r2-20261223.png。首轮因临时目录大小写解析导致 Next Missing ActionQueueContext，改用 X:/AIstock-CI 后通过。
 
 自查新增现金舍入回归。在三个等额席位全部成交时，逐次减法产生 1.11e-16 正现金尾差，下一日退出锁仓可能导致不存在的微量补仓。现按原资金预算的成交分数一次结算，A/B 参考专用路径均避免虚假尾差；RED/green 通过。再次实测七包 223/120/60 仍 42/42 READY，ALL 旧字段仍精确相等，全窗口最大 NAV 数值差 4.22e-15、极小正现金尾差 0 日，平均持仓天数逐包保持。
+
+R1 冻结审查 REV_ENG_ADVISORY_WORKBENCH_PORTFOLIO_COMPARE_METRICS_2A56A7 两项返修：受限退出后重新 ENTER 时在卖出之前取消 pending exit，已持仓成员从新买入资金预算排除。真实归档读取 reason_codes_json，对 RESUMED_NOT_SELECTED / RESUMED_EXIT_SIGNAL 重复 EXIT 采用上游复牌状态机契约，非复牌 EXIT 精确等于前一 active 与当前 active 差集，复牌 EXIT 与前一及当前 active 互斥。新增五项冻结反例先红后绿，并补充窗口路由默认及非法参数、部分名单共同窗口测试。定向 71 passed，全量 218 passed，Ruff 0；最终三窗口完整真实响应与修正前版本逐项相等、42/42 READY、浏览器六种切换 1 passed。
 
 ## 风险与失败模式
 

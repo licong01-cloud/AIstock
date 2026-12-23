@@ -43,7 +43,8 @@ def lists(days, actions):
                              entered_count=sum(action == 'ENTER' for _, action in roster),
                              held_count=sum(action == 'HOLD' for _, action in roster),
                              exit_count=sum(action == 'EXIT' for _, action in roster), waiting_count=0))
-        items[day] = [dict(list_version_id=day, symbol=symbol, action=action, item_state='EXITED' if action == 'EXIT' else 'ACTIVE',
+        items[day] = [dict(list_version_id=day, symbol=symbol, action=action, reason_codes_json=[],
+                           item_state='EXITED' if action == 'EXIT' else 'ACTIVE',
                            program_id='P', binding_version_id='B') for symbol, action in roster]
     return versions, items
 
@@ -115,6 +116,68 @@ def test_rounding_residual_does_not_open_a_holding_without_cash():
     assert report['series'][1]['turnover'] == 0
     assert report['diagnostics']['NO_CASH_BUDGET'] == 1
     assert report['holding_days'] == [3, 3, 3]
+
+
+@pytest.mark.parametrize('still_suspended', [True, False])
+def test_reentry_cancels_deferred_exit_before_sale_and_excludes_existing_cash_slot(still_suspended):
+    _, days = market_fixture(count=4)
+    suspended = {('A', days[1])}
+    if still_suspended:
+        suspended.add(('A', days[2]))
+    market, _ = market_fixture(count=4, suspended=suspended, overrides={
+        ('B', days[0]): dict(open_li=110000, close_li=110000, low_li=110000, high_li=110000),
+    })
+    versions, items = lists(days, [[('A', 'ENTER'), ('B', 'ENTER')], [('A', 'EXIT'), ('B', 'EXIT')],
+                                   [('A', 'ENTER'), ('C', 'ENTER')], [('A', 'HOLD'), ('C', 'HOLD')]])
+    result = list_driven_reference_nav(versions, items, market, days, cost_contract(10, 20))
+    assert result['status'] == 'READY'
+    first, paused, reentered, held = result['series']
+    assert paused['fees'] == first['fees'] and paused['turnover'] == 0
+    original_units = .5 / (100 * 1.001)
+    assert reentered['cash'] == 0
+    assert reentered['invested'] == pytest.approx(2 * original_units * 100)
+    assert reentered['fees'] == pytest.approx(2 * original_units * 100 * .001)
+    assert reentered['turnover'] == pytest.approx(original_units * 100 / paused['nav'])
+    assert held['fees'] == reentered['fees'] and held['turnover'] == 0
+    assert held['invested'] == reentered['invested']
+    assert result['diagnostics']['ENTRY_ALREADY_LOCKED'] == 1
+    assert result['holding_days'] == [4, 2]
+
+
+@pytest.mark.parametrize('resume_reason', ['RESUMED_NOT_SELECTED', 'RESUMED_EXIT_SIGNAL'])
+def test_resumed_exit_closes_deferred_position_and_allows_pre_window_exit(resume_reason):
+    _, days = market_fixture(count=3)
+    market, _ = market_fixture(count=3, suspended={('A', days[1])})
+    versions, items = lists(days, [[('A', 'ENTER')], [('A', 'EXIT')], [('A', 'EXIT')]])
+    items[days[1]][0]['reason_codes_json'] = ['RECOMMENDATION_PAUSED']
+    items[days[2]][0]['reason_codes_json'] = [resume_reason]
+    result = list_driven_reference_nav(versions, items, market, days, cost_contract(10, 20))
+    assert result['status'] == 'READY'
+    assert result['series'][1]['invested'] == result['series'][0]['invested']
+    assert result['series'][2]['invested'] == 0
+    assert result['series'][2]['cash'] == pytest.approx(.998 / 1.001)
+    assert result['holding_days'] == [3]
+
+    # The pause may precede the window. A legitimate repeated EXIT has no
+    # account position to sell when the window begins flat.
+    sliced, sliced_rows = lists(days[1:], [[], [('A', 'EXIT')]])
+    sliced_rows[days[2]][0]['reason_codes_json'] = [resume_reason]
+    flat = list_driven_reference_nav(sliced, sliced_rows, market, days[1:], cost_contract(10, 20))
+    assert flat['status'] == 'READY'
+    assert [point['nav'] for point in flat['series']] == [1, 1]
+    assert flat['holding_days'] == []
+
+    sliced_rows[days[2]][0]['reason_codes_json'] = []
+    invalid = list_driven_reference_nav(sliced, sliced_rows, market, days[1:], cost_contract(10, 20))
+    assert invalid['status'] == 'UNKNOWN' and invalid['reason'] == 'LIST_TRANSITION_UNKNOWN'
+
+
+def test_resume_reason_cannot_replace_required_exit_from_active_roster():
+    market, days = market_fixture(count=2)
+    versions, items = lists(days, [[('A', 'ENTER')], [('A', 'EXIT')]])
+    items[days[1]][0]['reason_codes_json'] = ['RESUMED_NOT_SELECTED']
+    result = list_driven_reference_nav(versions, items, market, days, cost_contract(10, 20))
+    assert result['status'] == 'UNKNOWN' and result['reason'] == 'LIST_TRANSITION_UNKNOWN'
 
 
 def test_common_calendar_60_120_all_and_synchronized_benchmark():

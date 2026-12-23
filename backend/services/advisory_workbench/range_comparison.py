@@ -137,7 +137,7 @@ def build_report(repo, reader, runs, cutoff, window_days='ALL'):
         raise WorkbenchError('RANGE_CALENDAR_MISMATCH', '当前交易日历与回放冻结日期不一致，无法计算收益。', 503)
     versions = repo.rows(LIST_SQL, (list(runs_by_id),))
     by_list = {v['list_version_id']: v for v in versions}
-    members = repo.rows("""SELECT list_version_id,symbol,action FROM app.advisory_historical_range_list_item
+    members = repo.rows("""SELECT list_version_id,symbol,action,reason_codes_json FROM app.advisory_historical_range_list_item
         WHERE list_version_id=ANY(%s) AND action IN ('ENTER','HOLD','EXIT') ORDER BY list_version_id,symbol""",
                         (list(by_list),))
     grouped = defaultdict(list)
