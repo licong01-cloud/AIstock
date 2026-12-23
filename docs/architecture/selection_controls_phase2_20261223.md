@@ -39,7 +39,7 @@
 
 ## 验证方案
 
-先红后绿新增回归包含真实 kernel 时钟、日期和非法证券、独立 ST、目标与在途状态、实际经济回执校验、真实小型冻结文件/DB 登记 fixture 路由、原始评分与旧版本。已有 `simulation_core_l2` 覆盖整个 `backend/tests/simulation_runtime` 和 `backend/tests/simulation_execution`，advisory_modeling_backend 覆盖 forward 测试。双端新增断言接入已有的正式 Playwright spec 与 CI 路由。相关后端矩阵实测 340 passed, 1 skipped（既有 DEV 专用用例），另有 131 passed 补充矩阵及 9 passed 原生跨日/旧版本回归，矩阵之间存在重叠。此前主线的两条 watchlist 断言针对旧策略行为，已显式使用冻结旧策略进行兼容验收，保持新信号策略的现行定义。双端 Playwright 2 passed，前端 tsc 与 build 退出码 0（既有 lint/CSS 警告）。ruff 和 nox l0 均为本地门禁。
+先红后绿新增回归包含真实 kernel 时钟、日期和非法证券、独立 ST、目标与在途状态、实际经济回执校验、真实小型冻结文件/DB 登记 fixture 路由、原始评分与旧版本。已有 `simulation_core_l2` 覆盖整个 `backend/tests/simulation_runtime` 和 `backend/tests/simulation_execution`，advisory_modeling_backend 覆盖 forward 测试。双端新增断言接入已有的正式 Playwright spec 与 CI 路由。相关后端矩阵实测 340 passed, 1 skipped（既有 DEV 专用用例），另有 131 passed 补充矩阵及 9 passed 原生跨日/旧版本回归，矩阵之间存在重叠。源计划现有 30 项非 DEV 回归通过；其中旧测试注入 authority 增加计划模式参数及实际路由断言，保留其余原回执。此前主线的两条 watchlist 断言针对旧策略行为，已显式使用冻结旧策略进行兼容验收，保持新信号策略的现行定义。双端 Playwright 2 passed，前端 tsc 与 build 退出码 0（既有 lint/CSS 警告）。ruff 和 nox l0 均为本地门禁。
 
 ## Design Acceptance Matrix
 

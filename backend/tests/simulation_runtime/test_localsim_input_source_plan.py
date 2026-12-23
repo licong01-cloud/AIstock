@@ -170,6 +170,7 @@ def _planned_service(monkeypatch):
 def test_new_mode_atomic_creation_and_retry_reads_original_before_any_authority(monkeypatch):
     service, repository, request = _planned_service(monkeypatch)
     first = service.create_replay(request, created_by="source-contract")
+    assert service.authority.planned_historical == [True]
     assert len(repository.accounts) == len(repository.replay_jobs) == 1
     saved = inputs.frozen_source_plan(first.release, job=first.replay)
     assert first.replay.historical_source_sha256 == saved["plan_hash"]
