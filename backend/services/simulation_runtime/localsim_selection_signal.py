@@ -216,10 +216,10 @@ class LocalSimReadOnlyHmmRuntime(SectorHMMRuntime):
         clocks = own_scope().clocks
         if kwargs.get("trade_date") != clocks.decision_date:
             raise ValueError("LocalSIM HMM request day differs from its own signal clocks")
-        profile = kwargs["profile"]
-        if profile.enabled and profile.frozen_versions:
+        profile = kwargs.get("profile")
+        if profile is not None and profile.enabled and profile.frozen_versions:
             return self._adjust_frozen_version(clocks, **kwargs)
-        if profile.enabled and own_scope().source_plan is not None:
+        if profile is not None and profile.enabled and own_scope().source_plan is not None:
             raise HMMRuntimeUnavailableError(
                 "historical source plan requires exact registered HMM versions",
                 context={"reason_code": "HMM_FROZEN_PIT_UNAVAILABLE", "status": "UNAVAILABLE"},

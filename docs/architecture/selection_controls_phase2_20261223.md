@@ -55,6 +55,8 @@
 
 源码交付需精确 HEAD L0、GitHub CI、独立 Gemini Pro 终审 PASS 后合入。用户管理运行加载。旧绑定继续使用原冻结身份，后继切换与回滚按现有版本规则。配置版本与原有历史账本均保留。
 
+CI 51380734043 的前端与其余后端会话通过，simulation_core_l2 唯一失败为旧 HMM 时钟委托测试 `test_hmm_preserves_native_decision_label_and_cannot_generate`。修复委托入口的参数兼容后，完整 `test_localsim_selection_inference.py` 与 Phase 2 回归共 84 passed。以修复 HEAD 的新 CI 为最终证据。
+
 ## 风险与失败模式
 
 - 当前冻结会员区间只有资格信息，缺少可证明持仓 ST 事件原因及可见日期的 FILE 路径会明确返回 `FROZEN_DATASET_ST_FORCE_EXIT_UNAVAILABLE`。DB 明确 ST 事件按实际 PIT 租约消费。
