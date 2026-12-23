@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import subprocess
 import sys
 
@@ -41,7 +42,7 @@ def test_pool_identity_is_exact_and_preserves_monitor_profile(monkeypatch):
     validation = pool_identity(profile="validation", base_url=base)
     assert not validation.hosted_eligible
     with pytest.raises(ValueError, match="original stdio"):
-        create_shared_app(validation, token="fixture-token-" + "x" * 32, port=18111)
+        create_shared_app(validation, token=secrets.token_urlsafe(32), port=18111)
     assert pool_identity(profile=MONITOR, base_url=base.replace("8011", "8012")).key != monitor.key
     assert pool_identity(profile=None, modules=monitor.modules, base_url=base).key != monitor.key
     monkeypatch.setenv("AISTOCK_HTTP_TIMEOUT", "41")
