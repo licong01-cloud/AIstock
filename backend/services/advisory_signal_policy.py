@@ -9,7 +9,7 @@ from datetime import date
 
 from backend.services.advisory_list_transition import (
     ACTION_ENTER, ACTION_EXIT, ACTION_HOLD, ACTION_WATCH,
-    LEGACY_RECOMMENDATION_POLICY, SIGNAL_RECOMMENDATION_POLICY,
+    EXIT_ST_FORCE, MANUAL_BUY_BLOCKED, LEGACY_RECOMMENDATION_POLICY, SIGNAL_RECOMMENDATION_POLICY,
     AdvisoryListTransitionResultV1, AdvisoryTransitionDecisionV1,
 )
 
@@ -93,7 +93,7 @@ def previous_signal_episodes(previous_list, previous_items, financial_episodes):
 def build_signal_publication(*, program, binding_version_id, review_run_id, target_trade_date,
                              decision_as_of_trade_date, selection_run_id, candidates, active_episodes,
                              previous_list, previous_items, signal_market, universe_receipt=None,
-                             account_decision_receipt=None):
+                             account_decision_receipt=None, position_controls=None):
     from backend.services.advisory_historical_range.canonical import canonical_json_sha256, canonicalize
     from backend.services.advisory_list_transition import (
         AdvisoryListTransitionEngine, AdvisoryTransitionCandidateV1, AdvisoryTransitionRankObservationV1,
@@ -102,6 +102,8 @@ def build_signal_publication(*, program, binding_version_id, review_run_id, targ
     episodes = (previous_signal_episodes(previous_list, previous_items, active_episodes)
                 if previous_list is None or previous_list.binding_version_id == binding_version_id else ())
     observed = {c.symbol: c for c in candidates}
+    manual_blocks = (position_controls or {}).get("manual_buy_blocks", {})
+    st_exits = (position_controls or {}).get("st_exit_suggestions", {})
     financial = {e.symbol: e for e in active_episodes if e.status == "ACTIVE"}
     reference_episodes = {e.symbol: e for e in active_episodes}
     normalized = []
@@ -116,7 +118,7 @@ def build_signal_publication(*, program, binding_version_id, review_run_id, targ
         normalized.append(e)
     episodes = tuple(normalized)
     ports = []
-    for symbol in sorted(set(observed) | {e.symbol for e in episodes}):
+    for symbol in sorted(set(observed) | {e.symbol for e in episodes} | set(st_exits)):
         candidate, mark = observed.get(symbol), signal_market.get(symbol)
         price = (mark.signal_close or mark.mark_price) if mark else None
         known_pause = bool(mark and mark.suspended)
@@ -125,13 +127,15 @@ def build_signal_publication(*, program, binding_version_id, review_run_id, targ
             candidate.score if candidate else None, price, price,
             entry_mark_available=bool(price and not known_pause), exit_mark_available=bool(price and not known_pause),
             stock_name=candidate.stock_name if candidate else None,
-            evidence={"suspended": known_pause, "signal_status": "KNOWN" if candidate else "UNKNOWN"}))
+            evidence={"suspended": known_pause, "signal_status": "KNOWN" if candidate else "UNKNOWN",
+                      **({"manual_buy_blacklist": manual_blocks[symbol]} if symbol in manual_blocks else {}),
+                      **({"st_force_exit": st_exits[symbol]} if symbol in st_exits else {})}))
     observation = AdvisoryTransitionRankObservationV1("COMPLETE", max((c.rank for c in candidates), default=0),
                                                        {e.symbol: observed[e.symbol].rank if e.symbol in observed else None
                                                         for e in episodes})
     policy = policy_for_program(program)
     missing = [c.symbol for c in ports if c.score is not None and c.rank <= policy.rank_enter_threshold
-               and not suspended(c) and c.entry_mark is None]
+               and not suspended(c) and c.entry_mark is None and c.symbol not in manual_blocks]
     if missing:
         from backend.services.trading_core.errors import DataUnavailableError
         raise DataUnavailableError("recommendation prices are missing without a confirmed suspension",
@@ -159,7 +163,7 @@ def build_signal_publication(*, program, binding_version_id, review_run_id, targ
         paused = state.get("state") in {"PAUSED", "EXIT_PENDING"}
         if d.episode is not None and (d.action in {ACTION_ENTER, ACTION_HOLD} or paused):
             carried[d.symbol] = d.episode
-        reason = d.reason_code if d.action != ACTION_WATCH or paused else "OUTSIDE_ENTRY_THRESHOLD"
+        reason = d.reason_code if d.action != ACTION_WATCH or paused or d.reason_code in {MANUAL_BUY_BLOCKED, EXIT_ST_FORCE} else "OUTSIDE_ENTRY_THRESHOLD"
         evidence = {
             "schema_version": "advisory_forward_signal_item_v1", "source_run_id": selection_run_id,
             "decision_as_of_trade_date": str(decision_as_of_trade_date), "target_trade_date": str(target_trade_date),
@@ -168,6 +172,9 @@ def build_signal_publication(*, program, binding_version_id, review_run_id, targ
             "signal_episode_id": d.episode.episode_id if d.episode else None,
             "time_review": (d.episode.evidence or {}).get("time_review") if d.episode else None,
             TRACKING_KEY: state or None,
+            **({"manual_buy_blacklist": manual_blocks[d.symbol]} if d.symbol in manual_blocks else {}),
+            **({"st_force_exit": {"status": "EXIT_RECOMMENDED", "evidence": st_exits[d.symbol]}}
+               if d.symbol in st_exits else {}),
         }
         items.append(AdvisoryRecommendationListItem(
             list_item_id="advli_" + canonical_json_sha256([list_id, d.symbol])[:32], list_version_id=list_id,
@@ -182,7 +189,9 @@ def build_signal_publication(*, program, binding_version_id, review_run_id, targ
             effective_trade_date=target_trade_date, price_basis=program.entry_price_basis,
             component_scores_json=c.component_scores if c else {}, evidence_json=evidence,
             operation_advice_json={**evidence, "action": d.action, "reason_code": reason,
-                "human_label": "退出建议，停牌期间暂不可执行" if state.get("state") == "EXIT_PENDING" else
+                "human_label": "ST 强退建议，实际成交状态待独立确认" if d.symbol in st_exits else
+                    "个股禁买，暂不进入荐股列表" if reason == MANUAL_BUY_BLOCKED else
+                    "退出建议，停牌期间暂不可执行" if state.get("state") == "EXIT_PENDING" else
                     "暂停推荐，单独跟踪，不占推荐名额" if paused else
                     "继续推荐，达到复核日数不自动退出" if evidence["time_review"] and evidence["time_review"]["due"] else
                     "按有效选股信号生成推荐，实际买卖由人工决定"}))
@@ -251,7 +260,9 @@ def signal_transition(*, engine=None, native_builder=None, policy, decision_trad
     # the engine skips them. Walk the original candidate pool in raw-rank
     # order; the target_count limits membership after those exclusions.
     eligible = frozenset(c.symbol for c in available
-                         if c.entry_mark_available and c.entry_mark is not None and c.score is not None)
+                         if c.entry_mark_available and c.entry_mark is not None and c.score is not None
+                         and not (c.evidence or {}).get("manual_buy_blacklist")
+                         and not (c.evidence or {}).get("st_force_exit"))
     legacy = replace(policy, time_stop_days=0, recommendation_policy_version=LEGACY_RECOMMENDATION_POLICY)
     if native_builder:
         result = native_builder(policy=legacy, decision_trade_date=decision_trade_date,
@@ -275,7 +286,8 @@ def signal_transition(*, engine=None, native_builder=None, policy, decision_trad
         weak = (candidate.rank > policy.rank_exit_threshold
                 if candidate and candidate.score is not None else None)
         count = episode.weak_rank_confirm_days + 1 if weak else 0 if weak is False else episode.weak_rank_confirm_days
-        exit_signal = bool(weak and count >= policy.rank_exit_confirm_days)
+        st_exit = bool(candidate and (candidate.evidence or {}).get("st_force_exit"))
+        exit_signal = st_exit or bool(weak and count >= policy.rank_exit_confirm_days)
         state = {
             **prior, "policy_version": SIGNAL_RECOMMENDATION_POLICY,
             "state": "EXIT_PENDING" if exit_signal else "PAUSED",
@@ -287,13 +299,13 @@ def signal_transition(*, engine=None, native_builder=None, policy, decision_trad
                           current_rank=candidate.rank if candidate and candidate.score is not None else None,
                           current_score=candidate.score if candidate else None,
                           still_active_mark_price=None, evidence={**(episode.evidence or {}), TRACKING_KEY: state})
-        reason = EXIT_PENDING if exit_signal else PAUSED
+        reason = EXIT_ST_FORCE if st_exit else EXIT_PENDING if exit_signal else PAUSED
         action = ACTION_WATCH if prior else ACTION_EXIT
         exit_price = None
         if candidate and not suspended(candidate) and candidate.exit_mark_available and candidate.exit_mark is not None:
             state = {**state, "state": "CLOSED", "signal_status": "EXIT" if exit_signal else "NOT_SELECTED"}
             current = replace(current, evidence={**(current.evidence or {}), TRACKING_KEY: state})
-            action, reason = ACTION_EXIT, "RESUMED_EXIT_SIGNAL" if exit_signal else "RESUMED_NOT_SELECTED"
+            action, reason = ACTION_EXIT, EXIT_ST_FORCE if st_exit else "RESUMED_EXIT_SIGNAL" if exit_signal else "RESUMED_NOT_SELECTED"
             exit_price = candidate.exit_mark
         decisions = [d for d in decisions if d.symbol != episode.symbol]
         if candidate is not None:
@@ -318,4 +330,9 @@ def signal_transition(*, engine=None, native_builder=None, policy, decision_trad
         active.append(updated)
         decisions = [replace(d, episode=updated, reason_code=REVIEW_DUE if due and d.reason_code == "NONE" else d.reason_code)
                      if d.episode and d.episode.episode_id == episode.episode_id else d for d in decisions]
+    decided = {d.symbol for d in decisions}
+    blocked = [replace(candidate, reason_code=MANUAL_BUY_BLOCKED) for candidate in candidates
+               if candidate.symbol not in decided and (candidate.evidence or {}).get("manual_buy_blacklist")]
+    decisions.extend(AdvisoryTransitionDecisionV1(ACTION_WATCH, candidate.symbol, MANUAL_BUY_BLOCKED, None, candidate)
+                     for candidate in blocked)
     return replace(result, decisions=tuple(decisions), active_episodes=tuple(active))

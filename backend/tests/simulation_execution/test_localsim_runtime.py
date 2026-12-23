@@ -194,6 +194,7 @@ def _build_backend(
     initial_positions: dict[str, PositionLot] | None = None,
     execution_policy: dict | None = None,
     initial_available_cash: float | None = None,
+    manual_buy_blacklist: list[dict[str, Any]] | None = None,
 ) -> tuple[LocalSimBackend, FakeMarketDataProvider, StrategyPackageManifest]:
     manifest = make_paper_enabled_manifest()
     market_data_provider = provider or FakeMarketDataProvider()
@@ -233,6 +234,7 @@ def _build_backend(
         initial_positions=initial_positions,
         execution_policy=execution_policy,
         initial_available_cash=initial_available_cash,
+        manual_buy_blacklist=manual_buy_blacklist,
     )
     return backend, market_data_provider, manifest
 
@@ -664,6 +666,44 @@ def test_localsim_realtime_submission_persists_waiting_state_before_first_causal
     assert state.runtime_status.value == "WAITING_FOR_CAUSAL_BAR"
     assert state.sequence == 0
     assert state.last_processed_bar_time is None
+
+
+def test_localsim_inflight_buy_is_blocked_at_effective_date_without_new_economic_effects() -> None:
+    historical = _make_market_input("000001.SZ", bar_count=1)
+    provider = ObservedMarketDataProvider(inputs_by_symbol={"000001.SZ": historical})
+    tomorrow = TRADE_DATE + timedelta(days=1)
+    ban = {"symbol": "000001.SZ", "effective_from": tomorrow.isoformat(), "reason": "frozen manual ban"}
+    as_of = datetime.combine(TRADE_DATE, datetime.min.time()).replace(hour=9, minute=31)
+    backend, _, _ = _build_backend(data_source=MinuteDataSource.TDX_REALTIME, provider=provider,
+                                    manual_buy_blacklist=[ban])
+    backend.configure_execution_runtime(run_id="run_manual_ban", binding_id="binding_manual_ban")
+    intent = _buy_intent(backend)
+    backend.bind_execution_plan(plan=SimpleNamespace(plan_id="plan_manual_ban", target_trade_date=TRADE_DATE,
+        intents=(intent,), plan_payload_json={"local_sim_execution_causality": {"eligible_bar_after": as_of.isoformat()}}), as_of_time=as_of)
+    handle = backend.submit_order_intent(intent)
+    original = backend.export_execution_snapshot(handles=[handle])
+    assert original["execution_states"][0].remaining_quantity == intent.quantity
+    assert original["fills"] == ()
+    handles = backend.advance_realtime_execution(as_of_time=as_of + timedelta(days=1))
+    after = backend.export_execution_snapshot(handles=handles)
+    assert after["fills"] == () and after["cash_entries"] == ()
+    assert after["execution_states"][0].terminal_reason == "MANUAL_BUY_BLACKLIST_ACTIVE"
+    assert after["execution_states"][0].remaining_quantity == intent.quantity
+    assert backend.query_status(handle).state == "cancelled"
+
+    # The scheduler's historical recovery path keeps the original order/fill facts.
+    recovered, _, _ = _build_backend(data_source=MinuteDataSource.TDX_REALTIME, provider=provider)
+    recovered.configure_execution_runtime(run_id="run_manual_ban", binding_id="binding_manual_ban")
+    handles = recovered.terminalize_historical_residuals(plan_id="plan_manual_ban", orders=original["orders"],
+        states=original["execution_states"], residual_classifications={intent.intent_id: "SCHEDULE_RESIDUAL_AT_HISTORICAL_CLOSE"},
+        as_of_time=as_of.replace(hour=15, minute=0), cross_day_buy_blocks={intent.symbol: {"entry": ban,
+            "admission_trade_date": tomorrow.isoformat(), "binding_id": "successor", "release_id": "release",
+            "release_hash": "a" * 64}})
+    receipt = recovered.export_execution_snapshot(handles=handles)
+    assert receipt["orders"] == original["orders"]
+    assert receipt["fills"] == () and receipt["cash_entries"] == ()
+    assert receipt["execution_states"][0].terminal_reason == "MANUAL_BUY_BLACKLIST_ACTIVE"
+    assert receipt["execution_states"][0].waiting_context["cross_day_buy_block"]["admission_trade_date"] == tomorrow.isoformat()
 
 
 @pytest.mark.parametrize(("blocked_volume", "expected_reason"), [

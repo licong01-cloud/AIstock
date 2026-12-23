@@ -7,7 +7,7 @@ import {
   configRequest, createSuccessorRelease, packageLabel, profileLabel, successorBase, useControlCatalog,
 } from "@/lib/simulation/localsim/control-catalog";
 import {
-  SelectionControlsFields, selectionControlsDraft, useSelectionControls,
+  SelectionControlsFields, useSelectionControls,
 } from "@/components/trading-console/PaperIndustryBlacklistSelector";
 import { SELECTION_CONTROLS_VERSION, type SelectionControlsInput } from "@/lib/api/advisory";
 import type { LocalSimAccount, LocalSimBinding } from "@/lib/simulation/localsim/types";
@@ -16,6 +16,7 @@ import { human, READ_ERROR, safeDate } from "@/lib/simulation/localsim/workbench
 import { useLocalSimReadback } from "@/lib/simulation/localsim/use-readback";
 import { LocalSimReadbackStatus } from "../components/readback-status";
 import styles from "../localsim.module.css";
+import { PositionControlsFields, positionControlsDraft } from "../components/position-controls";
 
 export default function ConfigurePage(){
   const catalog=useControlCatalog(),readiness=useLocalSimReadback(localSimApi.readiness),scheduler=useLocalSimReadback(localSimApi.schedulerVerification);
@@ -117,9 +118,12 @@ export default function ConfigurePage(){
       </label>)}
     </div>
     {hasSelectionControls && catalog.packageId && <SelectionControlsFields
-      key={controlScope} data={selection} error={controls?.error} draft={selectionEdit} effectiveDay={successorDate}
+      key={controlScope} data={selection} error={controls?.error}
+      draft={selectionEdit ?? (selection ? positionControlsDraft(selection) : undefined)} effectiveDay={successorDate}
       onChange={value => setSelectionDraft({ scope: controlScope, value })}
     />}
+    <PositionControlsFields data={selection} draft={selectionEdit} effectiveDay={successorDate}
+      onChange={value => setSelectionDraft({ scope: controlScope, value })} />
     {selection?.profile_sha256 && <p className={styles.muted}>规则版本 {versionId} · {selection.profile_sha256}</p>}
     {unknownFeeKeys.length > 0 && <p role="alert">
       旧规则费用包含执行引擎无法识别的字段 {unknownFeeKeys.join("、")}。
@@ -143,7 +147,7 @@ export default function ConfigurePage(){
         const created = await localSimApi.createProfileVersion(profileId, profile.version, {
           ...config,
           selection_controls: !selection || selection.status === "ROLE_LOCKED" ? undefined
-            : selectionEdit ?? selectionControlsDraft(selection),
+            : selectionEdit ?? positionControlsDraft(selection),
           daily_strategy: { ...config.daily_strategy, top_k: topK },
           risk_policy: riskPolicy,
         });

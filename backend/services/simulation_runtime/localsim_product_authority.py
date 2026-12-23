@@ -165,10 +165,12 @@ class LocalSimProductAuthority:
         result["profile_sha256"] = result_identity
         return result
 
-    def require_new_release_hmm_admission(self, profile_version_id: str, *, historical: bool = False) -> None:
+    def require_new_release_hmm_admission(
+        self, profile_version_id: str, *, historical: bool = False, explicit_plan: bool = False,
+    ) -> None:
         version = self.profile_repository.get_version(profile_version_id)
         config = LocalSimRuntimeProfileConfigV1.model_validate(version.config_json)
-        if config.hmm.enabled:
+        if config.hmm.enabled and not (historical and explicit_plan and config.hmm.frozen_versions):
             self._fail(
                 "this HMM-enabled rule version lacks admission for a new release",
                 "FROZEN_DATASET_HMM_INPUT_UNCOVERED" if historical else "HMM_DAILY_ADMISSION_NOT_AVAILABLE",
@@ -184,6 +186,8 @@ class LocalSimProductAuthority:
     ) -> tuple[LocalSimRuntimeProfileConfigV1, dict[str, Any]]:
         self.require_package_identity(package_id=package_id, manifest_sha256=manifest_sha256)
         controls = config.selection_controls
+        if config.hmm.frozen_versions and uses_account_decision(self._package_record(package_id).current_manifest()):
+            self._fail("selection controls are locked by the account role contract", "SELECTION_ACCOUNT_ROLE_CONTRACT")
         if controls is not None:
             if config.canonical_pit_authority_profile is None:
                 config = LocalSimRuntimeProfileConfigRequestV1.model_validate(
@@ -192,9 +196,10 @@ class LocalSimProductAuthority:
             if uses_account_decision(self._package_record(package_id).current_manifest()):
                 self._fail("selection controls are locked by the account role contract", "SELECTION_ACCOUNT_ROLE_CONTRACT")
             controls.require_known_industries()
+            controls.require_known_manual_symbols()
             if controls.disable_hmm and config.hmm.enabled:
                 config = config.model_copy(update={"hmm": type(config.hmm)(enabled=False)})
-            if config.hmm.enabled:
+            if config.hmm.enabled and not config.hmm.frozen_versions:
                 self._fail("new HMM-enabled rules lack daily admission", "HMM_DAILY_ADMISSION_NOT_AVAILABLE")
         hmm_evidence = self._resolve_hmm(config)
         variant_config, variant_evidence = self._resolve_runtime_variant(
@@ -329,11 +334,14 @@ class LocalSimProductAuthority:
         package_id: str,
         runtime_profile_version_id: str,
         execution_policy_version_id: str | None = None,
+        planned_historical: bool = False,
     ) -> LocalSimResolvedProductAuthorityV1:
         # A new product resolves the current TWAP policy. Continuation callers supply
         # the already sealed execution-policy identity of the previous release.
         if execution_policy_version_id is None:
-            self.require_new_release_hmm_admission(runtime_profile_version_id)
+            self.require_new_release_hmm_admission(
+                runtime_profile_version_id, historical=planned_historical, explicit_plan=planned_historical,
+            )
             execution_policy_version_id = LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID
         record = self._package_record(package_id)
         return self._resolve_product(

@@ -330,12 +330,20 @@ class SimulationLifecycleOrchestrator:
         rebalance_scope = dict(package_id=runtime_release.package_id, portfolio_id=str(portfolio_id or binding.strategy_id),
                                strategy_id=binding.strategy_id, trade_date=selection_evidence.target_trade_date,
                                current_positions=current_positions or {})
+        position_controls = None
         if account_decision_plan is None:
             targets = self.target_service.build_target_positions(
                 selection_evidence=selection_evidence, signal_snapshot=signal_snapshot, runtime_release=runtime_release,
                 binding=binding, total_equity=target_total_equity if target_total_equity is not None else binding.capital_allocation,
                 top_k=top_k, manifest=manifest, current_positions=current_positions or {}, current_prices=current_prices or {},
             )
+            if binding.broker_backend == SimulationBrokerBackend.LOCAL_SIM:
+                from .localsim_position_controls import apply_localsim_position_controls
+
+                targets, position_controls = apply_localsim_position_controls(
+                    release=runtime_release, evidence=selection_evidence, targets=targets,
+                    positions=current_positions or {}, candidates=signal_snapshot.candidates,
+                )
             rebalance = self.rebalance_service.build_order_intents(
                 **rebalance_scope, target_positions=targets, current_prices=current_prices or {},
                 pre_trade_tradability=pre_trade_tradability,
@@ -345,6 +353,18 @@ class SimulationLifecycleOrchestrator:
             rebalance = self.rebalance_service.compile_account_orders(
                 **rebalance_scope, plan=account_decision_plan, pre_trade_tradability=pre_trade_tradability or {},
             )
+        if position_controls is not None:
+            by_symbol = {decision.symbol: decision for decision in rebalance.trading_rule_decisions if decision.side.value == "SELL"}
+            for forced in position_controls["st_force_exit_targets"]:
+                decision = by_symbol.get(forced["symbol"])
+                forced.update({
+                    "intent_quantity": decision.legal_quantity if decision is not None else 0,
+                    "unemitted_quantity": forced["current_quantity"] - (decision.legal_quantity if decision is not None else 0),
+                    "trading_rule_reason_code": decision.reason_code if decision is not None else "NO_ORDER_INTENT",
+                    "execution_status": "PENDING_EXECUTION" if decision is not None and decision.legal_quantity else "NOT_EMITTED",
+                    **({"filled_quantity": 0, "remaining_exit_quantity": forced["current_quantity"]}
+                       if decision is None or not decision.legal_quantity else {}),
+                })
         self.repository.update_simulation_daily_run(
             run.run_id,
             status=SimulationDailyRunStatus.PLANNING_EXECUTION,
@@ -359,6 +379,7 @@ class SimulationLifecycleOrchestrator:
                     target_equity_context=target_equity_context,
                 ),
                 "last_stage": "PLANNING_EXECUTION",
+                **({"position_controls": position_controls} if position_controls is not None else {}),
                 **({"native_account_decision": {"inputs_sha256": account_inputs_sha256,
                                                 "plan": asdict(account_decision_plan)}}
                    if account_decision_plan is not None else {}),
@@ -660,6 +681,15 @@ class SimulationLifecycleOrchestrator:
             as_of_time=as_of_time,
             local_broker=local_broker,
         )
+        if binding.broker_backend == SimulationBrokerBackend.LOCAL_SIM:
+            from .localsim_position_controls import require_buy_intents_admitted
+
+            release = self.repository.get_strategy_runtime_release(binding.release_id)
+            try:
+                require_buy_intents_admitted(release=release, trade_date=plan.target_trade_date, intents=plan.intents)
+            except RuntimeConfigInvalidError as exc:
+                self.mark_submit_failure(run=run, stage="MANUAL_BUY_BLACKLIST_ACTIVE", exc=exc)
+                raise
         run = self.repository.update_simulation_daily_run(
             run.run_id,
             status=SimulationDailyRunStatus.SUBMITTING,

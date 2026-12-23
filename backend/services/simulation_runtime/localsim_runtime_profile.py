@@ -8,7 +8,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
-from backend.services.selection_center.runtime_profile import SELECTION_CONTROLS_VERSION, SelectionControlsInput
+from backend.services.selection_center.runtime_profile import (
+    SELECTION_CONTROLS_VERSION, FrozenHMMVersionRef, ManualBuyBlacklistEntry, SelectionControlsInput,
+)
 from backend.services.selection_center.canonical_pit_runtime import (
     CANONICAL_PIT_RUNTIME_PROFILE_KEY,
     validate_canonical_pit_runtime_profile,
@@ -61,13 +63,21 @@ class LocalSimHmmConfigV1(BaseModel):
     model_version: str | None = None
     preset: str | None = None
     state_mapping: dict[str, Any] = Field(default_factory=dict)
+    frozen_versions: list[FrozenHMMVersionRef] | None = Field(default=None, min_length=1)
+
+    @model_serializer(mode="wrap")
+    def _preserve_legacy_hmm(self, handler):
+        result = handler(self)
+        if self.frozen_versions is None:
+            result.pop("frozen_versions", None)
+        return result
 
     @model_validator(mode="after")
     def _enabled_identity_is_complete(self) -> "LocalSimHmmConfigV1":
         identities = tuple(str(value or "").strip() for value in (self.snapshot_id, self.model_version, self.preset))
         if self.enabled and any(not value for value in identities):
             raise ValueError("enabled HMM requires snapshot_id, model_version, and preset")
-        if not self.enabled and any(value for value in identities):
+        if not self.enabled and (any(value for value in identities) or self.frozen_versions is not None):
             raise ValueError("disabled HMM cannot retain an active snapshot, model version, or preset")
         return self
 
@@ -82,7 +92,7 @@ class _LocalSimPitProfile(BaseModel):
         payload = handler(self)
         if self.canonical_pit_authority_profile is None:
             payload.pop(CANONICAL_PIT_RUNTIME_PROFILE_KEY, None)
-        for field_name in ("selection_controls_version", "selection_controls"):
+        for field_name in ("selection_controls_version", "selection_controls", "manual_buy_blacklist", "st_force_exit"):
             if payload.get(field_name) is None:
                 payload.pop(field_name, None)
         return payload
@@ -109,6 +119,8 @@ class LocalSimRuntimeProfileConfigV1(_LocalSimPitProfile):
     runtime_variant_hash: str | None = None
     runtime_variant_materialized_config: dict[str, Any] | None = None
     selection_controls_version: Literal["selection_runtime_controls_v1"] | None = None
+    manual_buy_blacklist: list[ManualBuyBlacklistEntry] | None = None
+    st_force_exit: bool | None = None
     notes: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -172,6 +184,8 @@ class LocalSimRuntimeProfileConfigRequestV1(_LocalSimPitProfile):
             hmm=self.hmm,
             risk_policy=controls.selection_risk(self.risk_policy) if controls else self.risk_policy,
             selection_controls_version=SELECTION_CONTROLS_VERSION if controls else None,
+            manual_buy_blacklist=controls.manual_buy_blacklist if controls else None,
+            st_force_exit=controls.st_force_exit if controls else None,
             fee_policy=self.fee_policy,
             runtime_variant_id=self.runtime_variant_id,
             runtime_variant_hash=self.runtime_variant_hash,

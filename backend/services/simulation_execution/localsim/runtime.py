@@ -175,6 +175,7 @@ class LocalSimBackend(BrokerBackend):
         historical_suspension_provider: Any | None = None,
         frozen_research_inputs: bool = False,
         causal_historical_replay: bool = False,
+        manual_buy_blacklist: Iterable[Mapping[str, Any]] | None = None,
     ) -> None:
         if not portfolio_id:
             raise ValueError("portfolio_id is required")
@@ -200,6 +201,9 @@ class LocalSimBackend(BrokerBackend):
             execution_policy=execution_policy,
         )
         self._data_source = data_source
+        from backend.services.selection_center.runtime_profile import SelectionPhase2Fields
+
+        self._position_controls = SelectionPhase2Fields(manual_buy_blacklist=list(manual_buy_blacklist)) if manual_buy_blacklist is not None else None
         from .timing import ALGO_CODE as timing_algo_code
 
         timing_selected = self._execution_policy["algo_code"] == timing_algo_code
@@ -541,6 +545,7 @@ class LocalSimBackend(BrokerBackend):
         states: Iterable[LocalSimExecutionStateV1],
         residual_classifications: Mapping[str, str],
         as_of_time: datetime,
+        cross_day_buy_blocks: Mapping[str, Any] | None = None,
     ) -> tuple[OrderHandle, ...]:
         """Close an exact prior-day durable generation without replaying market data.
 
@@ -600,6 +605,19 @@ class LocalSimBackend(BrokerBackend):
                 },
             )
 
+        if cross_day_buy_blocks:
+            from backend.services.selection_center.runtime_profile import ManualBuyBlacklistEntry
+
+            for symbol, block in cross_day_buy_blocks.items():
+                entry = ManualBuyBlacklistEntry.model_validate(block["entry"])
+                admission_day = date.fromisoformat(block["admission_trade_date"])
+                if (entry.symbol != symbol or admission_day <= as_of_time.date()
+                        or entry.effective_from > admission_day.isoformat()
+                        or (entry.effective_to and entry.effective_to <= admission_day.isoformat())
+                        or not all(block.get(key) for key in ("binding_id", "release_id", "release_hash"))):
+                    raise BrokerSubmitError("LocalSim cross-day manual blacklist evidence is invalid",
+                                            context={"reason_code": "LOCALSIM_BLACKLIST_BINDING_CONFLICT"})
+
         with self._lock:
             if self._batch_snapshot is not None or self._bound_plan_id not in {None, exact_plan_id}:
                 raise BrokerSubmitError(
@@ -626,15 +644,17 @@ class LocalSimBackend(BrokerBackend):
                 handle = self.restore_execution_state(order=order, state=state)
                 record = self._records[handle.handle_id]
                 if not state.is_terminal:
+                    block = (cross_day_buy_blocks or {}).get(state.symbol) if state.side == OrderSide.BUY else None
                     sequence = state.sequence + 1
                     payload = state.model_dump(mode="python")
                     payload.update(
                         {
                             "runtime_status": LocalSimExecutionRuntimeStatus.EXPIRED_WITH_RESIDUAL,
-                            "terminal_reason": "HISTORICAL_MARKET_SESSION_CLOSED_WITH_REMAINING_QUANTITY",
+                            "terminal_reason": "MANUAL_BUY_BLACKLIST_ACTIVE" if block else "HISTORICAL_MARKET_SESSION_CLOSED_WITH_REMAINING_QUANTITY",
                             "residual_classification": residual_classifications[intent_id],
                             "waiting_reason_code": None,
-                            "waiting_context": None,
+                            "waiting_context": {"cross_day_buy_block": block,
+                                                "prior_session_reason": "HISTORICAL_MARKET_SESSION_CLOSED_WITH_REMAINING_QUANTITY"} if block else None,
                             "sequence": sequence,
                             "idempotency_key": canonical_json_sha256(
                                 [
@@ -643,6 +663,7 @@ class LocalSimBackend(BrokerBackend):
                                     sequence,
                                     "HISTORICAL_EXPIRED_WITH_RESIDUAL",
                                     residual_classifications[intent_id],
+                                    *([block] if block else []),
                                 ]
                             ),
                             "state_hash": "",
@@ -675,6 +696,10 @@ class LocalSimBackend(BrokerBackend):
                 for record in self._records.values()
                 if record.execution_state is not None and not record.execution_state.is_terminal
             )
+        blocks = self._position_controls.manual_buy_blocks(as_of_time.date()) if self._position_controls else {}
+        blocked_handles = {record.handle.handle_id: blocks[record.order.symbol] for record in active_records
+                           if record.order.side == OrderSide.BUY and record.order.symbol in blocks}
+        active_records = tuple(record for record in active_records if record.handle.handle_id not in blocked_handles)
         trade_dates = {record.execution_state.trade_date for record in active_records}
         if len(trade_dates) > 1:
             raise BrokerSubmitError(
@@ -719,6 +744,12 @@ class LocalSimBackend(BrokerBackend):
                             },
                         )
                     if state.is_terminal:
+                        handles.append(record.handle)
+                        continue
+                    if record.handle.handle_id in blocked_handles:
+                        self.cancel(record.handle, reason_code="MANUAL_BUY_BLACKLIST_ACTIVE",
+                                    reason_context={"entry": blocked_handles[record.handle.handle_id],
+                                                    "admission_trade_date": as_of_time.date().isoformat()})
                         handles.append(record.handle)
                         continue
                     try:
@@ -1038,6 +1069,11 @@ class LocalSimBackend(BrokerBackend):
                     "backend_package_id": self._package_id,
                 },
             )
+        if self._position_controls is not None and intent.side == OrderSide.BUY:
+            blocks = self._position_controls.manual_buy_blocks(intent.target_trade_date)
+            if intent.symbol in blocks:
+                raise BrokerSubmitError("LocalSim BUY is blocked by the frozen manual blacklist",
+                                        context={"reason_code": "MANUAL_BUY_BLACKLIST_ACTIVE", "entry": blocks[intent.symbol]})
         with self._lock:
             if intent.intent_id in self._intent_index:
                 raise BrokerSubmitError(
@@ -1346,14 +1382,15 @@ class LocalSimBackend(BrokerBackend):
                 self._dispatch_fill(event)
         return handle
 
-    def cancel(self, handle: OrderHandle) -> CancelAck:
+    def cancel(self, handle: OrderHandle, *, reason_code: str = "USER_CANCELLED",
+               reason_context: Mapping[str, Any] | None = None) -> CancelAck:
         self._ensure_alive()
         with self._lock:
             timing = getattr(self, "_timing_executions", {}).get(handle.handle_id)
             if timing is not None:
                 accepted = timing.order.status not in {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED}
                 if accepted:
-                    timing.cancel("USER_CANCELLED")
+                    timing.cancel(reason_code)
                 return CancelAck(handle_id=handle.handle_id, accepted=accepted,
                                  reason="user_cancel" if accepted else "order already terminal")
             record = self._records.get(handle.handle_id)
@@ -1371,7 +1408,7 @@ class LocalSimBackend(BrokerBackend):
             # Synchronous matching means the only non-terminal state is
             # ``partial_filled``. Cancel the OMS order and update status.
             try:
-                cancelled_order, event = self._oms.cancel_order(record.order, "user_cancel")
+                cancelled_order, event = self._oms.cancel_order(record.order, "user_cancel" if reason_code == "USER_CANCELLED" else reason_code)
             except InvalidStateTransitionError as exc:
                 raise BrokerSubmitError(
                     "OMS rejected cancel",
@@ -1402,10 +1439,12 @@ class LocalSimBackend(BrokerBackend):
                     {
                         "order_status": cancelled_order.status.value,
                         "runtime_status": LocalSimExecutionRuntimeStatus.CANCELLED,
-                        "terminal_reason": "USER_CANCELLED",
+                        "terminal_reason": reason_code,
+                        **({"waiting_reason_code": None, "waiting_context": dict(reason_context)} if reason_context else {}),
                         "sequence": sequence,
                         "idempotency_key": canonical_json_sha256(
-                            ["localsim_state_transition_v1", state.state_id, sequence, "CANCELLED"]
+                            ["localsim_state_transition_v1", state.state_id, sequence, "CANCELLED",
+                             *([reason_code, reason_context] if reason_code != "USER_CANCELLED" else [])]
                         ),
                         "state_hash": "",
                         "updated_at": datetime.now(UTC),
@@ -1415,7 +1454,7 @@ class LocalSimBackend(BrokerBackend):
             return CancelAck(
                 handle_id=handle.handle_id,
                 accepted=True,
-                reason="user_cancel",
+                reason="user_cancel" if reason_code == "USER_CANCELLED" else reason_code,
             )
 
     def query_status(self, handle: OrderHandle) -> OrderHandleStatus:

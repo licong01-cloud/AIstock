@@ -541,3 +541,36 @@ def _date_value(value: Any) -> date:
     if isinstance(value, date):
         return value
     return date.fromisoformat(str(value)[:10])
+
+
+def require_frozen_hmm_preparation_receipt(*, metadata: Mapping[str, Any], cutoff: date,
+                                            decision_date: date, target_date: date, frozen_versions=()) -> dict[str, Any]:
+    """Verify an already consumed frozen HMM receipt against its prepared day and binding."""
+    proof = metadata.get("frozen_pit_admission")
+    from backend.services.selection_center.hmm_overlay_contract import validate_frozen_hmm_pit_clocks
+
+    requested = {"cutoff": cutoff.isoformat(), "decision_date": decision_date.isoformat(),
+                 "target_date": target_date.isoformat()}
+    if not isinstance(proof, Mapping) or proof.get("status") != "ADMITTED" or any(
+        proof.get(key) != expected for key, expected in requested.items()
+    ):
+        raise ValueError("HMM frozen PIT receipt differs from requested C/D/T")
+    fields = ("as_of_trade_date", "effective_trade_date", "coefficient_trade_date",
+              "training_information_cutoff", "available_at", "input_data_max_dates")
+    if any(metadata.get(field) != proof.get(field) for field in fields):
+        raise ValueError("HMM frozen PIT receipt conflicts with prepared metadata")
+    if frozen_versions and (not proof.get("snapshot_trained_at") or
+                            metadata.get("snapshot_trained_at") != proof.get("snapshot_trained_at")):
+        raise ValueError("HMM frozen PIT receipt lacks the exact training completion clock")
+    if frozen_versions:
+        matches = [version for version in frozen_versions
+                   if version.source == proof.get("source") and version.asset_id == proof.get("asset_id")
+                   and version.snapshot_id == proof.get("model_snapshot_id")
+                   and version.model_sha256 == proof.get("model_sha256")
+                   and version.coefficient_sha256 == proof.get("coefficient_sha256")
+                   and version.effective_from <= requested["target_date"] <= version.effective_to]
+        if len(matches) != 1:
+            raise ValueError("HMM frozen PIT receipt differs from the bound asset version")
+    validate_frozen_hmm_pit_clocks(proof, proof.get("input_data_max_dates"), cutoff=cutoff,
+                                    decision_date=decision_date, target_date=target_date)
+    return dict(proof)

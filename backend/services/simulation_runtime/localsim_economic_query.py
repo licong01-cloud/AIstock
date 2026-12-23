@@ -75,7 +75,19 @@ class LocalSimEconomicQueryService:
                         limit,
                     ),
                 )
-                return [dict(row) for row in cur.fetchall()]
+                rows = [dict(row) for row in cur.fetchall()]
+                for row in rows:
+                    payload = row.get("evidence") or {}
+                    if ((payload.get("position_controls") or {}).get("st_force_exit_targets")
+                            and payload.get("local_sim_projection_outbox_v1") is not None):
+                        from backend.services.paper_trading_v2.repository import PaperTradingV2Repository
+                        from .localsim_position_controls import read_committed_st_exit_execution
+
+                        cur.execute("SELECT * FROM paper_v2.orders WHERE run_id = %s AND portfolio_id = %s",
+                                    (row["run_id"], scope.ledger_scope_id))
+                        orders = [PaperTradingV2Repository._order_from_row(dict(order)) for order in cur.fetchall()]
+                        row["evidence"] = {**payload, "st_force_exit_execution": read_committed_st_exit_execution(payload, orders)}
+                return rows
 
     def ledger(self, account_id: str, *, limit: int = 200) -> dict[str, Any]:
         scope = self.repository.resolve_ledger_scope_for_account(account_id)

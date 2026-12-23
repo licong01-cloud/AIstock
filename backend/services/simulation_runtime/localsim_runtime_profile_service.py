@@ -86,6 +86,34 @@ class LocalSimRuntimeProfileService:
     ) -> tuple[LocalSimRuntimeProfileV1, LocalSimRuntimeProfileVersionV1]:
         profile = self.repository.get_profile(profile_id)
         requested = LocalSimRuntimeProfileConfigRequestV1.model_validate(config_json)
+        previous = None
+        before = None
+        predecessor_no = expected_profile_version - 1
+        while predecessor_no > 0:
+            page = self.repository.list_versions(profile_id=profile_id, before=before, limit=100)
+            previous = next((version for version in page if version.version_no == predecessor_no), None)
+            if previous is not None or len(page) < 100:
+                break
+            before = (page[-1].created_at, page[-1].profile_version_id)
+        if previous is not None:
+            source = LocalSimRuntimeProfileConfigV1.model_validate(previous.config_json)
+            if source.manual_buy_blacklist is not None or source.st_force_exit is not None:
+                from backend.services.selection_center.runtime_profile import SelectionControlsInput
+
+                controls = requested.selection_controls
+                if controls is None:
+                    # A legacy client can edit its existing risk/daily-strategy
+                    # fields without accidentally clearing newer dated controls.
+                    raw_risk = requested.risk_policy
+                    actions = raw_risk.get("hard_actions", ["block_buy"])
+                    controls = SelectionControlsInput(
+                        industry_blacklist=list(requested.daily_strategy.industry_filters) + list(requested.daily_strategy.sector_filters),
+                        st_block_buy=bool(raw_risk.get("enabled") and "st_pit" in raw_risk.get("providers", ["st_pit"])
+                                          and "block_buy" in actions),
+                    )
+                controls = controls.model_copy(update={key: getattr(source, key)
+                    for key in ("manual_buy_blacklist", "st_force_exit") if getattr(controls, key) is None})
+                requested = requested.model_copy(update={"selection_controls": controls})
         try:
             materialized, evidence = self.authority.validate_and_materialize_config(
                 package_id=profile.package_id,

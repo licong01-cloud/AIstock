@@ -141,6 +141,35 @@ def test_profile_and_version_are_package_scoped_append_only_and_idempotent() -> 
     assert len(repository.versions) == 1
 
 
+def test_phase2_successor_inherits_only_unspecified_controls_and_exact_retry_uses_original_predecessor():
+    service, repository = _service()
+    profile = service.create_profile(package_id="pkg_alpha", manifest_sha256="a" * 64,
+                                     profile_name="Phase 2", created_by="test")
+    initial_payload = _config()
+    initial_payload["selection_controls"] = {"industry_blacklist": [], "st_block_buy": False,
+        "manual_buy_blacklist": [{"symbol": "000001.SZ", "effective_from": "2025-12-01", "reason": "review"}],
+        "st_force_exit": True}
+    updated, initial = service.create_version(profile_id=profile.profile_id, expected_profile_version=1,
+                                               config_json=initial_payload, created_by="test")
+    partial = _config()
+    partial["notes"] = "edit only phase1 settings"
+    partial["selection_controls"] = {"industry_blacklist": [], "st_block_buy": True}
+    updated, successor = service.create_version(profile_id=profile.profile_id, expected_profile_version=updated.version,
+                                                 config_json=partial, created_by="test")
+    assert successor.config_json["manual_buy_blacklist"] == initial.config_json["manual_buy_blacklist"]
+    assert successor.config_json["st_force_exit"] is True
+    cleared = _config()
+    cleared["selection_controls"] = {"industry_blacklist": [], "st_block_buy": True,
+                                    "manual_buy_blacklist": [], "st_force_exit": False}
+    updated, final = service.create_version(profile_id=profile.profile_id, expected_profile_version=updated.version,
+                                             config_json=cleared, created_by="test")
+    assert final.config_json["manual_buy_blacklist"] == [] and final.config_json["st_force_exit"] is False
+    _, retried = service.create_version(profile_id=profile.profile_id, expected_profile_version=2,
+                                         config_json=partial, created_by="test")
+    assert retried.profile_version_id == successor.profile_version_id
+    assert len(repository.versions) == 3
+
+
 def test_profile_version_cas_and_retirement_fail_closed_without_partial_append() -> None:
     service, repository = _service()
     profile = service.create_profile(

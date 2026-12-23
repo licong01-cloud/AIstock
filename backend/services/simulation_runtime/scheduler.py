@@ -1593,6 +1593,7 @@ class ProductionSimulationRunContextProvider:
         try:
             from backend.services.simulation_execution.localsim import LocalSimBackend
             from .localsim_native_context import LocalSimNativeAccountContext, fee_model_from_localsim_profile
+            from .localsim_position_controls import release_manual_buy_blacklist
 
             data_source = self._resolve_local_sim_market_data_source(
                 portfolio=portfolio,
@@ -1612,6 +1613,7 @@ class ProductionSimulationRunContextProvider:
                 fee_model=fee_model_from_localsim_profile(portfolio.profile)
                 if isinstance(portfolio, LocalSimNativeAccountContext)
                 else None,
+                manual_buy_blacklist=release_manual_buy_blacklist(runtime_release),
             )
         except (DataUnavailableError, RuntimeConfigInvalidError):
             raise
@@ -7561,6 +7563,33 @@ class SimulationLifecycleScheduler:
         )
         return terminalized
 
+    def _cross_day_localsim_buy_blocks(self, *, binding, release, trade_date: date) -> dict[str, Any]:
+        from .localsim_native_context import is_native_account_binding
+        from .localsim_position_controls import release_manual_buy_blacklist
+        from backend.services.selection_center.runtime_profile import SelectionPhase2Fields
+
+        # The old run remains bound to its original release. Only its carry to
+        # a later session consults the account's then-effective successor.
+        if is_native_account_binding(binding):
+            current = [row for row in self.repository.list_simulation_release_bindings(
+                strategy_id=binding.strategy_id, broker_backend=SimulationBrokerBackend.LOCAL_SIM,
+                approval_states=DEFAULT_SCHEDULER_SIM_BINDING_STATES, active_on=trade_date,
+            ) if row.broker_account_id == binding.broker_account_id]
+            if len(current) > 1:
+                raise DataUnavailableError("LocalSim cross-day blacklist binding is ambiguous",
+                                           context={"reason_code": "LOCALSIM_BLACKLIST_BINDING_CONFLICT"})
+            if current:
+                binding = current[0]
+                release = self.repository.get_strategy_runtime_release(binding.release_id)
+                if release.release_hash != binding.release_hash:
+                    raise DataUnavailableError("LocalSim cross-day blacklist release identity differs")
+        rows = release_manual_buy_blacklist(release)
+        controls = SelectionPhase2Fields(manual_buy_blacklist=rows)
+        return {symbol: {"entry": entry, "admission_trade_date": trade_date.isoformat(),
+                         "binding_id": binding.binding_id, "release_id": release.release_id,
+                         "release_hash": release.release_hash}
+                for symbol, entry in controls.manual_buy_blocks(trade_date).items()}
+
     def _recover_historical_failed_localsim_active_generation(
         self,
         *,
@@ -7648,6 +7677,9 @@ class SimulationLifecycleScheduler:
             for item in historical_residual["residual_orders"]
             if str(item["intent_id"]) in active_intent_ids
         }
+        cross_day_buy_blocks = self._cross_day_localsim_buy_blocks(
+            binding=binding, release=runtime_release, trade_date=scheduler_trade_date,
+        )
         broker = context.local_broker
         configure = getattr(broker, "configure_execution_runtime", None)
         terminalize = getattr(broker, "terminalize_historical_residuals", None)
@@ -7677,6 +7709,7 @@ class SimulationLifecycleScheduler:
                     states=states,
                     residual_classifications=classifications,
                     as_of_time=recovery_as_of,
+                    **({"cross_day_buy_blocks": cross_day_buy_blocks} if cross_day_buy_blocks else {}),
                 )
             )
             raw_snapshot = exporter(handles=handles)
@@ -12660,12 +12693,26 @@ class SimulationLifecycleScheduler:
         execution: SimulationExecutionResult,
         context: SimulationRunContext,
     ) -> LocalSimPersistenceResult | None:
-        return self._local_sim_persistence_coordinator().persist_execution_result(
+        result = self._local_sim_persistence_coordinator().persist_execution_result(
             binding=binding,
             run=run,
             execution=execution,
             context=context,
         )
+        controls = run.run_payload_json.get("position_controls") or {}
+        if (result is not None and result.economic_receipt_id
+                and controls.get("st_force_exit_targets")):
+            from .localsim_position_controls import read_committed_st_exit_execution
+
+            latest = self.repository.get_simulation_daily_run(run.run_id)
+            paper_repository = self._paper_repository_for_local_sim(binding=binding, run=run, context=context)
+            evidence = read_committed_st_exit_execution(latest.run_payload_json, paper_repository.list_orders_for_run(run.run_id))
+            if evidence is None or evidence["economic_receipt_id"] != result.economic_receipt_id:
+                raise DataUnavailableError("ST exit projection has no matching economic receipt")
+            self.repository.update_simulation_daily_run(
+                run.run_id, status=latest.status, payload_patch={"st_force_exit_execution": evidence},
+            )
+        return result
 
     @staticmethod
     def _local_sim_json_value(value: Any, *, path: str = "$") -> Any:

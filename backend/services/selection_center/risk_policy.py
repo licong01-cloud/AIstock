@@ -80,6 +80,89 @@ class RiskDecision(BaseModel):
         return min(left, right)
 
 
+def confirmed_st_exit_decisions(
+    *, symbols: list[str], trade_date: date, cutoff_date: date,
+    profile: RuntimeRiskPolicyProfile, conn_factory=get_conn,
+    event_loader=None, eligibility_provider=None,
+) -> dict[str, RiskDecision]:
+    """Resolve explicit ST events using the very same canonical PIT authority.
+
+    Absence from the eligible universe alone can also mean IPO/delist or
+    missing evidence. It is never proof that a holding became ST.
+    """
+    if not symbols:
+        return {}
+    if cutoff_date >= trade_date or profile.canonical_pit_runtime_lease is None:
+        raise DataUnavailableError("ST exit requires a frozen PIT lease and prior data cutoff",
+                                   context={"reason_code": "ST_FORCE_EXIT_PIT_UNAVAILABLE"})
+    lease = SelectionPitRuntimeLease.from_mapping(profile.canonical_pit_runtime_lease)
+    lease.require_trade_date(cutoff_date)
+    requested = sorted(set(symbols))
+    if event_loader is None:
+        def event_loader():
+            with conn_factory() as conn, conn.cursor() as cur:
+                cur.execute("""
+                    SELECT ts_code, event_kind, action_date, source_pub_date, metadata
+                    FROM market.stock_universe_pit_events
+                    WHERE universe_key=%s AND rule_version=%s AND ts_code=ANY(%s)
+                      AND event_kind IN ('st_negative','st_restore') AND action_date<=%s
+                """, (lease.universe_key, lease.rule_version, requested, trade_date))
+                return cur.fetchall()
+    try:
+        events = []
+        for symbol, kind, action_date, published, metadata in event_loader():
+            known = published
+            if known is None and isinstance(metadata, dict) and metadata.get("known_date"):
+                known = date.fromisoformat(metadata["known_date"])
+            if (symbol not in requested or kind not in {"st_negative", "st_restore"}
+                    or type(known) is not date or type(action_date) is not date or action_date > trade_date):
+                raise ValueError("invalid canonical ST event identity or clock")
+            if known <= cutoff_date:
+                events.append((symbol, action_date, known, kind))
+        latest = {}
+        for symbol, action_date, known, kind in sorted(
+            events, key=lambda row: (row[1], row[3] == "st_restore", row[2])
+        ):
+            latest[symbol] = {
+                "source_table": "market.stock_universe_pit_events",
+                "event_kind": kind,
+                "action_date": action_date.isoformat(),
+                "known_date": known.isoformat(),
+                "universe_key": lease.universe_key,
+                "rule_version": lease.rule_version,
+                "authority_id": lease.authority_id,
+            }
+        risk_profile = profile.model_copy(update={"canonical_pit_observation_date": cutoff_date})
+        eligibility = (eligibility_provider or StPitRiskDecisionProvider(conn_factory=conn_factory)).evaluate(
+            symbols=requested, trade_date=trade_date, profile=risk_profile,
+        )
+        missing = [symbol for symbol in requested if symbol not in eligibility or (
+            symbol not in latest and "st_pit_not_eligible" in eligibility[symbol].reason_codes
+        )]
+        if missing:
+            raise DataUnavailableError("ST exit lacks explicit event evidence for ineligible holdings",
+                                       context={"reason_code": "ST_FORCE_EXIT_PIT_UNAVAILABLE", "symbols": missing})
+        conflicting = [symbol for symbol, event in latest.items()
+                       if event["event_kind"] == "st_negative" and "st_pit_not_eligible" not in eligibility[symbol].reason_codes]
+        if conflicting:
+            raise DataUnavailableError("ST exit event conflicts with canonical PIT qualification",
+                                       context={"reason_code": "ST_FORCE_EXIT_PIT_UNAVAILABLE", "symbols": conflicting})
+    except DataUnavailableError:
+        raise
+    except Exception as exc:
+        raise DataUnavailableError("ST exit event evidence is unavailable",
+                                   context={"reason_code": "ST_FORCE_EXIT_PIT_UNAVAILABLE"}) from exc
+    return {
+        symbol: RiskDecision(
+            symbol=symbol, can_buy=False, force_exit=True, sell_only=True,
+            position_target_override=0, reason_codes=["ST_FORCE_EXIT_CONFIRMED"],
+            source_events=[event],
+        )
+        for symbol, event in latest.items()
+        if event["event_kind"] == "st_negative"
+    }
+
+
 class RiskDecisionProvider(Protocol):
     def evaluate(
         self,

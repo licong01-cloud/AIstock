@@ -322,12 +322,17 @@ def test_stop_loss_take_profit_time_stop_and_metrics() -> None:
     assert taken.metrics["win_rate"] == 1.0
 
     third = _program(service, target_count=1, time_stop_days=1)
-    service.run_review(third.program_id, trade_date=date(2026, 6, 1), candidates=[_candidate("000003.SZ", 1, 10)], preview=False)
+    # Time-stop liquidation belongs to the sealed legacy recommendation policy.
+    # Current signal policy intentionally retains the holding and emits review due.
+    legacy = replace(third, recommendation_policy_version="advisory_recommendation_legacy_v1")
+    service.run_review(third.program_id, trade_date=date(2026, 6, 1), candidates=[_candidate("000003.SZ", 1, 10)],
+                       program_override=legacy, preview=False)
     timed = service.run_review(
         third.program_id,
         trade_date=date(2026, 6, 2),
         candidates=[_candidate("000003.SZ", 1, 10.2)],
         market_by_symbol={"000003.SZ": {"next_open_executable": 10.2, "mark_price": 10.2}},
+        program_override=legacy,
         preview=False,
     )
     assert any(row.exit_reason == EXIT_TIME_STOP for row in timed.active_pool)
@@ -342,6 +347,7 @@ def test_next_open_basis_does_not_fallback_to_reference_or_mark_price() -> None:
         trade_date=date(2026, 6, 1),
         candidates=[{"symbol": "000001.SZ", "rank": 1, "reference_price": 10}],
         market_by_symbol={"000001.SZ": {"mark_price": 10}},
+        program_override=replace(program, recommendation_policy_version="advisory_recommendation_legacy_v1"),
         preview=False,
     )
 

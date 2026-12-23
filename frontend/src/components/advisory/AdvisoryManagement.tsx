@@ -37,8 +37,9 @@ import { HistoricalRangeResearchView } from "@/app/paper-v2/advisory/historical-
 import { EconomicEntryValueCard } from "@/components/advisory/EconomicEntryValueCard";
 import { SectorEntryPriceCard } from "@/components/advisory/SectorEntryPriceCard";
 import {
-  SelectionControlsFields, selectionControlsDraft, useSelectionControls,
+  SelectionControlsFields, useSelectionControls,
 } from "@/components/trading-console/PaperIndustryBlacklistSelector";
+import { PositionControlsFields, positionControlsDraft } from "@/app/simulation/localsim/components/position-controls";
 
 type SortDirection = "asc" | "desc";
 type ActivePoolSortKey =
@@ -1200,7 +1201,7 @@ function AdvisoryPageContent() {
         package_weights: { [packageIds[0]]: 1 },
         universe_selection: selectedUniverse,
         selection_controls: !controls || controls.status === "ROLE_LOCKED" ? undefined
-          : createSelectionDraft?.packageId === packageIds[0] ? createSelectionDraft.value : selectionControlsDraft(controls),
+          : createSelectionDraft?.packageId === packageIds[0] ? createSelectionDraft.value : positionControlsDraft(controls),
         status: "ENABLED",
       });
       await refreshAll(program.program_id);
@@ -1380,7 +1381,7 @@ function AdvisoryPageContent() {
         throw new Error("生效绑定已变化，请重新读取后编辑");
       }
       if (controls && controls.status !== "ROLE_LOCKED") {
-        binding.selection_controls = draft.selectionControls ?? selectionControlsDraft(controls);
+        binding.selection_controls = draft.selectionControls ?? positionControlsDraft(controls);
       }
       const preflight = await advisoryApi.deliveryPreflight({
         package_id: packageId,
@@ -1796,9 +1797,12 @@ function AdvisoryPageContent() {
         </div>
         {hasSelectionControls && editControlsPackage && <SelectionControlsFields
           key={`${program.program_id}:${editControlsPackage}:${draft.activeBindingVersionId}`}
-          data={editControls?.value} error={editControls?.error} draft={draft.selectionControls}
+          data={editControls?.value} error={editControls?.error}
+          draft={draft.selectionControls ?? (editControls?.value ? positionControlsDraft(editControls.value) : undefined)}
           onChange={selectionControls => setProgramStrategyDraft(program.program_id, current => ({ ...current, selectionControls }))}
         />}
+        {hasSelectionControls && <PositionControlsFields data={editControls?.value} draft={draft.selectionControls}
+          onChange={selectionControls => setProgramStrategyDraft(program.program_id, current => ({ ...current, selectionControls }))} />}
         <div className="pv2-row-actions" style={{ marginTop: 10 }}>
           <button
             className="pv2-button"
@@ -2005,9 +2009,13 @@ function AdvisoryPageContent() {
         </div>
         {hasSelectionControls && createControlsPackage && <SelectionControlsFields key={createControlsPackage}
           data={createControls?.value} error={createControls?.error}
-          draft={createSelectionDraft?.packageId === createControlsPackage ? createSelectionDraft.value : undefined}
+          draft={createSelectionDraft?.packageId === createControlsPackage ? createSelectionDraft.value
+            : createControls?.value ? positionControlsDraft(createControls.value) : undefined}
           onChange={value => setCreateSelectionDraft({ packageId: createControlsPackage, value })}
         />}
+        {hasSelectionControls && <PositionControlsFields data={createControls?.value}
+          draft={createSelectionDraft?.packageId === createControlsPackage ? createSelectionDraft.value : undefined}
+          onChange={value => setCreateSelectionDraft({ packageId: createControlsPackage, value })} />}
         <div className="pv2-form-grid">
           <label className="pv2-field">任务名称<input className="pv2-input" value={programName} onChange={(event) => setProgramName(event.target.value)} /></label>
           <label className="pv2-field">目标数量<input className="pv2-input" data-testid="advisory-target-count" type="number" min={1} max={100} value={targetCount} onChange={(event) => { setCreateDeliveryPreflight(null); setTargetCount(Number(event.target.value)); }} /></label>

@@ -275,6 +275,7 @@ class StrategyPackageSelectionComputationRequestV1:
     package_top_k: Mapping[str, int]
     package_weights: Mapping[str, float] | None = None
     exhaustive_selection_evidence: bool = False
+    target_trade_date: date | None = None
 
     def __post_init__(self) -> None:
         if not str(self.data_source or "").strip():
@@ -489,8 +490,21 @@ class StrategyPackageSelectionComputation:
                     trade_date=request.trade_date,
                     profile=profile.risk_policy,
                 )
+                manual_blocks = profile.manual_buy_blocks(request.target_trade_date or request.trade_date)
+                # Retain the normal ranked signal. Account consumers cap BUY
+                # quantities, so a ban cannot create a drop-from-selection SELL.
+                risk_candidates = [
+                    candidate.model_copy(update={
+                        "component_scores": {
+                            **candidate.component_scores,
+                            **({"manual_buy_blacklist": manual_blocks[candidate.symbol]} if candidate.symbol in manual_blocks else {}),
+                            **({"manual_buy_selection_limit": top_k} if request.selection_mode is SelectionMode.SINGLE_PACKAGE else {}),
+                        },
+                    }) if manual_blocks else candidate
+                    for candidate in prepared.hmm_adjusted_candidates
+                ]
                 risk_result = providers.risk_policy.apply_to_candidates_with_receipt(
-                    candidates=list(prepared.hmm_adjusted_candidates),
+                    candidates=risk_candidates,
                     decisions=risk_decisions,
                     trade_date=request.trade_date,
                     top_k=top_k,
@@ -499,10 +513,15 @@ class StrategyPackageSelectionComputation:
                     profile=profile.risk_policy,
                     allow_empty=True,
                 )
+                # Reserve candidates are admitted by the same risk/tradability
+                # pipeline. Do not enlarge a multi-package fusion input domain.
+                reserve_count = (sum(candidate.symbol in manual_blocks for candidate in risk_result.candidates)
+                                 if manual_blocks and request.selection_mode is SelectionMode.SINGLE_PACKAGE else 0)
+                selection_limit = top_k + reserve_count
                 if not (profile.tradability.exclude_suspended or profile.industry_blacklist):
                     selection_result = providers.tradability.select_top_k_with_receipt(
                         candidates=risk_result.candidates,
-                        top_k=top_k,
+                        top_k=selection_limit,
                         trade_date=request.trade_date,
                         package_id=package_id,
                         manifest_sha256=prepared.manifest_sha256,
@@ -512,7 +531,7 @@ class StrategyPackageSelectionComputation:
                     selection_result = providers.tradability.filter_candidates_with_receipt(
                         candidates=risk_result.candidates,
                         trade_date=request.trade_date,
-                        top_k=top_k,
+                        top_k=selection_limit,
                         package_id=package_id,
                         manifest_sha256=prepared.manifest_sha256,
                         enabled=profile.tradability.exclude_suspended,

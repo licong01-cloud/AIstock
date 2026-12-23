@@ -40,6 +40,8 @@ def selection_config_from_localsim_profile(
             auto_compute=False,
             manual_snapshot_required=True,
         )
+        if config.hmm.frozen_versions is not None:
+            hmm["frozen_versions"] = [row.model_dump(mode="json") for row in config.hmm.frozen_versions]
     selection_risk = dict(config.risk_policy)
     if config.selection_controls_version is not None:
         selection_risk.pop("max_position_weight", None)
@@ -56,6 +58,9 @@ def selection_config_from_localsim_profile(
         },
         "selection_artifact_config": {"auto_generate": True, "pit_mode": "PREVIOUS_TRADING_DAY_CLOSE"},
     }
+    for key in ("manual_buy_blacklist", "st_force_exit"):
+        if getattr(config, key) is not None:
+            payload["runtime_profile"][key] = config.model_dump(mode="json")[key]
     if config.canonical_pit_authority_profile is not None:
         payload[CANONICAL_PIT_RUNTIME_PROFILE_KEY] = config.canonical_pit_authority_profile
     if pit_lease is not None:

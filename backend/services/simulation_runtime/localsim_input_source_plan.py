@@ -117,10 +117,35 @@ def freeze_replay_plan(*, mode, run_id, manifest, runtime_config, calendar, trad
         file_source = sources.freeze_file_source(
             binding=binding, consumer_scope="LOCALSIM", run_id=run_id,
         )
+    from backend.services.strategy_package.selection_computation import parse_selection_runtime_profile_for_computation
+    profile = parse_selection_runtime_profile_for_computation(runtime_config)
+    if profile.hmm.enabled and profile.hmm.frozen_versions and mode != "DATABASE_ONLY":
+        from backend.data_service.frozen_dataset import freeze_dataset_binding
+        from backend.services.simulation_data.frozen_file_adapters import pin_frozen_hmm_versions
+        from .localsim_selection_signal import LocalSimReadOnlyHmmSnapshots
+
+        versions = [row for row in profile.hmm.frozen_versions if row.source == "DATASET_FILES"]
+        if versions:
+            binding = file_source["binding"] if file_source else freeze_dataset_binding()
+            binding = pin_frozen_hmm_versions(
+                binding, versions=versions, snapshot_lookup=LocalSimReadOnlyHmmSnapshots().get_snapshot,
+            )
+            file_source = sources.freeze_file_source(binding=binding, consumer_scope="LOCALSIM", run_id=run_id)
     plan = sources.build_source_plan(mode=mode, consumer_scope="LOCALSIM", run_id=run_id,
         days=rows, trading_calendar=[str(v) for v in dates], native_policy=native_policy(runtime_config),
         file_source=file_source, qe_native_panels=qe_native_panels,
         package_identity=(manifest.package_id, manifest.manifest_sha256))
+    if profile.hmm.enabled and profile.hmm.frozen_versions and mode != "FILE_ONLY":
+        from .localsim_selection_signal import HMM_DATABASE_PINS_KEY, LocalSimReadOnlyHmmSnapshots, pin_database_hmm_version
+        from .models import canonical_json_sha256
+
+        provider = LocalSimReadOnlyHmmSnapshots()
+        pins = {canonical_json_sha256(version.model_dump(mode="json")): pin_database_hmm_version(provider, version, profile.hmm.signal_preset)
+                for version in profile.hmm.frozen_versions if version.source == "DB_HISTORICAL"}
+        if pins:
+            plan = {key: value for key, value in plan.items() if key != "plan_hash"}
+            plan[HMM_DATABASE_PINS_KEY] = pins
+            plan["plan_hash"] = sources.digest(plan)
     validate_local_clocks(plan)
     return plan
 
@@ -149,6 +174,17 @@ def frozen_source_plan(release, *, job=None):
     validate_local_clocks(plan)
     if plan["native_policy"] != native_policy(metadata["selection_runtime_config"]):
         raise sources.SourcePlanError("LOCALSIM_SOURCE_PLAN_POLICY_MISMATCH", owner="LocalSIM")
+    from backend.services.strategy_package.selection_computation import parse_selection_runtime_profile_for_computation
+    from .localsim_selection_signal import HMM_DATABASE_PINS_KEY
+    from .models import canonical_json_sha256
+
+    profile = parse_selection_runtime_profile_for_computation(metadata["selection_runtime_config"])
+    expected = {canonical_json_sha256(version.model_dump(mode="json")): version.model_dump(mode="json")
+                for version in profile.hmm.frozen_versions or () if profile.hmm.enabled
+                and plan["mode"] != "FILE_ONLY" and version.source == "DB_HISTORICAL"}
+    actual = {key: value.get("version") for key, value in (plan.get(HMM_DATABASE_PINS_KEY) or {}).items()}
+    if actual != expected:
+        raise sources.SourcePlanError("LOCALSIM_HMM_DATABASE_VERSION_BINDING_MISMATCH", owner="LocalSIM")
     if plan.get("runtime_pit_identity") is not None:
         from backend.services.canonical_pit_inference_boundary import resolve_inference_pit_identity
         from backend.services.selection_center.canonical_pit_runtime import (

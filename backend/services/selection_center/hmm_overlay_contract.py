@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time
+from zoneinfo import ZoneInfo
 from typing import Any, Callable, Mapping, Sequence
 
 from backend.services.dataset_release.shared_sector_context import (
@@ -27,6 +28,92 @@ class HMMOverlayDay:
     membership: dict[str, str]
     no_overlay_sectors: frozenset[str]
     metadata: dict[str, Any]
+
+
+def validate_frozen_hmm_pit(
+    payload: Mapping[str, Any], timing: Mapping[str, Any], *,
+    cutoff: date, decision_date: date, target_date: date,
+) -> dict[str, Any]:
+    """Verify registered clocks before a historical coefficient can be consumed.
+
+    A date-only decision clock is bounded by the start of that Shanghai day.
+    Same-day availability needs an explicit earlier, frozen decision instant.
+    """
+    key = timing.get("coefficient_trade_date")
+    daily = payload.get("daily_coefficients")
+    dated = payload.get("input_data_max_dates_by_date")
+    if (not isinstance(daily, Mapping) or not isinstance(key, str) or not isinstance(daily.get(key), Mapping)
+            or (not daily[key] and not payload.get("l2_overlay_unavailable_policy"))):
+        raise HMMRuntimeUnavailableError(
+            "historical HMM coefficient day is unavailable",
+            context={"reason_code": "HMM_FROZEN_PIT_UNAVAILABLE", "status": "UNAVAILABLE", "field": "daily_coefficients"},
+        )
+    watermarks = dated.get(key) if isinstance(dated, Mapping) else None
+    return validate_frozen_hmm_pit_clocks(timing, watermarks, cutoff=cutoff,
+                                          decision_date=decision_date, target_date=target_date)
+
+
+def validate_frozen_hmm_pit_clocks(
+    timing: Mapping[str, Any], watermarks: Any, *, cutoff: date, decision_date: date, target_date: date,
+) -> dict[str, Any]:
+    """Validate the same clocks at asset admission and shared signal consumption."""
+    context = {
+        "reason_code": "HMM_FROZEN_PIT_UNAVAILABLE", "status": "UNAVAILABLE",
+        "cutoff": cutoff.isoformat(), "decision_date": decision_date.isoformat(),
+        "target_date": target_date.isoformat(),
+    }
+
+    def fail(field: str) -> None:
+        raise HMMRuntimeUnavailableError(
+            "historical HMM coefficient does not close its frozen PIT evidence",
+            context={**context, "field": field},
+        )
+
+    def day(value: Any, field: str) -> date:
+        try:
+            if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+                raise ValueError
+            return date.fromisoformat(value)
+        except ValueError:
+            fail(field)
+
+    def instant(value: Any, field: str) -> datetime:
+        try:
+            parsed = datetime.fromisoformat(value)
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                raise ValueError
+            return parsed
+        except (ValueError, TypeError):
+            fail(field)
+
+    if not cutoff < decision_date <= target_date:
+        fail("C_D_T")
+    observed = day(timing.get("as_of_trade_date"), "as_of_trade_date")
+    trained = day(timing.get("training_information_cutoff"), "training_information_cutoff")
+    effective = day(timing.get("effective_trade_date"), "effective_trade_date")
+    coefficient_day = day(timing.get("coefficient_trade_date"), "coefficient_trade_date")
+    decision_at = datetime.combine(decision_date, time.min, ZoneInfo("Asia/Shanghai"))
+    if observed > cutoff or trained > cutoff or effective > target_date or coefficient_day > target_date:
+        fail("observation_training_effective_window")
+    for field in ("available_at", "parameter_available_at"):
+        if instant(timing.get(field), field) > decision_at:
+            fail(field)
+    if timing.get("snapshot_trained_at") is not None and (
+        instant(timing["snapshot_trained_at"], "snapshot_trained_at") > instant(timing.get("available_at"), "available_at")
+    ):
+        fail("snapshot_trained_at")
+    if not isinstance(watermarks, Mapping) or not {"sector_data", "index_daily", "sw_daily", "sw_index_member_effective_as_of"}.issubset(watermarks):
+        fail("input_data_max_dates_by_date")
+    for field, value in watermarks.items():
+        value_date = day(value, str(field))
+        if field == "sw_index_member_effective_as_of":
+            if value_date > effective:
+                fail(field)
+            if value_date > cutoff and day(timing.get("membership_observed_date"), "membership_observed_date") > cutoff:
+                fail("membership_observed_date")
+        elif value_date > cutoff:
+            fail(str(field))
+    return {**dict(timing), "input_data_max_dates": dict(watermarks), "status": "ADMITTED"}
 
 
 def validate_overlay_day(

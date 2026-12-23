@@ -521,6 +521,34 @@ def _advisory_package_controls(
     return parse_selection_controls_profile(effective)
 
 
+def advisory_phase2_position_controls(*, config: Mapping[str, Any], package_id: str,
+                                      target_date: date, cutoff: date | None,
+                                      holding_symbols: set[str]) -> dict[str, Any] | None:
+    """Freeze the same dated controls for publication, review and settlement."""
+    override = config.get(package_id)
+    effective = {**config, **override} if isinstance(override, dict) else config
+    phase2 = {"manual_buy_blacklist", "st_force_exit"}
+    if not (phase2.intersection(effective) or phase2.intersection(effective.get("runtime_profile") or {})):
+        return None
+    controls = parse_selection_controls_profile(effective)
+    st_exits = {}
+    if controls.st_force_exit and holding_symbols:
+        from backend.services.selection_center.risk_policy import confirmed_st_exit_decisions
+        from backend.services.selection_center.runtime_profile import parse_selection_runtime_profile
+
+        if cutoff is None:
+            raise DataUnavailableError("Advisory ST exit requires the frozen decision cutoff",
+                                       context={"reason_code": "ST_FORCE_EXIT_PIT_UNAVAILABLE"})
+        st_exits = confirmed_st_exit_decisions(
+            symbols=sorted(holding_symbols), trade_date=target_date, cutoff_date=cutoff,
+            profile=parse_selection_runtime_profile(effective).risk_policy,
+        )
+    return {"schema_version": "advisory_phase2_position_controls_v1", "target_date": target_date.isoformat(),
+            "cutoff": cutoff.isoformat() if cutoff else None, "holding_symbols": sorted(holding_symbols),
+            "manual_buy_blocks": controls.manual_buy_blocks(target_date), "st_force_exit": bool(controls.st_force_exit),
+            "st_exit_suggestions": {symbol: value.model_dump(mode="json") for symbol, value in st_exits.items()}}
+
+
 def _require_advisory_hmm_off(enabled: bool) -> None:
     if enabled:
         raise RuntimeConfigInvalidError(
@@ -547,7 +575,7 @@ def _pin_package_selection_controls(config: dict[str, Any], package_ids: Iterabl
         if "runtime_profile" in normalized:
             normalized["runtime_profile"] = {
                 **(normalized["runtime_profile"] or {}),
-                **{key: deepcopy(runtime_profile[key]) for key in SELECTION_CONTROL_FIELDS},
+                **{key: deepcopy(runtime_profile[key]) for key in SELECTION_CONTROL_FIELDS if key in runtime_profile},
             }
         config[package_id] = normalized
 
@@ -564,6 +592,11 @@ def _freeze_selection_controls(
         )
         _require_advisory_hmm_off(source.hmm.enabled or previous_hmm_enabled)
     controls.require_known_industries()
+    controls.require_known_manual_symbols()
+    controls = controls.model_copy(update={
+        key: getattr(source, key) for key in ("manual_buy_blacklist", "st_force_exit")
+        if getattr(controls, key) is None and getattr(source, key) is not None
+    })
     result = strip_selection_controls(config)
     result["selection_controls_version"] = SELECTION_CONTROLS_VERSION
     profile = result["runtime_profile"] = dict(result.get("runtime_profile") or {})
@@ -572,6 +605,9 @@ def _freeze_selection_controls(
         risk_policy=controls.selection_risk(source.risk_policy.model_dump(mode="json", exclude_unset=True)),
         hmm={"enabled": False},
     )
+    for key in ("manual_buy_blacklist", "st_force_exit"):
+        if getattr(controls, key) is not None:
+            profile[key] = controls.model_dump(mode="json")[key]
     validated = parse_selection_controls_profile(result)
     profile.update(
         industry_blacklist=validated.industry_blacklist,
@@ -1903,6 +1939,8 @@ class AdvisoryProgramService:
             if not successor_hmm.enabled and package_id != current_package_id:
                 successor_hmm = _advisory_package_controls(raw, current_package_id).hmm
             result["successor_industry_blacklist"] = successor.industry_blacklist
+            result["successor_manual_buy_blacklist"] = [row.model_dump(mode="json") for row in successor.manual_buy_blacklist or []]
+            result["successor_st_force_exit"] = bool(successor.st_force_exit)
             result["hmm"]["successor_enabled"] = successor_hmm.enabled
             if successor_hmm.enabled:
                 result["hmm"]["successor_snapshot_id"] = successor_hmm.model_snapshot_id
@@ -1997,12 +2035,22 @@ class AdvisoryProgramService:
             _advisory_review_selection_defaults(effective_profile)
             current = {**runtime_config, "runtime_profile": effective_profile}
             profile = parse_selection_controls_profile(current)
-            _require_advisory_hmm_off(
-                profile.hmm.enabled or any(
-                    _advisory_package_controls(current, package_id).hmm.enabled
-                    for package_id in updated.package_ids
-                )
-            )
+            package_profiles = {package_id: _advisory_package_controls(current, package_id)
+                                for package_id in updated.package_ids}
+            _require_advisory_hmm_off(profile.hmm.enabled or any(value.hmm.enabled for value in package_profiles.values()))
+            if binding.get("runtime_config_json") is not None:
+                position_configs = {(tuple(value.manual_buy_blacklist or ()), bool(value.st_force_exit))
+                                    for value in package_profiles.values()}
+                if len(position_configs) > 1 and any(value.manual_buy_blacklist or value.st_force_exit for value in package_profiles.values()):
+                    raise RuntimeConfigInvalidError("Advisory packages must share one frozen position-control policy",
+                                                   context={"reason_code": "ADVISORY_POSITION_CONTROL_CONFLICT"})
+                for package_id, value in package_profiles.items():
+                    if value.manual_buy_blacklist or value.st_force_exit:
+                        self._require_editable_selection_controls(package_id)
+                        SelectionControlsInput(
+                            industry_blacklist=value.industry_blacklist, st_block_buy=False,
+                            manual_buy_blacklist=value.manual_buy_blacklist,
+                        ).require_known_manual_symbols()
         successor = _binding_from_program(
             updated,
             activation_reason=str(activation_reason).strip(),
@@ -2390,6 +2438,12 @@ class AdvisoryProgramService:
         # forward publication transaction, rather than losing it in a view.
         if "advisory_account_decision_receipt" in run.runtime_config:
             config["advisory_account_decision_receipt"] = run.runtime_config["advisory_account_decision_receipt"]
+        effective = {**config, **(config.get(binding.package_ids[0]) or {})}
+        if effective.get("st_force_exit") or (effective.get("runtime_profile") or {}).get("st_force_exit"):
+            from backend.services.selection_center.canonical_pit_runtime import CANONICAL_PIT_RUNTIME_LEASE_KEY
+
+            if run.runtime_config.get(CANONICAL_PIT_RUNTIME_LEASE_KEY):
+                config[CANONICAL_PIT_RUNTIME_LEASE_KEY] = deepcopy(run.runtime_config[CANONICAL_PIT_RUNTIME_LEASE_KEY])
         return bound_program, binding, run, config
 
     def evaluate_forward_settlement(
@@ -2401,9 +2455,17 @@ class AdvisoryProgramService:
         market_by_symbol: Mapping[str, AdvisoryMarketMark],
         active_episodes: list[AdvisoryEpisode],
         account_decision_receipt: dict[str, Any] | None = None,
+        position_controls: Mapping[str, Any] | None = None,
     ) -> AdvisoryReviewResult:
         if any(mark.trade_date != target_trade_date for mark in market_by_symbol.values()):
             raise RuntimeConfigInvalidError("forward settlement market marks must match target_trade_date")
+        if position_controls is not None:
+            if (position_controls.get("schema_version") != "advisory_phase2_position_controls_v1"
+                    or position_controls.get("target_date") != target_trade_date.isoformat()
+                    or (position_controls.get("st_force_exit") and
+                        {episode.symbol for episode in active_episodes} - set(position_controls.get("holding_symbols", [])))):
+                raise DataUnavailableError("forward settlement position controls do not cover its held population",
+                                           context={"reason_code": "ST_FORCE_EXIT_PIT_UNAVAILABLE"})
         return self._evaluate_review(
             program=program,
             trade_date=target_trade_date,
@@ -2418,6 +2480,8 @@ class AdvisoryProgramService:
                 symbol=candidate.symbol,
             ),
             account_decision_receipt=account_decision_receipt,
+            manual_buy_blocks=(position_controls or {}).get("manual_buy_blocks"),
+            st_exit_suggestions=(position_controls or {}).get("st_exit_suggestions"),
         )
 
     def active_episode_objects(self, program_id: str) -> list[AdvisoryEpisode]:
@@ -2559,6 +2623,14 @@ class AdvisoryProgramService:
                                            review_policy_sha256=bound_program.review_policy_sha256)
                 effective_runtime_config["advisory_frozen_input_archive"] = archive_ref
             normalized_candidates = candidates_from_selection_run(run)
+            returned_selection_profile = run.runtime_config.get("runtime_profile") or {}
+            if returned_selection_profile.get("st_force_exit") is True:
+                from backend.services.selection_center.canonical_pit_runtime import CANONICAL_PIT_RUNTIME_LEASE_KEY
+
+                if run.runtime_config.get(CANONICAL_PIT_RUNTIME_LEASE_KEY):
+                    effective_runtime_config[CANONICAL_PIT_RUNTIME_LEASE_KEY] = deepcopy(
+                        run.runtime_config[CANONICAL_PIT_RUNTIME_LEASE_KEY]
+                    )
         else:
             normalized_candidates = [_candidate_from_mapping(row) for row in candidates]
         market = {
@@ -2627,6 +2699,19 @@ class AdvisoryProgramService:
             trade_date=trade_date,
             runtime_config=effective_runtime_config,
         )
+        package_override = effective_runtime_config.get(program.package_ids[0])
+        control_config = ({**effective_runtime_config, **package_override}
+                          if isinstance(package_override, dict) else effective_runtime_config)
+        phase2 = {"manual_buy_blacklist", "st_force_exit"}
+        controls = (_advisory_package_controls(effective_runtime_config, program.package_ids[0])
+                    if phase2.intersection(control_config) or phase2.intersection(control_config.get("runtime_profile") or {})
+                    else None)
+        manual_blocks = controls.manual_buy_blocks(trade_date) if controls is not None else {}
+        if manual_blocks:
+            normalized_candidates = [
+                replace(row, component_scores={**row.component_scores, "manual_buy_blacklist": manual_blocks[row.symbol]})
+                if row.symbol in manual_blocks else row for row in normalized_candidates
+            ]
         normalized_candidates = self._enrich_candidate_display_names(normalized_candidates)
         normalized_market = {
             symbol: row
@@ -2657,6 +2742,21 @@ class AdvisoryProgramService:
                 "advisory review already published for trade_date",
                 context={"program_id": program_id, "trade_date": trade_date.isoformat()},
             )
+        st_exits = {}
+        if controls is not None and controls.st_force_exit and active_episodes:
+            from backend.services.selection_center.risk_policy import confirmed_st_exit_decisions
+            from backend.services.selection_center.runtime_profile import parse_selection_runtime_profile
+
+            raw_cutoff = (effective_runtime_config.get("advisory_date_context") or {}).get("selection_as_of_trade_date")
+            if not raw_cutoff:
+                raise DataUnavailableError("Advisory ST exit requires the frozen decision cutoff",
+                                           context={"reason_code": "ST_FORCE_EXIT_PIT_UNAVAILABLE"})
+            # Preserve the actual canonical PIT lease returned by Selection.
+            risk_profile = parse_selection_runtime_profile(control_config).risk_policy
+            st_exits = confirmed_st_exit_decisions(
+                symbols=[item.symbol for item in active_episodes],
+                trade_date=trade_date, cutoff_date=date.fromisoformat(raw_cutoff), profile=risk_profile,
+            )
         result = self._evaluate_review(
             program=program,
             trade_date=trade_date,
@@ -2664,6 +2764,8 @@ class AdvisoryProgramService:
             market_by_symbol=normalized_market,
             active_episodes=active_episodes,
             preview=preview,
+            manual_buy_blocks=manual_blocks,
+            st_exit_suggestions={symbol: value.model_dump(mode="json") for symbol, value in st_exits.items()},
         )
         run_status = (
             REVIEW_RUN_STATUS_SUCCEEDED
@@ -3326,6 +3428,8 @@ class AdvisoryProgramService:
                 if decision.action == ACTION_EXIT
                 else "WAITING"
                 if decision.action == ACTION_WAITING
+                else "WATCH"
+                if decision.action == TRANSITION_ACTION_WATCH and decision.reason_code in {"MANUAL_BUY_BLACKLIST_ACTIVE", "ST_FORCE_EXIT_CONFIRMED"}
                 else EPISODE_STATUS_ACTIVE
             )
             effective_trade_date = None
@@ -3441,6 +3545,8 @@ class AdvisoryProgramService:
         episode_identity_allocator: Callable[[AdvisoryTransitionCandidateV1], str] | None = None,
         execution_trade_date: date | None = None,
         account_decision_receipt: dict[str, Any] | None = None,
+        manual_buy_blocks: Mapping[str, Any] | None = None,
+        st_exit_suggestions: dict[str, dict[str, Any]] | None = None,
     ) -> AdvisoryReviewResult:
         """Project current Advisory inputs through the shared lifecycle engine.
 
@@ -3468,9 +3574,14 @@ class AdvisoryProgramService:
                 source_run_id=evidence.source_run_id,
                 reason_code=_candidate_reason_code(evidence),
                 evidence={**_candidate_evidence(evidence, program),
-                          "suspended": bool(market_by_symbol.get(evidence.symbol) and market_by_symbol[evidence.symbol].suspended)},
+                          "suspended": bool(market_by_symbol.get(evidence.symbol) and market_by_symbol[evidence.symbol].suspended),
+                          **({"manual_buy_blacklist": manual_buy_blocks[evidence.symbol]} if evidence.symbol in manual_buy_blocks else {}),
+                          **({"st_force_exit": st_exit_suggestions[evidence.symbol]}
+                             if evidence.symbol in st_exit_suggestions else {})},
             )
 
+        manual_buy_blocks = manual_buy_blocks or {}
+        st_exit_suggestions = st_exit_suggestions or {}
         transition_candidates.extend(candidate_port(item) for item in candidates)
         synthetic_missing_rank = _not_in_current_topk_rank(candidates)
         for episode in active_episodes:
@@ -3594,8 +3705,10 @@ class AdvisoryProgramService:
                     snapshots.append(paused)
                     decisions.append(self._decision(program, trade_date, paused.symbol, TRANSITION_ACTION_WATCH,
                         decision.reason_code, REVIEW_STATUS_SUCCEEDED, paused, evidence_by_symbol[paused.symbol]))
-                # The current wrapper intentionally does not persist WATCH;
-                # Phase 1R projects it as a separate historical list item.
+                elif decision.reason_code in {"MANUAL_BUY_BLACKLIST_ACTIVE", "ST_FORCE_EXIT_CONFIRMED"}:
+                    decisions.append(self._decision(program, trade_date, decision.symbol, TRANSITION_ACTION_WATCH,
+                        decision.reason_code, REVIEW_STATUS_SUCCEEDED, None, evidence_by_symbol[decision.symbol]))
+                # Preserve the older wrapper's treatment of ordinary WATCH rows.
                 continue
             evidence = evidence_by_symbol[decision.symbol]
             if decision.action == TRANSITION_ACTION_ENTER:
@@ -3763,6 +3876,22 @@ class AdvisoryProgramService:
                 for item in decisions]
             snapshots = [replace(item, evidence_json={**item.evidence_json, "account_decision": account_evidence})
                          for item in snapshots]
+        if manual_buy_blocks:
+            decisions = [replace(item,
+                evidence_json={**item.evidence_json, "manual_buy_blacklist": manual_buy_blocks[item.symbol]},
+                operation_advice_json={**item.operation_advice_json, "manual_buy_blacklist": manual_buy_blocks[item.symbol],
+                                       **({"human_label": "个股禁买，暂不进入荐股列表"}
+                                          if item.reason_code == "MANUAL_BUY_BLACKLIST_ACTIVE" else {})})
+                if item.symbol in manual_buy_blocks else item for item in decisions]
+        if st_exit_suggestions:
+            decisions = [
+                replace(item, evidence_json={**item.evidence_json, "st_force_exit": st_exit_suggestions[item.symbol]},
+                        operation_advice_json={**item.operation_advice_json,
+                                               "st_force_exit": {"status": "EXIT_RECOMMENDED",
+                                                                 "evidence": st_exit_suggestions[item.symbol]},
+                                               "human_label": "ST 强退建议，实际成交状态待独立确认"})
+                if item.symbol in st_exit_suggestions else item for item in decisions
+            ]
         latest = _latest_by_episode_id(snapshots)
         status_program = replace(program, last_review_status=review_status, latest_review_trade_date=trade_date)
         metrics = compute_program_metrics(status_program, latest, now=self._now_provider())
