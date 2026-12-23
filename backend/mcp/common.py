@@ -8,6 +8,8 @@ on the same audited execution path.
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar
+from dataclasses import dataclass
 import os
 import re
 from typing import Any
@@ -20,6 +22,26 @@ IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_BODY_EXCERPT_LIMIT = 500
 DEFAULT_MAX_RESPONSE_BYTES = 1_048_576
+
+
+@dataclass(frozen=True)
+class GatewayRequestContext:
+    """Immutable request-scoped caller attribution for hosted/explicit fallback calls."""
+
+    pool_key: str
+    read_only: bool
+    caller: dict[str, str]
+    request_id: str
+
+    def audit_fields(self) -> dict[str, str]:
+        return {"pool_key": self.pool_key, "request_id": self.request_id, **self.caller}
+
+    def backend_headers(self) -> dict[str, str]:
+        return {"X-AIstock-MCP-Pool": self.pool_key, "X-AIstock-MCP-Request-Id": self.request_id,
+                **{f"X-AIstock-MCP-{key}": value for key, value in self.caller.items()}}
+
+
+gateway_request_context: ContextVar[GatewayRequestContext | None] = ContextVar("aistock_mcp_request", default=None)
 
 
 def assert_loopback_url(url: str, *, env_name: str = "base_url") -> str:
@@ -216,6 +238,19 @@ class AIstockApiClient:
         params: dict[str, Any] | None,
         headers: dict[str, str] | None,
     ) -> Any:
+        context = gateway_request_context.get()
+        if context is not None:
+            if context.read_only and method.upper() not in {"GET", "HEAD"}:
+                raise RuntimeError("READ_ONLY_MCP_POOL_REJECTED_WRITE")
+            parsed = urlparse(path)
+            if parsed.scheme or parsed.netloc or (path != "." and any(
+                part in {".", ".."} for part in parsed.path.split("/")
+            )):
+                raise RuntimeError("SHARED_MCP_BACKEND_PATH_REJECTED")
+            audit_headers = context.backend_headers()
+            reserved = {key.casefold() for key in audit_headers}
+            headers = {key: value for key, value in (headers or {}).items() if key.casefold() not in reserved}
+            headers.update(audit_headers)
         with self._client() as client:
             response = client.request(
                 method.upper(),

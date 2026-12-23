@@ -36,6 +36,11 @@ def parse_args() -> argparse.Namespace:
         help=f"Loopback backend API base URL; default is AISTOCK_MCP_BASE_URL or {DEFAULT_BASE_URL}",
     )
     parser.add_argument("--transport", default="stdio", help="FastMCP transport, default: stdio")
+    parser.add_argument("--port", type=int, help="Dedicated loopback port (required for streamable-http)")
+    parser.add_argument("--pool-key", action="store_true", help="Print the exact shared pool identity and exit")
+    parser.add_argument("--shared-health", action="store_true", help="Probe an explicitly configured shared HTTP gateway")
+    for field in ("client", "role", "window", "session"):
+        parser.add_argument(f"--{field}", help="Caller identity for shared-health")
     parser.add_argument("--list-profiles", action="store_true", help="Print profile metadata as JSON and exit")
     parser.add_argument("--list-tools", action="store_true", help="Print selected tool metadata as JSON and exit")
     parser.add_argument("--startup-summary", action="store_true", help="Print structured startup summary JSON and exit")
@@ -48,6 +53,30 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     profile = None if args.modules else args.profile
+    if args.pool_key or args.shared_health:
+        from backend.mcp.shared_http import pool_identity
+
+        identity = pool_identity(profile=profile, modules=args.modules, base_url=args.base_url)
+        if args.pool_key:
+            print(json.dumps(identity.payload(), ensure_ascii=False, indent=2))
+            return
+        import asyncio
+        import os
+        from backend.mcp.shared_client import SharedGatewayClient
+        from backend.mcp.shared_http import TOKEN_ENV, validate_port
+
+        if args.port is None:
+            raise SystemExit("--shared-health requires --port")
+        caller = {field: getattr(args, field) for field in ("client", "role", "window", "session")}
+
+        async def probe():
+            async with SharedGatewayClient(identity, port=validate_port(args.port),
+                                           token=os.environ.get(TOKEN_ENV), caller=caller) as client:
+                return await client.health()
+
+        payload = asyncio.run(probe())
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        raise SystemExit(0 if payload["status"] == "pass" else 2)
     if args.list_profiles:
         print(json.dumps(list_profiles_payload(), ensure_ascii=False, indent=2))
         return
@@ -68,6 +97,7 @@ def main() -> None:
         base_url=args.base_url,
         transport_name=args.transport,
         emit_startup_summary=not args.no_startup_summary,
+        shared_port=args.port,
     )
 
 
