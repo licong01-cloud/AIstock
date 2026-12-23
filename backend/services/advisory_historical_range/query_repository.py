@@ -645,6 +645,11 @@ class PostgresHistoricalRangeQueryRepository:
                 SELECT episode.episode_id, 'EPISODE', episode.range_run_id
                 FROM app.advisory_historical_range_episode_snapshot episode
                 UNION ALL
+                SELECT item.list_item_id, 'LIST_MEMBER', list_version.range_run_id
+                FROM app.advisory_historical_range_list_item item
+                JOIN app.advisory_historical_range_list_version list_version ON list_version.list_version_id=item.list_version_id
+                WHERE item.action='HOLD'
+                UNION ALL
                 SELECT list_version.list_version_id, 'LIST_VERSION', list_version.range_run_id
                 FROM app.advisory_historical_range_list_version list_version
                 UNION ALL

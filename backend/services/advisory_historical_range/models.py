@@ -344,6 +344,7 @@ class HistoricalRangeListAction(str, Enum):
 class HistoricalRangeOutcomeSubjectType(str, Enum):
     CANDIDATE = "CANDIDATE"
     EPISODE = "EPISODE"
+    LIST_MEMBER = "LIST_MEMBER"
     LIST_VERSION = "LIST_VERSION"
     RANGE = "RANGE"
 
@@ -3076,6 +3077,7 @@ class HistoricalRangeOutcomeRefreshRequestV1(_StrictContract):
     outcome_contract_version: str = Field(min_length=1, max_length=160)
     correction_reason: HistoricalRangeOutcomeRevisionReason | None = None
     correction_evidence_ref: HistoricalRangeArtifactRefV1 | None = None
+    calculation_upgrade_evidence_ref: HistoricalRangeArtifactRefV1 | None = None
     operation_idempotency_key: str = Field(min_length=1, max_length=200)
     expected_batch_row_version: int = Field(ge=1)
     max_items_per_slice: int = Field(default=500, ge=1, le=10000)
@@ -3093,6 +3095,8 @@ class HistoricalRangeOutcomeRefreshRequestV1(_StrictContract):
             data.pop("summary_mode", None)
         if self.database_source_binding is None:
             data.pop("database_source_binding", None)
+        if self.calculation_upgrade_evidence_ref is None:
+            data.pop("calculation_upgrade_evidence_ref", None)
         return data
 
     @field_validator("policy_bundle_hash", "producer_code_hash", "request_hash")
@@ -3133,6 +3137,12 @@ class HistoricalRangeOutcomeRefreshRequestV1(_StrictContract):
             HistoricalRangeOutcomeRevisionReason.CALCULATION_CORRECTION,
         }:
             raise ValueError("refresh correction reason must be SOURCE or CALCULATION correction")
+        if self.calculation_upgrade_evidence_ref is not None and (
+            self.correction_reason is not None or self.requested_outcome_logical_ids or self.summary_mode == "ONLY"
+            or self.calculation_upgrade_evidence_ref.artifact_kind is not HistoricalRangeArtifactKind.REQUEST
+            or self.outcome_contract_version != "advisory_phase1r_r4_outcome_v2"
+        ):
+            raise ValueError("calculation upgrade evidence requires a full current-contract refresh")
         exclusions = {"request_hash"}
         if self.file_source_binding is None:
             exclusions.add("file_source_binding")

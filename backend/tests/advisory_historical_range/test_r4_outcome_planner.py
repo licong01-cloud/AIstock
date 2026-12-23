@@ -28,6 +28,7 @@ def _ref(kind: HistoricalRangeArtifactKind, char: str) -> HistoricalRangeArtifac
         HistoricalRangeArtifactKind.CANDIDATE_ARTIFACT: "candidate-artifacts",
         HistoricalRangeArtifactKind.DAY_RECEIPT: "day-receipts",
         HistoricalRangeArtifactKind.RANGE_RECEIPT: "range-receipts",
+        HistoricalRangeArtifactKind.OUTCOME: "outcomes",
     }[kind]
     return HistoricalRangeArtifactRefV1(
         artifact_kind=kind,
@@ -538,3 +539,28 @@ def test_targeted_cursor_retains_remaining_work_in_the_same_subject():
             break
         cursor = page.next_cursor
     assert tuple(actual) == expected
+
+
+def test_v1_incomplete_list_is_automatically_revised_with_exact_predecessor():
+    seed = _seed(HistoricalRangeOutcomeSubjectType.LIST_VERSION, "old-incomplete-list",
+                 _ref(HistoricalRangeArtifactKind.DAY_RECEIPT, "c"))
+    ref = _ref(HistoricalRangeArtifactKind.OUTCOME, "d")
+    evidence = _ref(HistoricalRangeArtifactKind.REQUEST, "e")
+    old = SimpleNamespace(outcome_contract_version="advisory_phase1r_r4_outcome_v1",
+                          producer_code_hash="b"*64, label_as_of_trade_date=date(2026, 7, 21),
+                          outcome_artifact_ref=ref, maturity_status=HistoricalRangeOutcomeStatus.CENSORED,
+                          source_revision_set_hash="1"*64)
+    fields = _request().model_dump(mode="python", exclude={"request_hash"})
+    fields.update(producer_code_hash="f"*64, outcome_contract_version="advisory_phase1r_r4_outcome_v2",
+                  calculation_upgrade_evidence_ref=evidence)
+    request = HistoricalRangeOutcomeRefreshRequestV1.model_validate(fields)
+    planner = HistoricalRangeOutcomePlanner(subject_provider=_Seeds((seed,)), calendar=_Calendar(),
+        producer_code_hash="f"*64, outcome_contract_version=request.outcome_contract_version,
+        latest_outcome=lambda _: old)
+    items = planner.plan_slice(request=request, cursor=None, limit=100).items
+    assert len(items) == 4
+    assert all(item.revision_reason is HistoricalRangeOutcomeRevisionReason.CALCULATION_CORRECTION
+               and item.predecessor_outcome_ref == ref and item.revision_evidence_ref == evidence for item in items)
+    old.label_as_of_trade_date = date(2026, 7, 22)
+    with pytest.raises(ValueError, match="label-as-of backward"):
+        planner.plan_slice(request=request, cursor=None, limit=100)

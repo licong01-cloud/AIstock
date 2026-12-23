@@ -38,6 +38,7 @@ from backend.services.advisory_historical_range.outcome_projection import (
     RecommendationPathOutcomeEngine,
     map_historical_range_maturity,
 )
+from .outcome_benchmark import HistoricalRangeBenchmarkInput, bind_benchmark_source
 from .outcome_source_fast import CompactSourceRevisionSet, CompactSymbolPathRequest
 from .outcome_parallel import CandidateBatchTransport, publish_candidate_batch
 from .outcome_fast_contract import primitive_bytes
@@ -185,7 +186,7 @@ class HistoricalRangeOutcomeCalculationRequestV1(BaseModel):
     price_path: PricePath
     corporate_actions: tuple[CorporateActionEffect, ...] = ()
     terminal: TerminalResolution
-    benchmark: BenchmarkPortfolio | None = None
+    benchmark: BenchmarkPortfolio | HistoricalRangeBenchmarkInput | None = None
     missing_source_receipts: tuple[MissingSourceReceipt, ...] = ()
 
     @field_validator("label_as_of_ts")
@@ -226,7 +227,12 @@ class HistoricalRangeOutcomeCalculationRequestV1(BaseModel):
         bindings.extend(action.source for action in self.corporate_actions)
         if self.terminal.source is not None:
             bindings.append(self.terminal.source)
-        if self.benchmark is not None:
+        if isinstance(self.benchmark, HistoricalRangeBenchmarkInput):
+            if (self.benchmark.decision_trade_date != self.owner.decision_as_of_trade_date
+                    or self.benchmark.source_closed_at > self.label_as_of_ts):
+                raise ValueError("benchmark proof differs from the owner decision or label cutoff")
+            bindings.append(self.benchmark.source)
+        elif self.benchmark is not None:
             bindings.append(self.benchmark.constituent_source)
             for leg in self.benchmark.legs:
                 for bar in leg.price_path.bars:
@@ -270,7 +276,7 @@ class CompactCalculationRequest:
     price_path: PricePath
     corporate_actions: tuple[CorporateActionEffect, ...]
     terminal: TerminalResolution
-    benchmark: BenchmarkPortfolio | None
+    benchmark: BenchmarkPortfolio | HistoricalRangeBenchmarkInput | None
     missing_source_receipts: tuple[MissingSourceReceipt, ...] = ()
     model_fields = HistoricalRangeOutcomeCalculationRequestV1.model_fields
 
@@ -303,7 +309,8 @@ class HistoricalRangeOutcomeSubjectInputV1(BaseModel):
     tradability_source: SourceMemberBinding
     terminal: TerminalResolution = TerminalResolution(disposition=TerminalDisposition.NONE)
     corporate_actions: tuple[CorporateActionEffect, ...] = ()
-    benchmark: BenchmarkPortfolio | None = None
+    benchmark: BenchmarkPortfolio | HistoricalRangeBenchmarkInput | None = None
+    price_source_revision_hash: str | None = None
     lifecycle_timeline: tuple[date, date, date, date] | None = None
     episode_closed: bool = False
 
@@ -325,6 +332,7 @@ class CompactSubjectInput:
     terminal: TerminalResolution
     corporate_actions: tuple = ()
     benchmark: Any = None
+    price_source_revision_hash: str | None = None
     lifecycle_timeline: tuple | None = None
     episode_closed: bool = False
 
@@ -351,6 +359,7 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
         self._policy_provider = policy_provider
         self._candidate_projection_loader = candidate_projection_loader
         self._ordinary_terminal = TerminalResolution(disposition=TerminalDisposition.NONE)
+        self.benchmark_provider = None
 
     def load(
         self, work_item: HistoricalRangeOutcomeWorkItemV1
@@ -378,7 +387,9 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
             tzinfo=UTC,
         )
         resolve = self._source_provider.resolve_source_revision_bundle
-        if isinstance(work_item, CompactOutcomeWorkItem) and work_item.subject_type is HistoricalRangeOutcomeSubjectType.CANDIDATE:
+        if isinstance(work_item, CompactOutcomeWorkItem) and work_item.subject_type in {
+            HistoricalRangeOutcomeSubjectType.CANDIDATE, HistoricalRangeOutcomeSubjectType.LIST_MEMBER,
+        }:
             resolve = getattr(self._source_provider, "resolve_compact_source_revision_bundle", resolve)
         source_bundle = resolve(
             symbol=metadata["symbol"],
@@ -386,6 +397,15 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
             end_trade_date=min(timeline[3], work_item.label_as_of_trade_date),
             label_as_of_ts=label_as_of_ts,
         )
+        market_revision_hash = source_bundle.source_revision_set.source_revision_set_hash
+        benchmark_result = (self.benchmark_provider.get(timeline[0], timeline[1], timeline[3])
+                            if self.benchmark_provider is not None else None)
+        if (self.benchmark_provider is not None and benchmark_result is None
+                and work_item.evaluation_window_type is HistoricalRangeEvaluationWindowType.FIXED_HORIZON):
+            raise ValueError("frozen benchmark manifest lacks the required decision window")
+        source_bundle, benchmark = bind_benchmark_source(source_bundle, benchmark_result)
+        if benchmark_result is not None and benchmark_result.artifact_ref not in work_item.source_revision_refs:
+            raise ValueError("benchmark manifest is absent from frozen source refs")
         if (
             source_bundle.source_revision_set.source_revision_set_hash
             != work_item.source_revision_set_hash
@@ -420,6 +440,9 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
                 subject_ref_hash=work_item.subject_ref.semantic_content_hash,
                 symbol=metadata["symbol"],
                 decision_as_of_trade_date=work_item.decision_trade_date,
+                subject_type=work_item.subject_type.value,
+                evaluation_window_type=work_item.evaluation_window_type.value,
+                horizon_trading_days=work_item.horizon_trade_days,
             )
         subject_type = CompactSubjectInput if isinstance(source_bundle.source_revision_set, CompactSourceRevisionSet) else HistoricalRangeOutcomeSubjectInputV1
         return subject_type(
@@ -433,6 +456,8 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
             adjustment_source=source_bundle.adjustment_source,
             tradability_source=source_bundle.tradability_source,
             terminal=terminal,
+            benchmark=benchmark,
+            price_source_revision_hash=market_revision_hash,
             lifecycle_timeline=timeline
             if work_item.evaluation_window_type
             is HistoricalRangeEvaluationWindowType.EPISODE_LIFECYCLE
@@ -454,7 +479,14 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
         if (metadata["symbol"] != work_item.seed.symbol
                 or metadata.get("decision_trade_date", metadata["end_decision_trade_date"]) != work_item.timeline[0]):
             raise ValueError("initial candidate seed differs from its immutable subject metadata")
-        owner = self._load_candidate_owner(work_item)
+        if work_item.subject_type is HistoricalRangeOutcomeSubjectType.LIST_MEMBER:
+            owner = HistoricalRangeSubjectOwner(owner_key=work_item.subject_id,
+                range_run_id=work_item.range_run_id, subject_type="LIST_MEMBER",
+                subject_ref_hash=work_item.subject_ref.semantic_content_hash, symbol=metadata["symbol"],
+                decision_as_of_trade_date=work_item.timeline[0], evaluation_window_type="FIXED_HORIZON",
+                horizon_trading_days=work_item.horizon_trade_days)
+        else:
+            owner = self._load_candidate_owner(work_item)
         if owner.symbol != work_item.seed.symbol or owner.decision_as_of_trade_date != work_item.timeline[0]:
             raise ValueError("initial candidate owner differs from the seed")
         return owner
@@ -488,6 +520,21 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
                             ),
                         ),
                     )
+                elif work_item.subject_type is HistoricalRangeOutcomeSubjectType.LIST_MEMBER:
+                    cur.execute(
+                        """
+                        SELECT item.symbol, day.decision_trade_date AS end_decision_trade_date,
+                               FALSE AS episode_closed
+                        FROM app.advisory_historical_range_list_item item
+                        JOIN app.advisory_historical_range_list_version list ON list.list_version_id=item.list_version_id
+                        JOIN app.advisory_historical_range_day_run day ON day.day_run_id=list.day_run_id
+                        WHERE item.list_item_id=%s AND list.range_run_id=%s AND day.day_receipt_ref=%s
+                          AND item.action='HOLD'
+                          AND NOT EXISTS(SELECT 1 FROM app.advisory_historical_range_candidate c
+                              WHERE c.day_run_id=day.day_run_id AND c.symbol=item.symbol AND c.membership_status='INCLUDED')
+                        """, (work_item.subject_id, work_item.range_run_id,
+                                 psycopg2.extras.Json(work_item.subject_ref.model_dump(mode="json"))),
+                    )
                 elif work_item.subject_type is HistoricalRangeOutcomeSubjectType.EPISODE:
                     cur.execute(
                         """
@@ -513,7 +560,7 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
                         ),
                     )
                 else:
-                    raise ValueError("raw valuation input is only valid for candidate or episode subjects")
+                    raise ValueError("raw valuation input is only valid for candidate, list member or episode subjects")
                 rows = tuple(dict(row) for row in cur.fetchall())
             conn.rollback()
         if len(rows) != 1:
@@ -523,6 +570,36 @@ class PostgresHistoricalRangeOutcomeSubjectInputProvider:
 
 class HistoricalRangeOutcomePolicyProvider(Protocol):
     def load(self, policy_bundle_hash: str) -> HistoricalRangeValuationPolicySetV1: ...
+
+
+def calculation_projections(work_item, policy):
+    if work_item.evaluation_window_type is HistoricalRangeEvaluationWindowType.EPISODE_LIFECYCLE:
+        allowed = {
+            projection
+            for projections in policy.bundle.projections_by_horizon.values()
+            for projection in projections
+        }
+    else:
+        allowed = set(policy.bundle.projections_by_horizon.get(work_item.horizon_trade_days, ()))
+    if work_item.projection is HistoricalRangeOutcomeProjection.RECOMMENDATION:
+        allowed &= {
+            Projection.RETURN_GROSS,
+            Projection.RETURN_NET_ABSOLUTE,
+            Projection.RETURN_NET_EXCESS,
+            Projection.PATH_MFE,
+            Projection.PATH_MAE,
+        }
+    else:
+        allowed &= {
+            Projection.RETURN_GROSS,
+            Projection.RETURN_NET_ABSOLUTE,
+            Projection.RETURN_NET_EXCESS,
+            Projection.EXECUTABLE_MFE,
+            Projection.EXECUTABLE_MAE,
+        }
+    if not allowed:
+        raise ValueError("frozen policy has no calculation projections for the requested group")
+    return allowed
 
 
 class FrozenHistoricalRangeOutcomeInputFactory:
@@ -599,7 +676,7 @@ class FrozenHistoricalRangeOutcomeInputFactory:
             price_source=subject.price_source,
             adjustment_source=subject.adjustment_source,
             tradability_source=subject.tradability_source,
-            expected_source_revision_set_hash=work_item.source_revision_set_hash,
+            expected_source_revision_set_hash=subject.price_source_revision_hash or work_item.source_revision_set_hash,
         )
         request_hash = request.request_hash if isinstance(request, CompactSymbolPathRequest) else canonical_json_sha256(request.model_dump(mode="json"))
         self._source_requests[key] = (request, request_hash)
@@ -617,40 +694,20 @@ class FrozenHistoricalRangeOutcomeInputFactory:
         request_key = self._valuation_input_key(work_item)
         if source.request_hash != self._source_requests[request_key][1]:
             raise ValueError("source receipt does not match the frozen source request")
-        if source.source_revision_set_hash != work_item.source_revision_set_hash:
-            raise ValueError("source receipt revision set differs from the planned work item")
+        if source.source_revision_set_hash != (subject.price_source_revision_hash or work_item.source_revision_set_hash):
+            raise ValueError("source receipt revision set differs from the planned market path")
         return self.build_calculation_requests(work_item, source, subject, policy)
 
     @staticmethod
     def build_calculation_requests(work_item, source, subject, policy):
-        if work_item.evaluation_window_type is HistoricalRangeEvaluationWindowType.EPISODE_LIFECYCLE:
-            allowed = {
-                projection
-                for projections in policy.bundle.projections_by_horizon.values()
-                for projection in projections
-            }
-        else:
-            allowed = set(policy.bundle.projections_by_horizon.get(work_item.horizon_trade_days, ()))
-        if work_item.projection is HistoricalRangeOutcomeProjection.RECOMMENDATION:
-            allowed &= {
-                Projection.RETURN_GROSS,
-                Projection.RETURN_NET_ABSOLUTE,
-                Projection.RETURN_NET_EXCESS,
-                Projection.PATH_MFE,
-                Projection.PATH_MAE,
-            }
-        else:
-            allowed &= {
-                Projection.RETURN_GROSS,
-                Projection.RETURN_NET_ABSOLUTE,
-                Projection.RETURN_NET_EXCESS,
-                Projection.EXECUTABLE_MFE,
-                Projection.EXECUTABLE_MAE,
-            }
-        if not allowed:
-            raise ValueError("frozen policy has no calculation projections for the requested group")
+        allowed = calculation_projections(work_item, policy)
         compact = isinstance(work_item, CompactOutcomeWorkItem) and work_item.evaluation_window_type is HistoricalRangeEvaluationWindowType.FIXED_HORIZON
         request_type = CompactCalculationRequest if compact else HistoricalRangeOutcomeCalculationRequestV1
+        benchmark_failure = ()
+        if isinstance(subject.benchmark, HistoricalRangeBenchmarkInput) and subject.benchmark.reason_code:
+            benchmark_failure = (MissingSourceReceipt(source_role="BENCHMARK",
+                source_revision_set_hash=subject.source_revision_set.source_revision_set_hash,
+                failure_observed_at=subject.label_as_of_ts, reason_code=subject.benchmark.reason_code),)
         requests = {
             projection: request_type(
                 owner=subject.owner,
@@ -664,6 +721,7 @@ class FrozenHistoricalRangeOutcomeInputFactory:
                 corporate_actions=subject.corporate_actions,
                 terminal=subject.terminal,
                 benchmark=subject.benchmark,
+                missing_source_receipts=benchmark_failure,
             )
             for projection in sorted(allowed, key=lambda item: item.value)
         }
@@ -733,10 +791,20 @@ class PostgresHistoricalRangeOutcomeInputIdentityResolver:
         source_provider: PostgresHistoricalRangeOutcomeSourceProvider,
         aggregate_provider: HistoricalRangeAggregateOutcomeProvider,
         compact_sources: bool = False,
+        benchmark_provider=None,
     ) -> None:
         self._source_provider = source_provider
         self._aggregate_provider = aggregate_provider
         self._compact_sources = compact_sources
+        self._benchmark_provider = benchmark_provider
+
+    def benchmark_for_timeline(self, timeline, subject_type=None):
+        result = (self._benchmark_provider.get(timeline[0], timeline[1], timeline[3])
+                  if self._benchmark_provider is not None else None)
+        if (self._benchmark_provider is not None and result is None
+                and subject_type in {HistoricalRangeOutcomeSubjectType.CANDIDATE, HistoricalRangeOutcomeSubjectType.LIST_MEMBER}):
+            raise ValueError("frozen benchmark manifest lacks the required decision window")
+        return result
 
     def begin_slice(self):
         reset = getattr(self._aggregate_provider, "begin_snapshot", None)
@@ -756,6 +824,7 @@ class PostgresHistoricalRangeOutcomeInputIdentityResolver:
         self._source_provider.begin_operation(str(request.request_hash))
         if seed.subject_type in {
             HistoricalRangeOutcomeSubjectType.CANDIDATE,
+            HistoricalRangeOutcomeSubjectType.LIST_MEMBER,
             HistoricalRangeOutcomeSubjectType.EPISODE,
         }:
             if seed.symbol is None:
@@ -766,7 +835,9 @@ class PostgresHistoricalRangeOutcomeInputIdentityResolver:
                 tzinfo=UTC,
             )
             resolve = self._source_provider.resolve_source_revision_bundle
-            if self._compact_sources and seed.subject_type is HistoricalRangeOutcomeSubjectType.CANDIDATE:
+            if self._compact_sources and seed.subject_type in {
+                HistoricalRangeOutcomeSubjectType.CANDIDATE, HistoricalRangeOutcomeSubjectType.LIST_MEMBER,
+            }:
                 resolve = getattr(self._source_provider, "resolve_compact_source_revision_bundle", resolve)
             bundle = resolve(
                 symbol=seed.symbol,
@@ -774,7 +845,10 @@ class PostgresHistoricalRangeOutcomeInputIdentityResolver:
                 end_trade_date=min(timeline[3], request.label_as_of_trade_date),
                 label_as_of_ts=label_as_of_ts,
             )
-            refs = tuple((*seed.source_revision_refs, request.policy_bundle_ref))
+            benchmark = self.benchmark_for_timeline(timeline, seed.subject_type)
+            bundle, _ = bind_benchmark_source(bundle, benchmark)
+            refs = tuple((*seed.source_revision_refs, request.policy_bundle_ref,
+                          *((benchmark.artifact_ref,) if benchmark is not None else ())))
             source_hash = bundle.source_revision_set.source_revision_set_hash
         else:
             children = self._aggregate_provider.list_child_outcomes_for_identity(
@@ -806,9 +880,11 @@ class HistoricalRangeAggregateOutcomeEvaluator:
         *,
         provider: HistoricalRangeAggregateOutcomeProvider,
         artifact_store: HistoricalRangeArtifactStore,
+        policy_provider: HistoricalRangeOutcomePolicyProvider | None = None,
     ) -> None:
         self._provider = provider
         self._artifact_store = artifact_store
+        self._policy_provider = policy_provider
 
     def evaluate(
         self, work_item: HistoricalRangeOutcomeWorkItemV1
@@ -859,11 +935,18 @@ class HistoricalRangeAggregateOutcomeEvaluator:
                     else OutcomeCalculationResult.model_validate(raw)
                 )
                 fine.setdefault(calculation.projection, []).append((child, calculation))
-        projections = sorted(fine, key=lambda item: item.value)
-        if not projections:
-            projections = [
-                Projection.RETURN_GROSS
-            ]
+        if self._policy_provider is not None:
+            policy = self._policy_provider.load(work_item.policy_bundle_hash)
+            projections = sorted(calculation_projections(work_item, policy), key=lambda item: item.value)
+            if set(fine) - set(projections):
+                raise HistoricalRangeOutcomeSourceError(
+                    "ADVISORY_HR_OUTCOME_CHILD_CALCULATION_CONFLICT",
+                    "aggregate child carries a projection outside the frozen policy",
+                )
+        elif children:
+            projections = sorted(fine, key=lambda item: item.value)
+        else:
+            raise ValueError("empty aggregate requires the frozen calculation projection catalog")
         compact_refs = None
         if isinstance(work_item, CompactOutcomeWorkItem):
             refs = tuple(sorted((child.outcome_artifact_ref for child in children),
@@ -1032,13 +1115,13 @@ class PostgresHistoricalRangeOutcomeEvaluator:
         """
         if (not self._compact_results or self._parallel_failed or len(items) < 500
                 or not all(isinstance(item, InitialCandidateWork)
-                    and item.subject_type is HistoricalRangeOutcomeSubjectType.CANDIDATE
+                    and item.subject_type in {HistoricalRangeOutcomeSubjectType.CANDIDATE, HistoricalRangeOutcomeSubjectType.LIST_MEMBER}
                     and item.revision_reason is HistoricalRangeOutcomeRevisionReason.INITIAL
                     for item in items)):
             return None
         if self._parallel_pool is None:
             self._parallel_pool = ProcessPoolExecutor(
-                max_workers=4, mp_context=multiprocessing.get_context("spawn"),
+                max_workers=3, mp_context=multiprocessing.get_context("spawn"),
             )
         try:
             self._source_provider.begin_operation(request_hash)

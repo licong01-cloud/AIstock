@@ -17,6 +17,7 @@ from .outcome_fast_contract import (
     CompactOutcomeEnvelope, PublishedOutcomeEnvelope, SealedOutcomeArtifact, SealedOutcomeEnvelope,
 )
 from .outcome_source import HistoricalRangeOutcomeSourceProvider
+from .outcome_benchmark import bind_benchmark_source
 from .outcome_source_fast import CompactMarketHashIndex, CompactSymbolPathRequest
 from .canonical import canonical_sequence_sha256
 from backend.services.advisory_phase1.outcome_engine import TerminalDisposition, TerminalResolution
@@ -79,6 +80,8 @@ def publish_candidate_batch(prepared_items, resolved_request_hash: str, artifact
         for spec, data in sorted(prepared_items, key=lambda value: value[0].outcome_logical_id):
             start = perf_counter()
             owner, policy, snapshot, end = data
+            if spec.subject_type.value == "LIST_MEMBER" and owner.horizon_trading_days != spec.horizon_trade_days:
+                owner = owner.model_copy(update={"horizon_trading_days": spec.horizon_trade_days})
             key = (spec.range_run_id, spec.subject_id)
             source = sources.get(key)
             if source is None:
@@ -92,6 +95,8 @@ def publish_candidate_batch(prepared_items, resolved_request_hash: str, artifact
                     symbol=spec.seed.symbol, start_trade_date=spec.timeline[0],
                     end_trade_date=min(spec.timeline[3], spec.label_as_of_trade_date), label_as_of_ts=label,
                 )
+                market_revision_hash = bundle.source_revision_set.source_revision_set_hash
+                bundle, benchmark = bind_benchmark_source(bundle, spec.benchmark_result)
                 request = CompactSymbolPathRequest(
                     symbol=spec.seed.symbol, start_trade_date=spec.timeline[0],
                     end_trade_date=min(spec.timeline[3], spec.label_as_of_trade_date),
@@ -99,16 +104,17 @@ def publish_candidate_batch(prepared_items, resolved_request_hash: str, artifact
                     source_available_at=max(member.available_at_min for member in bundle.source_revision_set.members),
                     price_source=bundle.price_source, adjustment_source=bundle.adjustment_source,
                     tradability_source=bundle.tradability_source,
-                    expected_source_revision_set_hash=bundle.source_revision_set.source_revision_set_hash,
+                    expected_source_revision_set_hash=market_revision_hash,
                 )
                 path = source.load_symbol_path(request)
-                frozen = (bundle, path, label)
+                frozen = (bundle, path, label, benchmark, market_revision_hash)
                 paths[path_key] = frozen
-            bundle, path, label = frozen
+            bundle, path, label, benchmark, market_revision_hash = frozen
             item = spec.bind_source(bundle.source_revision_set.source_revision_set_hash)
             subject = CompactSubjectInput(
                 owner, label, item.source_artifact_ref_set_hash, bundle.source_revision_set,
                 bundle.price_source, bundle.adjustment_source, bundle.tradability_source, terminal,
+                benchmark=benchmark, price_source_revision_hash=market_revision_hash,
             )
             requests = FrozenHistoricalRangeOutcomeInputFactory.build_calculation_requests(item, path, subject, policy)
             core = HistoricalRangeBatchValuationCore(compact_results=True)
@@ -220,19 +226,22 @@ def verify_candidate_transport(transport: CandidateBatchTransport):
     for item in transport.items:
         fact, stored = by_id[item.outcome_logical_id]
         envelope = stored.envelope
+        expected_upstream = {*item.seed.source_revision_refs, item.policy_bundle_ref, item.subject_ref}
+        if item.benchmark_result is not None:
+            expected_upstream.add(item.benchmark_result.artifact_ref)
         if (not isinstance(envelope, PublishedOutcomeEnvelope)
                 or fact.outcome_artifact_ref != stored.ref
                 or envelope.range_run_id != item.range_run_id
                 or envelope.resolved_request_hash != transport.resolved_request_hash
                 or envelope.producer_contract_version != item.outcome_contract_version
                 or fact.validated_artifact.subject_ref != item.subject_ref
+                or fact.subject_type is not item.subject_type
                 or fact.subject_id != item.subject_id or fact.projection is not item.projection
                 or fact.horizon_trade_days != item.horizon_trade_days
                 or fact.historical_range_policy_bundle_hash != item.policy_bundle_hash
                 or fact.label_as_of_trade_date != item.label_as_of_trade_date
                 or fact.producer_code_hash != item.producer_code_hash
-                or set(fact.validated_artifact.direct_upstream_refs) !=
-                   {*item.seed.source_revision_refs, item.policy_bundle_ref, item.subject_ref}):
+                or set(fact.validated_artifact.direct_upstream_refs) != expected_upstream):
             raise ValueError("parallel valuation envelope differs from planned identity")
     if not isinstance(csv, bytes) or not csv:
         raise ValueError("candidate batch has no exact database COPY stream")

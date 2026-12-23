@@ -280,9 +280,12 @@ class InitialCandidateWork:
     producer_code_hash: str
     outcome_contract_version: str
     outcome_logical_id: str
+    benchmark_result: Any = None
     evaluation_window_type = HistoricalRangeEvaluationWindowType.FIXED_HORIZON
     revision_reason = HistoricalRangeOutcomeRevisionReason.INITIAL
-    subject_type = HistoricalRangeOutcomeSubjectType.CANDIDATE
+    @property
+    def subject_type(self):
+        return self.seed.subject_type
 
     @property
     def range_run_id(self):
@@ -309,7 +312,8 @@ class InitialCandidateWork:
             decision_trade_date=self.timeline[0], intended_entry_trade_date=self.timeline[1],
             earliest_sell_trade_date=self.timeline[2], exit_trade_date=self.timeline[3],
             label_as_of_trade_date=self.label_as_of_trade_date,
-            source_revision_refs=(*self.seed.source_revision_refs, self.policy_bundle_ref),
+            source_revision_refs=(*self.seed.source_revision_refs, self.policy_bundle_ref,
+                                  *((self.benchmark_result.artifact_ref,) if self.benchmark_result is not None else ())),
             source_revision_set_hash=source_revision_set_hash,
             producer_code_hash=self.producer_code_hash, outcome_contract_version=self.outcome_contract_version,
             revision_reason=self.revision_reason, outcome_logical_id=self.outcome_logical_id,
@@ -439,7 +443,13 @@ class HistoricalRangeOutcomePlanner:
         scanned_through = after_key
         phase = None
         for seed in seeds:
-            if candidate_only and seed.subject_type is not HistoricalRangeOutcomeSubjectType.CANDIDATE:
+            if candidate_only and seed.subject_type not in {
+                HistoricalRangeOutcomeSubjectType.CANDIDATE, HistoricalRangeOutcomeSubjectType.LIST_MEMBER,
+            }:
+                if (after_key is not None and seed.subject_type is HistoricalRangeOutcomeSubjectType.EPISODE
+                        and (seed.range_run_id, seed.subject_type.value, seed.subject_id,
+                             request.requested_projections[-1].value, "EPISODE_LIFECYCLE", 0) <= after_key):
+                    continue
                 if not items:
                     return None
                 all_seeds_loaded = False
@@ -511,9 +521,11 @@ class HistoricalRangeOutcomePlanner:
                         )
                         if not fresh_candidate_roster and self._latest_outcome(logical_id) is not None:
                             return None
+                        benchmark_for_timeline = getattr(self._input_identity_resolver, "benchmark_for_timeline", None)
+                        benchmark_result = benchmark_for_timeline(timeline, seed.subject_type) if benchmark_for_timeline else None
                         items.append(InitialCandidateWork(
                             seed, projection, horizon, timeline, request.policy_bundle_ref, request.policy_bundle_hash,
-                            self._producer_code_hash, self._outcome_contract_version, logical_id,
+                            self._producer_code_hash, self._outcome_contract_version, logical_id, benchmark_result,
                         ))
                         if scanned_through is None or pre_key > scanned_through:
                             scanned_through = pre_key
@@ -558,7 +570,14 @@ class HistoricalRangeOutcomePlanner:
                         continue
                     predecessor = self._latest_outcome(str(logical_hint.outcome_logical_id))
                     if predecessor is not None:
-                        if request.correction_reason is None:
+                        if (request.calculation_upgrade_evidence_ref is not None
+                                and predecessor.outcome_contract_version == "advisory_phase1r_r4_outcome_v1"
+                                and logical_hint.outcome_contract_version == "advisory_phase1r_r4_outcome_v2"):
+                            if predecessor.label_as_of_trade_date > request.label_as_of_trade_date:
+                                raise ValueError("automatic calculation correction cannot move label-as-of backward")
+                            revision_reason = HistoricalRangeOutcomeRevisionReason.CALCULATION_CORRECTION
+                            revision_evidence_ref = request.calculation_upgrade_evidence_ref
+                        elif request.correction_reason is None:
                             if predecessor.source_revision_set_hash != logical_hint.source_revision_set_hash:
                                 raise ValueError(
                                     "changed source revision set requires explicit SOURCE_CORRECTION evidence"

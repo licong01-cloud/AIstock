@@ -283,6 +283,8 @@ def test_frozen_command_exact_retry_does_not_resolve_new_profile(tmp_path):
             calls.append("resolve")
             return ((old.range_run_ids[0], SimpleNamespace(bundle_ref=old.policy_bundle_ref,
                 bundle=SimpleNamespace(horizons=(1,), policy_bundle_hash=old.policy_bundle_hash))),)
+        def freeze_outcome_calculation_upgrade(self, **kwargs):
+            return old.policy_bundle_ref
         def register_frozen_policy_refs(self, refs):
             calls.append("restore")
     binding = freeze_outcome_file_binding(_dataset(tmp_path / "dataset"))
@@ -331,6 +333,8 @@ def test_outcome_command_binds_database_when_label_exceeds_verified_file_calenda
                     "file_binding_hash": file_binding["binding_hash"], "file_calendar_end": str(file_calendar[-1])}
             return {**body, "binding_hash": canonical_json_sha256(body)}
 
+        def freeze_outcome_calculation_upgrade(self, **kwargs):
+            return old.policy_bundle_ref
         def register_frozen_policy_refs(self, refs):
             pass
 

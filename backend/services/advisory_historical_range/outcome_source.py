@@ -203,15 +203,16 @@ class HistoricalRangeOutcomeSourceProvider:
             row_count=len(bars),
         )
 
-    def _symbol_path_inputs(self, request):
+    def _symbol_path_inputs(self, request, *, rows=None):
         request_hash = (request.request_hash if isinstance(request, CompactSymbolPathRequest)
                         else canonical_json_sha256(request.model_dump(mode="json")))
-        rows = self._load_symbol_rows_as_of(
-            symbol=request.symbol,
-            start_trade_date=request.start_trade_date,
-            end_trade_date=request.end_trade_date,
-            label_as_of_trade_date=request.label_as_of_trade_date,
-        )
+        if rows is None:
+            rows = self._load_symbol_rows_as_of(
+                symbol=request.symbol,
+                start_trade_date=request.start_trade_date,
+                end_trade_date=request.end_trade_date,
+                label_as_of_trade_date=request.label_as_of_trade_date,
+            )
         hashes = self._partition_hashes(
             rows, (request.symbol, request.start_trade_date, request.end_trade_date, request.label_as_of_trade_date),
         )
@@ -331,17 +332,18 @@ class HistoricalRangeOutcomeSourceProvider:
         )
         return compact_source_bundle(member_inputs=member_inputs, query_registry_hash=registry_hash, label_as_of_ts=label_as_of_ts)
 
-    def _source_revision_inputs(self, *, symbol, start_trade_date, end_trade_date, label_as_of_ts):
+    def _source_revision_inputs(self, *, symbol, start_trade_date, end_trade_date, label_as_of_ts, rows=None):
         """Freeze exact retrospective DB partitions before outcome calculation."""
 
         if label_as_of_ts.tzinfo is None or label_as_of_ts.utcoffset() is None:
             raise ValueError("label_as_of_ts must be timezone-aware")
-        rows = self._load_symbol_rows_as_of(
-            symbol=symbol,
-            start_trade_date=start_trade_date,
-            end_trade_date=end_trade_date,
-            label_as_of_trade_date=label_as_of_ts.date(),
-        )
+        if rows is None:
+            rows = self._load_symbol_rows_as_of(
+                symbol=symbol,
+                start_trade_date=start_trade_date,
+                end_trade_date=end_trade_date,
+                label_as_of_trade_date=label_as_of_ts.date(),
+            )
         partition = {
             "symbol": symbol.upper(),
             "start_trade_date": start_trade_date,

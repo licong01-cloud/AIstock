@@ -377,6 +377,7 @@ def build_historical_range_outcome_application_service(
         aggregate_evaluator=HistoricalRangeAggregateOutcomeEvaluator(
             provider=aggregate_provider,
             artifact_store=artifact_store,
+            policy_provider=policy_provider,
         ),
     )
     seed_provider = BatchedOutcomeSeedProvider(repository, frozen_inputs=getattr(subject_provider, "_inputs", None))
@@ -389,6 +390,7 @@ def build_historical_range_outcome_application_service(
             source_provider=source_provider,
             aggregate_provider=aggregate_provider,
             compact_sources=True,
+            benchmark_provider=getattr(subject_provider, "benchmark_provider", None),
         ),
         latest_outcome=seed_provider.latest_outcome,
         aggregate_commit_boundaries=True,
@@ -825,6 +827,14 @@ def build_explicit_historical_range_r5_runtime_factory(
                     inputs=inputs, source_provider=source, policy_provider=policy_provider,
                     candidate_projection_loader=projection,
                 )
+                if request.summary_mode != "ONLY":
+                    from .outcome_benchmark import HistoricalRangeBenchmarkProvider
+
+                    benchmark = HistoricalRangeBenchmarkProvider(inputs=inputs, source_provider=source,
+                        policy=policy_provider.load(request.policy_bundle_hash), request=request, store=read_cache,
+                        resolved_request_hash=inputs.resolved_request_hashes[request.range_run_ids[0]])
+                    benchmark.prepare()
+                    subject.benchmark_provider = benchmark
                 if request.file_source_binding is not None:
                     context = FileHistoricalRangeSummaryContextProvider(
                         inputs=inputs, artifact_store=read_cache, source_provider=source,

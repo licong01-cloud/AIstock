@@ -62,7 +62,7 @@ def test_registry_is_full_frozen_contract_with_phase1r_r4_bridge_step() -> None:
     assert len(contract.required_functions) == 39
     assert len(contract.required_triggers) == 76
     assert len(contract.required_comments) == 246
-    assert [item.order for item in contract.managed_migrations] == [10, 20, 30, 40, 50, 55, 60, 70, 80, 90, 100, 110]
+    assert [item.order for item in contract.managed_migrations] == [10, 20, 30, 40, 50, 55, 60, 70, 80, 90, 100, 110, 120]
     assert [item.transaction_mode.value for item in contract.managed_migrations] == [
         "EXECUTOR_MANAGED",
         "EXECUTOR_MANAGED",
@@ -76,6 +76,7 @@ def test_registry_is_full_frozen_contract_with_phase1r_r4_bridge_step() -> None:
         "EXECUTOR_MANAGED",
         "FILE_WRAPPED",
         "FILE_WRAPPED",
+        "FILE_WRAPPED",
     ]
     assert [item.executor_action.value for item in contract.managed_migrations] == [
         "SQL_FILE",
@@ -87,6 +88,7 @@ def test_registry_is_full_frozen_contract_with_phase1r_r4_bridge_step() -> None:
         "SQL_FILE",
         "CREATE_PARTITIONS",
         "CUTOVER",
+        "SQL_FILE",
         "SQL_FILE",
         "SQL_FILE",
         "SQL_FILE",
@@ -110,6 +112,8 @@ def test_registry_is_full_frozen_contract_with_phase1r_r4_bridge_step() -> None:
     assert [(item.object_id, item.repairable_by_orders) for item in contract.repairable_drift_variants] == [
         ("comment:app.advisory_capture_gap.__table__", (90,)),
         ("comment:app.advisory_selection_stage_trace_outbox.__table__", (90,)),
+        ("constraint:app.advisory_historical_range_outcome.advisory_historical_range_outcome_subject_type_check", (120,)),
+        ("constraint:app.advisory_historical_range_outcome.ck_advisory_hr_r4_outcome_window", (120,)),
         ("constraint:app.advisory_source_revision_member.advisory_source_revision_member_check2", (55,)),
         ("function:app.advisory_historical_range_artifact_ref_is_valid(value jsonb, expected_kind text, expected_hash text)", (110,)),
         ("function:app.verify_advisory_source_revision_member_event()", (20,)),
@@ -204,7 +208,7 @@ def test_frozen_migration_loader_accepts_checkout_line_endings_but_rejects_conte
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    migration = load_release_schema_contract().managed_migrations[-1]
+    migration = next(item for item in load_release_schema_contract().managed_migrations if item.order == 110)
     assert migration.relative_path is not None
     canonical_source = Path(migration.relative_path).read_bytes().replace(b"\r\n", b"\n")
     assert hashlib.sha256(canonical_source).hexdigest() == migration.file_sha256

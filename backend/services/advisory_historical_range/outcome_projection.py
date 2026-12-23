@@ -31,6 +31,7 @@ from backend.services.advisory_historical_range.models import (
     derive_prefixed_id,
     require_sha256,
 )
+from .outcome_benchmark import HistoricalRangeBenchmarkInput
 from .outcome_fast_contract import CompactOutcomeArtifact, CompactOutcomeFact, primitive_bytes
 from backend.services.historical_storage_core.fast_canonical import normalize_json_tree, normalize_json_value
 from .outcome_source_fast import CompactDailyBar, CompactPricePath
@@ -401,6 +402,15 @@ class HistoricalRangeBatchValuationCore(PositionPathValuationCore):
         self._extrema_cache = {}
         self._source_close_cache = {}
         self._normalization_cache = {}
+
+    def _benchmark_returns(self, request, entry_date, exit_date):
+        benchmark = request.benchmark
+        if isinstance(benchmark, HistoricalRangeBenchmarkInput):
+            if (benchmark.reason_code or benchmark.net_return is None or benchmark.gross_return is None
+                    or benchmark.entry_trade_date != entry_date or benchmark.exit_trade_date != exit_date):
+                raise _MissingInput("BENCHMARK", "ADVISORY_HR_BENCHMARK_WINDOW_UNAVAILABLE")
+            return benchmark.net_return, benchmark.gross_return, benchmark.source_closed_at
+        return super()._benchmark_returns(request, entry_date, exit_date)
 
     def calculate_group(self, requests, *, timeline, require_entry_executable, entry_mark_trade_date=None):
         try:
