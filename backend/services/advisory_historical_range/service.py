@@ -1302,7 +1302,7 @@ class HistoricalRangeApplicationService:
     def _dispatch_created_batch(self, runtime, created, background_tasks, *, recover_queued_execution=False) -> dict[str, Any]:
         batch = runtime.query.get_batch(created.batch_id)
         operation = runtime.query.get_operation(created.catalog_operation_id)
-        scheduled = _operation_dispatchable(operation) or (
+        scheduled = _operation_dispatchable(operation) or _completed_catalog_needs_seal(batch, operation) or (
             recover_queued_execution and batch["status"] == "QUEUED" and operation["status"] == "COMPLETED"
         )
         if scheduled:
@@ -1354,7 +1354,7 @@ class HistoricalRangeApplicationService:
                     context={"batch_id": batch_id},
                 )
             operation = runtime.query.get_operation(operation_id)
-            scheduled = _operation_dispatchable(operation)
+            scheduled = _operation_dispatchable(operation) or _completed_catalog_needs_seal(batch, operation)
             if scheduled:
                 self._dispatcher.schedule(
                     background_tasks,
@@ -1820,6 +1820,18 @@ def _bridge_parent_operation_status(
     if result_status is HistoricalRangeBridgeResultStatus.FAILED:
         return HistoricalRangeOperationStatus.FAILED
     raise ValueError(f"unsupported bridge result status: {result_status.value}")
+
+
+def _completed_catalog_needs_seal(batch: Mapping[str, Any], operation: Mapping[str, Any]) -> bool:
+    return (
+        batch.get("status") == "PLANNING"
+        and batch.get("sealed_at") is None
+        and batch.get("request_payload_sha256") is None
+        and operation.get("operation_type") == "BUILD_SOURCE_CATALOG"
+        and operation.get("status") == "COMPLETED"
+        and operation.get("catalog_phase") == "VERIFY"
+        and operation.get("cumulative_unresolved_count") == 0
+    )
 
 
 def _operation_dispatchable(operation: Mapping[str, Any]) -> bool:

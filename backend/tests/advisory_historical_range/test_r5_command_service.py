@@ -263,6 +263,37 @@ def test_planning_resume_enforces_expected_row_version_before_dispatch() -> None
         raise AssertionError("stale PLANNING resume must fail")
 
 
+@pytest.mark.parametrize("route", ["continue", "resume"])
+@pytest.mark.parametrize("phase,unresolved,scheduled", [("VERIFY", 0, True), ("DISCOVER", 0, False), ("VERIFY", 1, False)])
+def test_completed_catalog_recovery_schedules_only_verified_planning_batch(route, phase, unresolved, scheduled):
+    repository = _Repository()
+    runtime = _runtime(repository)
+    runtime.query.get_batch = lambda batch_id: {
+        "batch_id": batch_id, "row_version": 8, "status": "PLANNING", "sealed_at": None,
+        "request_payload_sha256": None, "user_request_semantic_hash": "a" * 64,
+        "catalog_operation_id": "ahrop_catalog",
+    }
+    runtime.query.get_operation = lambda operation_id: {
+        "operation_id": operation_id, "status": "COMPLETED", "operation_type": "BUILD_SOURCE_CATALOG",
+        "catalog_phase": phase, "cumulative_unresolved_count": unresolved,
+    }
+    runtime.planning.create_continuation = lambda **_: SimpleNamespace(
+        batch_id="ahrb_child", create_operation_id="ahrop_create", catalog_operation_id="ahrop_catalog", idempotent=True,
+    )
+    service = HistoricalRangeApplicationService(runtime_factory=lambda: runtime)
+    background = _Background()
+    if route == "continue":
+        result = service.continue_batch("ahrb_parent", expected_row_version=7, background_tasks=background)
+    else:
+        result = service.resume_batch("ahrb_child", HistoricalRangeCommandRequest(
+            operation_idempotency_key="resume-key", expected_row_version=8), background_tasks=background)
+    assert result["data"]["exact_retry"] is True
+    assert result["data"]["operation_id"] == "ahrop_catalog"
+    assert result["data"]["dispatch_state"] == ("SCHEDULED" if scheduled else "NOT_SCHEDULED")
+    assert len(background.tasks) == int(scheduled)
+    assert not repository.requests
+
+
 def test_cancel_refresh_and_bridge_return_repository_exact_retry() -> None:
     repository = _Repository(exact_retry=True)
     service = HistoricalRangeApplicationService(runtime_factory=lambda: _runtime(repository))
