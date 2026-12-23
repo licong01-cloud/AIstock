@@ -71,8 +71,9 @@ def historical_range_options():
 
 
 @router.get('/comparison/historical-ranges/returns')
-def historical_range_returns(run_ids: str = Query(..., min_length=1, max_length=3400)):
-    return invoke(RangeComparison().get, run_ids)
+def historical_range_returns(run_ids: str = Query(..., min_length=1, max_length=3400),
+                             window_days: Literal['ALL', '60', '120'] = 'ALL'):
+    return invoke(RangeComparison().get, run_ids, window_days)
 
 
 @router.get('/programs/{program_id}/returns')

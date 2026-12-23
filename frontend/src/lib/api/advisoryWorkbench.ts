@@ -1,6 +1,35 @@
 import { apiFetch } from "./selectionCenter";
 
 export type Params = Record<string, string | number | undefined | null>;
+export type ReferenceWindow = "ALL" | "60" | "120";
+export type ReferenceBasis = "LIST_DRIVEN_REFERENCE_NAV" | "FINITE_CAPITAL_5_TRANCHES_REFERENCE_NOT_ACCOUNT";
+export type ReferenceNavPoint = {
+  date: string; nav: number | null; cash: number | null; invested: number | null;
+  fees: number | null; drawdown_bps: number | null; daily_return?: number | null;
+  turnover?: number | null; reason: string | null;
+};
+export type ReferenceMetrics = {
+  cumulative_return: number | null; annualized_return: number | null; benchmark_cumulative_return: number | null;
+  cumulative_excess_return: number | null; max_drawdown: number | null; max_drawdown_duration: number | null;
+  excess_max_drawdown: number | null; annualized_volatility: number | null; sharpe: number | null;
+  calmar: number | null; information_ratio: number | null; mean_daily_turnover: number | null;
+  cumulative_cost_bps: number | null; cash_fraction: number | null; blocked_buy_fraction: number | null;
+  mean_holding_days: number | null; monthly_win_rate: number | null; monthly_win_count: number | null;
+  month_count: number | null; worst_month_return: number | null; worst_week_return: number | null;
+};
+export type ReferenceView = {
+  basis: ReferenceBasis; status: "READY" | "UNKNOWN"; reason: string | null;
+  series: ReferenceNavPoint[]; metrics: ReferenceMetrics; diagnostics: Record<string, number>;
+};
+export type ReferenceComparison = {
+  window: ReferenceWindow; window_trade_days: number; start_date: string | null; end_date: string | null;
+  trading_dates: string[]; initial_nav: number; basis: string; reason: string | null;
+  execution: { entry_price_basis: string; list_exit_price_basis: string; tranche_exit_price_basis: string; slippage_bps: number };
+  small_sample_warning: boolean; annualization_sessions: number;
+  benchmark: { basis: string; status: "READY" | "UNKNOWN"; reason: string | null; series: ReferenceNavPoint[] };
+  portfolios: Record<string, Record<ReferenceBasis, ReferenceView>>;
+  correlations: Record<ReferenceBasis, { run_ids: string[]; values: (number | null)[][] }>;
+};
 export type Program = { program_id: string; program_name: string; status: string; enabled_since: string | null; target_count: number; package_ids: string[] };
 export type Binding = { binding_version_id: string; program_version: number; activation_status: string; effective_from_trade_date: string | null };
 export type Version = { list_version_id: string; binding_version_id: string; trade_date: string; created_at: string; version_status: string; active_count: number; entered_count: number; held_count: number; exited_count: number; waiting_count: number; date_context: { selection_as_of_trade_date?: string; decision_as_of_trade_date?: string } | null };

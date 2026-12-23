@@ -15,6 +15,7 @@ from .comparison_metrics import cohort, summarize
 from .projection import WorkbenchError, identity
 from .quotes import CN
 from .repository import ReadRepository
+from .range_portfolio_comparison import common_window, compare_reference_portfolios, reference_observations
 
 
 RUN_SQL = """SELECT r.range_run_id,r.batch_id,r.package_id,r.package_version,r.manifest_sha256,
@@ -37,7 +38,7 @@ RUN_SQL = """SELECT r.range_run_id,r.batch_id,r.package_id,r.package_version,r.m
                         AND replacement_run.research_program_id=r.research_program_id)"""
 
 LIST_SQL = """SELECT d.decision_trade_date,l.range_run_id,l.list_version_id,l.list_content_hash,
-    l.active_count,l.enter_count AS entered_count,l.hold_count AS held_count
+    l.active_count,l.enter_count AS entered_count,l.hold_count AS held_count,l.exit_count
     FROM app.advisory_historical_range_day_run d JOIN app.advisory_historical_range_list_version l
       ON l.day_run_id=d.day_run_id AND l.range_run_id=d.range_run_id AND l.list_version_id=d.list_version_id
       AND l.list_content_hash=d.list_version_hash
@@ -123,7 +124,7 @@ def selection(runs, requested, *, pit_window=None):
         raise WorkbenchError('RANGE_PACKAGE_DUPLICATE', '同一策略包请选择一次回放。')
 
 
-def build_report(repo, reader, runs, cutoff):
+def build_report(repo, reader, runs, cutoff, window_days='ALL'):
     runs_by_id = {r['range_run_id']: r for r in runs}
     first = runs[0]
     calendar = repo.calendar(first['start_trade_date'], first['end_trade_date'])
@@ -136,8 +137,8 @@ def build_report(repo, reader, runs, cutoff):
         raise WorkbenchError('RANGE_CALENDAR_MISMATCH', '当前交易日历与回放冻结日期不一致，无法计算收益。', 503)
     versions = repo.rows(LIST_SQL, (list(runs_by_id),))
     by_list = {v['list_version_id']: v for v in versions}
-    members = repo.rows("""SELECT list_version_id,symbol,action FROM app.advisory_historical_range_list_item
-        WHERE list_version_id=ANY(%s) AND action IN ('ENTER','HOLD') ORDER BY list_version_id,symbol""",
+    members = repo.rows("""SELECT list_version_id,symbol,action,reason_codes_json FROM app.advisory_historical_range_list_item
+        WHERE list_version_id=ANY(%s) AND action IN ('ENTER','HOLD','EXIT') ORDER BY list_version_id,symbol""",
                         (list(by_list),))
     grouped = defaultdict(list)
     for version in versions:
@@ -155,19 +156,31 @@ def build_report(repo, reader, runs, cutoff):
     for item in members:
         version = by_list[item['list_version_id']]
         item.update(program_id=version['program_id'], binding_version_id=version['binding_version_id'],
-                    item_state='ACTIVE')
+                    item_state='EXITED' if item['action'] == 'EXIT' else 'ACTIVE')
         grouped[item['list_version_id']].append(item)
     last = min(cutoff.isoformat(), days[-1]) if days else cutoff.isoformat()
-    observations = observation_keys(versions, members, [], calendar, last)
+    versions_by_run = {rid: [] for rid in runs_by_id}
+    for version in versions:
+        roster = grouped[version['list_version_id']]
+        if (sum(i['action'] != 'EXIT' for i in roster) != version['active_count']
+                or sum(i['action'] == 'ENTER' for i in roster) != version['entered_count']
+                or sum(i['action'] == 'HOLD' for i in roster) != version['held_count']
+                or sum(i['action'] == 'EXIT' for i in roster) != version['exit_count']
+                or len({i['symbol'] for i in roster}) != len(roster)):
+            raise WorkbenchError('RANGE_LIST_COUNTS_MISMATCH', '名单条目与冻结名单计数不一致。', 503)
+        versions_by_run[version['range_run_id']].append(version)
+    reference_days, reference_reason = common_window(
+        [[v['trade_date'] for v in values if v['trade_date'] is not None] for values in versions_by_run.values()],
+        calendar_by_day, last, window_days)
+    observations = set(observation_keys(versions, members, [], calendar, last))
+    observations.update(reference_observations(versions, members, reference_days))
     market = Market(reader.load(symbols=[], start=first['start_trade_date'].isoformat(), end=last,
-                               cutoff=last, benchmark='000300.SH', observations=observations, calendar=calendar))
+                               cutoff=last, benchmark='000300.SH', observations=sorted(observations), calendar=calendar))
     costs = cost_contract(.95, 5.95)
     outcomes = defaultdict(dict)
     for version in versions:
-        items = grouped[version['list_version_id']]
-        if (len(items) != version['active_count'] or sum(i['action'] == 'ENTER' for i in items) != version['entered_count']
-                or sum(i['action'] == 'HOLD' for i in items) != version['held_count']):
-            raise WorkbenchError('RANGE_LIST_COUNTS_MISMATCH', '名单条目与冻结名单计数不一致。', 503)
+        # Legacy five-day results retain exactly the old active-scope inputs.
+        items = [item for item in grouped[version['list_version_id']] if item['action'] != 'EXIT']
         decisions = outcomes[version['range_run_id']]
         decision = str(version['decision_trade_date'])
         if decision in decisions:
@@ -176,13 +189,20 @@ def build_report(repo, reader, runs, cutoff):
     common = set.intersection(*[{day for day, row in outcomes[rid].items() if row['excess_bps'] is not None}
                                 for rid in runs_by_id])
     result = []
+    reference_set = set(reference_days)
+    if window_days != 'ALL':
+        common = {d for d in common if outcomes[next(iter(runs_by_id))][d]['date'] in reference_set}
     for rid, run in runs_by_id.items():
         decisions = outcomes[rid]
         if len(decisions) != run['completed_day_count']:
             raise WorkbenchError('RANGE_LIST_CHAIN_INCOMPLETE', '完成日数与可核验的名单哈希数量不符。', 503)
-        result.append(dict(**_public_run(run), own=summarize(decisions.values()),
+        own = decisions.values() if window_days == 'ALL' else [row for row in decisions.values() if row['date'] in reference_set]
+        result.append(dict(**_public_run(run), own=summarize(own),
                            common=summarize([decisions[d] for d in sorted(common)])))
-    return dict(items=result, common_days=len(common), cost=costs, cutoff=cutoff, benchmark='000300.SH')
+    reference = compare_reference_portfolios(versions_by_run, grouped, market, reference_days, costs,
+                                             window_days, reference_reason)
+    return dict(items=result, common_days=len(common), cost=costs, cutoff=cutoff, benchmark='000300.SH',
+                reference_portfolio=reference)
 
 
 class RangeComparison:
@@ -192,9 +212,9 @@ class RangeComparison:
             pit_window = ComparisonPitWindow(rows=repo.rows)
             return [dict(**_public_run(run), group_id=group_key(run, pit_window=pit_window)) for run in runs]
 
-    def get(self, run_ids):
+    def get(self, run_ids, window_days='ALL'):
         ids = run_ids.split(',')
         with ReadRepository().transaction() as repo:
             runs = repo.rows(RUN_SQL + ' AND r.range_run_id=ANY(%s) ORDER BY name,r.range_run_id', (ids,))
             selection(runs, ids, pit_window=ComparisonPitWindow(rows=repo.rows))
-            return build_report(repo, ComparisonMarketReader(), runs, reporting_cutoff(datetime.now(CN)))
+            return build_report(repo, ComparisonMarketReader(), runs, reporting_cutoff(datetime.now(CN)), window_days)

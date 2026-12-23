@@ -900,7 +900,7 @@ def hmm_risk_ui(session: nox.Session) -> None:
 
 @nox.session(venv_backend="none")
 def advisory_workbench_backend(session: nox.Session) -> None:
-    """Read-only workbench projection, query and canonical performance contracts."""
+    """Read-only workbench projection, historical-range reference portfolios and performance contracts."""
     _run_pytest(session, "backend/tests/advisory_workbench",
                 "backend/tests/advisory_historical_range/test_program_performance.py", "-q", "-p", "no:cacheprovider")
 

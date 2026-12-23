@@ -48,6 +48,25 @@ def test_operator_routes_never_offer_mutation_or_inference():
     assert client(SimpleNamespace()).post("/workbench/overview").status_code == 405
 
 
+@pytest.mark.parametrize('window', [None, 'ALL', '60', '120', '999'])
+def test_historical_range_window_route_default_and_validation(monkeypatch, window):
+    from backend.routers import advisory_workbench as module
+
+    calls = []
+    def get(run_ids, window_days):
+        calls.append((run_ids, window_days))
+        return dict(window=window_days)
+
+    monkeypatch.setattr(module, 'RangeComparison', lambda: SimpleNamespace(get=get))
+    url = '/workbench/comparison/historical-ranges/returns?run_ids=a,b'
+    response = client(SimpleNamespace()).get(url + (f'&window_days={window}' if window is not None else ''))
+    if window == '999':
+        assert response.status_code == 422 and not calls
+    else:
+        assert response.status_code == 200 and response.json() == dict(window=window or 'ALL')
+        assert calls == [('a,b', window or 'ALL')]
+
+
 def test_returns_requires_a_pinned_list_and_preserves_identity_errors():
     from backend.routers.advisory_workbench import get_returns
     from backend.services.advisory_workbench.quotes import symbols_from_query
