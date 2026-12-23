@@ -259,7 +259,8 @@ def _advisory_pit_clock_case():
         assert day == d
         return [(s, date(2018, 8, 1), d, "ipo_252td", "generation_end", rule_version, {}) for s in symbols]
     risk = StockRiskPolicyService(providers={"st_pit": StPitRiskDecisionProvider(span_loader=spans,
-        target_event_loader=lambda symbols, day, target, lease: [(symbols[0], "st_negative", target, day, False, {})])})
+        target_event_loader=lambda symbols, day, target, lease: [(symbols[0], "st_negative", target,
+                                                                  "market.stock_st_events", day, None, False, {})])})
     repository = InMemorySimulationRuntimeRepository()
     service = _selection_service(packages, runtime, repository, pit_authority_resolver=resolver)
     service.risk_policy_service = risk

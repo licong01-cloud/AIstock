@@ -2623,8 +2623,7 @@ class AdvisoryProgramService:
                                            review_policy_sha256=bound_program.review_policy_sha256)
                 effective_runtime_config["advisory_frozen_input_archive"] = archive_ref
             normalized_candidates = candidates_from_selection_run(run)
-            returned_selection_profile = run.runtime_config.get("runtime_profile") or {}
-            if returned_selection_profile.get("st_force_exit") is True:
+            if _advisory_package_controls(effective_runtime_config, bound_program.package_ids[0]).st_force_exit:
                 from backend.services.selection_center.canonical_pit_runtime import CANONICAL_PIT_RUNTIME_LEASE_KEY
 
                 if run.runtime_config.get(CANONICAL_PIT_RUNTIME_LEASE_KEY):

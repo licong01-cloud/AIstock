@@ -192,8 +192,8 @@ def test_st_force_exit_requires_explicit_known_event_and_keeps_partial_quantity(
         symbols[0]: RiskDecision(symbol=symbols[0], reason_codes=["st_pit_not_eligible"]),
         symbols[1]: RiskDecision(symbol=symbols[1]),
     })
-    known = (symbols[0], "st_negative", target_day, cutoff, {})
-    late = (symbols[1], "st_negative", target_day, target_day, {})
+    known = (symbols[0], "st_negative", target_day, "market.stock_st_events", cutoff, None, False, {})
+    late = (symbols[1], "st_negative", target_day, "market.stock_st_events", target_day, None, False, {})
     decisions = confirmed_st_exit_decisions(
         symbols=symbols, cutoff_date=cutoff, trade_date=target_day, profile=profile,
         event_loader=lambda: [known, late], eligibility_provider=eligible,
@@ -228,6 +228,68 @@ def test_st_force_exit_requires_explicit_known_event_and_keeps_partial_quantity(
     assert result["targets"][0]["filled_quantity"] == 60
     assert result["targets"][0]["remaining_exit_quantity"] == 240
     assert result["targets"][0]["execution_status"] == "UNFILLED_REMAINDER"
+
+
+def test_st_exit_consumes_canonical_snapshot_and_terminal_rows_without_lookahead():
+    from backend.tests.selection_center.test_risk_policy import _advisory_risk_profile
+    from backend.services.selection_center.risk_policy import confirmed_st_exit_decisions
+    from backend.services.trading_core.errors import DataUnavailableError
+
+    cutoff, target_day = date(2026, 11, 20), date(2026, 11, 23)
+    earlier = date(2026, 11, 19)
+    symbols = [f"00000{i}.SZ" for i in range(1, 8)]
+    # Match the actual EventRow producer: stock_st snapshots and stock_basic
+    # terminal events have an effective date but no announcement date.
+    rows = [
+        (symbols[0], "st_negative", cutoff, "market.stock_st", None, cutoff, False, {}),
+        (symbols[1], "st_negative", target_day, "market.stock_st", None, target_day, False, {}),
+        (symbols[2], "st_negative", earlier, "market.stock_st", None, earlier, False, {}),
+        (symbols[2], "st_restore", cutoff, "market.stock_st", None, cutoff, False, {}),
+        (symbols[3], "delisted", cutoff, "market.stock_basic", None, cutoff, True, {"list_status": "D"}),
+        (symbols[4], "paused_listing", cutoff, "market.stock_basic", None, cutoff, True, {"list_status": "P"}),
+        (symbols[5], "st_negative", earlier, "market.stock_st_initial", None, earlier, False, {}),
+        (symbols[5], "delisting_confirmed", target_day, "market.stock_st_events", cutoff, None, True, {}),
+        (symbols[6], "st_negative", target_day, "market.stock_st_events", cutoff, None, False, {}),
+    ]
+
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def cursor(self):
+            return self
+
+        def execute(self, query, params):
+            if "stock_universe_pit_spans" in query:
+                self.rows = [(symbol, earlier, cutoff, "ipo_252td", "generation_end", params[-1], {})
+                             for symbol in (symbols[1], symbols[2], symbols[6])]
+                return
+            assert "source_effective_date" in query and "source_pub_date" in query
+            if "action_date>%s" in query:
+                self.rows = [row for row in rows if row[0] in params[2] and cutoff < row[2] <= target_day]
+            else:
+                assert all(kind in query for kind in ("delisted", "paused_listing", "delist_event", "delisting_confirmed"))
+                self.rows = [row for row in rows if row[0] in params[2] and row[2] <= target_day]
+
+        def fetchall(self):
+            return self.rows
+
+    kwargs = dict(symbols=symbols, cutoff_date=cutoff, trade_date=target_day,
+                  profile=_advisory_risk_profile(), conn_factory=Cursor)
+    decisions = confirmed_st_exit_decisions(**kwargs)
+    assert set(decisions) == {symbols[0], symbols[6]}
+    assert decisions[symbols[0]].source_events[0]["known_date"] == cutoff.isoformat()
+    assert decisions[symbols[0]].source_events[0]["source"] == "market.stock_st"
+
+    # An ineligible security with no visible reason must still fail closed.
+    with pytest.raises(DataUnavailableError, match="explicit event"):
+        confirmed_st_exit_decisions(**{**kwargs, "symbols": ["000008.SZ"]})
+    rows.append((symbols[0], "st_restore", target_day, "market.stock_st", None, None, False, {}))
+    with pytest.raises(DataUnavailableError, match="event evidence is unavailable"):
+        confirmed_st_exit_decisions(**kwargs)
 
 
 def test_manual_controls_roundtrip_frozen_localsim_profile(monkeypatch):

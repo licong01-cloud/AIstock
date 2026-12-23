@@ -80,6 +80,22 @@ class RiskDecision(BaseModel):
         return min(left, right)
 
 
+def _canonical_event_known_date(source, published, effective, metadata) -> date:
+    # Canonical snapshot/terminal rows carry the dated observation or lifecycle
+    # effective date. Announcement rows carry their publication knowledge clock.
+    if source in {"market.stock_st", "market.stock_st_initial", "market.stock_basic"}:
+        known = effective
+    elif source == "market.stock_st_events":
+        known = published
+        if known is None and isinstance(metadata, dict) and metadata.get("known_date"):
+            known = date.fromisoformat(metadata["known_date"])
+    else:
+        raise ValueError("unknown canonical PIT event source")
+    if type(known) is not date:
+        raise ValueError("canonical PIT event has no provable knowledge date")
+    return known
+
+
 def confirmed_st_exit_decisions(
     *, symbols: list[str], trade_date: date, cutoff_date: date,
     profile: RuntimeRiskPolicyProfile, conn_factory=get_conn,
@@ -102,30 +118,36 @@ def confirmed_st_exit_decisions(
         def event_loader():
             with conn_factory() as conn, conn.cursor() as cur:
                 cur.execute("""
-                    SELECT ts_code, event_kind, action_date, source_pub_date, metadata
+                    SELECT ts_code, event_kind, action_date, source, source_pub_date,
+                           source_effective_date, terminal, metadata
                     FROM market.stock_universe_pit_events
                     WHERE universe_key=%s AND rule_version=%s AND ts_code=ANY(%s)
-                      AND event_kind IN ('st_negative','st_restore') AND action_date<=%s
+                      AND event_kind IN ('st_negative','st_restore','delist_event','delisted',
+                                         'paused_listing','delisting_confirmed') AND action_date<=%s
                 """, (lease.universe_key, lease.rule_version, requested, trade_date))
                 return cur.fetchall()
     try:
+        non_st_kinds = {"delist_event", "delisted", "paused_listing", "delisting_confirmed"}
         events = []
-        for symbol, kind, action_date, published, metadata in event_loader():
-            known = published
-            if known is None and isinstance(metadata, dict) and metadata.get("known_date"):
-                known = date.fromisoformat(metadata["known_date"])
-            if (symbol not in requested or kind not in {"st_negative", "st_restore"}
-                    or type(known) is not date or type(action_date) is not date or action_date > trade_date):
+        terminal_symbols = set()
+        for symbol, kind, action_date, source, published, effective, terminal, metadata in event_loader():
+            known = _canonical_event_known_date(source, published, effective, metadata)
+            if (symbol not in requested or kind not in {"st_negative", "st_restore"} | non_st_kinds
+                    or type(action_date) is not date or action_date > trade_date or type(terminal) is not bool):
                 raise ValueError("invalid canonical ST event identity or clock")
             if known <= cutoff_date:
-                events.append((symbol, action_date, known, kind))
+                if kind in non_st_kinds:
+                    terminal_symbols.add(symbol)
+                else:
+                    events.append((symbol, action_date, known, kind, source))
         latest = {}
-        for symbol, action_date, known, kind in sorted(
+        for symbol, action_date, known, kind, source in sorted(
             events, key=lambda row: (row[1], row[3] == "st_restore", row[2])
         ):
             latest[symbol] = {
                 "source_table": "market.stock_universe_pit_events",
                 "event_kind": kind,
+                "source": source,
                 "action_date": action_date.isoformat(),
                 "known_date": known.isoformat(),
                 "universe_key": lease.universe_key,
@@ -137,13 +159,15 @@ def confirmed_st_exit_decisions(
             symbols=requested, trade_date=trade_date, profile=risk_profile,
         )
         missing = [symbol for symbol in requested if symbol not in eligibility or (
-            symbol not in latest and "st_pit_not_eligible" in eligibility[symbol].reason_codes
+            symbol not in latest and symbol not in terminal_symbols
+            and "st_pit_not_eligible" in eligibility[symbol].reason_codes
         )]
         if missing:
             raise DataUnavailableError("ST exit lacks explicit event evidence for ineligible holdings",
                                        context={"reason_code": "ST_FORCE_EXIT_PIT_UNAVAILABLE", "symbols": missing})
         conflicting = [symbol for symbol, event in latest.items()
-                       if event["event_kind"] == "st_negative" and "st_pit_not_eligible" not in eligibility[symbol].reason_codes]
+                       if event["event_kind"] == "st_negative" and symbol not in terminal_symbols
+                       and "st_pit_not_eligible" not in eligibility[symbol].reason_codes]
         if conflicting:
             raise DataUnavailableError("ST exit event conflicts with canonical PIT qualification",
                                        context={"reason_code": "ST_FORCE_EXIT_PIT_UNAVAILABLE", "symbols": conflicting})
@@ -159,7 +183,7 @@ def confirmed_st_exit_decisions(
             source_events=[event],
         )
         for symbol, event in latest.items()
-        if event["event_kind"] == "st_negative"
+        if event["event_kind"] == "st_negative" and symbol not in terminal_symbols
     }
 
 
@@ -326,7 +350,8 @@ class StPitRiskDecisionProvider:
                 with self._conn_factory() as conn:
                     with conn.cursor() as cur:
                         cur.execute("""
-                            SELECT ts_code, event_kind, action_date, source_pub_date, terminal, metadata
+                            SELECT ts_code, event_kind, action_date, source, source_pub_date,
+                                   source_effective_date, terminal, metadata
                               FROM market.stock_universe_pit_events
                              WHERE universe_key=%s AND rule_version=%s AND ts_code=ANY(%s)
                                AND action_date>%s AND action_date<=%s
@@ -334,12 +359,8 @@ class StPitRiskDecisionProvider:
                               symbols, observation_date, target_date))
                         rows = cur.fetchall()
             events = []
-            for symbol, kind, action_date, published, terminal, metadata in rows:
-                known = published
-                if known is None and isinstance(metadata, dict) and metadata.get("known_date"):
-                    known = date.fromisoformat(metadata["known_date"])
-                if type(known) is not date:
-                    raise ValueError("canonical target event has no provable knowledge date")
+            for symbol, kind, action_date, source, published, effective, terminal, metadata in rows:
+                known = _canonical_event_known_date(source, published, effective, metadata)
                 if known > observation_date:
                     continue
                 if (symbol not in symbols or type(action_date) is not date
