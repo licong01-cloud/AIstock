@@ -54,6 +54,7 @@ def create_gateway(
     unwrap_data: bool = False,
     transport: httpx.BaseTransport | None = None,
     server_name: str = DEFAULT_SERVER_NAME,
+    mcp_instance: FastMCP | None = None,
 ) -> tuple[FastMCP, ModuleRegistry]:
     """Create a FastMCP instance and load requested MCP modules.
 
@@ -63,7 +64,7 @@ def create_gateway(
     """
 
     selected_modules = resolve_modules(profile=profile, modules=modules)
-    mcp = FastMCP(server_name)
+    mcp = mcp_instance if mcp_instance is not None else FastMCP(server_name)
     registry = ModuleRegistry(
         mcp=mcp,
         base_url=base_url or os.environ.get(env_name, DEFAULT_BASE_URL),
@@ -93,7 +94,19 @@ def run_gateway(
     base_url: str | None = None,
     transport_name: str = "stdio",
     emit_startup_summary: bool = True,
+    shared_port: int | None = None,
 ) -> None:
+    if transport_name == "streamable-http":
+        from .shared_http import TOKEN_ENV, pool_identity, run_shared_gateway
+
+        if shared_port is None:
+            raise ValueError("Streamable HTTP requires an explicit --port")
+        identity = pool_identity(profile=profile, modules=modules, base_url=base_url)
+        if emit_startup_summary:
+            print(json.dumps({"event": "aistock_mcp_shared_startup", **identity.payload()}),
+                  file=sys.stderr, flush=True)
+        run_shared_gateway(identity, token=os.environ.get(TOKEN_ENV), port=shared_port)
+        return
     summary = startup_summary_payload(
         profile=profile,
         modules=modules,
@@ -105,7 +118,27 @@ def run_gateway(
     if summary["status"] != "pass":
         raise RuntimeError(f"MCP gateway startup check failed: {summary['errors']}")
     mcp, _registry = create_gateway(profile=profile, modules=modules, base_url=base_url)
-    mcp.run(transport=transport_name)
+    fallback = os.environ.get("AISTOCK_MCP_STDIO_AUDIT_CONTEXT")
+    if transport_name == "stdio" and fallback:
+        from uuid import uuid4
+        from .common import GatewayRequestContext, gateway_request_context
+        from .shared_http import caller_headers, pool_identity
+
+        configured = json.loads(fallback)
+        caller = configured["caller"]
+        caller_headers(caller)
+        identity = pool_identity(profile=profile, modules=modules, base_url=base_url)
+        if configured.get("pool_key") != identity.key:
+            raise RuntimeError("Shared stdio fallback pool identity mismatch")
+        if not identity.read_only:
+            raise RuntimeError("Only a read-only pool may use shared stdio fallback")
+        bound = gateway_request_context.set(GatewayRequestContext(identity.key, True, caller, uuid4().hex))
+        try:
+            mcp.run(transport=transport_name)
+        finally:
+            gateway_request_context.reset(bound)
+    else:
+        mcp.run(transport=transport_name)
 
 
 def list_profiles_payload() -> dict[str, Any]:
