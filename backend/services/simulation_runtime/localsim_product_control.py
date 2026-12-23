@@ -567,6 +567,7 @@ class LocalSimProductControlPlaneService:
             resolved = self.authority.resolve_product(
                 package_id=request.package_id,
                 runtime_profile_version_id=request.runtime_profile_version_id,
+                **({"planned_historical": True} if planned else {}),
             )
         kwargs = self._account_bundle_kwargs(request=request, resolved=resolved, created_by=created_by)
         profile = LocalSimRuntimeProfileConfigV1.model_validate(resolved.runtime_profile_version.config_json)

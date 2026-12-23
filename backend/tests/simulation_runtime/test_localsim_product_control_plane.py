@@ -81,6 +81,7 @@ class _Readiness:
 class _Authority:
     def __init__(self, *, canonical: bool = True) -> None:
         self.canonical = canonical
+        self.planned_historical = []
         policy = local_sim_twap_only_policy_snapshot()
         self.policy = ValidatedExecutionPolicy(
             policy_id=policy["policy_version_id"],
@@ -93,7 +94,9 @@ class _Authority:
         )
 
     def resolve_product(self, *, package_id: str, runtime_profile_version_id: str,
-                        execution_policy_version_id: str = LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID):
+                        execution_policy_version_id: str = LOCALSIM_TWAP_ONLY_POLICY_VERSION_ID,
+                        planned_historical: bool = False):
+        self.planned_historical.append(planned_historical)
         assert package_id == "pkg_alpha"
         assert runtime_profile_version_id == "lsrpv_001"
         assert execution_policy_version_id == self.policy.policy_id

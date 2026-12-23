@@ -315,10 +315,19 @@ export type AdvisoryBindingPayload = {
 
 export const SELECTION_CONTROLS_VERSION = "selection_runtime_controls_v1";
 
+export type ManualBuyBlacklistEntry = {
+  symbol: string;
+  effective_from: string;
+  effective_to: string | null;
+  reason: string;
+};
+
 export type SelectionControlsInput = {
   industry_blacklist: string[];
   st_block_buy: boolean;
   disable_hmm?: boolean;
+  manual_buy_blacklist?: ManualBuyBlacklistEntry[];
+  st_force_exit?: boolean;
 };
 
 type SelectionAdmission = {
@@ -330,6 +339,11 @@ export type SelectionControlsReadback = {
   status: SelectionAdmission["status"];
   industry_blacklist: string[];
   successor_industry_blacklist?: string[];
+  phase2_supported?: boolean;
+  manual_buy_blacklist?: ManualBuyBlacklistEntry[];
+  successor_manual_buy_blacklist?: ManualBuyBlacklistEntry[];
+  st_force_exit?: boolean;
+  successor_st_force_exit?: boolean;
   st_enabled: boolean;
   st_actions: string[];
   binding_version_id?: string | null;
@@ -343,6 +357,10 @@ export type SelectionControlsReadback = {
     model_config_id: string | null;
     snapshot_id: string | null;
     preset: string | null;
+    frozen_versions?: Array<{
+      source: "DB_HISTORICAL" | "DATASET_FILES"; snapshot_id: string; asset_id: string;
+      model_sha256: string; coefficient_sha256: string; effective_from: string; effective_to: string;
+    }>;
     admission: Record<"DB_HISTORICAL" | "DATASET_FILES", SelectionAdmission>;
   };
 };

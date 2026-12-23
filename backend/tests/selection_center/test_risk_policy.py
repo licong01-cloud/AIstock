@@ -50,9 +50,9 @@ def test_advisory_st_risk_keeps_d_universe_and_applies_only_d_known_target_event
         return [(s, date(2018, 8, 1), day, "ipo_252td", "generation_end", rule_version, {}) for s in symbols[:2]]
     def events(symbols, d, t, lease):
         return [
-            (symbols[0], "st_negative", t, d, False, {}),
-            (symbols[1], "st_negative", t, t, False, {}),  # Learned after D: never leak it.
-            (symbols[2], "st_restore", t, d, False, {}),   # Never add a D-ineligible stock.
+            (symbols[0], "st_negative", t, "market.stock_st_events", d, None, False, {}),
+            (symbols[1], "st_negative", t, "market.stock_st", None, t, False, {}),  # Learned after D.
+            (symbols[2], "st_restore", t, "market.stock_st_events", d, None, False, {}),  # Never add a D-ineligible stock.
         ]
     decisions = StPitRiskDecisionProvider(span_loader=spans, target_event_loader=events).evaluate(
         symbols=["000001.SZ", "000002.SZ", "000003.SZ"], trade_date=date(2026, 11, 23), profile=_advisory_risk_profile())
@@ -68,8 +68,9 @@ def test_advisory_known_target_restore_never_overrides_terminal_event(terminal, 
     def spans(symbols, day, key, *, rule_version):
         return [(symbols[0], date(2018, 8, 1), day, "ipo_252td", "generation_end", rule_version, {})]
     def events(symbols, d, t, lease):
-        return [(symbols[0], "delisting_confirmed" if terminal else "st_negative", t, d, terminal, {}),
-                (symbols[0], "st_restore", t, d, False, {})]
+        return [(symbols[0], "delisting_confirmed" if terminal else "st_negative", t,
+                 "market.stock_st_events", d, None, terminal, {}),
+                (symbols[0], "st_restore", t, "market.stock_st_events", d, None, False, {})]
     result = StPitRiskDecisionProvider(span_loader=spans, target_event_loader=events).evaluate(
         symbols=["000001.SZ"], trade_date=date(2026, 11, 23), profile=profile)
     assert result["000001.SZ"].can_buy is restored
@@ -79,7 +80,8 @@ def test_advisory_unknown_target_event_visibility_fails_closed():
     def spans(symbols, day, key, *, rule_version):
         return []
     provider = StPitRiskDecisionProvider(span_loader=spans,
-        target_event_loader=lambda symbols, d, t, lease: [(symbols[0], "st_negative", t, None, False, {})])
+        target_event_loader=lambda symbols, d, t, lease: [(symbols[0], "st_negative", t,
+                                                          "market.stock_st", None, None, False, {})])
     with pytest.raises(DataUnavailableError, match="known-target"):
         provider.evaluate(symbols=["000001.SZ"], trade_date=date(2026, 11, 23), profile=_advisory_risk_profile())
 

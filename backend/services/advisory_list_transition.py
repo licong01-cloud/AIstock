@@ -27,6 +27,8 @@ EXIT_TRAILING_TAKE_PROFIT = "TRAILING_TAKE_PROFIT"
 EXIT_ALPHA_RANK_DROP = "ALPHA_RANK_DROP_EXIT"
 EXIT_TIME_STOP = "TIME_STOP"
 EXIT_REPLACEMENT_BUDGET = "REPLACEMENT_BUDGET_LIMIT"
+EXIT_ST_FORCE = "ST_FORCE_EXIT_CONFIRMED"
+MANUAL_BUY_BLOCKED = "MANUAL_BUY_BLACKLIST_ACTIVE"
 REVIEW_REASON_WAITING_PRICE = "WAITING_PRICE"
 REVIEW_REASON_NOT_IN_CURRENT_TOPK = "NOT_IN_CURRENT_TOPK"
 REVIEW_REASON_VALID_EMPTY = "ADVISORY_HR_VALID_EMPTY_NO_RANK_SIGNAL"
@@ -286,7 +288,7 @@ class AdvisoryListTransitionEngine:
                     AdvisoryTransitionDecisionV1(
                         action=ACTION_WAITING,
                         symbol=episode.symbol,
-                        reason_code=REVIEW_REASON_WAITING_PRICE,
+                        reason_code=EXIT_ST_FORCE if (candidate.evidence or {}).get("st_force_exit") else REVIEW_REASON_WAITING_PRICE,
                         episode=waiting,
                         candidate=candidate,
                     )
@@ -377,8 +379,25 @@ class AdvisoryListTransitionEngine:
         entry_limit = slots if not active_episodes or _fill_all_vacancies else min(slots, policy.daily_replacement_budget)
         entered = 0
         watch: list[AdvisoryTransitionCandidateV1] = []
-        for candidate in sorted(candidate_by_symbol.values(), key=lambda row: (row.rank, row.symbol)):
+        ordered_candidates = sorted(candidate_by_symbol.values(), key=lambda row: (row.rank, row.symbol))
+        if _eligible_entry_symbols is None:
+            new_candidates = [candidate for candidate in ordered_candidates if candidate.symbol not in active_symbols | exited_symbols]
+            blocked_count = sum(candidate.rank <= policy.rank_enter_threshold and bool((candidate.evidence or {}).get("manual_buy_blacklist"))
+                                for candidate in new_candidates)
+            if blocked_count:
+                eligible = [candidate.symbol for candidate in new_candidates if candidate.rank <= policy.rank_enter_threshold]
+                eligible.extend([candidate.symbol for candidate in new_candidates if candidate.rank > policy.rank_enter_threshold
+                                 and not (candidate.evidence or {}).get("manual_buy_blacklist")
+                                 and not (candidate.evidence or {}).get("st_force_exit")][:blocked_count])
+                _eligible_entry_symbols = frozenset(eligible)
+        for candidate in ordered_candidates:
             if candidate.symbol in active_symbols or candidate.symbol in exited_symbols:
+                continue
+            if (candidate.evidence or {}).get("manual_buy_blacklist"):
+                watch.append(replace(candidate, reason_code=MANUAL_BUY_BLOCKED))
+                continue
+            if (candidate.evidence or {}).get("st_force_exit"):
+                watch.append(replace(candidate, reason_code=EXIT_ST_FORCE))
                 continue
             if (candidate.symbol not in _eligible_entry_symbols if _eligible_entry_symbols is not None
                     else candidate.rank > policy.rank_enter_threshold):
@@ -532,6 +551,8 @@ def _exit_reason(
     candidate: AdvisoryTransitionCandidateV1,
     policy: AdvisoryTransitionPolicyV1,
 ) -> str | None:
+    if (candidate.evidence or {}).get("st_force_exit"):
+        return EXIT_ST_FORCE
     if episode.return_bps is None:
         if (episode.evidence or {}).get("entry_anchor_unknown") and candidate.score is not None:
             return EXIT_ALPHA_RANK_DROP if candidate.rank > policy.rank_exit_threshold else None

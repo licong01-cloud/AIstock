@@ -587,6 +587,13 @@ class LocalSimReplayLifecycleOwner:
         from .localsim_pit_migration import MIGRATION_KEY, POLICY_KEY, build_pit_successor
 
         historical_metadata = historical_release.release_config_json.get("metadata") or {}
+        historical_hmm = ((historical_metadata.get("selection_runtime_config") or {}).get("runtime_profile") or {}).get("hmm") or {}
+        if effective_to is None and historical_hmm.get("enabled") and historical_hmm.get("frozen_versions"):
+            raise DataUnavailableError(
+                "historical HMM version admission does not authorize a daily live release",
+                context={"reason_code": "HMM_DAILY_ADMISSION_NOT_AVAILABLE", "release_id": historical_release.release_id},
+            )
+
         def source_metadata(metadata):
             from .localsim_input_source_plan import (
                 PLAN_KEY, REQUEST_KEY, freeze_replay_plan, freeze_source_calendar, frozen_source_plan,

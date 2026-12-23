@@ -630,10 +630,22 @@ class TargetPositionEngine:
 
         topk = int(params["topk"])
         max_n_drop = int(params["max_n_drop"])
-        topk_candidates = ordered[:topk]
+        runtime_profile = snapshot.runtime_config.get("runtime_profile") or {}
+        blocks = (parse_selection_runtime_profile(snapshot.runtime_config).manual_buy_blocks(snapshot.trade_date)
+                  if runtime_profile.get("manual_buy_blacklist") else {})
+        original_limit = len(ordered)
+        selection_limits = [candidate.component_scores.get("manual_buy_selection_limit") for candidate in ordered] if blocks else []
+        if any(limit is not None for limit in selection_limits):
+            if any(type(limit) is not int or limit != selection_limits[0] for limit in selection_limits):
+                raise RuntimeConfigInvalidError("manual blacklist replacement pool has inconsistent selection limit")
+            original_limit = selection_limits[0]
+            if original_limit <= 0:
+                raise RuntimeConfigInvalidError("manual blacklist original selection limit must be positive")
+        original = ordered[:original_limit]
+        topk_candidates = original[:topk]
         topk_symbols = {candidate.symbol for candidate in topk_candidates}
-        score_by_symbol = {candidate.symbol: float(candidate.score) for candidate in ordered}
-        candidate_by_symbol = {candidate.symbol: candidate for candidate in ordered}
+        score_by_symbol = {candidate.symbol: float(candidate.score) for candidate in original}
+        candidate_by_symbol = {candidate.symbol: candidate for candidate in original}
         current_symbols = list(current_positions)
         valid_holdings = [symbol for symbol in current_symbols if symbol in score_by_symbol]
 
@@ -643,10 +655,18 @@ class TargetPositionEngine:
             if symbol not in topk_symbols
         ]
         sell_candidates.sort(key=lambda item: (item[1], item[0]))
+        requested_buys = [candidate for candidate in topk_candidates if candidate.symbol not in current_positions]
+        blocked_buys = [candidate for candidate in requested_buys if candidate.symbol in blocks]
+        replacements = [candidate for candidate in ordered[len(topk_candidates):]
+                        if candidate.symbol not in current_positions and candidate.symbol not in blocks][:len(blocked_buys)]
+        replacement_by_symbol = {candidate.symbol: blocked.symbol for candidate, blocked in zip(replacements, blocked_buys)}
+        for candidate in replacements:
+            score_by_symbol[candidate.symbol] = float(candidate.score)
+            candidate_by_symbol[candidate.symbol] = candidate
         buy_candidates = [
             (candidate.symbol, float(candidate.score))
-            for candidate in topk_candidates
-            if candidate.symbol not in current_positions
+            for candidate in [*requested_buys, *replacements]
+            if candidate.symbol not in blocks
         ]
         buy_candidates.sort(key=lambda item: (-item[1], item[0]))
 
@@ -779,6 +799,9 @@ class TargetPositionEngine:
                         "qe_strategy_family": strategy_family,
                         "component_scores": candidate.component_scores,
                         "target_value": target_value,
+                        **({"manual_buy_replacement": {"blocked_symbol": replacement_by_symbol[symbol],
+                                                        "entry": blocks[replacement_by_symbol[symbol]]}}
+                           if symbol in replacement_by_symbol else {}),
                     },
                 )
             )
@@ -800,6 +823,8 @@ class TargetPositionEngine:
                 )
                 for symbol, position in sorted(current_positions.items())
             ]
+        if not targets and blocked_buys and not buy_candidates:
+            return []
         if not targets:
             raise ArtifactGenerationFailedError(
                 "QE score-weighted strategy produced no target positions",

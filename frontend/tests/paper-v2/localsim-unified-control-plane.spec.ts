@@ -2,7 +2,7 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { SELECTION_CONTROLS_VERSION } from "../../src/lib/api/advisory";
-import { mockSw2Directory, selectionControlsReadback } from "./selection-controls-fixtures";
+import { editPhase2PositionControls, manualBan, mockSw2Directory, selectionControlsReadback } from "./selection-controls-fixtures";
 
 
 const account = {
@@ -211,7 +211,7 @@ async function mockLocalSimApi(page: Page, requests: Array<{ method: string; pat
   });
 }
 
-test("LocalSIM Phase 1 saves a successor rule with SW2, ST and explicit HMM disable", async ({ page }) => {
+test("LocalSIM saves a successor rule with SW2, ST, dated manual ban and explicit HMM disable", async ({ page }) => {
   test.setTimeout(60_000);
   const requests: Array<{ method: string; path: string; body?: unknown }> = [];
   const dialogs: string[] = [];
@@ -237,14 +237,17 @@ test("LocalSIM Phase 1 saves a successor rule with SW2, ST and explicit HMM disa
     const locked = searchParams.get("package_id") === "pkg_r2719";
     return json(route, selectionControlsReadback({
       locked, enabled: !locked && searchParams.get("profile_version_id") === profileVersion.profile_version_id,
-      localSim: true,
+      localSim: true, phase2: true,
     }));
   });
   await page.goto("/simulation/localsim/configure");
 
   const fields = page.getByTestId("selection-runtime-controls");
   await expect(fields).toContainText(/snapshot-exact.*preset_A/);
-  await expect(fields).toContainText("历史文件适配器未就绪");
+  await expect(fields).toContainText("HMM_FROZEN_PIT_DAY_ADMISSION_REQUIRED");
+  await expect(page.getByTestId("phase2-position-controls")).toContainText("逐日准入需核对资产及 PIT 证据");
+  await expect(page.getByTestId("phase2-position-controls")).toContainText("snapshot-file · file-coefficients");
+  await expect(page.getByTestId("phase2-position-controls")).toContainText("snapshot-db · db-coefficients");
   await expect(page.getByRole("button", { name: "创建模拟账户" })).toBeDisabled();
   const releaseSection = page.locator("section").filter({ has: page.getByRole("heading", { name: "发布账户后继 release" }) });
   await releaseSection.locator("select").selectOption(account.account_id);
@@ -258,6 +261,7 @@ test("LocalSIM Phase 1 saves a successor rule with SW2, ST and explicit HMM disa
   await expect(fields.getByText("新版本名单", { exact: false })).toHaveCount(0);
   await fields.getByRole("checkbox", { name: "附加 ST 禁买" }).check();
   await expect(fields).toContainText("全局 canonical PIT 资格始终生效");
+  await editPhase2PositionControls(page.getByTestId("phase2-position-controls"));
 
   const legacyFee = page.getByRole("alert").filter({ hasText: "commission_bps" });
   await expect(legacyFee).toBeVisible();
@@ -274,7 +278,8 @@ test("LocalSIM Phase 1 saves a successor rule with SW2, ST and explicit HMM disa
     body: {
       expected_profile_version: profile.version,
       config: {
-        selection_controls: { industry_blacklist: [], st_block_buy: true, disable_hmm: true },
+        selection_controls: { industry_blacklist: [], st_block_buy: true, disable_hmm: true,
+          manual_buy_blacklist: [manualBan], st_force_exit: true },
         risk_policy: { max_position_weight: 0.17 },
       },
     },
@@ -298,6 +303,7 @@ test("LocalSIM Phase 1 saves a successor rule with SW2, ST and explicit HMM disa
   await page.locator('select:has(option[value="pkg_r2719"])').selectOption("pkg_r2719");
   await expect(fields.getByLabel("名单模式")).toBeDisabled();
   await expect(fields.getByRole("checkbox", { name: "附加 ST 禁买" })).toBeDisabled();
+  await expect(page.getByTestId("phase2-position-controls").getByRole("checkbox", { name: "已有持仓 ST 强退" })).toBeDisabled();
   expect(dialogs).toEqual([]);
 });
 

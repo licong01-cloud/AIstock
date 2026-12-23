@@ -185,7 +185,8 @@ def _observation_date(value: Any) -> date:
     return datetime.fromisoformat(str(value).replace("Z", "+00:00")).date()
 
 
-def _prepared_clock_evidence(value: Any, clocks: SelectionSignalDayV1, *, hmm_enabled: bool) -> dict:
+def _prepared_clock_evidence(value: Any, clocks: SelectionSignalDayV1, *, hmm_enabled: bool,
+                             frozen_versions=()) -> dict:
     """Validate already prepared observations, without loading/generating HMM assets."""
     price_observations = set()
     for row in value.raw.artifact.scores_json:
@@ -206,9 +207,26 @@ def _prepared_clock_evidence(value: Any, clocks: SelectionSignalDayV1, *, hmm_en
                 "reference_price_limit": clocks.data_cutoff.isoformat(),
                 "reference_price_observation_dates": sorted(price_observations),
                 "hmm": {"status": "NOT_APPLICABLE"}}
-    if not hmm_enabled or not value.prepared_signal.alpha_raw_candidates:
+    if not hmm_enabled:
         return evidence
     metadata = value.prepared_signal.hmm_metadata
+    proof = metadata.get("frozen_pit_admission")
+    if proof is not None or frozen_versions:
+        from backend.services.strategy_package.selection_signal_preparation import require_frozen_hmm_preparation_receipt
+
+        proof = require_frozen_hmm_preparation_receipt(metadata=metadata, cutoff=clocks.data_cutoff,
+                                                        decision_date=clocks.decision_date,
+                                                        target_date=clocks.target_trade_date,
+                                                        frozen_versions=frozen_versions)
+        if frozen_versions and value.prepared_signal.hmm_receipt.semantic_payload.get("frozen_pit_admission") != proof:
+            raise ValueError("prepared HMM receipt is inconsistent with its frozen PIT evidence")
+        fields = ("as_of_trade_date", "effective_trade_date", "coefficient_trade_date",
+                  "training_information_cutoff", "available_at", "input_data_max_dates")
+        evidence["hmm"] = {"status": "OBSERVED" if value.prepared_signal.alpha_raw_candidates else "NOT_APPLICABLE",
+                           **{field: proof[field] for field in fields}, "frozen_pit_admission": dict(proof)}
+        return evidence
+    if not value.prepared_signal.alpha_raw_candidates:
+        return evidence
     inputs = metadata.get("input_data_max_dates")
     if not isinstance(inputs, Mapping) or not inputs:
         raise ValueError("HMM input observation dates are missing for the requested C")
@@ -289,7 +307,8 @@ class SelectionSignalKernel:
                 clock_evidence = {
                     "contract_version": PROVIDER_CLOCK_CONTRACT,
                     "clocks": day.to_dict(),
-                    "prepared": {p: _prepared_clock_evidence(value, day, hmm_enabled=profiles[p].hmm.enabled)
+                    "prepared": {p: _prepared_clock_evidence(value, day, hmm_enabled=profiles[p].hmm.enabled,
+                                                              frozen_versions=profiles[p].hmm.frozen_versions or ())
                                  for p, value in prepared.items()},
                     "provider_calls": [],
                 }
@@ -306,6 +325,7 @@ class SelectionSignalKernel:
                         package_runtime_profile_hashes={p: selection_runtime_profile_sha256(profiles[p]) for p in profiles},
                         package_top_k=request.package_top_k, package_weights=request.package_weights,
                         exhaustive_selection_evidence=True,
+                        target_trade_date=day.target_trade_date,
                     ), prepared_signals={p: value.prepared_signal for p, value in prepared.items()}, providers=providers,
                 )
                 contexts = {p: deepcopy(value.raw.artifact.metadata["artifact_input_context"]) for p, value in prepared.items()}

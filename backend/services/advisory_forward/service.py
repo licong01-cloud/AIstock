@@ -42,6 +42,7 @@ from backend.services.advisory_program import (
     AdvisoryRecommendationListItem,
     AdvisoryRecommendationListVersion,
     AdvisoryReviewRun,
+    advisory_phase2_position_controls,
     candidates_from_selection_run,
     compute_program_metrics,
     decision_to_dict,
@@ -594,6 +595,7 @@ class AdvisoryForwardService:
             previous_items = self.program_service.repository.list_version_items(previous_list.list_version_id) if previous_list else []
             candidates = candidates_from_selection_run(selection_run)
             signal_market = None
+            signal_previous = ()
             if program.recommendation_policy_version == "advisory_recommendation_signal_v1":
                 from backend.services.advisory_signal_policy import previous_signal_episodes
                 signal_previous = previous_signal_episodes(previous_list, previous_items, active_episodes)
@@ -614,6 +616,10 @@ class AdvisoryForwardService:
                     trade_date=target_date,
                     runtime_config=runtime_config,
                 )
+            position_controls = advisory_phase2_position_controls(
+                config=runtime_config, package_id=binding.package_ids[0], target_date=target_date,
+                cutoff=decision_date, holding_symbols={episode.symbol for episode in [*active_episodes, *signal_previous]},
+            )
             review_run_id = _stable_id(
                 "advrun",
                 program.program_id,
@@ -635,6 +641,7 @@ class AdvisoryForwardService:
                 universe_receipt=runtime_config.get("advisory_universe_receipt"),
                 account_decision_receipt=account_receipt,
                 signal_market=signal_market,
+                position_controls=position_controls,
             )
             review_run = AdvisoryReviewRun(
                 review_run_id=review_run_id,
@@ -693,6 +700,9 @@ class AdvisoryForwardService:
             }
             if account_receipt is not None:
                 publication_payload["advisory_account_decision_receipt"] = account_receipt
+            if position_controls is not None:
+                publication_payload["phase2_position_controls"] = position_controls
+                publication_payload["phase2_position_controls_sha256"] = canonical_json_sha256(position_controls)
             committed = self.repository.commit_publication(
                 forward_run_id=str(persisted["forward_run_id"]),
                 expected_program_version=program.version,
@@ -1035,6 +1045,12 @@ class AdvisoryForwardService:
             publication_payload.get("items"),
         )
         account_receipt = publication_payload.get("advisory_account_decision_receipt")
+        position_controls = publication_payload.get("phase2_position_controls")
+        if position_controls is not None and (
+            canonical_json_sha256(position_controls) != publication_payload.get("phase2_position_controls_sha256")
+            or position_controls.get("cutoff") != persisted["decision_as_of_trade_date"].isoformat()
+        ):
+            raise DataUnavailableError("frozen forward position controls differ from publication evidence")
         if account_receipt is not None:
             observed = {item.symbol for item in candidates}
             for symbol in set(account_receipt["snapshot"]["holdings"]) - observed:
@@ -1063,6 +1079,7 @@ class AdvisoryForwardService:
             market_by_symbol=marks,
             active_episodes=active_episodes,
             **({"account_decision_receipt":account_receipt} if account_receipt is not None else {}),
+            **({"position_controls": position_controls} if position_controls is not None else {}),
         )
         if result.review_status == "WAITING_DATA":
             waiting_symbols = sorted(
@@ -1237,6 +1254,7 @@ def _build_publication_list(
     universe_receipt: Mapping[str, Any] | None = None,
     account_decision_receipt: Mapping[str, Any] | None = None,
     signal_market: Mapping[str, Any] | None = None,
+    position_controls: Mapping[str, Any] | None = None,
 ) -> tuple[AdvisoryRecommendationListVersion, list[AdvisoryRecommendationListItem]]:
     if program.recommendation_policy_version == "advisory_recommendation_signal_v1":
         if signal_market is None:
@@ -1247,7 +1265,7 @@ def _build_publication_list(
             decision_as_of_trade_date=decision_as_of_trade_date, selection_run_id=selection_run_id,
             candidates=candidates, active_episodes=active_episodes, previous_list=previous_list,
             previous_items=previous_items, signal_market=signal_market, universe_receipt=universe_receipt,
-            account_decision_receipt=account_decision_receipt)
+            account_decision_receipt=account_decision_receipt, position_controls=position_controls)
     if account_decision_receipt is not None:
         from backend.services.advisory_account_decision.forward import build_forward_account_list
         return build_forward_account_list(receipt=dict(account_decision_receipt),program=program,
@@ -1257,6 +1275,8 @@ def _build_publication_list(
             universe_receipt=universe_receipt)
     previous_by_symbol = {item.symbol: item for item in previous_items}
     active_by_symbol = {item.symbol: item for item in active_episodes}
+    manual_blocks = (position_controls or {}).get("manual_buy_blocks", {})
+    st_exits = (position_controls or {}).get("st_exit_suggestions", {})
     list_version_id = _stable_id(
         "advlv",
         program.program_id,
@@ -1276,6 +1296,10 @@ def _build_publication_list(
             action = ACTION_WATCH
             state = "WATCH"
             reason = "PENDING_TARGET_OPEN_ENTRY" if candidate.rank <= int(program.review_policy["rank_enter_threshold"]) else "OUTSIDE_ENTRY_THRESHOLD"
+            if candidate.symbol in manual_blocks:
+                reason = "MANUAL_BUY_BLACKLIST_ACTIVE"
+        if candidate.symbol in st_exits:
+            reason = "ST_FORCE_EXIT_CONFIRMED"
         evidence = {
             "schema_version": "advisory_forward_publication_item_v1",
             "source_run_id": selection_run_id,
@@ -1283,6 +1307,9 @@ def _build_publication_list(
             "target_trade_date": target_trade_date.isoformat(),
             "review_policy_sha256": program.review_policy_sha256,
             "component_scores": candidate.component_scores,
+            **({"manual_buy_blacklist": manual_blocks[candidate.symbol]} if candidate.symbol in manual_blocks else {}),
+            **({"st_force_exit": {"status": "EXIT_RECOMMENDED", "evidence": st_exits[candidate.symbol]}}
+               if candidate.symbol in st_exits else {}),
         }
         items.append(
             AdvisoryRecommendationListItem(
@@ -1306,6 +1333,8 @@ def _build_publication_list(
                 component_scores_json=candidate.component_scores,
                 evidence_json=evidence,
                 operation_advice_json={
+                    **({"manual_buy_blacklist": manual_blocks[candidate.symbol]} if candidate.symbol in manual_blocks else {}),
+                    **({"st_force_exit": evidence["st_force_exit"]} if candidate.symbol in st_exits else {}),
                     "action": action,
                     "reason_code": reason,
                     "effective_trade_date": target_trade_date.isoformat(),
@@ -1318,7 +1347,7 @@ def _build_publication_list(
         if episode.symbol in candidate_symbols:
             continue
         previous = previous_by_symbol.get(episode.symbol)
-        reason = "PENDING_TARGET_OPEN_REVIEW"
+        reason = "ST_FORCE_EXIT_CONFIRMED" if episode.symbol in st_exits else "PENDING_TARGET_OPEN_REVIEW"
         evidence = {
             "schema_version": "advisory_forward_publication_item_v1",
             "source_run_id": selection_run_id,
@@ -1326,6 +1355,8 @@ def _build_publication_list(
             "target_trade_date": target_trade_date.isoformat(),
             "review_policy_sha256": program.review_policy_sha256,
             "component_scores": {},
+            **({"st_force_exit": {"status": "EXIT_RECOMMENDED", "evidence": st_exits[episode.symbol]}}
+               if episode.symbol in st_exits else {}),
         }
         items.append(
             AdvisoryRecommendationListItem(
@@ -1346,6 +1377,7 @@ def _build_publication_list(
                 effective_trade_date=target_trade_date,
                 evidence_json=evidence,
                 operation_advice_json={
+                    **({"st_force_exit": evidence["st_force_exit"]} if episode.symbol in st_exits else {}),
                     "action": ACTION_WAITING,
                     "reason_code": reason,
                     "effective_trade_date": target_trade_date.isoformat(),

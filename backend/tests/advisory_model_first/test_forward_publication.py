@@ -152,6 +152,64 @@ def test_after_close_publication_uses_watch_not_fake_enter_and_preserves_active_
     assert items[0].evidence_json["decision_as_of_trade_date"] == "2026-08-14"
 
 
+def test_phase2_signal_publication_and_settlement_use_the_same_frozen_position_controls(monkeypatch):
+    from dataclasses import replace
+    from backend.services.advisory_program import AdvisoryEpisode, AdvisoryMarketMark, advisory_phase2_position_controls
+    from backend.services.selection_center.risk_policy import RiskDecision
+    from backend.tests.watchlist.test_advisory_program import _service
+
+    program = replace(_program(), target_count=2, recommendation_policy_version="advisory_recommendation_signal_v1",
+                      review_policy={**_program().review_policy, "rank_enter_threshold": 2, "rank_exit_threshold": 4})
+    cutoff, day = date(2025, 12, 1), date(2025, 12, 2)
+    held = ["000001.SZ", "000004.SZ"]
+    banned = "000002.SZ"
+    replacement = "000003.SZ"
+    candidates = [AdvisoryCandidate(symbol=symbol, rank=rank, score=5-rank)
+                  for rank, symbol in enumerate([banned, held[0], held[1], replacement], 1)]
+    prior_candidates = [AdvisoryCandidate(symbol=symbol, rank=rank, score=3-rank)
+                        for rank, symbol in enumerate(held, 1)]
+    prior_date = date(2025, 11, 28)
+    prior_list, prior_items = _build_publication_list(program=program, binding_version_id="binding", review_run_id="prior",
+        target_trade_date=cutoff, decision_as_of_trade_date=prior_date, selection_run_id="prior", candidates=prior_candidates,
+        active_episodes=[], previous_list=None, previous_items=[],
+        signal_market={symbol: AdvisoryMarketMark(symbol, prior_date, signal_close=10) for symbol in held})
+    active = [AdvisoryEpisode(episode_id=f"ep-{rank}", program_id=program.program_id, program_version=program.version,
+        symbol=symbol, status="ACTIVE", signal_date=prior_date, effective_entry_date=cutoff, entry_price=10,
+        entry_price_basis=program.entry_price_basis, entry_rank=rank, current_rank=rank, current_score=3-rank)
+        for rank, symbol in enumerate(held, 1)]
+    st = RiskDecision(symbol=held[1], can_buy=False, sell_only=True, force_exit=True, position_target_override=0,
+                      reason_codes=["ST_FORCE_EXIT_CONFIRMED"], source_events=[{"event_kind": "st_negative", "known_date": str(cutoff)}])
+    monkeypatch.setattr("backend.services.selection_center.risk_policy.confirmed_st_exit_decisions", lambda **kwargs: {held[1]: st})
+    config = {"runtime_profile": {"manual_buy_blacklist": [
+        {"symbol": banned, "effective_from": str(day), "reason": "manual new-entry ban"},
+        {"symbol": held[0], "effective_from": str(day), "reason": "manual held-symbol ban"}],
+        "st_force_exit": True, "risk_policy": {"enabled": True, "hard_actions": ["force_exit"]}}}
+    controls = advisory_phase2_position_controls(config=config, package_id=program.package_ids[0], target_date=day,
+                                                   cutoff=cutoff, holding_symbols=set(held))
+    _, items = _build_publication_list(program=program, binding_version_id="binding", review_run_id="review",
+        target_trade_date=day, decision_as_of_trade_date=cutoff, selection_run_id="selection", candidates=candidates,
+        active_episodes=active, previous_list=prior_list, previous_items=prior_items,
+        signal_market={c.symbol: AdvisoryMarketMark(c.symbol, cutoff, signal_close=10) for c in candidates},
+        position_controls=controls)
+    by_symbol = {item.symbol: item for item in items}
+    assert by_symbol[banned].action == "WATCH" and by_symbol[banned].reason_code == "MANUAL_BUY_BLACKLIST_ACTIVE"
+    assert by_symbol[held[0]].action == "HOLD"
+    assert by_symbol[held[1]].action == "EXIT" and by_symbol[held[1]].reason_code == "ST_FORCE_EXIT_CONFIRMED"
+    assert by_symbol[held[1]].evidence_json["reference_execution_status"] == "UNKNOWN_NOT_BROKER_EXECUTION"
+    assert by_symbol[replacement].action == "ENTER"
+
+    service, _ = _service()
+    settlement = service.evaluate_forward_settlement(program=program, target_trade_date=day, candidates=candidates,
+        active_episodes=active, market_by_symbol={c.symbol: AdvisoryMarketMark(c.symbol, day, mark_price=10,
+            next_open_executable=10) for c in candidates}, position_controls=controls)
+    decisions = {item.symbol: item for item in settlement.decisions}
+    assert decisions[banned].reason_code == "MANUAL_BUY_BLACKLIST_ACTIVE"
+    assert decisions[held[0]].action == "HOLD"
+    assert decisions[held[1]].reason_code == "ST_FORCE_EXIT_CONFIRMED"
+    assert decisions[held[1]].operation_advice_json["st_force_exit"]["status"] == "EXIT_RECOMMENDED"
+    assert next(item for item in settlement.active_pool if item.symbol == held[1]).evidence_json["reference_execution"]["execution_evidence_level"] == "REFERENCE_HYPOTHETICAL"
+
+
 def test_after_close_publication_keeps_active_episode_missing_from_selection_as_waiting() -> None:
     candidates = [AdvisoryCandidate(symbol="000001.SZ", rank=1, score=1.0)]
     active = [SimpleNamespace(

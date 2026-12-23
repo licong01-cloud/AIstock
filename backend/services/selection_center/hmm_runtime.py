@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from backend.services.selection_center.hmm_overlay_contract import (
-    HMMOverlayDay, NO_L2_OVERLAY_POLICY, validate_overlay_day,
+    HMMOverlayDay, NO_L2_OVERLAY_POLICY, validate_frozen_hmm_pit, validate_overlay_day,
 )
 from backend.services.selection_center.models import SelectionCandidate, SelectionExclusion
 from backend.services.selection_center.prospective_evidence import (
@@ -746,6 +746,92 @@ class SectorHMMRuntime:
             return None
         days = list_days(trade_date - timedelta(days=31), trade_date - timedelta(days=1))
         return days[-1] if days else None
+
+
+class FrozenSectorHMMRuntime(SectorHMMRuntime):
+    """Consume only the registered bytes and model metadata supplied by the owner."""
+
+    def __init__(self, *, artifact, snapshot, registration, version, timing):
+        super().__init__()
+        self.artifact = artifact
+        self.snapshot = dict(snapshot)
+        self.registration = dict(registration)
+        self.version = version
+        self.timing = dict(timing)
+
+    def _load_snapshot(self, snapshot_id):
+        if snapshot_id != self.snapshot.get("snapshot_id"):
+            raise HMMRuntimeUnavailableError("frozen HMM snapshot identity changed")
+        return self.snapshot
+
+    def _load_coefficients(self, **kwargs):
+        return self.artifact
+
+    def _registered_coefficient_windows(self, snapshot):
+        return [self.registration]
+
+    def adjust_frozen_candidates(self, *, candidates, profile, package_id, manifest_sha256,
+                                 cutoff, decision_date, target_date, **_kwargs):
+        path = _resolve_local_path(str(self.snapshot.get("model_path") or ""))
+        if (self.artifact.sha256 != self.version.coefficient_sha256
+                or self.artifact.payload.get("model_sha256") != self.version.model_sha256
+                or self.snapshot.get("snapshot_id") != self.version.snapshot_id
+                or self.artifact.payload.get("snapshot_id") not in (None, self.version.snapshot_id)
+                or path is None or not path.is_file() or _file_sha256(path) != self.version.model_sha256
+                or str(self.snapshot.get("status") or "").casefold() not in self._READY_STATUSES
+                or self.artifact.payload.get("preset_key") != profile.signal_preset):
+            raise HMMRuntimeUnavailableError("historical HMM registered artifact/model mismatch",
+                                             context={"reason_code": "HMM_FROZEN_PIT_UNAVAILABLE", "status": "UNAVAILABLE"})
+        trained_at = _time_value(self.snapshot.get("trained_at"))
+        if not trained_at:
+            raise HMMRuntimeUnavailableError("historical HMM has no exact training completion time",
+                                             context={"reason_code": "HMM_FROZEN_PIT_UNAVAILABLE", "status": "UNAVAILABLE"})
+        proof = validate_frozen_hmm_pit(
+            self.artifact.payload, {**self.timing, "snapshot_trained_at": trained_at}, cutoff=cutoff,
+            decision_date=decision_date, target_date=target_date,
+        )
+        selected = profile.model_copy(update={
+            "model_snapshot_id": self.version.snapshot_id,
+            "model_config_id": self.snapshot.get("config_id"),
+            "auto_compute": False,
+        })
+        coefficient_day = date.fromisoformat(proof["coefficient_trade_date"])
+        # Admission is mandatory even on days that have no raw alpha candidates.
+        self._validated_overlay_day(
+            artifact=self.artifact, snapshot=self.snapshot, model_path=path, profile=selected,
+            trade_date=coefficient_day, package_id=package_id, effective_trade_date=target_date,
+        )
+        result = super().adjust_candidates_with_receipt(
+            candidates=candidates, trade_date=coefficient_day, profile=selected,
+            package_id=package_id, manifest_sha256=manifest_sha256,
+            require_frozen_snapshot=True, effective_trade_date=target_date,
+            receipt_admissibility="FORMAL_FROZEN_HISTORICAL",
+        )
+        if _file_sha256(path) != self.version.model_sha256:
+            raise HMMRuntimeUnavailableError("historical HMM model changed during consumption")
+        proof.update(
+            model_snapshot_id=self.version.snapshot_id, model_sha256=self.version.model_sha256,
+            coefficient_sha256=self.version.coefficient_sha256, source=self.version.source,
+            asset_id=self.version.asset_id, cutoff=cutoff.isoformat(),
+            decision_date=decision_date.isoformat(), target_date=target_date.isoformat(),
+        )
+        clocks = {
+            "as_of_trade_date": proof["as_of_trade_date"],
+            "effective_trade_date": proof["effective_trade_date"],
+            "coefficient_trade_date": proof["coefficient_trade_date"],
+            "available_at": proof["available_at"],
+            "snapshot_trained_at": proof["snapshot_trained_at"],
+            "training_information_cutoff": proof["training_information_cutoff"],
+            "input_data_max_dates": proof["input_data_max_dates"],
+            "input_data_max_dates_hash": canonical_evidence_json_sha256(proof["input_data_max_dates"]),
+            "frozen_pit_admission": proof,
+        }
+        return result.model_copy(update={
+            "hmm_metadata": {**result.hmm_metadata, **clocks},
+            "receipt": result.receipt.model_copy(update={
+                "semantic_payload": {**result.receipt.semantic_payload, **clocks},
+            }),
+        })
 
 
 def _read_coefficient_artifact(path: Path, *, package_id: str) -> HMMCoefficientArtifact:

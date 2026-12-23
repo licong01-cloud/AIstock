@@ -322,12 +322,17 @@ def test_stop_loss_take_profit_time_stop_and_metrics() -> None:
     assert taken.metrics["win_rate"] == 1.0
 
     third = _program(service, target_count=1, time_stop_days=1)
-    service.run_review(third.program_id, trade_date=date(2026, 6, 1), candidates=[_candidate("000003.SZ", 1, 10)], preview=False)
+    # Time-stop liquidation belongs to the sealed legacy recommendation policy.
+    # Current signal policy intentionally retains the holding and emits review due.
+    legacy = replace(third, recommendation_policy_version="advisory_recommendation_legacy_v1")
+    service.run_review(third.program_id, trade_date=date(2026, 6, 1), candidates=[_candidate("000003.SZ", 1, 10)],
+                       program_override=legacy, preview=False)
     timed = service.run_review(
         third.program_id,
         trade_date=date(2026, 6, 2),
         candidates=[_candidate("000003.SZ", 1, 10.2)],
         market_by_symbol={"000003.SZ": {"next_open_executable": 10.2, "mark_price": 10.2}},
+        program_override=legacy,
         preview=False,
     )
     assert any(row.exit_reason == EXIT_TIME_STOP for row in timed.active_pool)
@@ -342,6 +347,7 @@ def test_next_open_basis_does_not_fallback_to_reference_or_mark_price() -> None:
         trade_date=date(2026, 6, 1),
         candidates=[{"symbol": "000001.SZ", "rank": 1, "reference_price": 10}],
         market_by_symbol={"000001.SZ": {"mark_price": 10}},
+        program_override=replace(program, recommendation_policy_version="advisory_recommendation_legacy_v1"),
         preview=False,
     )
 
@@ -697,6 +703,63 @@ def test_review_from_selection_builds_default_authoritative_runtime_config() -> 
     assert fake_selection.runtime_config["selection_artifact_config"]["auto_generate"] is True
     assert fake_selection.runtime_config["selection_artifact_config"]["pit_mode"] == "PREVIOUS_TRADING_DAY_CLOSE"
     assert fake_selection.runtime_config["runtime_profile"]["selection"]["top_k"] == 40
+
+
+def test_review_from_selection_passes_canonical_pit_lease_for_package_st_force_exit(monkeypatch) -> None:
+    from backend.services.selection_center.canonical_pit_runtime import CANONICAL_PIT_RUNTIME_LEASE_KEY
+    from backend.services.selection_center.risk_policy import RiskDecision
+    from backend.tests.selection_center.test_risk_policy import _advisory_risk_profile
+
+    cutoff, target = date(2026, 11, 20), date(2026, 11, 23)
+    lease = _advisory_risk_profile().canonical_pit_runtime_lease
+
+    class FakeSelectionService:
+        def run_packages(self, *, package_ids, mode, trade_date, data_source, runtime_config):
+            assert runtime_config["pkg_a"]["runtime_profile"]["st_force_exit"] is True
+            assert not runtime_config["runtime_profile"].get("st_force_exit")
+            return SelectionRun(
+                mode=mode, trade_date=trade_date, data_source=data_source,
+                package_ids=package_ids, status=SelectionRunStatus.SUCCEEDED,
+                runtime_config={**runtime_config, CANONICAL_PIT_RUNTIME_LEASE_KEY: lease},
+                aggregate_results=[SelectionCandidate(symbol="000001.SZ", rank=1, score=1.0,
+                                                      selection_entry_price=10.0, reference_price=10.0)],
+            )
+
+    repo = InMemoryAdvisoryProgramRepository()
+    service = AdvisoryProgramService(repository=repo, selection_service=FakeSelectionService(),
+                                     calendar_provider=FakeTradingCalendar([cutoff, target]))
+    monkeypatch.setattr(service, "_selection_controls_role_locked", lambda _: False)
+    program = _program(service, target_count=1)
+    service.run_review(program.program_id, trade_date=cutoff,
+                       candidates=[_candidate("000001.SZ", 1, 10.0)], preview=False)
+    active_binding = service.active_binding(program.program_id)
+    service.apply_binding(
+        program.program_id,
+        binding={"runtime_config_json": {"pkg_a": {"runtime_profile": {
+            "st_force_exit": True, "risk_policy": {"enabled": True, "providers": ["st_pit"],
+                                                   "hard_actions": ["force_exit"]},
+        }}}},
+        activation_reason="package ST force exit",
+        expected_program_version=program.version,
+        expected_binding_version_id=active_binding["binding_version_id"],
+    )
+    calls = []
+
+    def confirmed(**kwargs):
+        assert kwargs["profile"].canonical_pit_runtime_lease == lease
+        assert kwargs["cutoff_date"] == cutoff and kwargs["trade_date"] == target
+        calls.append(kwargs["symbols"])
+        return {"000001.SZ": RiskDecision(symbol="000001.SZ", force_exit=True, can_buy=False,
+                                           sell_only=True, position_target_override=0,
+                                           reason_codes=["ST_FORCE_EXIT_CONFIRMED"])}
+
+    monkeypatch.setattr("backend.services.selection_center.risk_policy.confirmed_st_exit_decisions", confirmed)
+    result = service.run_review_from_selection(
+        program.program_id, trade_date=target, selection_as_of_trade_date=cutoff, preview=True,
+        market_by_symbol={"000001.SZ": {"next_open_executable": 10.0, "mark_price": 10.0}},
+    )
+    assert calls == [["000001.SZ"]]
+    assert result.list_items[0].action == ACTION_EXIT
 
 
 def test_native_multi_alpha_parent_uses_single_package_path_and_merges_binding_runtime_config() -> None:

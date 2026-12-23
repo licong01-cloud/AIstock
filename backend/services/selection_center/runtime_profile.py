@@ -14,7 +14,7 @@ import re
 from datetime import date
 from typing import Any, Literal, Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_serializer, model_validator
 
 from backend.services.selection_center.canonical_pit_runtime import (
     CANONICAL_PIT_POINTER_PROFILE_SCHEMA,
@@ -81,6 +81,29 @@ _PROFILE_HASH_EXCLUDED_KEYS = frozenset(
 )
 
 
+class FrozenHMMVersionRef(BaseModel):
+    """Exact registered asset references, with disjoint decision windows."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    source: Literal["DATASET_FILES", "DB_HISTORICAL"]
+    snapshot_id: str = Field(min_length=1)
+    asset_id: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,200}$")
+    model_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    coefficient_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    effective_from: str
+    effective_to: str
+
+    @model_validator(mode="after")
+    def _valid_window(self):
+        if (date.fromisoformat(self.effective_from).isoformat() != self.effective_from
+                or date.fromisoformat(self.effective_to).isoformat() != self.effective_to
+                or self.effective_from > self.effective_to
+                or self.asset_id.strip() != self.asset_id
+                or "/" in self.asset_id or "\\" in self.asset_id or self.asset_id in (".", "..")):
+            raise ValueError("invalid frozen HMM version reference")
+        return self
+
+
 class RuntimeHMMProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -92,6 +115,25 @@ class RuntimeHMMProfile(BaseModel):
     auto_compute: bool = True
     manual_snapshot_required: bool = False
     missing_sector_policy: Literal["fail", "exclude_candidate"] = "fail"
+    frozen_versions: list[FrozenHMMVersionRef] | None = Field(default=None, min_length=1)
+
+    @field_validator("frozen_versions")
+    @classmethod
+    def _version_windows(cls, versions):
+        if versions is None:
+            return None
+        ordered = sorted(versions, key=lambda row: (row.source, row.effective_from, row.effective_to, row.asset_id))
+        for previous, current in zip(ordered, ordered[1:]):
+            if previous.source == current.source and previous.effective_to >= current.effective_from:
+                raise ValueError("frozen HMM version windows overlap")
+        return ordered
+
+    @model_serializer(mode="wrap")
+    def _preserve_legacy_hmm(self, handler):
+        result = handler(self)
+        if self.frozen_versions is None:
+            result.pop("frozen_versions", None)
+        return result
 
     @field_validator("model_config_id", "model_snapshot_id", "signal_preset", "coefficients_path")
     @classmethod
@@ -194,7 +236,79 @@ class RuntimeRiskPolicyProfile(BaseModel):
         return normalized
 
 
-class SelectionRuntimeProfile(BaseModel):
+class ManualBuyBlacklistEntry(BaseModel):
+    """A versioned, half-open ban interval for an exact A-share security."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    symbol: str
+    effective_from: str
+    effective_to: str | None = None
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("symbol")
+    @classmethod
+    def _exact_symbol(cls, value: str) -> str:
+        symbol = value.strip().upper()
+        if not re.fullmatch(r"(?:6[0-9]{5}\.SH|[03][0-9]{5}\.SZ|[489][0-9]{5}\.BJ)", symbol):
+            raise ValueError("manual buy blacklist requires an exact A-share exchange-qualified security ID")
+        return symbol
+
+    @field_validator("effective_from", "effective_to")
+    @classmethod
+    def _iso_day(cls, value: str | None) -> str | None:
+        if value is not None and date.fromisoformat(value).isoformat() != value:
+            raise ValueError("manual buy blacklist dates require YYYY-MM-DD")
+        return value
+
+    @field_validator("reason")
+    @classmethod
+    def _reason(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("manual buy blacklist requires a reason")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _interval(self):
+        if self.effective_to is not None and self.effective_to <= self.effective_from:
+            raise ValueError("manual buy blacklist interval must be nonempty")
+        return self
+
+
+class SelectionPhase2Fields(BaseModel):
+    manual_buy_blacklist: list[ManualBuyBlacklistEntry] | None = Field(default=None, max_length=1000)
+    st_force_exit: bool | None = None
+
+    @field_validator("manual_buy_blacklist")
+    @classmethod
+    def _normalize_bans(cls, rows: list[ManualBuyBlacklistEntry] | None):
+        if rows is None:
+            return None
+        ordered = sorted(set(rows), key=lambda row: (row.symbol, row.effective_from, row.effective_to or "9999-12-31", row.reason))
+        for previous, current in zip(ordered, ordered[1:]):
+            if previous.symbol == current.symbol and (
+                previous.effective_to is None or previous.effective_to > current.effective_from
+            ):
+                raise ValueError("manual buy blacklist contains conflicting overlapping intervals")
+        return ordered
+
+    @model_serializer(mode="wrap")
+    def _preserve_old_profile_identity(self, handler):
+        payload = handler(self)
+        for key in ("manual_buy_blacklist", "st_force_exit"):
+            if payload.get(key) is None:
+                payload.pop(key, None)
+        return payload
+
+    def manual_buy_blocks(self, trade_date: date) -> dict[str, dict[str, Any]]:
+        day = trade_date.isoformat()
+        return {
+            row.symbol: row.model_dump(mode="json")
+            for row in self.manual_buy_blacklist or []
+            if row.effective_from <= day and (row.effective_to is None or day < row.effective_to)
+        }
+
+
+class SelectionRuntimeProfile(SelectionPhase2Fields):
     model_config = ConfigDict(extra="forbid")
 
     industry_blacklist: list[str] = Field(default_factory=list)
@@ -218,7 +332,7 @@ class SelectionRuntimeProfile(BaseModel):
 
 
 SELECTION_CONTROLS_VERSION = "selection_runtime_controls_v1"
-SELECTION_CONTROL_FIELDS = ("industry_blacklist", "risk_policy", "hmm")
+SELECTION_CONTROL_FIELDS = ("industry_blacklist", "risk_policy", "hmm", "manual_buy_blacklist", "st_force_exit")
 _SELECTION_CONTROL_ALIASES = (
     *SELECTION_CONTROL_FIELDS, "sector_blacklist", "enable_sector_hmm",
     "hmm_config_id", "hmm_model_config_id", "hmm_model_snapshot_id", "hmm_model_version_id",
@@ -226,7 +340,7 @@ _SELECTION_CONTROL_ALIASES = (
 )
 
 
-class SelectionControlsInput(BaseModel):
+class SelectionControlsInput(SelectionPhase2Fields):
     """Operator choices to freeze in a new binding or rule version."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -257,12 +371,38 @@ class SelectionControlsInput(BaseModel):
                 context={"reason_code": "SELECTION_SW2_CODE_UNKNOWN", "codes": missing},
             )
 
+    def require_known_manual_symbols(self) -> None:
+        if not self.manual_buy_blacklist:
+            return
+        from backend.services.simulation_data.daily_context_provider import DbEquityInstrumentMetadataProvider
+        provider = DbEquityInstrumentMetadataProvider()
+        expected_exchanges = {"SH": {"SH", "SSE"}, "SZ": {"SZ", "SZSE"}, "BJ": {"BJ", "BSE"}}
+        for row in self.manual_buy_blacklist:
+            try:
+                identity = provider.get_equity_metadata(row.symbol, date.fromisoformat(row.effective_from))
+            except Exception as exc:
+                raise RuntimeConfigInvalidError(
+                    "manual buy blacklist security identity is unavailable",
+                    context={"reason_code": "MANUAL_BUY_SECURITY_ID_UNAVAILABLE", "symbol": row.symbol},
+                ) from exc
+            if (identity.symbol != row.symbol or identity.exchange not in expected_exchanges[row.symbol[-2:]]
+                    or identity.product_type != "EQUITY"):
+                raise RuntimeConfigInvalidError(
+                    "manual buy blacklist security identity differs from the catalog",
+                    context={"reason_code": "MANUAL_BUY_SECURITY_ID_INVALID", "symbol": row.symbol},
+                )
+
     def selection_risk(self, base: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        actions = []
+        if self.st_block_buy or not self.st_force_exit:
+            actions.append("block_buy")
+        if self.st_force_exit:
+            actions.append("force_exit")
         return {
             **(base or {}),
-            "enabled": self.st_block_buy,
+            "enabled": self.st_block_buy or bool(self.st_force_exit),
             "providers": ["st_pit"],
-            "hard_actions": ["block_buy"],
+            "hard_actions": actions,
             "score_overlay": {"enabled": False},
         }
 
@@ -302,16 +442,24 @@ def selection_controls_view(
             "FROZEN_DATASET_HMM_INPUT_UNCOVERED" if historical_adapter_missing
             else "ADVISORY_HR_HMM_FROZEN_EVIDENCE_UNAVAILABLE"
         )
+        if historical_adapter_missing and any(row.source == "DATASET_FILES" for row in hmm.frozen_versions or []):
+            history_reason = "HMM_FROZEN_PIT_DAY_ADMISSION_REQUIRED"
     return {
         "status": "ROLE_LOCKED" if role_locked else "SUPPORTED",
         "industry_blacklist": profile.industry_blacklist,
-        "st_enabled": profile.risk_policy.enabled and "st_pit" in profile.risk_policy.providers,
+        "st_enabled": (profile.risk_policy.enabled and "st_pit" in profile.risk_policy.providers
+                       and "block_buy" in profile.risk_policy.hard_actions),
+        "st_force_exit": bool(profile.st_force_exit),
+        "manual_buy_blacklist": [row.model_dump(mode="json") for row in profile.manual_buy_blacklist or []],
+        "phase2_supported": True,
         "st_actions": profile.risk_policy.hard_actions if profile.risk_policy.enabled else [],
         "hmm": {
             "enabled": hmm.enabled,
             "model_config_id": hmm.model_config_id,
             "snapshot_id": hmm.model_snapshot_id,
             "preset": hmm.signal_preset,
+            **({"frozen_versions": [row.model_dump(mode="json") for row in hmm.frozen_versions]}
+               if hmm.frozen_versions else {}),
             "admission": {
                 "DB_HISTORICAL": {"status": status, "reason_code": daily_reason},
                 "DATASET_FILES": {"status": status, "reason_code": history_reason},
@@ -340,6 +488,9 @@ def parse_selection_runtime_profile(
         )
 
     payload: dict[str, Any] = dict(raw_profile or {})
+    for key in ("manual_buy_blacklist", "st_force_exit"):
+        if key in config and key not in payload:
+            payload[key] = config[key]
 
     if "industry_blacklist" not in payload:
         blacklist = config.get("industry_blacklist", config.get("sector_blacklist"))
@@ -432,6 +583,11 @@ def parse_selection_runtime_profile(
                 "HMM runtime profile requires signal_preset when enabled",
                 context={"runtime_profile": profile.model_dump(mode="json")},
             )
+    if profile.st_force_exit and (
+        not profile.risk_policy.enabled or "st_pit" not in profile.risk_policy.providers
+        or "force_exit" not in profile.risk_policy.hard_actions
+    ):
+        raise RuntimeConfigInvalidError("explicit ST force exit requires the ST PIT force_exit policy")
     if profile.risk_policy.enabled and not profile.risk_policy.providers:
         raise RuntimeConfigInvalidError(
             "risk policy requires at least one provider when enabled",

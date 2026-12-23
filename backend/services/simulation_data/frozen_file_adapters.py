@@ -1,12 +1,14 @@
 """Thin native contract adapters over the shared frozen-file reader."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from functools import wraps
 import json
 import math
+from pathlib import Path
 
 import pandas as pd
 
@@ -19,6 +21,67 @@ from backend.services.simulation_data.minute_provider import SimulationMinuteMar
 from backend.services.strategy_package.reference_prices import load_reference_prices
 from backend.services.trading_core.errors import DataUnavailableError
 from backend.services.trading_core.limit_price_provider import DailyLimitPrice
+
+
+def pin_frozen_hmm_versions(binding, *, versions, snapshot_lookup):
+    """Extend the same dataset binding with exact, registered HMM content pins."""
+    from backend.data_service.frozen_dataset import content_pin, inside
+    from backend.services.dataset_release.monthly_hmm_derive import SHARED_HMM_COEFFICIENT_SCHEMA
+
+    body = deepcopy({key: value for key, value in binding.items() if key != "binding_hash"})
+    if digest(body) != binding.get("binding_hash"):
+        raise FrozenDatasetError("HMM dataset binding hash differs")
+    root = Path(body["profile"]["controller_paths"]["candidate_root"]).resolve(strict=True)
+    components = body["profile"]["components"]
+    registry_sha = components.get("derived_asset_registry_sha256")
+    if not registry_sha:
+        raise FrozenDatasetError("frozen HMM derived registry is missing", reason_code="FROZEN_DATASET_HMM_INPUT_UNCOVERED")
+    registry_pin = content_pin(root, "derived/derived_asset_registry.json", expected=registry_sha)
+    registry = json.loads(inside(root, registry_pin["path"]).read_bytes())
+    if (registry.get("schema_version") != "aistock_dataset_derived_asset_registry_v1"
+            or registry.get("source_dataset_manifest_sha256") != components.get("dataset_manifest_sha256")):
+        raise FrozenDatasetError("frozen HMM registry has another dataset identity", reason_code="FROZEN_DATASET_HMM_INPUT_UNCOVERED")
+    body["files"]["hmm_asset_registry"] = registry_pin
+    snapshots = deepcopy(body.get("hmm_snapshot_pins") or {})
+    for version in versions:
+        rows = [row for row in registry["assets"] if row.get("asset_id") == version.asset_id]
+        if len(rows) != 1 or rows[0].get("schema_version") != SHARED_HMM_COEFFICIENT_SCHEMA:
+            raise FrozenDatasetError("frozen HMM asset is not exactly registered", component=version.asset_id,
+                                     reason_code="FROZEN_DATASET_HMM_INPUT_UNCOVERED")
+        row = rows[0]
+        relative = Path(row["path"])
+        if relative.is_absolute() or ".." in relative.parts or row["sha256"] != version.coefficient_sha256:
+            raise FrozenDatasetError("frozen HMM asset identity differs", component=version.asset_id)
+        pin = content_pin(root, (Path("derived") / relative).as_posix(), expected=version.coefficient_sha256)
+        if pin["size"] != row["size"]:
+            raise FrozenDatasetError("frozen HMM asset size differs", component=version.asset_id)
+        body["files"]["hmm_" + version.coefficient_sha256] = pin
+        if version.snapshot_id not in snapshots:
+            snapshot = snapshot_lookup(version.snapshot_id)
+            if not snapshot or snapshot.get("snapshot_id") != version.snapshot_id:
+                raise FrozenDatasetError("HMM snapshot registration is unavailable")
+            snapshots[version.snapshot_id] = {
+                key: value.isoformat() if hasattr(value, "isoformat") else value
+                for key in ("snapshot_id", "config_id", "model_path", "status", "trained_at",
+                            "training_information_cutoff", "available_at")
+                for value in [snapshot.get(key)]
+            }
+    body["hmm_snapshot_pins"] = snapshots
+    return {**body, "binding_hash": digest(body)}
+
+
+def read_frozen_hmm_version(dataset, version):
+    """No active pointer, filename scan or SQL during historical file consumption."""
+    registry = json.loads(dataset.file("hmm_asset_registry").read_bytes())
+    matches = [row for row in registry.get("assets", []) if row.get("asset_id") == version.asset_id]
+    if len(matches) != 1 or matches[0].get("sha256") != version.coefficient_sha256:
+        raise FrozenDatasetError("frozen HMM asset registration differs from the version reference",
+                                 reason_code="FROZEN_DATASET_HMM_INPUT_UNCOVERED")
+    path = dataset.file("hmm_" + version.coefficient_sha256)
+    snapshot = (dataset.binding.get("hmm_snapshot_pins") or {}).get(version.snapshot_id)
+    if not snapshot or snapshot["snapshot_id"] != version.snapshot_id:
+        raise FrozenDatasetError("frozen HMM snapshot identity is missing", reason_code="FROZEN_DATASET_HMM_INPUT_UNCOVERED")
+    return path, snapshot
 
 
 def no_market_sql():

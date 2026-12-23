@@ -1,6 +1,6 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 import { advisoryApi, SELECTION_CONTROLS_VERSION, type AdvisoryEntryPrice } from "../../src/lib/api/advisory";
-import { mockSw2Directory, selectionControlsReadback } from "./selection-controls-fixtures";
+import { editPhase2PositionControls, manualBan, mockSw2Directory, selectionControlsReadback } from "./selection-controls-fixtures";
 
 test("M1 snapshot client coalesces same identity and one cancelled reader cannot abort another", async () => {
   const original = globalThis.fetch;
@@ -1492,7 +1492,7 @@ test("Advisory page renders task shell before slow leaderboard and detail endpoi
   expect(badResponses).toEqual([]);
 });
 
-test("Advisory Phase 1 saves SW2 and ST and requires consent to turn off binding HMM", async ({ page }) => {
+test("Advisory saves SW2, ST and dated manual ban and requires consent to turn off binding HMM", async ({ page }) => {
   const dialogs: string[] = [];
   page.on("dialog", async (dialog) => { dialogs.push(dialog.message()); await dialog.dismiss(); });
   await mockShellApis(page);
@@ -1506,7 +1506,7 @@ test("Advisory Phase 1 saves SW2 and ST and requires consent to turn off binding
     const locked = searchParams.get("package_id") === "pkg_second_candidate";
     const bindingVersion = applyBindingBodies.length ? `advb_applied_${PROGRAM_ID}` : activeBinding.binding_version_id;
     return json(route, {
-      ...selectionControlsReadback({ locked, enabled: editing && !locked && !applyBindingBodies.length }),
+      ...selectionControlsReadback({ locked, enabled: editing && !locked && !applyBindingBodies.length, phase2: true }),
       binding_version_id: editing ? bindingVersion : null,
     });
   });
@@ -1521,9 +1521,10 @@ test("Advisory Phase 1 saves SW2 and ST and requires consent to turn off binding
   await expect(creation).toContainText("新版本名单 801125.SI");
   await creation.getByRole("checkbox", { name: "附加 ST 禁买" }).check();
   await expect(creation).toContainText("全局 canonical PIT 资格始终生效");
+  await editPhase2PositionControls(page.getByTestId("phase2-position-controls"));
   await page.getByTestId("advisory-create-program").click();
   await expect.poll(() => createBodies.at(-1)?.selection_controls).toEqual({
-    industry_blacklist: ["801125.SI"], st_block_buy: true,
+    industry_blacklist: ["801125.SI"], st_block_buy: true, manual_buy_blacklist: [manualBan], st_force_exit: true,
   });
 
   await page.getByTestId(`advisory-preview-${PROGRAM_ID}`).click();
@@ -1539,16 +1540,20 @@ test("Advisory Phase 1 saves SW2 and ST and requires consent to turn off binding
   await expect(apply).toBeDisabled();
   await edit.getByLabel("名单模式").selectOption("off");
   await edit.getByRole("checkbox", { name: "在后继版本关闭 HMM" }).check();
+  const editPositionControls = page.getByTestId(`advisory-strategy-manager-${PROGRAM_ID}`).getByTestId("phase2-position-controls");
+  await editPhase2PositionControls(editPositionControls);
   await apply.click();
   await expect.poll(() => applyBindingBodies.at(-1)).toMatchObject({
     expected_binding_version_id: activeBinding.binding_version_id,
     effective_from_trade_date: "2026-06-11",
-    binding: { selection_controls: { industry_blacklist: [], st_block_buy: false, disable_hmm: true } },
+    binding: { selection_controls: { industry_blacklist: [], st_block_buy: false, disable_hmm: true,
+      manual_buy_blacklist: [manualBan], st_force_exit: true } },
   });
 
   await page.getByTestId(`advisory-strategy-package-${PROGRAM_ID}-pkg-1`).selectOption("pkg_second_candidate");
   await expect(edit.getByLabel("名单模式")).toBeDisabled();
   await expect(edit.getByRole("checkbox", { name: "附加 ST 禁买" })).toBeDisabled();
+  await expect(editPositionControls.getByRole("checkbox", { name: "已有持仓 ST 强退" })).toBeDisabled();
   expect(dialogs).toEqual([]);
 });
 

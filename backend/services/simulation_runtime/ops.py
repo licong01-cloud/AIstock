@@ -2140,6 +2140,9 @@ class SimulationRuntimeOpsService:
                     "alerts": [capacity_residual_observability["alert"]],
                 }
             )
+        if run.broker_backend == SimulationBrokerBackend.LOCAL_SIM and "position_controls" in run.run_payload_json:
+            payload["position_controls"] = run.run_payload_json["position_controls"]
+            payload["st_force_exit_execution"] = run.run_payload_json.get("st_force_exit_execution")
         return payload
 
     @staticmethod

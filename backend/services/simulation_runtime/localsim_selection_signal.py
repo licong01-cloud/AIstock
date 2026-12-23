@@ -23,7 +23,9 @@ from backend.services.advisory_historical_range.selection_signal_kernel import (
     SelectionSignalBatchError, SelectionSignalDayV1, SelectionSignalKernel, SelectionSignalRequestV1,
 )
 from backend.services.advisory_historical_range.inference_session import inference_output_lease
-from backend.services.selection_center.hmm_runtime import SectorHMMRuntime
+from backend.services.selection_center.hmm_runtime import (
+    FrozenSectorHMMRuntime, SectorHMMRuntime, _read_coefficient_artifact, _resolve_local_path,
+)
 from backend.services.selection_center.canonical_pit_runtime import has_canonical_pit_runtime_profile, require_canonical_pit_generation_current
 from backend.services.selection_center.models import SelectionCandidate, SelectionExclusion
 from backend.services.selection_center.prospective_evidence import SelectionStageTrace
@@ -41,7 +43,7 @@ from backend.services.strategy_package.selection_computation import StrategyPack
 from backend.services.strategy_package.selection_signal_preparation import (
     PreparedRawSelectionArtifactV2, StrategyPackageSignalPreparationResultV1,
 )
-from backend.services.trading_core.errors import DataUnavailableError, InvalidStateTransitionError
+from backend.services.trading_core.errors import DataUnavailableError, HMMRuntimeUnavailableError, InvalidStateTransitionError
 from scripts.strategy_package_live_inference import _atomic_json
 
 from .localsim_selection_inference import (
@@ -181,12 +183,47 @@ class LocalSimReadOnlyHmmSnapshots:
     def list_snapshots(self, config_id):
         return self._rows("config_id", config_id)
 
+    def get_config(self, config_id):
+        with self._conn_factory() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT config_id, config_json FROM model_train_configs WHERE config_id=%s", (config_id,))
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+HMM_DATABASE_PINS_KEY = "localsim_frozen_hmm_db_versions_v1"
+
+
+def pin_database_hmm_version(provider, version, preset):
+    """Capture the exact DB registration once with the immutable replay plan."""
+    snapshot = provider.get_snapshot(version.snapshot_id)
+    config = provider.get_config(snapshot.get("config_id")) if snapshot and snapshot.get("config_id") else None
+    windows = (config.get("config_json") or {}).get("coefficient_windows", []) if config else []
+    matches = [row for row in windows if row.get("coefficient_filename") == version.asset_id
+               and row.get("coefficient_sha256") == version.coefficient_sha256
+               and row.get("snapshot_id") == version.snapshot_id and row.get("preset") == preset]
+    if not snapshot or snapshot.get("snapshot_id") != version.snapshot_id or len(matches) != 1:
+        raise HMMRuntimeUnavailableError("historical HMM database registration differs",
+                                         context={"reason_code": "HMM_FROZEN_PIT_UNAVAILABLE", "status": "UNAVAILABLE"})
+    keys = ("snapshot_id", "config_id", "model_path", "status", "trained_at", "training_information_cutoff", "available_at")
+    sealed_snapshot = {key: value.isoformat() if hasattr(value, "isoformat") else value
+                       for key in keys for value in (snapshot.get(key),)}
+    registration = {key: value.isoformat() if hasattr(value, "isoformat") else value for key, value in matches[0].items()}
+    return {"version": version.model_dump(mode="json"), "snapshot": sealed_snapshot, "registration": registration}
+
 
 class LocalSimReadOnlyHmmRuntime(SectorHMMRuntime):
     def adjust_candidates_with_receipt(self, **kwargs):
         clocks = own_scope().clocks
         if kwargs.get("trade_date") != clocks.decision_date:
             raise ValueError("LocalSIM HMM request day differs from its own signal clocks")
+        profile = kwargs.get("profile")
+        if profile is not None and profile.enabled and profile.frozen_versions:
+            return self._adjust_frozen_version(clocks, **kwargs)
+        if profile is not None and profile.enabled and own_scope().source_plan is not None:
+            raise HMMRuntimeUnavailableError(
+                "historical source plan requires exact registered HMM versions",
+                context={"reason_code": "HMM_FROZEN_PIT_UNAVAILABLE", "status": "UNAVAILABLE"},
+            )
         # A native coefficient labelled D may legally have input cutoff C.
         # Preserve that contract rather than shifting to the C-labelled row.
         # The injected provider has no train/generate API.
@@ -194,6 +231,79 @@ class LocalSimReadOnlyHmmRuntime(SectorHMMRuntime):
 
     def _load_coefficients(self, **kwargs):
         return super()._load_coefficients(**{**kwargs, "allow_generate": False})
+
+    def _adjust_frozen_version(self, clocks, **kwargs):
+        profile = kwargs["profile"]
+        dataset = current_file_dataset()
+        source = "DATASET_FILES" if dataset is not None else "DB_HISTORICAL"
+        day = str(clocks.target_trade_date)
+        refs = [version for version in profile.frozen_versions if version.source == source
+                and version.effective_from <= day <= version.effective_to]
+        context = {"reason_code": "HMM_FROZEN_PIT_UNAVAILABLE", "status": "UNAVAILABLE",
+                   "trade_date": day, "source": source}
+        if len(refs) != 1:
+            raise HMMRuntimeUnavailableError("historical HMM has no unique registered version for this day", context=context)
+        version = refs[0]
+        if dataset is not None:
+            from backend.services.simulation_data.frozen_file_adapters import read_frozen_hmm_version
+            from backend.services.dataset_release.monthly_hmm_derive import SHARED_HMM_COEFFICIENT_SCHEMA
+            from backend.data_service.frozen_dataset import FrozenDatasetError
+
+            try:
+                path, snapshot = read_frozen_hmm_version(dataset, version)
+            except FrozenDatasetError as exc:
+                raise HMMRuntimeUnavailableError("registered frozen HMM file is unavailable",
+                                                 context={**context, "file_error": str(exc)}) from exc
+            artifact = _read_coefficient_artifact(path, package_id=kwargs["package_id"])
+            payload = artifact.payload
+            if (payload.get("schema_version") != SHARED_HMM_COEFFICIENT_SCHEMA
+                    or payload.get("source_mode") != "qe_frozen_file"
+                    or payload.get("dataset_manifest_sha256") != dataset.binding["profile"]["components"]["dataset_manifest_sha256"]):
+                raise HMMRuntimeUnavailableError("historical HMM asset belongs to another dataset", context=context)
+            registration = {
+                "coefficient_filename": path.name, "coefficient_sha256": version.coefficient_sha256,
+                "preset": profile.signal_preset, "config_id": snapshot["config_id"],
+                "test_start": payload.get("test_start"), "backtest_end": payload.get("backtest_end"),
+            }
+        else:
+            pin = ((own_scope().source_plan or {}).get(HMM_DATABASE_PINS_KEY) or {}).get(canonical_json_sha256(version.model_dump(mode="json")))
+            if not isinstance(pin, dict) or pin.get("version") != version.model_dump(mode="json"):
+                raise HMMRuntimeUnavailableError("historical HMM database registration was not frozen in the source plan", context=context)
+            snapshot = pin["snapshot"]
+            registration = pin["registration"]
+            model_path = _resolve_local_path(str(snapshot.get("model_path") or ""))
+            if model_path is None:
+                raise HMMRuntimeUnavailableError("historical HMM snapshot path is unavailable", context=context)
+            if (registration.get("coefficient_filename") != version.asset_id
+                    or registration.get("coefficient_sha256") != version.coefficient_sha256
+                    or registration.get("snapshot_id") != version.snapshot_id
+                    or registration.get("preset") != profile.signal_preset):
+                raise HMMRuntimeUnavailableError("historical HMM database registration differs", context=context)
+            artifact = _read_coefficient_artifact(model_path.parent / version.asset_id, package_id=kwargs["package_id"])
+            payload = artifact.payload
+            if payload.get("source_mode") != "database_daily":
+                raise HMMRuntimeUnavailableError("historical HMM database asset source differs", context=context)
+        dated = payload.get("pit_day_evidence_by_date")
+        timing = dict(dated.get(day) or {}) if isinstance(dated, dict) else {}
+        if payload.get("generation_mode") == "daily_asof_prediction_v1":
+            timing.update(as_of_trade_date=payload.get("as_of_trade_date"),
+                          effective_trade_date=payload.get("effective_trade_date"),
+                          coefficient_trade_date=payload.get("effective_trade_date"))
+        timing.update({
+            "training_information_cutoff": snapshot.get("training_information_cutoff"),
+            "available_at": snapshot.get("available_at"),
+            "parameter_available_at": timing.get("parameter_available_at") or registration.get("parameter_available_at"),
+        })
+        timing = {key: value.isoformat() if hasattr(value, "isoformat") else value for key, value in timing.items()}
+        runtime = FrozenSectorHMMRuntime(
+            artifact=artifact, snapshot=snapshot, registration=registration, version=version, timing=timing,
+        )
+        result = runtime.adjust_frozen_candidates(
+            cutoff=clocks.data_cutoff, decision_date=clocks.decision_date, target_date=clocks.target_trade_date, **kwargs,
+        )
+        if dataset is not None:
+            dataset.assert_unchanged()
+        return result
 
 
 class LocalSimKernelComputation:
@@ -465,8 +575,10 @@ class LocalSimSelectionSignalService(StrategyPackageSelectionService):
             package_repository=package_repository, artifact_repository=raw_repository,
             runtime_asset_resolver=resolver, live_inference_provider=node,
         )
-        runtime = StrategyPackageRuntime(artifact_repository=raw_repository,
-                                         hmm_runtime=hmm_runtime)
+        runtime = StrategyPackageRuntime(
+            artifact_repository=raw_repository,
+            hmm_runtime=hmm_runtime or LocalSimReadOnlyHmmRuntime(LocalSimReadOnlyHmmSnapshots()),
+        )
         super().__init__(package_repository=package_repository, repository=LocalSimDailyEvidenceWriter(repository), runtime=runtime,
                          selection_artifact_service=artifact_service, selection_computation=LocalSimKernelComputation(native_computation),
                          phase1_trace_capture_service=LocalSimProspectiveCaptureBoundary(), **kwargs)
@@ -514,8 +626,8 @@ class LocalSimSelectionSignalService(StrategyPackageSelectionService):
         config = deepcopy(kwargs.get("runtime_config") or {})
         if dataset is not None:
             profile = config.get("runtime_profile", {})
-            if (profile.get("hmm") or {}).get("enabled"):
-                raise DataUnavailableError("file mode has no native HMM input adapter", context={
+            if (profile.get("hmm") or {}).get("enabled") and not (profile["hmm"].get("frozen_versions")):
+                raise DataUnavailableError("file mode requires registered frozen HMM versions", context={
                     "reason_code": "FROZEN_DATASET_HMM_INPUT_UNCOVERED"})
             if (profile.get("risk_policy") or {}).get("enabled") and any(
                 name != "st_pit" for name in (profile["risk_policy"].get("providers") or ["st_pit"])
