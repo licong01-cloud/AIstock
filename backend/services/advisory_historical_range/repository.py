@@ -529,6 +529,27 @@ class PostgresHistoricalRangeRepository:
             )
         return dict(batch), prefixes
 
+    def assert_continuation_siblings_available(self, *, batch_id: str, research_program_ids: set[str]) -> None:
+        """Reject overlapping new requests before starting catalog work.
+
+        Seal-time membership and the database unique index remain authoritative
+        when two distinct requests race or a successor changes concurrently.
+        """
+        with self._conn_factory() as conn:
+            conn.set_session(isolation_level="REPEATABLE READ", readonly=True, autocommit=False)
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT research_program_id
+                    FROM app.advisory_historical_range_successor
+                    WHERE predecessor_batch_id = %s AND active AND research_program_id = ANY(%s)
+                    ORDER BY research_program_id
+                    """, (batch_id, sorted(research_program_ids)))
+                conflicts = [row[0] for row in cur.fetchall()]
+            conn.rollback()
+        if conflicts:
+            raise self._repository_error("selected continuation Programs already have a successor",
+                                         batch_id=batch_id, research_program_ids=conflicts)
+
     def load_catalog_planning_state(self, *, operation_id: str) -> HistoricalRangeCatalogPlanningState:
         """Load the exact current-generation checkpoint chain for worker resume."""
 
@@ -767,14 +788,16 @@ class PostgresHistoricalRangeRepository:
                     """
                     SELECT predecessor.batch_id
                     FROM app.advisory_historical_range_batch AS predecessor
-                    LEFT JOIN app.advisory_historical_range_batch AS successor
-                      ON successor.supersedes_batch_id = predecessor.batch_id
                     WHERE (predecessor.user_request_semantic_hash = %s OR predecessor.batch_id = %s)
                       AND predecessor.batch_id <> %s
                       AND predecessor.request_payload_sha256 IS NOT NULL
                       AND predecessor.request_payload_sha256 <> %s
                       AND predecessor.status <> 'DEDUPLICATED'
-                      AND successor.batch_id IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM app.advisory_historical_range_successor AS successor
+                          WHERE successor.predecessor_batch_id = predecessor.batch_id
+                            AND successor.active AND successor.research_program_id = ANY(%s)
+                      )
                       AND (%s::text IS NULL OR predecessor.batch_id = %s)
                       AND (%s::text IS NULL OR predecessor.request_payload_sha256 = %s)
                     ORDER BY predecessor.sealed_at DESC, predecessor.batch_id DESC
@@ -786,6 +809,7 @@ class PostgresHistoricalRangeRepository:
                         resolved.request.continuation.batch_id if resolved.request.continuation else None,
                         batch_id,
                         resolved.request_payload_sha256,
+                        [program.research_program_id for program in resolved.frozen_programs],
                         resolved.request.continuation.batch_id if resolved.request.continuation else None,
                         resolved.request.continuation.batch_id if resolved.request.continuation else None,
                         resolved.request.continuation.resolved_request_hash if resolved.request.continuation else None,
@@ -795,8 +819,20 @@ class PostgresHistoricalRangeRepository:
                 predecessor = cur.fetchone()
                 supersedes_batch_id = str(predecessor["batch_id"]) if predecessor is not None else None
                 if resolved.request.continuation and supersedes_batch_id != resolved.request.continuation.batch_id:
-                    raise self._repository_error("the sealed continuation source already has a successor",
+                    raise self._repository_error("a selected continuation Program already has a successor",
                                                  batch_id=batch_id)
+                if predecessor is None and resolved.request.continuation is None:
+                    cur.execute(
+                        """
+                        SELECT 1 FROM app.advisory_historical_range_batch
+                        WHERE user_request_semantic_hash = %s AND batch_id <> %s
+                          AND request_payload_sha256 IS NOT NULL AND status <> 'DEDUPLICATED'
+                        LIMIT 1
+                        """, (resolved.request.user_request_semantic_hash, batch_id),
+                    )
+                    if cur.fetchone() is not None:
+                        raise self._repository_error("the equivalent request already has successor Programs",
+                                                     batch_id=batch_id)
                 request_json = dict(batch["request_payload_json"])
                 request_json["resolved_request"] = resolved.model_dump(mode="json")
                 request_json["artifact_refs"] = {
@@ -807,33 +843,39 @@ class PostgresHistoricalRangeRepository:
                         for key, value in sorted(artifacts.frozen_program_refs.items())
                     },
                 }
-                cur.execute(
-                    """
-                    UPDATE app.advisory_historical_range_batch
-                    SET request_payload_sha256 = %s,
-                        request_artifact_ref = %s, request_artifact_hash = %s,
-                        date_plan_ref = %s, date_plan_hash = %s,
-                        source_revision_catalog_ref = %s, source_revision_catalog_hash = %s,
-                        supersedes_batch_id = %s,
-                        status = 'QUEUED', row_version = row_version + 1,
-                        request_payload_json = %s, sealed_at = %s
-                    WHERE batch_id = %s AND row_version = %s
-                    """,
-                    (
-                        resolved.request_payload_sha256,
-                        psycopg2.extras.Json(artifacts.request_ref.model_dump(mode="json")),
-                        artifacts.request_ref.semantic_content_hash,
-                        psycopg2.extras.Json(artifacts.date_plan_ref.model_dump(mode="json")),
-                        artifacts.date_plan_ref.semantic_content_hash,
-                        psycopg2.extras.Json(artifacts.request_ref.model_dump(mode="json")),
-                        catalog.catalog_hash,
-                        supersedes_batch_id,
-                        psycopg2.extras.Json(request_json),
-                        datetime.now(UTC),
-                        batch_id,
-                        expected_row_version,
-                    ),
-                )
+                try:
+                    cur.execute(
+                        """
+                        UPDATE app.advisory_historical_range_batch
+                        SET request_payload_sha256 = %s,
+                            request_artifact_ref = %s, request_artifact_hash = %s,
+                            date_plan_ref = %s, date_plan_hash = %s,
+                            source_revision_catalog_ref = %s, source_revision_catalog_hash = %s,
+                            supersedes_batch_id = %s,
+                            status = 'QUEUED', row_version = row_version + 1,
+                            request_payload_json = %s, sealed_at = %s
+                        WHERE batch_id = %s AND row_version = %s
+                        """,
+                        (
+                            resolved.request_payload_sha256,
+                            psycopg2.extras.Json(artifacts.request_ref.model_dump(mode="json")),
+                            artifacts.request_ref.semantic_content_hash,
+                            psycopg2.extras.Json(artifacts.date_plan_ref.model_dump(mode="json")),
+                            artifacts.date_plan_ref.semantic_content_hash,
+                            psycopg2.extras.Json(artifacts.request_ref.model_dump(mode="json")),
+                            catalog.catalog_hash,
+                            supersedes_batch_id,
+                            psycopg2.extras.Json(request_json),
+                            datetime.now(UTC),
+                            batch_id,
+                            expected_row_version,
+                        ),
+                    )
+                except psycopg2.errors.UniqueViolation as exc:
+                    if exc.diag.constraint_name != "uq_ahr_successor_active_program":
+                        raise
+                    raise self._repository_error("a selected continuation Program already has a successor",
+                                                 batch_id=batch_id) from exc
                 if cur.rowcount != 1:
                     raise HistoricalRangeContractError(
                         REASON_ROW_VERSION_CONFLICT,

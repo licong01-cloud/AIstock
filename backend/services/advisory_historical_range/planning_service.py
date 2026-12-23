@@ -288,6 +288,7 @@ class HistoricalRangePlanningService:
         existing = self._repository.find_existing_source_planning_batch(request=request)
         if existing is not None:
             return existing
+        self._repository.assert_continuation_siblings_available(batch_id=batch_id, research_program_ids=selected)
         return self._publish_plan(HistoricalRangeSourceRequirementPlanV1.model_validate({
             **original_plan.model_dump(mode="python", exclude={"requirement_plan_hash"}),
             "request": request,

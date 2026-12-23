@@ -164,7 +164,10 @@ class PostgresHistoricalRangeQueryRepository:
                        SELECT 1 FROM app.advisory_historical_range_operation operation
                        WHERE operation.batch_id = batch.batch_id
                          AND operation.operation_type = 'BUILD_SOURCE_CATALOG'
-                         AND operation.status IN ('QUEUED', 'WAITING_INPUT')
+                         AND (operation.status IN ('QUEUED', 'WAITING_INPUT')
+                              OR (batch.status = 'PLANNING' AND batch.sealed_at IS NULL
+                                  AND operation.status = 'COMPLETED' AND operation.catalog_phase = 'VERIFY'
+                                  AND operation.cumulative_unresolved_count = 0))
                    ) OR EXISTS (
                        SELECT 1 FROM app.advisory_historical_range_operation operation
                        WHERE operation.batch_id = batch.batch_id
@@ -200,7 +203,9 @@ class PostgresHistoricalRangeQueryRepository:
                    catalog.lease_expires_at AS catalog_lease_expires_at,
                    (catalog.status = 'RUNNING' AND catalog.lease_expires_at <= clock_timestamp()) AS catalog_lease_expired,
                    (batch.status = 'PLANNING' AND catalog.status IN ('QUEUED', 'WAITING_INPUT')) OR
-                   (batch.status = 'PLANNING' AND catalog.status = 'RUNNING' AND catalog.lease_expires_at <= clock_timestamp())
+                   (batch.status = 'PLANNING' AND catalog.status = 'RUNNING' AND catalog.lease_expires_at <= clock_timestamp()) OR
+                   (batch.status = 'PLANNING' AND batch.sealed_at IS NULL AND catalog.status = 'COMPLETED'
+                       AND catalog.catalog_phase = 'VERIFY' AND catalog.cumulative_unresolved_count = 0)
                        AS planning_recoverable,
                    (batch.status IN ('PARTIAL', 'FAILED')
                        AND batch.finished_at IS NOT NULL AND batch.recoverable_program_count = 0
