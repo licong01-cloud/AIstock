@@ -206,7 +206,7 @@ def report(*, bad_count=False, missing_quote=False, calendar_change=None, grid=G
     if calendar_change:
         calendar_change(calendar)
     lists = [dict(range_run_id=rid, decision_trade_date=dates[n], list_version_id=rid + str(n),
-                  entered_count=1, held_count=0, active_count=2 if bad_count else 1)
+                  entered_count=1, held_count=0, exit_count=0, active_count=2 if bad_count else 1)
              for rid, n in [('a', 0), ('a', 3), ('b', 0)]]
     items = [dict(list_version_id=v['list_version_id'], symbol=v['range_run_id'], action='ENTER') for v in lists]
     repo = SimpleNamespace(calendar=lambda start, end: calendar,
@@ -282,7 +282,7 @@ _LEDGER = """
         SELECT range_run_id,day_run_id,list_version_id,
                CASE WHEN day_run_id='d8' THEN 'changed' ELSE list_version_hash END AS list_content_hash,
                (day_run_id IN ('d1','d9'))::int AS active_count,(day_run_id='d1')::int AS enter_count,
-               (day_run_id='d9')::int AS hold_count
+               (day_run_id='d9')::int AS hold_count, 0 AS exit_count
         FROM advisory_historical_range_day_run WHERE day_run_id<>'d7'
     ), advisory_historical_range_list_item(list_version_id,symbol,action) AS (
         VALUES ('v1','a','ENTER'), ('v6','b','WATCH'), ('v9','a','HOLD')
