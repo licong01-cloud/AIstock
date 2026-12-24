@@ -628,6 +628,47 @@ def _spec(prefix, suffix, *, label=None, topk=17, factors=("factor-b", "factor-a
     )
 
 
+def test_historical_roster_overlap_does_not_block_leg_ablation(monkeypatch):
+    from backend.services.multi_alpha import durable_repository as storage
+
+    request = _spec("current", "request")
+    old = _spec("current", "old")
+    old.roster[1]["seed_run_ids"] = ["historical-right"]
+    available = {"factors": ["factor-b", "factor-a"], "config_sha256": "a" * 64}
+
+    def snapshots(cur, roster):
+        return {seed: available for leg in roster for seed in leg["seed_run_ids"]}
+
+    monkeypatch.setattr(storage, "_seed_configs", snapshots)
+    candidate = {
+        "id": "old", "roster_json": old.roster, "roster_hash": "older-roster", "archive_id": None,
+        "execution_identity_json": old.execution_identity, "execution_identity_hash": old.execution_identity_hash,
+        "oos_start": old.oos_start, "oos_end": old.oos_end, "normalize_method": old.normalize_method,
+        "backtest_config_json": old.backtest_config, "walk_forward_json": old.walk_forward,
+        "baseline_leg_id": old.baseline_leg_id, "status": "running",
+    }
+    candidate["execution_identity_json"]["prediction_sources"][1]["seed_run_id"] = "historical-right"
+    candidate["execution_identity_hash"] = sha256_identity(candidate["execution_identity_json"])
+
+    class Candidates:
+        def execute(self, *_args):
+            return None
+
+        def fetchall(self):
+            return [
+                {**candidate, "id": "v1", "execution_identity_json": None},
+                {**candidate, "id": "corrupt", "execution_identity_json": {"invalid": 1}},
+                candidate,
+            ]
+
+    verdict = storage._check_combine_admission(Candidates(), request)
+    assert verdict["state"] == "NEAR_MATCH"
+    assert verdict["differences"] and verdict["reference"] == "old"
+    candidate["roster_json"] = request.roster
+    candidate["execution_identity_json"] = {"invalid": 1}
+    assert storage._check_combine_admission(Candidates(), request)["state"] == "IDENTITY_INCOMPLETE"
+
+
 def test_multi_alpha_admission_uses_real_dev_submission_transaction(dev_conn_provider):
     prefix = uuid4().hex
     first, second = _spec(prefix, "a"), _spec(prefix, "b")

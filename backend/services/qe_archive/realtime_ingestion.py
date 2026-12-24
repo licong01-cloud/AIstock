@@ -125,7 +125,9 @@ class QEArchiveRealtimeIngestion:
                 reason=lifecycle.reason_code,
             )
         if is_reference_or_terminal(payload):
-            return self._service.archive_loop_completed(task_id=task_id, loop_id=loop_id, loop_index=loop_index)
+            if self.mode != REALTIME_MODE_OUTBOX:
+                return self._service.archive_loop_completed(task_id=task_id, loop_id=loop_id, loop_index=loop_index)
+            decision = replace(decision, archive_policy="AUTO", archive_policy_source="qe_terminal_event")
         if not decision.should_archive and not (lifecycle and lifecycle.archive_eligible):
             skip_id = record_policy_skip(decision, event_type="qe.loop.completed", trigger_reason="realtime")
             history_id = record_decision_skip(decision, trigger_reason="realtime")
@@ -214,7 +216,9 @@ class QEArchiveRealtimeIngestion:
                 reason=lifecycle.reason_code,
             )
         if is_reference_or_terminal(payload):
-            return self._service.archive_experiment_completed(experiment_id=experiment_id)
+            if self.mode != REALTIME_MODE_OUTBOX:
+                return self._service.archive_experiment_completed(experiment_id=experiment_id)
+            decision = replace(decision, archive_policy="AUTO", archive_policy_source="qe_terminal_event")
         if not decision.should_archive and not (lifecycle and lifecycle.archive_eligible):
             skip_id = record_policy_skip(decision, event_type="qe.experiment.completed", trigger_reason="realtime")
             history_id = record_decision_skip(decision, trigger_reason="realtime")

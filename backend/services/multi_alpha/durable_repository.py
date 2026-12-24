@@ -319,7 +319,8 @@ def _check_combine_admission(cur: Any, spec: DurableRunSpec) -> dict[str, Any]:
     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"macb.admission/{stamp}",))
     cur.execute(
         """
-        SELECT d.*, a.run_id AS archive_id, a.status AS archive_status, a.execution_identity_hash AS archive_hash,
+        SELECT d.*, a.run_id AS archive_id, a.roster_hash AS archive_roster_hash, a.status AS archive_status,
+               a.execution_identity_hash AS archive_hash,
                a.oos_start AS archive_start, a.oos_end AS archive_end,
                a.normalize_method AS archive_normalization, a.walk_forward_json AS archive_walk_forward,
                a.baseline_leg_id AS archive_baseline, a.execution_identity_json AS archive_identity,
@@ -328,7 +329,9 @@ def _check_combine_admission(cur: Any, spec: DurableRunSpec) -> dict[str, Any]:
         FULL JOIN qe_archive.multi_alpha_run a ON a.run_id=d.id
         LEFT JOIN qe_archive.run r ON r.run_id=a.run_id
         WHERE (d.roster_hash=%s OR a.roster_hash=%s OR EXISTS (
-            SELECT 1 FROM jsonb_array_elements(d.roster_json) AS leg
+            SELECT 1 FROM jsonb_array_elements(
+                CASE WHEN jsonb_typeof(d.roster_json) = 'array' THEN d.roster_json ELSE '[]'::jsonb END
+            ) AS leg
             WHERE (leg->'seed_run_ids') ?| %s::text[]
         ))
           AND (d.id IS NULL OR d.status NOT IN ('cancelled','failed','partial_failed'))
@@ -336,20 +339,45 @@ def _check_combine_admission(cur: Any, spec: DurableRunSpec) -> dict[str, Any]:
         """,
         (spec.roster_hash, spec.roster_hash, list(seed_configs)),
     )
+    rows = cur.fetchall()
+
+    # A different label can hide the same roster. Compare the ordered native seeds too.
+    def roster_key(roster):
+        return [leg.get("seed_run_ids") for leg in roster]
+
+    wanted = roster_key(spec.roster)
+    extra = [
+        {"seed_run_ids": [seed for seed in leg["seed_run_ids"] if seed not in seed_configs]}
+        for row in rows for leg in (row.get("roster_json") or [])
+        if isinstance(leg, Mapping) and isinstance(leg.get("seed_run_ids"), list)
+        and all(isinstance(seed, str) for seed in leg["seed_run_ids"])
+        and any(seed not in seed_configs for seed in leg["seed_run_ids"])
+    ]
+    if extra:
+        seed_configs.update(_seed_configs(cur, extra))
     near = []
     unverified = []
-    for row in cur.fetchall():
+    for row in rows:
         reference = row["id"] or row["archive_id"]
-        if not row["id"] or not row["execution_identity_json"]:
-            unverified.append(reference)
-            continue
-        other, gaps = _combine_signature(
-            row["roster_json"], row["backtest_config_json"], row["execution_identity_json"],
-            seed_configs=seed_configs,
-            start=row["oos_start"], end=row["oos_end"], normalize=row["normalize_method"],
-            walk_forward=row["walk_forward_json"], baseline=row["baseline_leg_id"],
-        )
-        if gaps or sha256_identity(row["execution_identity_json"]) != row["execution_identity_hash"]:
+        roster = row["roster_json"]
+        same = spec.roster_hash in (row["roster_hash"], row.get("archive_roster_hash"))
+        if isinstance(roster, (list, tuple)) and all(isinstance(item, Mapping) for item in roster):
+            same = same or roster_key(roster) == wanted
+        try:
+            if not row["id"] or not row["execution_identity_json"]:
+                raise ValueError("missing candidate execution identity")
+            other, gaps = _combine_signature(
+                roster, row["backtest_config_json"], row["execution_identity_json"],
+                seed_configs=seed_configs,
+                start=row["oos_start"], end=row["oos_end"], normalize=row["normalize_method"],
+                walk_forward=row["walk_forward_json"], baseline=row["baseline_leg_id"],
+            )
+        except (ValueError, TypeError, KeyError, AttributeError):
+            other, gaps = {}, ["candidate_contract"]
+        if gaps or sha256_identity(row["execution_identity_json"]) != row.get("execution_identity_hash"):
+            if not same:
+                near.append((["recipe.ordered_legs", "candidate_identity"], reference))
+                continue
             unverified.append(reference)
             continue
         if sha256_identity(other) != stamp:

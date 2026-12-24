@@ -2473,6 +2473,17 @@ class QEArchiveRepository:
             "terminal-v1", source.source_system, source.source_type, source.source_id, source.source_sub_id,
         ])[:24]
 
+    @staticmethod
+    def _event_ingest_status(status: str) -> str:
+        """Ingest transport uses a smaller enum than the immutable business result."""
+        from .asset_lifecycle import FAILURE_STATUSES
+
+        if status in FAILURE_STATUSES:
+            return "failed"
+        if status in {"completed", "skipped"}:
+            return status
+        raise ValueError("ARCHIVE_TERMINAL_EVIDENCE_MISMATCH")
+
     def persist_terminal_event(self, source: RunSourceRecord, payload: Mapping[str, Any]) -> str:
         """Reserve a stable history key, then independently read back the committed original."""
         key = self.terminal_history_id(source)
@@ -2487,7 +2498,7 @@ class QEArchiveRepository:
                 ON CONFLICT (history_id) DO NOTHING
                 """,
                 (key, source.source_system, source.source_type, source.source_id, source.source_sub_id,
-                 payload["status"], digest, self._adapt_value("stats", {"terminal_event": payload})),
+                 self._event_ingest_status(payload["status"]), digest, self._adapt_value("stats", {"terminal_event": payload})),
             )
         row = self.get_terminal_event(source)
         if not row or row["result_fingerprint"] != digest:
@@ -2511,9 +2522,12 @@ class QEArchiveRepository:
         if not row:
             return None
         key, raw, digest, database, observed, status = row
-        if not isinstance(raw, Mapping) or sha256_json(raw) != digest or raw.get("status") != status:
+        if (
+            not isinstance(raw, Mapping) or sha256_json(raw) != digest
+            or self._event_ingest_status(raw.get("status")) != status
+        ):
             raise ValueError("ARCHIVE_TERMINAL_EVIDENCE_MISMATCH")
-        return {"record_id": key, "database_name": database, "observed_at": observed, "status": status,
+        return {"record_id": key, "database_name": database, "observed_at": observed, "status": raw["status"],
                 "task_id": raw["task_id"], "result_fingerprint": digest,
                 "raw_payloads": [{"payload_type": "qe_completion_payload", "payload_json": raw},
                                  {"payload_type": "qe_metrics_payload", "payload_json": raw["metrics"]}]}

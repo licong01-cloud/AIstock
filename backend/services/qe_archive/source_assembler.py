@@ -1109,16 +1109,17 @@ class QEArchiveSourceAssembler:
         row = dict(row)
         metrics = _ensure_mapping(row.get("result_metrics"))
         custom_params = _ensure_mapping(row.get("custom_params"))
-        custom_params = _merge_archive_runtime_contract(
-            custom_params,
-            config=_ensure_mapping(row.get("result_files")),
-            source="qe_archive_experiment_payload",
-        )
+
         data_split = _ensure_mapping(row.get("data_split"))
         factor_names = _ensure_list(row.get("factor_names"))
         if row.get("factor_names") is None:
             factor_names = _extract_factors_from_config(custom_params)
         _capture_execution_identity(custom_params, factor_names, row.get("model_id"), data_split)
+        custom_params = _merge_archive_runtime_contract(
+            custom_params,
+            config=_ensure_mapping(row.get("result_files")),
+            source="qe_archive_experiment_payload",
+        )
         task_id = row.get("qe_task_id") or row.get("task_id")
         loop_id = row.get("qe_loop_id")
         workspace_index = prepared_workspace_loop_index(custom_params, task_id=task_id, loop_id=loop_id)
@@ -1237,13 +1238,7 @@ class QEArchiveSourceAssembler:
                     runtime_flags[key] = strategy_params[key]
                 elif key in model_params:
                     runtime_flags[key] = model_params[key]
-        runtime_flags = _merge_archive_runtime_contract(
-            runtime_flags,
-            config=config_json,
-            execution_algo=task.get("execution_algo"),
-            execution_algo_params=task.get("execution_algo_params"),
-            source="qe_archive_loop_payload",
-        )
+
         factor_names = _extract_factors_from_config(config_json)
         declared = any(k in config_json for k in ("factor_list", "factors", "factor_names", "features", "feature_names"))
         if not factor_names and not declared:
@@ -1251,10 +1246,6 @@ class QEArchiveSourceAssembler:
                 experiment.get("factor_names") if experiment.get("factor_names") is not None
                 else task.get("base_factor_names")
             )
-        freq = _infer_freq(runtime_flags, config_json)
-        label_horizon = _resolve_loop_label_horizon(config_json, task)
-        limit_suspend_authoritative = _infer_limit_suspend_authoritative(runtime_flags)
-
         merged_config = dict(config_json)
         if experiment.get("data_split") and not merged_config.get("data_split"):
             merged_config["data_split"] = _ensure_mapping(experiment["data_split"])
@@ -1263,6 +1254,16 @@ class QEArchiveSourceAssembler:
             runtime_flags, factor_names, config_json.get("model_id") or task.get("model_id"),
             _ensure_mapping(merged_config.get("data_split")), config_json,
         )
+        runtime_flags = _merge_archive_runtime_contract(
+            runtime_flags,
+            config=config_json,
+            execution_algo=task.get("execution_algo"),
+            execution_algo_params=task.get("execution_algo_params"),
+            source="qe_archive_loop_payload",
+        )
+        freq = _infer_freq(runtime_flags, config_json)
+        label_horizon = _resolve_loop_label_horizon(config_json, task)
+        limit_suspend_authoritative = _infer_limit_suspend_authoritative(runtime_flags)
         merged_config["runtime_flags"] = runtime_flags
         execution_context = _execution_context(runtime_flags)
         execution_context.update(_ensure_mapping(merged_config.get("execution")))
@@ -1655,6 +1656,15 @@ def _capture_execution_identity(flags, names, model, dates, config=None):
     from .semantic_identity import IDENTITY_PARAM, capture_identity, parse_identity
 
     fields = {**(config or {}), **flags}
+    if IDENTITY_PARAM in flags:
+        # Planner extras are not part of the declared algorithm. Validate only explicit execution facts.
+        fields = dict(flags)
+        for key in ("model_id", "random_seed", "execution_algo", "execution_algo_params"):
+            value = (config or {}).get(key)
+            if value is not None and value != {}:
+                if fields.get(key) is not None and fields[key] != value:
+                    raise ValueError(f"ARCHIVE_EXECUTION_IDENTITY_CONFLICT: {key}")
+                fields[key] = value
     try:
         spec = capture_identity(fields, names, model, dates)
     except ValueError as exc:

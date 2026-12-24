@@ -287,6 +287,28 @@ def test_realtime_provenance_gap_stays_pending_instead_of_recording_a_policy_ski
     assert not result["archived"]
 
 
+@pytest.mark.parametrize("terminal", ["failed", "interrupted", "skipped"])
+def test_queued_terminal_keeps_realtime_outbox_ownership(terminal):
+    attempts = []
+
+    class Source:
+        def assemble_experiment_payload(self, experiment_id):
+            return {"source_system": "qe", "source_id": experiment_id, "experiment_id": experiment_id,
+                    "status": terminal, "hub_archive_evidence": {"result": {"reason": "frozen"}}}
+
+    class Sink:
+        def enqueue_experiment_completed_result(self, **kwargs):
+            attempts.append(kwargs)
+            return {"inserted": False, "event_id": "existing", "duplicate": True}
+
+    delivery = QEArchiveRealtimeIngestion(assembler=Source(), event_capture=Sink(), service=object(),
+                                          enabled=True, mode="outbox")
+    reply = delivery.archive_experiment_completed(experiment_id="retry-only")
+    assert reply["archived"] is False and reply["duplicate"]
+    assert attempts[0]["archive_policy"] == "AUTO"
+    assert attempts[0]["payload"]["status"] == terminal
+
+
 def _completed_payload(source_id):
     return {
         "source_system": "qe_native_research",
@@ -512,6 +534,10 @@ connection.close()
 @pytest.mark.parametrize("status, state, archive_state", [
     ("completed", "SUCCEEDED", "ARCHIVED_VERIFIED"),
     ("failed", "FAILED", "FAILED_ARCHIVED"),
+    ("interrupted", "FAILED", "FAILED_ARCHIVED"),
+    ("cancelled", "FAILED", "FAILED_ARCHIVED"),
+    ("canceled", "FAILED", "FAILED_ARCHIVED"),
+    ("timeout", "FAILED", "FAILED_ARCHIVED"),
     ("skipped", "SKIPPED", "SKIPPED_ARCHIVED"),
 ])
 def test_postgres_worker_readback_uses_the_exact_native_source(
@@ -600,6 +626,8 @@ def test_postgres_worker_readback_uses_the_exact_native_source(
             captured = []
             response = capture.enqueue_research_result(payload)
             assert response["inserted"] and "archive_state" not in response
+            assert captured[0].payload["routing_class"] == "archive"
+            assert captured[0].payload["original_result"] == payload
             worker = QEArchiveWorkerService(repository=repository, enabled=False)
             verdict = worker._handle_research_result(captured[0])
             assert verdict.success, verdict.error
@@ -758,6 +786,34 @@ def _locked_identity(factor):
     }
 
 
+@pytest.mark.parametrize("key", ["parent", "loop"])
+def test_archive_owner_retry_is_bound_to_pending_status_and_identity(key):
+    class Cursor:
+        def __init__(self):
+            self.origin = None
+            self.row = None
+
+        def execute(self, query, args):
+            if "FOR UPDATE" in query:
+                assert ("qe_evolution_loops" if key == "loop" else "qe_experiments") in query
+                assert args == (IDENTITY_PARAM, "same-owner")
+                self.row = self.origin
+
+        def fetchone(self):
+            return self.row
+
+    cur = Cursor()
+    signature = _locked_identity("leg-x")
+    cur.origin = ("pending" if key == "loop" else "created", signature)
+    kwargs = {"loop_id" if key == "loop" else "experiment_id": "same-owner"}
+    claim = QERunRegistry._check_single_archive_identity
+    assert claim(None, cur, {IDENTITY_PARAM: signature}, ["leg-x"], **kwargs)["idempotent_retry"]
+    changed = deepcopy(signature)
+    changed["model"]["seed"] += 1
+    with pytest.raises(QERunRegistryError, match="identity_conflict"):
+        claim(None, cur, {IDENTITY_PARAM: changed}, ["leg-x"], **kwargs)
+
+
 def test_legacy_identity_from_execution_fields():
     from backend.services.qe_archive.semantic_identity import capture_identity
 
@@ -788,6 +844,33 @@ def test_legacy_identity_from_execution_fields():
         QEArchiveSourceAssembler.build_experiment_payload(row)
     with pytest.raises(QERunRegistryError, match="incomplete"):
         QERunRegistry._check_single_archive_identity(None, None, {"external_job_id": "external-missing"}, ["x"])
+
+
+def test_frozen_minute_strategy_identity_survives_experiment_and_loop_runtime_projection():
+    spec = _locked_identity("leg-x")
+    spec["config"]["freq"] = "1min"
+    spec["execution"]["algorithm"] = "TWAP"
+    before = parse_identity(spec).experiment_sha256
+    flags = {IDENTITY_PARAM: deepcopy(spec), "freq": "1min", "execution_algo": "TWAP"}
+    experiment = QEArchiveSourceAssembler.build_experiment_payload({
+        "experiment_id": "minute-source", "model_id": spec["model"]["id"],
+        "factor_names": ["leg-x"], "custom_params": flags, "status": "completed",
+    })
+    planned = {"task_id": "m", "loop_id": "m_Loop1", "config_json": {
+        "runtime_flags": deepcopy(flags), "factor_list": ["leg-x"], "execution_algo_params": {},
+    }}
+    loop = QEArchiveSourceAssembler.build_loop_payload(planned, {"task_id": "m", "execution_algo": "TWAP"}, {})
+    for payload in (experiment, loop):
+        stored = payload["config"]["runtime_flags"][IDENTITY_PARAM]
+        identity = parse_identity(stored)
+        assert identity.experiment_sha256 == before
+        owner = {"identity": spec, "record_id": "owner", "channel": "WAREHOUSE", "readback_verified": True}
+        assert decide_duplicate(identity, [owner])["state"] == "EXACT_REUSE"
+    flags["execution_algo"] = "VWAP"
+    with pytest.raises(ValueError, match="execution.algorithm"):
+        QEArchiveSourceAssembler.build_experiment_payload({
+            "experiment_id": "conflict", "factor_names": ["leg-x"], "custom_params": flags,
+        })
 
 
 def test_unversioned_recipe_is_not_admitted_as_distinct_or_reusable():
@@ -836,8 +919,12 @@ def test_postgres_single_admission_serializes_same_identity_across_request_ids(d
                 assert conn.info.port == 5433
             yield conn
 
-    def reserve(experiment_id):
-        barrier.wait(timeout=10)
+    def reserve(experiment_id, seed=None):
+        if seed is None:
+            barrier.wait(timeout=10)
+        current = deepcopy(spec)
+        if seed is not None:
+            current["model"]["seed"] = seed
         registry = QERunRegistry(connection_factory=committed_connection)
         try:
             return registry.reserve_single(
@@ -848,9 +935,11 @@ def test_postgres_single_admission_serializes_same_identity_across_request_ids(d
                 model_id=spec["model"]["id"],
                 strategy_id=None,
                 data_split={},
-                custom_params={QE_RUN_REGISTRATION_PARAM: {"purpose": "validation"}, IDENTITY_PARAM: spec},
+                custom_params={QE_RUN_REGISTRATION_PARAM: {"purpose": "validation"}, IDENTITY_PARAM: current},
             )
         except QERunRegistryError as exc:
+            if seed is not None:
+                raise
             assert exc.reason_code == "qe_experiment_semantic_duplicate"
             return json.loads(exc.message)
 
@@ -861,6 +950,9 @@ def test_postgres_single_admission_serializes_same_identity_across_request_ids(d
         assert success["duplicate_check"]["state"] == "NO_MATCH"
         assert duplicate["state"] == "IN_FLIGHT_FOLLOW"
         assert duplicate["reference"] == success["experiment_id"]
+        assert reserve(success["experiment_id"], spec["model"]["seed"])["experiment_id"] == success["experiment_id"]
+        with pytest.raises(QERunRegistryError, match="identity_conflict"):
+            reserve(success["experiment_id"], spec["model"]["seed"] + 1)
         with committed_connection() as conn, conn.cursor() as cur:
             cur.execute("SELECT experiment_id FROM qe_experiments WHERE experiment_id = ANY(%s)", ([left, right],))
             assert cur.fetchall() == [(success["experiment_id"],)]

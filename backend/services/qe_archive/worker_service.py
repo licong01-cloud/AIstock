@@ -57,7 +57,11 @@ class QEArchiveWorkerService:
         return _worker_result_to_dict(worker.run_once(limit=limit))
 
     def _handle_research_result(self, event: ClaimedOutboxEvent) -> ArchiveWorkerEventResult:
-        payload = _payload_dict(event.payload)
+        envelope = _payload_dict(event.payload)
+        # Older outbox rows contain the bare result. Routing is transport metadata, outside its digest.
+        payload = _payload_dict(envelope["original_result"]) if (
+            envelope.get("routing_class") == "archive" and set(envelope) == {"routing_class", "original_result"}
+        ) else envelope
         if (payload.get("source_system"), payload.get("source_id"), payload.get("source_sub_id")) != (
             event.source_system, event.source_id, event.source_sub_id,
         ) or not payload.get("hub_archive_evidence"):

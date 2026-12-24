@@ -124,7 +124,7 @@ class QEArchiveEventCapture:
         return self._insert_event_result(
             event_type="qe.research.result", source_system=payload["source_system"],
             source_id=payload["source_id"], source_sub_id=payload.get("source_sub_id"),
-            payload=payload,
+            payload={"routing_class": "archive", "original_result": dict(payload)},
         )
 
     def enqueue_experiment_completed(

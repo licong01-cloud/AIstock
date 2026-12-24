@@ -382,7 +382,9 @@ class QERunRegistry:
 
 
     @staticmethod
-    def _check_single_archive_identity(conn, cur, custom_params, factor_names, *, model_id=None, data_split=None):
+    def _check_single_archive_identity(
+        conn, cur, custom_params, factor_names, *, model_id=None, data_split=None, experiment_id=None, loop_id=None,
+    ):
         from contextlib import nullcontext
 
         from backend.services.qe_archive.repository import QEArchiveRepository
@@ -407,6 +409,27 @@ class QERunRegistry:
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
             (f"qe.archive.admission/{identity.experiment_sha256}",),
         )
+        own_id = experiment_id or loop_id
+        if own_id:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"qe.archive.owner/{own_id}",))
+            if experiment_id:
+                cur.execute(
+                    "SELECT status, custom_params::jsonb -> %s FROM qe_experiments "
+                    "WHERE experiment_id = %s FOR UPDATE", (IDENTITY_PARAM, experiment_id),
+                )
+            else:
+                cur.execute(
+                    "SELECT status, config_json::jsonb -> %s FROM qe_evolution_loops "
+                    "WHERE loop_id = %s FOR UPDATE", (IDENTITY_PARAM, loop_id),
+                )
+            prior = cur.fetchone()
+            if prior:
+                existing = parse_identity(_mapping(prior[1]))
+                if existing.experiment_sha256 != identity.experiment_sha256:
+                    raise QERunRegistryError("qe_experiment_identity_conflict", str(own_id))
+                if prior[0] == ("created" if experiment_id else "pending"):
+                    return {"state": "IN_FLIGHT_FOLLOW", "reference": own_id, "idempotent_retry": True,
+                            "identity_sha256": identity.experiment_sha256}
         decision = QEArchiveRepository(connection_provider=lambda: nullcontext(conn)).check_semantic_duplicate(spec)
         if decision["state"] in {"EXACT_REUSE", "IN_FLIGHT_FOLLOW", "IDENTITY_INCOMPLETE"}:
             raise QERunRegistryError("qe_experiment_semantic_duplicate", json.dumps(decision, ensure_ascii=False))
@@ -441,7 +464,7 @@ class QERunRegistry:
             with conn.cursor() as cur:
                 params = dict(custom_params or {})
                 duplicate_check = self._check_single_archive_identity(
-                    conn, cur, params, factor_names, model_id=model_id, data_split=data_split,
+                    conn, cur, params, factor_names, model_id=model_id, data_split=data_split, experiment_id=experiment_id,
                 )
                 cur.execute(
                     """
@@ -597,7 +620,10 @@ class QERunRegistry:
                         raise QERunRegistryError("qe_experiment_identity_incomplete", str(exc)) from exc
                     identity = parse_identity(spec)
                     if identity.missing:
-                        gaps[planned.loop_index] = self._check_single_archive_identity(conn, cur, config, names or [])
+                        gaps[planned.loop_index] = self._check_single_archive_identity(
+                            conn, cur, config, names or [], model_id=config.get("model_id") or parent_row[1],
+                            data_split=_mapping(config.get("data_split") or parent_row[4]),
+                        )
                         continue
                     digest = identity.experiment_sha256
                     if digest in admissions:
@@ -605,7 +631,9 @@ class QERunRegistry:
                     admissions[digest] = (planned.loop_index, spec, names)
                 loop_identities = {}
                 for _, (index, spec, names) in sorted(admissions.items(), key=lambda item: item[0] or ""):
-                    self._check_single_archive_identity(conn, cur, {IDENTITY_PARAM: spec}, names)
+                    self._check_single_archive_identity(
+                        conn, cur, {IDENTITY_PARAM: spec}, names, loop_id=f"{task_id}_Loop{index}",
+                    )
                     loop_identities[index] = spec
                 expected_loops: dict[int, tuple[dict[str, Any], str, str]] = {}
                 for planned in planned_loops:
@@ -747,7 +775,7 @@ class QERunRegistry:
             with conn.cursor() as cur:
                 params = dict(custom_params or {})
                 params["_qe_archive_admission"] = self._check_single_archive_identity(
-                    conn, cur, params, factor_names, model_id=model_id, data_split=data_split,
+                    conn, cur, params, factor_names, model_id=model_id, data_split=data_split, experiment_id=parent_experiment_id,
                 )
                 cur.execute(
                     """
