@@ -1148,7 +1148,8 @@ def test_terminal_liquidation_defers_both_sleeves_symmetrically_with_sell_fees_a
     assert rows[-1]["template_id"] == "R1"
 
 
-def test_terminal_liquidation_maps_reference_price_across_ex_date_split():
+def test_terminal_liquidation_maps_reference_price_across_ex_date_split(monkeypatch):
+    from backend.services.position_timing import pattern_research as pr
     from backend.services.position_timing.contracts import canonical_sha256
 
     bars = _bars(45)
@@ -1174,6 +1175,17 @@ def test_terminal_liquidation_maps_reference_price_across_ex_date_split():
     )
     actions = CorporateActionBook((action,), canonical_sha256({"test": "terminal-split"}))
     features = pattern_feature_frame(bars, symbol="000001.SZ", corporate_actions=actions)
+
+    captured_terminal_plans = []
+    real_daily_fill = pr.daily_fill
+
+    def spy_daily_fill(plan, bar, **kwargs):
+        if kwargs.get("full_exit") and plan.risk_exit:
+            captured_terminal_plans.append(plan)
+        return real_daily_fill(plan, bar, **kwargs)
+
+    monkeypatch.setattr(pr, "daily_fill", spy_daily_fill)
+
     rows, fills, counts = replay_full_policy_symbol(
         symbol="000001.SZ",
         bars=bars,
@@ -1188,6 +1200,10 @@ def test_terminal_liquidation_maps_reference_price_across_ex_date_split():
     bh_terminal = [item for item in fills if item["path_role"] == "FULL_BUY_AND_HOLD_TERMINAL"]
     assert len(bh_entry) == 1
     assert len(bh_terminal) == 1
+    assert len(captured_terminal_plans) == 1
+    expected_mapped_ref = Decimal(str(bars.iloc[35]["close"])) / Decimal("2")
+    assert captured_terminal_plans[0].reference == expected_mapped_ref
+    assert captured_terminal_plans[0].delta == -2 * bh_entry[0]["fill_delta_qty"]
     assert bh_terminal[0]["fill_status"] == "FILLED"
     assert bh_terminal[0]["fill_delta_qty"] == -2 * bh_entry[0]["fill_delta_qty"]
     assert bh_terminal[0]["fill_price_raw"] == pytest.approx(float(bars.iloc[36]["open"]), rel=1e-4)
