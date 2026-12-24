@@ -63,6 +63,10 @@ _SW_RETAINED_OMISSIONS_COLLECTOR: ContextVar[Optional[List[Dict[str, Any]]]] = C
     "_SW_RETAINED_OMISSIONS_COLLECTOR",
     default=None,
 )
+_SW_REQUESTED_L2_CODE: ContextVar[Optional[str]] = ContextVar(
+    "_SW_REQUESTED_L2_CODE",
+    default=None,
+)
 DENSE_CYQ_FIELDS = ("his_low", "his_high", "cost_15pct", "cost_50pct",
                     "cost_85pct", "weight_avg", "winner_rate")
 
@@ -779,6 +783,7 @@ class TushareSyncEngine:
             conn,
             rows,
             lambda accepted_rows: self._upsert_plain_batch(conn, spec, accepted_rows),
+            l2_code=_SW_REQUESTED_L2_CODE.get(),
             retained_omissions=retained,
         )
         collector = _SW_RETAINED_OMISSIONS_COLLECTOR.get()
@@ -2322,7 +2327,7 @@ class TushareSyncEngine:
         end_ymd = end_date.strftime("%Y%m%d") if end_date else None
 
         reference_scans = []
-        omitted_delisted_retained: List[Dict[str, Any]] = []
+        omitted_delisted_retained_by_key: Dict[tuple[str, str, str], Dict[str, Any]] = {}
         index_rows_by_day = {}
         from .data_integrity.index_quote_calendar import HK_EQUITY_INDICES
 
@@ -2376,8 +2381,6 @@ class TushareSyncEngine:
                         # this code. Probe once and reuse; nonempty responses
                         # need no local-history query at all.
                         local_history_exists = not rows and self._has_code_rows(conn, spec, code_val)
-                        if spec.name == "sw_index_member" and local_history_exists:
-                            raise RuntimeError("SW history refresh returned no rows; local facts preserved")
                         # BUG-930: never mirror an empty upstream payload
                         # over local rows; a transient upstream gap would
                         # otherwise wipe the whole code. BUG-941: a code that
@@ -2409,20 +2412,43 @@ class TushareSyncEngine:
                             # The scan verifies written identities. Original observations
                             # are retained separately by the source writer.
                             batch_retained: List[Dict[str, Any]] = []
-                            token = _SW_RETAINED_OMISSIONS_COLLECTOR.set(batch_retained)
+                            collector_token = _SW_RETAINED_OMISSIONS_COLLECTOR.set(batch_retained)
+                            code_token = _SW_REQUESTED_L2_CODE.set(code_val)
                             try:
                                 inserted, rows = self._upsert_sw_member_batch(conn, spec, rows)
                             finally:
-                                _SW_RETAINED_OMISSIONS_COLLECTOR.reset(token)
-                            if batch_retained:
-                                omitted_delisted_retained.extend(batch_retained)
+                                _SW_REQUESTED_L2_CODE.reset(code_token)
+                                _SW_RETAINED_OMISSIONS_COLLECTOR.reset(collector_token)
+                            if local_history_exists and not rows and not batch_retained:
+                                raise RuntimeError("SW history refresh returned no rows; local facts preserved")
+                            newly_retained: List[Dict[str, Any]] = []
+                            for item in batch_retained:
+                                key = (item["l2_code"], item["ts_code"], item["in_date"])
+                                if key not in omitted_delisted_retained_by_key:
+                                    omitted_delisted_retained_by_key[key] = item
+                                    newly_retained.append(item)
+                            if newly_retained:
+                                payload = {
+                                    "event": "omitted_delisted_active_retained",
+                                    "l2_code": code_val,
+                                    "count": len(newly_retained),
+                                    "items": [
+                                        {
+                                            "ts_code": item["ts_code"],
+                                            "in_date": item["in_date"],
+                                            "out_date": item["out_date"],
+                                            "list_status": item["list_status"],
+                                            "delist_date": item["delist_date"],
+                                        }
+                                        for item in newly_retained
+                                    ],
+                                }
                                 self._log(
                                     conn,
                                     job_id,
                                     "info",
-                                    f"{spec.name} {code_val} omitted_delisted_active_retained="
-                                    f"{len(batch_retained)} "
-                                    f"({','.join(item['ts_code'] for item in batch_retained)})",
+                                    f"{spec.name} {code_val} "
+                                    f"{json.dumps(payload, sort_keys=True, ensure_ascii=False)}",
                                 )
                         else:
                             if not rows and local_history_exists:
@@ -2478,13 +2504,13 @@ class TushareSyncEngine:
                         parameters={"requested_codes": list(codes), "skip_date_params": True},
                     ),
                 }
-                if spec.name == "sw_index_member" and omitted_delisted_retained:
+                if spec.name == "sw_index_member" and omitted_delisted_retained_by_key:
                     audit_metadata["omitted_delisted_active_retained"] = {
-                        "count": len(omitted_delisted_retained),
-                        "items": sorted(
-                            omitted_delisted_retained,
-                            key=lambda item: (item["l2_code"], item["ts_code"], item["in_date"]),
-                        ),
+                        "count": len(omitted_delisted_retained_by_key),
+                        "items": [
+                            omitted_delisted_retained_by_key[key]
+                            for key in sorted(omitted_delisted_retained_by_key)
+                        ],
                     }
                 with get_conn() as conn:
                     self._refresh_audit.record_success(dataset=spec.name,

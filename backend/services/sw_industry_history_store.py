@@ -162,24 +162,8 @@ def plan_member_refresh(
     return list(selected.values()), retained_omissions
 
 
-def prepare_member_refresh(
-    existing,
-    incoming,
-    code,
-    *,
-    delisted_stocks: Mapping[str, Mapping[str, Any]] | None = None,
-    as_of_date: date | str | None = None,
-    retained_omissions: list[dict[str, Any]] | None = None,
-):
-    accepted, retained = plan_member_refresh(
-        existing,
-        incoming,
-        code,
-        delisted_stocks=delisted_stocks,
-        as_of_date=as_of_date,
-    )
-    if retained_omissions is not None:
-        retained_omissions.extend(retained)
+def prepare_member_refresh(existing, incoming, code):
+    accepted, _ = plan_member_refresh(existing, incoming, code)
     return accepted
 
 
@@ -334,6 +318,7 @@ def store_member_refresh(
     rows,
     write_projection,
     *,
+    l2_code: str | None = None,
     as_of_date: date | str | None = None,
     retained_omissions: list[dict[str, Any]] | None = None,
 ):
@@ -347,13 +332,19 @@ def store_member_refresh(
     from .data_integrity.catalog import CN
     from .data_integrity.stock_scope import filter_stock_rows
 
+    raw_codes = {row.get("l2_code") for row in rows if isinstance(row, Mapping)}
     rows = filter_stock_rows(rows)
-    if not rows:
+    codes = {row.get("l2_code") for row in rows} or raw_codes
+    if l2_code is not None:
+        if codes and codes != {l2_code}:
+            raise ValueError("SW refresh requires exactly one requested L2")
+        code = l2_code
+    elif not codes:
         return 0, []
-    codes = {row.get("l2_code") for row in rows}
-    if len(codes) != 1:
+    elif len(codes) != 1:
         raise ValueError("SW refresh requires exactly one requested L2")
-    code = next(iter(codes))
+    else:
+        code = next(iter(codes))
     if not conn.autocommit:
         raise ValueError("SW refresh requires a standalone transaction")
     check_date = _day(as_of_date) if as_of_date is not None else datetime.now(CN).date()
@@ -366,9 +357,10 @@ def store_member_refresh(
             old = [dict(zip(columns, row)) for row in cur.fetchall()]
         normalized, resolution_facts = _resolve_observed_handoff(rows, code)
         selected = _select_incoming_rows(filter_stock_rows(normalized), code)
+        old_scoped = filter_stock_rows(old)
         omitted_codes = sorted({
             row["ts_code"]
-            for row in filter_stock_rows(old)
+            for row in old_scoped
             if not row.get("out_date") and _key(row) not in selected
         })
         delisted_stocks = {}
@@ -382,13 +374,15 @@ def store_member_refresh(
             delisted_stocks=delisted_stocks,
             as_of_date=check_date,
         )
+        if not accepted and old_scoped and len(retained) < len(old_scoped):
+            raise RuntimeError("SW history refresh returned no rows; local facts preserved")
         raw_facts = [
             source_fact("tushare:index_member_all", "SW2021", r, {"l2_code": code, "is_new": r["is_new"]})
             for r in rows
         ]
         retention_facts = _omitted_delisted_retention_facts(retained, code)
         append_source_facts(conn, raw_facts + resolution_facts + retention_facts)
-        count = write_projection(accepted)
+        count = write_projection(accepted) if accepted else 0
         from .sector_data_repair import mark_membership_revision
 
         with conn.cursor() as cur:

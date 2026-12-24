@@ -1793,3 +1793,31 @@ def test_repository_publish_blocks_historical_mutable_reference_and_retries_toda
     assert update_target[0] == expected_status
     assert (update_target[1] is not None) is expect_retry_at
     assert update_target[6] == expected_status
+
+
+def test_enqueue_validation_wakeup_clears_blocked_at_on_change(monkeypatch):
+    from backend.services.data_integrity import repository as repo_mod
+
+    executed = []
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+    monkeypatch.setattr(repo_mod, "schema_installed", lambda _conn: True)
+    repo_mod.enqueue_validation(_Conn(), "sw_index_member", date(2026, 12, 24), source_completed=True)
+
+    upsert_sql, upsert_params = next(item for item in executed if "INSERT INTO market.data_sync_targets" in item[0])
+    assert "blocked_at=CASE WHEN" in upsert_sql
+    assert "THEN NULL ELSE t.blocked_at END" in upsert_sql
+    assert upsert_params[-4:] == (True, True, True, True)

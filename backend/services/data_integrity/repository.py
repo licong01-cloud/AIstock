@@ -128,9 +128,13 @@ def enqueue_validation(conn, dataset: str, day: date, *, source_completed: bool 
                     OR t.metadata->>'desired_rule' IS DISTINCT FROM EXCLUDED.metadata->>'desired_rule'
                     OR t.metadata->>'desired_revision' IS DISTINCT FROM EXCLUDED.metadata->>'desired_revision'
                     THEN clock_timestamp() ELSE t.next_retry_at END,
+                blocked_at=CASE WHEN %s OR t.target_status='reconciled' OR t.metadata->>'desired_scope' IS DISTINCT FROM EXCLUDED.metadata->>'desired_scope'
+                    OR t.metadata->>'desired_rule' IS DISTINCT FROM EXCLUDED.metadata->>'desired_rule'
+                    OR t.metadata->>'desired_revision' IS DISTINCT FROM EXCLUDED.metadata->>'desired_revision'
+                    THEN NULL ELSE t.blocked_at END,
                 updated_at=clock_timestamp()""", ("dst_"+key[:24], key, SCOPE_VERSION, RULE_VERSION, dataset, day,
                     SCOPE_VERSION, RULE_VERSION, list(DENSE_TRADED_DATASETS), DENSE_TRADED_BASIS,
-                    source_completed, source_completed, source_completed))
+                    source_completed, source_completed, source_completed, source_completed))
 
 
 class IntegrityRepository:

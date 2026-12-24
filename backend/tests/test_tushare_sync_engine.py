@@ -1181,17 +1181,21 @@ def test_sw_by_code_scan_uses_the_committed_projection_keys(monkeypatch):
     assert verify_scan(SW_INDEX_MEMBER, scan, [raw])[0] == [["801081.SI", "688691.SH", "2026-09-28"]]
 
 
-def test_sw_by_code_audit_records_omitted_delisted_active_retained(monkeypatch):
+def test_sw_by_code_audit_records_structured_deduped_omitted_delisted_active_retained(monkeypatch):
+    import json
     from backend.services import sw_industry_history_store
 
     engine, conn = TushareSyncEngine(), _FakeConn()
     live = _member_row("000002.SZ", l2_code="801101.SI", in_date="20210730")
     scans, logs = [], []
-    _patch_by_code_loop(engine, monkeypatch, conn, ["801101.SI"], [live])
+    # Replay the same L2 code twice within one job to verify log and metadata deduplication.
+    _patch_by_code_loop(engine, monkeypatch, conn, ["801101.SI", "801101.SI"], [live])
     monkeypatch.setattr(engine, "_log", lambda _conn, _job, level, msg: logs.append((level, msg)))
     monkeypatch.setattr(engine._refresh_audit, "record_success", lambda **kw: scans.append(kw))
+    seen_l2_codes = []
 
-    def _fake_store(_conn, rows, _write_projection, *, retained_omissions=None, **_kwargs):
+    def _fake_store(_conn, rows, _write_projection, *, l2_code=None, retained_omissions=None, **_kwargs):
+        seen_l2_codes.append(l2_code)
         if retained_omissions is not None:
             retained_omissions.append({
                 "l1_code": "801750.SI",
@@ -1210,13 +1214,48 @@ def test_sw_by_code_audit_records_omitted_delisted_active_retained(monkeypatch):
 
     result = engine._sync_by_code_batched(SW_INDEX_MEMBER, None, None, uuid.uuid4())
 
-    assert result.ok and result.success_batches == 1 and result.failed_batches == 0
-    assert any(level == "info" and "omitted_delisted_active_retained=1 (002898.SZ)" in msg for level, msg in logs)
+    assert result.ok and result.success_batches == 2 and result.failed_batches == 0
+    assert seen_l2_codes == ["801101.SI", "801101.SI"]
+    retention_logs = [msg for level, msg in logs if level == "info" and "omitted_delisted_active_retained" in msg]
+    assert len(retention_logs) == 1
+    parsed = json.loads(retention_logs[0].split(" ", 2)[2])
+    assert parsed == {
+        "count": 1,
+        "event": "omitted_delisted_active_retained",
+        "items": [{
+            "delist_date": "2026-07-17",
+            "in_date": "2026-07-01",
+            "list_status": "D",
+            "out_date": None,
+            "ts_code": "002898.SZ",
+        }],
+        "l2_code": "801101.SI",
+    }
     assert len(scans) == 1
     retained_audit = scans[0]["metadata"]["omitted_delisted_active_retained"]
     assert retained_audit["count"] == 1
+    assert len(retained_audit["items"]) == 1
     assert retained_audit["items"][0]["ts_code"] == "002898.SZ"
     assert retained_audit["items"][0]["out_date"] is None
+
+
+def test_sw_by_code_empty_response_routes_through_omission_validation(monkeypatch):
+    from backend.services import sw_industry_history_store
+
+    engine, conn = TushareSyncEngine(), _FakeConn()
+    conn.fetchone_value = (1,)
+    logs = []
+    _patch_by_code_loop(engine, monkeypatch, conn, ["801101.SI"], [])
+    monkeypatch.setattr(engine, "_log", lambda _conn, _job, level, msg: logs.append((level, msg)))
+
+    def _raise_unexplained(_conn, _rows, _write, *, l2_code=None, **_kwargs):
+        assert l2_code == "801101.SI"
+        raise ValueError("SW unexplained active member omission: 000001.SZ/801101.SI")
+
+    monkeypatch.setattr(sw_industry_history_store, "store_member_refresh", _raise_unexplained)
+    result = engine._sync_by_code_batched(SW_INDEX_MEMBER, None, None, uuid.uuid4())
+    assert result.failed_batches == 1 and result.success_batches == 0
+    assert any("SW unexplained active member omission: 000001.SZ/801101.SI" in msg for _, msg in logs)
 
 
 def test_by_code_batched_refuses_to_mirror_empty_payload(monkeypatch):

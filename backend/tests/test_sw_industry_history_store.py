@@ -103,16 +103,9 @@ def test_omitted_confirmed_delisted_active_member_is_retained_unchanged_and_audi
             "delist_date": "2023-07-12",
         }
     ]
-    out_retained = []
-    assert prepare_member_refresh(
-        existing,
-        incoming,
-        "801783.SI",
-        delisted_stocks={"002411.SZ": {"list_status": "D", "delist_date": "20230712"}},
-        as_of_date=date(2026, 12, 25),
-        retained_omissions=out_retained,
-    ) == incoming
-    assert out_retained == retained
+    import inspect
+
+    assert list(inspect.signature(prepare_member_refresh).parameters) == ["existing", "incoming", "code"]
 
 
 @pytest.mark.parametrize(
@@ -246,6 +239,117 @@ def test_store_member_refresh_retains_delisted_omission_and_records_source_fact(
     assert retention_facts[0]["payload"]["row"]["in_date"] == "2026-07-01"
     assert retention_facts[0]["payload"]["request"]["delist_date"] == "2026-07-17"
     assert retention_facts[0]["payload"]["request"]["event"] == "omitted_delisted_active_retained"
+
+    # Rollback after source append must not leak uncommitted retained_omissions.
+    conn_fail = _Conn()
+    leaked = []
+    with pytest.raises(RuntimeError, match="projection boom"):
+        store_member_refresh(
+            conn_fail,
+            [incoming_live],
+            lambda _rows: (_ for _ in ()).throw(RuntimeError("projection boom")),
+            as_of_date=date(2026, 12, 25),
+            retained_omissions=leaked,
+        )
+    assert conn_fail.commits == 0 and conn_fail.rollbacks == 1 and conn_fail.autocommit is True
+    assert leaked == []
+
+
+@pytest.mark.parametrize("case", ["delisted_only", "listed_omitted", "ended_omitted", "bse_only_incoming"])
+def test_store_member_refresh_validates_empty_or_filtered_empty_responses(monkeypatch, case):
+    from backend.services import sector_data_repair, sw_industry_history_store as store
+
+    cols = [
+        "l1_code", "l1_name", "l2_code", "l2_name", "l3_code", "l3_name",
+        "ts_code", "name", "in_date", "out_date", "is_new",
+    ]
+    old_delisted = member("002898.SZ", start=date(2026, 7, 1), end=None, current="Y")
+    old_delisted.update(l2_code="801101.SI")
+    old_listed = member("000001.SZ", start=date(2021, 7, 30), end=None, current="Y")
+    old_listed.update(l2_code="801101.SI")
+    old_ended = member("002898.SZ", start=date(2017, 8, 28), end=date(2026, 6, 30), current="N")
+    old_ended.update(l2_code="801101.SI")
+
+    old_rows = {
+        "delisted_only": [old_delisted],
+        "listed_omitted": [old_listed],
+        "ended_omitted": [old_ended, old_delisted],
+        "bse_only_incoming": [old_listed],
+    }[case]
+    incoming = [dict(member("920021.BJ"), l2_code="801101.SI")] if case == "bse_only_incoming" else []
+    l2_arg = None if case == "bse_only_incoming" else "801101.SI"
+    appended_facts = []
+
+    class _Col:
+        def __init__(self, name):
+            self.name = name
+
+    class _Cur:
+        def __init__(self):
+            self.description = []
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            if "FROM market.sw_index_member" in sql:
+                self.description = [_Col(c) for c in cols]
+                self._rows = [tuple(r[c] for c in cols) for r in old_rows]
+            elif "FROM market.stock_basic" in sql:
+                self.description = [_Col("ts_code"), _Col("list_status"), _Col("delist_date")]
+                self._rows = [("002898.SZ", "D", date(2026, 7, 17))] if "002898.SZ" in (params[0] if params else []) else []
+            else:
+                self.description = []
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _Conn:
+        autocommit = True
+        commits = 0
+        rollbacks = 0
+
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            self.commits += 1
+
+        def rollback(self):
+            self.rollbacks += 1
+
+    monkeypatch.setattr(store, "append_source_facts", lambda _conn, facts: appended_facts.extend(facts))
+    monkeypatch.setattr(sector_data_repair, "mark_membership_revision", lambda *_args: None)
+
+    conn = _Conn()
+    retained = []
+    if case == "delisted_only":
+        count, accepted = store_member_refresh(
+            conn, incoming, lambda _rows: 99, l2_code=l2_arg,
+            as_of_date=date(2026, 12, 25), retained_omissions=retained,
+        )
+        assert count == 0 and accepted == [] and conn.commits == 1
+        assert len(retained) == 1 and retained[0]["ts_code"] == "002898.SZ"
+        assert [f["source_id"] for f in appended_facts] == ["aistock:omitted_delisted_active_retained"]
+    elif case == "ended_omitted":
+        with pytest.raises(RuntimeError, match="returned no rows"):
+            store_member_refresh(
+                conn, incoming, lambda _rows: 99, l2_code=l2_arg,
+                as_of_date=date(2026, 12, 25), retained_omissions=retained,
+            )
+        assert conn.commits == 0 and conn.rollbacks == 1 and retained == []
+    else:
+        with pytest.raises(ValueError, match="SW unexplained active member omission: 000001.SZ/801101.SI"):
+            store_member_refresh(
+                conn, incoming, lambda _rows: 99, l2_code=l2_arg,
+                as_of_date=date(2026, 12, 25), retained_omissions=retained,
+            )
+        assert conn.commits == 0 and conn.rollbacks == 1 and retained == []
 
 
 @pytest.mark.parametrize("symbol", ["920021.BJ", "BJ920021", "200002.SZ", "900901.SH"])
