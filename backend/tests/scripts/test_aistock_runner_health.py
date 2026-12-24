@@ -68,21 +68,52 @@ def test_nightly_preflight_role_selection_matrix(tmp_path, capsys, monkeypatch, 
         assert any("inspect offline advisory runner role(s): security" in a for a in report["next_actions"])
 
 
-@pytest.mark.parametrize("job_label,blocked", [("aistock-ci-security", False), ("aistock-ci", True)])
-def test_required_role_stale_queue_and_advisory_capacity_edges(job_label, blocked) -> None:
-    general_and_offline_sec = [_online_runner(26, "aistock-general", "aistock-ci"), {
-        "id": 27, "name": "aistock-security", "os": "Windows", "status": "offline", "busy": False,
-        "labels": [{"name": n} for n in ("self-hosted", "Windows", "aistock-ci-security")]}]
+@pytest.mark.parametrize("run_status,job_label,job_created,general_busy,blocked", [
+    ("queued", "aistock-ci-security", "2026-12-23T18:00:00Z", False, False),
+    ("queued", "aistock-ci", "2026-12-23T18:00:00Z", False, True),
+    ("in_progress", "aistock-ci", "2026-12-23T18:00:00Z", False, True),
+    ("in_progress", "aistock-ci-security", "2026-12-23T18:00:00Z", False, False),
+    ("in_progress", "aistock-ci", "2026-12-23T18:55:00Z", False, False),
+    ("in_progress", "aistock-ci", "2026-12-23T18:00:00Z", True, False),
+])
+def test_required_role_stale_queue_and_advisory_capacity_edges(run_status, job_label, job_created, general_busy, blocked) -> None:
+    runners = [{**_online_runner(26, "aistock-general", "aistock-ci"), "busy": general_busy},
+               {**_online_runner(27, "aistock-security", "aistock-ci-security"), "status": "offline"}]
     queued = health.build_runner_health_report(
         workflow="nightly.yml", required_roles={"general": ["self-hosted", "windows", "aistock-ci"]},
         advisory_roles={"security": ["self-hosted", "windows", "aistock-ci-security"]}, stale_queued_minutes=30,
         now=datetime(2026, 12, 23, 19, 0, tzinfo=timezone.utc),
-        runners_payload={"total_count": 2, "runners": general_and_offline_sec},
-        runs_payload={"workflow_runs": [{"id": 51414778112, "status": "queued", "created_at": "2026-12-23T18:00:00Z"}]},
-        jobs_payloads={"51414778112": {"jobs": [{"id": 1001, "name": "job", "status": "queued",
+        runners_payload={"total_count": 2, "runners": runners},
+        runs_payload={"workflow_runs": [{"id": 51414778112, "status": run_status, "created_at": "2026-12-23T17:50:00Z"}]},
+        jobs_payloads={"51414778112": {"jobs": [{"id": 1001, "name": "job", "status": "queued", "created_at": job_created,
                                                  "labels": ["self-hosted", "Windows", job_label]}]}})
     assert queued["workflow_gate"] == ("blocked" if blocked else "ready")
     assert queued["online_but_not_accepting_work"] is blocked
+    if job_created == "2026-12-23T18:55:00Z":
+        assert queued["stale_queued_runs"] == []
+
+
+def test_doctor_queries_in_progress_runs_and_checks_advisory_capacity_and_unrelated_runner(monkeypatch) -> None:
+    seen: list[str] = []
+    def fake_get(path: str, *, token: str | None, timeout_seconds: int = 30):
+        seen.append(path)
+        if "/actions/runners" in path:
+            return {"total_count": 1, "runners": [_online_runner(26, "aistock-general", "aistock-ci")]}
+        if "status=queued" in path:
+            return {"workflow_runs": []}
+        if "status=in_progress" in path:
+            return {"workflow_runs": [{"id": 77, "status": "in_progress", "created_at": "2026-12-23T17:50:00Z"}]}
+        if "/runs/77/jobs" in path:
+            return {"jobs": [{"id": 88, "name": "DR snapshot prod DB", "status": "queued",
+                              "created_at": "2026-12-23T18:00:00Z", "labels": ["self-hosted", "Windows", "aistock-ci"]}]}
+        raise AssertionError(path)
+    monkeypatch.setattr(health, "_github_get", fake_get)
+    report = health.build_runner_health_report(
+        workflow="nightly.yml", required_roles={"general": ["self-hosted", "windows", "aistock-ci"]},
+        advisory_roles={"security": ["self-hosted", "windows", "aistock-ci-security"]}, stale_queued_minutes=30,
+        now=datetime(2026, 12, 23, 19, 0, tzinfo=timezone.utc), token="t")
+    assert any("status=queued" in p for p in seen) and any("status=in_progress" in p for p in seen)
+    assert report["workflow_gate"] == "blocked" and report["online_but_not_accepting_work"] is True
     shared = health.build_runner_health_report(
         workflow="nightly.yml", required_roles={"general": ["self-hosted", "windows", "aistock-ci"]},
         advisory_roles={"security": ["self-hosted", "windows", "aistock-ci-security"]},

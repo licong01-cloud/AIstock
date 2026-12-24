@@ -523,11 +523,22 @@ def build_contract_evidence(
             in check_step
             and "RUN_CODE_INTELLIGENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.run_code_intelligence }}"
             in check_step
-            and "--required-role general=self-hosted,windows,aistock-ci" in check_step
-            and "--advisory-role general=self-hosted,windows,aistock-ci" in check_step
-            and "--required-role security=self-hosted,windows,aistock-ci-security" in check_step
-            and "--advisory-role security=self-hosted,windows,aistock-ci-security" in check_step
-            and 'if [ "${RUN_CODE_INTELLIGENCE}" = "true" ]; then' in check_step
+            and re.search(
+                r'if \[ "\$\{RUN_GENERAL_LANE\}" = "true" \] \|\| \[ "\$\{RUN_CODE_INTELLIGENCE\}" != "true" \]; then\s+'
+                r'role_args\+=\(--required-role general=self-hosted,windows,aistock-ci\)\s+'
+                r'else\s+'
+                r'role_args\+=\(--advisory-role general=self-hosted,windows,aistock-ci\)\s+fi',
+                check_step,
+            )
+            is not None
+            and re.search(
+                r'if \[ "\$\{RUN_CODE_INTELLIGENCE\}" = "true" \]; then\s+'
+                r'role_args\+=\(--required-role security=self-hosted,windows,aistock-ci-security\)\s+'
+                r'else\s+'
+                r'role_args\+=\(--advisory-role security=self-hosted,windows,aistock-ci-security\)\s+fi',
+                check_step,
+            )
+            is not None
             and "--required-label aistock-ci" not in text
             and not re.search(
                 r"(?m)^\s+--required-role security=self-hosted,windows,aistock-ci-security\s*\\?\s*$",
