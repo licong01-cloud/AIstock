@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -15,7 +15,9 @@ from backend.services.qe_archive.backfill_service import (
     QEArchiveBackfillService,
     WRITE_CONFIRM_TEXT,
 )
+from backend.services.qe_archive.models import RunSourceRecord
 from backend.services.qe_archive.repository import QEArchiveRepository
+from backend.services.qe_archive.verified_readback import HubArchiveExportError, export_hub_readback
 from backend.services.qe_archive.long_trend_repository import (
     QELongTrendEvaluationResultRepository,
     QELongTrendResultQueryError,
@@ -29,6 +31,19 @@ from backend.services.quantevolver.qe_resource_phase_service import (
 
 
 router = APIRouter(prefix="/qe-archive", tags=["qe-archive"])
+
+
+class QEHubReadbackRequest(BaseModel):
+    source_system: str = Field(min_length=1, max_length=80)
+    source_type: str = Field(min_length=1, max_length=80)
+    source_id: str = Field(min_length=1, max_length=256)
+    source_sub_id: str | None = Field(default=None, min_length=1, max_length=256)
+    node_id: str = Field(min_length=1, max_length=256)
+    stage: Literal["DRAFTING_CONTRACT", "RUNNING"]
+    node_revision: int = Field(ge=1)
+    attempt_id: str = Field(min_length=1, max_length=160)
+    job_id: str = Field(min_length=1, max_length=256)
+    environment: Literal["DEV", "PRODUCTION"]
 
 
 class QEArchiveBackfillRequest(BaseModel):
@@ -109,6 +124,11 @@ def get_repository() -> QEArchiveRepository:
 
 def get_worker_service(*, worker_id: str, enabled: bool) -> QEArchiveWorkerService:
     return QEArchiveWorkerService(worker_id=worker_id, enabled=enabled)
+
+
+@router.post("/dedup/check", summary="Compare an experiment identity with archived and in-flight runs")
+def check_qe_archive_duplicate(identity: dict[str, Any]):
+    return {"success": True, "data": get_repository().check_semantic_duplicate(identity)}
 
 
 @router.get("/health", summary="QE archive warehouse health")
@@ -459,6 +479,26 @@ def run_qe_archive_worker_once(request: QEArchiveWorkerRunRequest):
         "status": "success",
         "data": get_worker_service(worker_id=request.worker_id, enabled=True).run_once(limit=request.limit),
     }
+
+
+@router.post("/runs/{run_id}/hub-readback", summary="Read committed experiment evidence for Research Hub")
+def get_qe_hub_archive_readback(run_id: str, request: QEHubReadbackRequest):
+    fields = request.model_dump()
+    source = RunSourceRecord(
+        run_id=run_id,
+        source_system=fields.pop("source_system"),
+        source_type=fields.pop("source_type"),
+        source_id=fields.pop("source_id"),
+        source_sub_id=fields.pop("source_sub_id"),
+    )
+    try:
+        export = export_hub_readback(get_repository(), source, **fields)
+    except HubArchiveExportError as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": str(exc),
+            "next_action": "RESUME_ARCHIVE_READBACK_ONLY",
+        }) from exc
+    return {"success": True, "data": export}
 
 
 @router.get("/runs/{run_id}/quality", summary="QE archive run quality summary")

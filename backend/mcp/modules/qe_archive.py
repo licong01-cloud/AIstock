@@ -17,6 +17,8 @@ TOOL_NAMES = (
     "qe_archive_health",
     "qe_archive_list_runs",
     "qe_archive_get_run_quality",
+    "qe_archive_check_duplicate",
+    "qe_archive_get_hub_readback",
     "qe_archive_list_outbox",
     "qe_archive_list_jobs",
     "qe_archive_list_skips",
@@ -147,6 +149,17 @@ def register(registry: "ModuleRegistry") -> None:
     @registry.mcp.tool(name="qe_archive_list_runs")
     def qe_archive_list_runs(status: str | None = None, run_type: str | None = None, search: str | None = None, limit: int = 20) -> Any:
         return client.get("/runs", params={"status": status, "run_type": run_type, "search": search, "limit": limit})
+
+    @registry.mcp.tool(name="qe_archive_check_duplicate")
+    def qe_archive_check_duplicate(identity: dict[str, Any]) -> Any:
+        """Compare a complete versioned experiment identity before admission."""
+        return client.post("/dedup/check", identity)
+
+    @registry.mcp.tool(name="qe_archive_get_hub_readback")
+    def qe_archive_get_hub_readback(run_id: str, source_binding: dict[str, Any]) -> Any:
+        """Read committed archive object bytes by their Hub source binding."""
+        safe = registry.sanitize(run_id, "run_id")
+        return client.post(f"/runs/{safe}/hub-readback", source_binding)
 
     @registry.mcp.tool(name="qe_archive_get_run_quality")
     def qe_archive_get_run_quality(run_id: str) -> Any:

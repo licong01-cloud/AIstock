@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from datetime import date
 from typing import Any
 
@@ -685,6 +686,18 @@ class QEArchiveRepository:
 
     def __init__(self, connection_provider: ConnectionProvider = get_conn) -> None:
         self._connection_provider = connection_provider
+
+    @contextmanager
+    def run_write_transaction(self, logical_experiment_id: str) -> Iterator[QEArchiveRepository]:
+        """Keep an archive bundle and its latest-attempt flag in one transaction."""
+
+        with self._transaction_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"qe.archive.write/{logical_experiment_id}",),
+                )
+            yield QEArchiveRepository(connection_provider=lambda: nullcontext(conn))
 
     def upsert_run(self, run: Mapping[str, Any] | Any) -> str:
         record = self._prepare_record(run, RUN_COLUMNS, defaults={"attempt_no": 1, "is_latest_attempt": True})
@@ -2366,6 +2379,136 @@ class QEArchiveRepository:
             "backfill_run_status_counts": backfill_run_status_counts,
             "bootstrap_marker_status": bootstrap_marker_status,
         }
+
+
+    def check_semantic_duplicate(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from .semantic_identity import decide_duplicate, parse_identity
+        from .verified_readback import committed_readback_sha256
+
+        identity = parse_identity(payload)
+        if identity.missing:
+            return decide_duplicate(identity, [])
+
+        names = payload["factor_list"]
+        candidates = []
+        with self._connection_provider() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT r.run_id, s.source_system, s.source_type, s.source_id, s.source_sub_id,
+                       done.result_fingerprint, c.factor_list AS legacy_factors,
+                       c.runtime_flags -> '_qe_archive_semantic_identity' AS identity
+                FROM qe_archive.run r
+                JOIN qe_archive.run_config c USING (run_id)
+                JOIN qe_archive.run_source s USING (run_id)
+                LEFT JOIN LATERAL (
+                    SELECT h.result_fingerprint
+                    FROM qe_archive.ingest_history h
+                    WHERE h.run_id = r.run_id AND h.ingest_status = 'completed'
+                      AND h.stats #>> '{quality,archive_state}' = 'ARCHIVED_VERIFIED'
+                      AND h.result_fingerprint IS NOT NULL
+                    ORDER BY h.created_at DESC, h.history_id DESC
+                    LIMIT 1
+                ) done ON TRUE
+                WHERE r.status IN ('completed', 'succeeded', 'success', 'finished')
+                  AND r.research_valid AND r.archived_at IS NOT NULL
+                  AND ((c.runtime_flags #> '{_qe_archive_semantic_identity,factor_list}') ?| %s
+                       OR c.factor_list ?| %s)
+                ORDER BY r.run_id
+                """,
+                (names, names),
+            )
+            archived = self._fetch_dicts(cur)
+            cur.execute(
+                """
+                SELECT experiment_id AS record_id,
+                       custom_params::jsonb -> '_qe_archive_semantic_identity' AS identity,
+                       factor_names::jsonb AS legacy_factors
+                FROM qe_experiments
+                WHERE status IN ('created', 'pending', 'queued', 'claimed', 'running', 'processing',
+                                 'completed', 'succeeded', 'success', 'waiting', 'waiting_capacity')
+                  AND ((custom_params::jsonb #> '{_qe_archive_semantic_identity,factor_list}') ?| %s
+                       OR factor_names::jsonb ?| %s)
+                ORDER BY experiment_id
+                """,
+                (names, names),
+            )
+            candidates.extend({**row, "channel": "IN_FLIGHT"} for row in self._fetch_dicts(cur))
+
+        for row in archived:
+            candidate = {
+                "identity": row["identity"], "record_id": row["run_id"], "channel": "WAREHOUSE",
+                "legacy_factors": row["legacy_factors"],
+            }
+            if (
+                row["result_fingerprint"]
+                and isinstance(row["identity"], Mapping)
+                and parse_identity(row["identity"]).experiment_sha256 == identity.experiment_sha256
+            ):
+                source = RunSourceRecord(
+                    row["run_id"], row["source_system"], row["source_type"], row["source_id"], row["source_sub_id"],
+                )
+                observed = self.get_committed_run_readback(source)
+                candidate["readback_verified"] = (
+                    observed is not None and committed_readback_sha256(observed) == row["result_fingerprint"]
+                )
+            candidates.append(candidate)
+        return decide_duplicate(identity, candidates)
+
+    def get_verified_readback_sha256(self, run_id: str) -> str | None:
+        with self._connection_provider() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT result_fingerprint
+                FROM qe_archive.ingest_history
+                WHERE run_id = %s AND ingest_status = 'completed'
+                  AND stats #>> '{quality,archive_state}' = 'ARCHIVED_VERIFIED'
+                  AND result_fingerprint IS NOT NULL
+                ORDER BY created_at DESC, history_id DESC
+                LIMIT 1
+                """,
+                (run_id,),
+            )
+            row = cur.fetchone()
+        return row[0] if row else None
+
+    def get_committed_run_readback(self, source: RunSourceRecord) -> dict[str, Any] | None:
+        """Read identity and result rows in one consistent statement after the writer commits."""
+
+        with self._connection_provider() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT r.logical_experiment_id, r.status, r.research_valid, r.archived_at,
+                           r.task_id, s.metadata AS source_metadata, current_database() AS database_name,
+                           statement_timestamp() AS observed_at, r.factor_count,
+                           c.config_capture_complete, c.config_sha256,
+                           c.canonical_config, c.factor_list,
+                           ARRAY(SELECT jsonb_build_object(
+                               'metric_key', m.metric_key, 'metric_scope', m.metric_scope,
+                               'period_start', m.period_start, 'period_end', m.period_end,
+                               'horizon', m.horizon, 'freq', m.freq,
+                               'value_num', m.value_num, 'value_text', m.value_text,
+                               'value_json', m.value_json)
+                               FROM qe_archive.run_metric m WHERE m.run_id = r.run_id
+                           ) AS metrics,
+                           ARRAY(SELECT jsonb_build_object(
+                               'payload_type', p.payload_type, 'payload_sha256', p.payload_sha256,
+                               'payload_json', p.payload_json, 'payload_text', p.payload_text)
+                               FROM qe_archive.raw_payload p WHERE p.run_id = r.run_id
+                               AND p.source_system = s.source_system AND p.source_id = s.source_id
+                               AND p.payload_type IN ('qe_completion_payload', 'qe_metrics_payload',
+                                                      'qe_enhanced_metrics_payload')
+                           ) AS raw_payloads
+                    FROM qe_archive.run r
+                    JOIN qe_archive.run_config c USING (run_id)
+                    JOIN qe_archive.run_source s USING (run_id)
+                    WHERE r.run_id = %s AND s.source_system = %s AND s.source_type = %s
+                      AND s.source_id = %s AND s.source_sub_id IS NOT DISTINCT FROM %s
+                    """,
+                    (source.run_id, source.source_system, source.source_type, source.source_id, source.source_sub_id),
+                )
+                rows = self._fetch_dicts(cur)
+        return rows[0] if len(rows) == 1 else None
 
     def get_run_quality_summary(self, run_id: str) -> dict[str, Any]:
         """Return row-count based completeness checks for one archived run."""

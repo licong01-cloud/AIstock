@@ -13,7 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from .backfill_service import QEArchiveBackfillService
-from .asset_lifecycle import attach_lifecycle, classify_qe_result, has_lifecycle_evidence
+from .asset_lifecycle import QEValueClass, attach_lifecycle, classify_qe_result, has_lifecycle_evidence
 from .event_capture import QEArchiveEventCapture
 from .ingest_history import record_decision_skip, record_ingest_history
 from .policy import resolve_archive_policy
@@ -112,7 +112,11 @@ class QEArchiveRealtimeIngestion:
         )
         if lifecycle is not None:
             payload = attach_lifecycle(payload, lifecycle)
-        if lifecycle is not None and not lifecycle.archive_eligible:
+        if (
+            lifecycle is not None
+            and not lifecycle.archive_eligible
+            and lifecycle.value_class is not QEValueClass.CLASSIFICATION_PENDING
+        ):
             decision = replace(
                 decision,
                 archive_policy="SKIP",
@@ -195,7 +199,11 @@ class QEArchiveRealtimeIngestion:
         )
         if lifecycle is not None:
             payload = attach_lifecycle(payload, lifecycle)
-        if lifecycle is not None and not lifecycle.archive_eligible:
+        if (
+            lifecycle is not None
+            and not lifecycle.archive_eligible
+            and lifecycle.value_class is not QEValueClass.CLASSIFICATION_PENDING
+        ):
             decision = replace(
                 decision,
                 archive_policy="SKIP",

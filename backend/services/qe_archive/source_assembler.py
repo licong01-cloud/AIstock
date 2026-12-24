@@ -1119,10 +1119,10 @@ class QEArchiveSourceAssembler:
         task_id = row.get("qe_task_id") or row.get("task_id")
         loop_id = row.get("qe_loop_id")
         workspace_index = prepared_workspace_loop_index(custom_params, task_id=task_id, loop_id=loop_id)
-        repaired_ref = normalize_archive_replay_source(
-            _ensure_mapping(row.get("result_files")).get(QE_ARCHIVE_REPLAY_SOURCE_PARAM)
-        )
-        freq = _infer_freq(custom_params, _ensure_mapping(row.get("result_files")))
+        result_files = _ensure_mapping(row.get("result_files"))
+        repaired_ref = normalize_archive_replay_source(result_files.get(QE_ARCHIVE_REPLAY_SOURCE_PARAM))
+        delivery_evidence = _ensure_mapping(result_files.get("hub_archive_evidence"))
+        freq = _infer_freq(custom_params, result_files)
         limit_suspend_authoritative = _infer_limit_suspend_authoritative(custom_params)
 
         metric_overrides = {
@@ -1177,6 +1177,10 @@ class QEArchiveSourceAssembler:
             "loop_id": loop_id,
             "loop_index": workspace_index if workspace_index is not None else row.get("loop_index"),
             **({"prediction_replay_source_ref": repaired_ref} if repaired_ref and workspace_index else {}),
+            **({
+                "hub_archive_evidence": delivery_evidence,
+                "external_job_id": result_files.get("external_job_id"),
+            } if delivery_evidence else {}),
             "run_type": "evolution_loop" if row.get("is_evolution_loop") else "single_experiment",
             "status": row.get("status") or "completed",
             "model_type": row.get("model_id"),

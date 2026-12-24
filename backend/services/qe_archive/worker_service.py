@@ -92,17 +92,27 @@ def _archive_report_to_worker_result(report: Mapping[str, Any]) -> ArchiveWorker
             skipped_reason=str(first.get("skipped_reason")),
             stats={"archive_report": dict(report)},
         )
-    quality = first.get("quality") if isinstance(first, Mapping) else None
-    if isinstance(quality, Mapping) and quality.get("passed") is False:
+    run_id = _non_empty(first.get("run_id"))
+    stats = first.get("stats")
+    quality = first.get("quality")
+    if (
+        not run_id
+        or not isinstance(stats, Mapping)
+        or stats.get("written") is not True
+        or not isinstance(quality, Mapping)
+        or quality.get("passed") is not True
+        or quality.get("archive_state") != "ARCHIVED_VERIFIED"
+    ):
+        failures = quality.get("failures") if isinstance(quality, Mapping) else None
         return ArchiveWorkerEventResult(
             success=False,
-            run_id=_non_empty(first.get("run_id")),
-            error=f"archive quality validation failed: {quality.get('failures')}",
+            run_id=run_id,
+            error=f"archive readback was not verified: {failures or 'missing committed evidence'}",
             stats={"archive_report": dict(report)},
         )
     return ArchiveWorkerEventResult(
         success=True,
-        run_id=_non_empty(first.get("run_id")),
+        run_id=run_id,
         stats={"archive_report": dict(report)},
     )
 

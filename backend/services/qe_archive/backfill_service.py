@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Mapping, Sequence
 
 from .archive_service import QEArchiveService
-from .asset_lifecycle import classify_qe_result
+from .asset_lifecycle import QEValueClass, classify_qe_result
 from .bootstrap_marker import REBOOTSTRAP_CONFIRM_TEXT, assert_can_broad_backfill, mark_bootstrap
 from .handlers.multi_alpha_combine_archive_handler import MultiAlphaCombineArchiveHandler
 from .ingest_history import record_ingest_history
@@ -20,6 +20,7 @@ from .policy import resolve_archive_policy
 from .repository import QEArchiveRepository
 from .skip_registry import record_policy_skip
 from .source_assembler import QEArchiveSourceAssembler
+from .verified_readback import verify_committed_archive
 
 
 WRITE_CONFIRM_TEXT = "QE_ARCHIVE_WRITE"
@@ -757,6 +758,48 @@ class QEArchiveBackfillService:
         lifecycle = dict(lifecycle) if isinstance(lifecycle, Mapping) else {}
         if result.stats.get("not_eligible"):
             lifecycle_reason = str(lifecycle.get("reason_code") or "qe_lifecycle_not_eligible")
+            if write and lifecycle.get("value_class") == QEValueClass.CLASSIFICATION_PENDING.value:
+                status = {"archive_state": "ARCHIVE_PENDING", "source_status": payload.get("status")}
+                record_ingest_history(
+                    source_system=decision.source_system,
+                    source_type=source_type,
+                    source_id=source_id,
+                    source_sub_id=str(source_sub_id) if source_sub_id is not None else None,
+                    trigger_reason="backfill",
+                    archive_policy=decision.archive_policy,
+                    ingest_status="failed",
+                    payload_sha256=decision.payload_sha256,
+                    runtime_config_sha256=decision.runtime_config_sha256,
+                    backfill_run_id=backfill_run_id,
+                    stats={**status, "asset_lifecycle": lifecycle},
+                    error_message=lifecycle_reason,
+                    repository=self._repository,
+                    created_by="qe_archive_backfill",
+                )
+                if backfill_run_id:
+                    self._repository.upsert_backfill_run_item(BackfillRunItemRecord(
+                        backfill_run_id=backfill_run_id,
+                        source_system=decision.source_system,
+                        source_type=source_type,
+                        source_id=source_id,
+                        source_sub_id=str(source_sub_id) if source_sub_id is not None else None,
+                        archive_policy=decision.archive_policy,
+                        status="failed",
+                        error_message=lifecycle_reason,
+                        stats=status,
+                    ))
+                return {
+                    **status,
+                    "run_id": None,
+                    "dry_run": False,
+                    "event_type": event_type,
+                    "source_system": decision.source_system,
+                    "source_id": source_id,
+                    "source_sub_id": source_sub_id,
+                    "error": lifecycle_reason,
+                    "stats": result.stats,
+                }
+
             skip_id = None
             if write:
                 lifecycle_decision = replace(
@@ -782,7 +825,7 @@ class QEArchiveBackfillService:
                     payload_sha256=decision.payload_sha256,
                     runtime_config_sha256=decision.runtime_config_sha256,
                     backfill_run_id=backfill_run_id,
-                    stats={"asset_lifecycle": lifecycle},
+                    stats={"asset_lifecycle": lifecycle, "source_status": payload.get("status")},
                     repository=self._repository,
                     created_by="qe_archive_backfill",
                 )
@@ -822,8 +865,21 @@ class QEArchiveBackfillService:
             "archive_policy": decision.archive_policy,
             "stats": result.stats,
         }
+        verified = False
         if write and options.validate_after_write:
-            item["quality"] = self._validate_run(result.run_id, options)
+            quality = self._validate_run(result.run_id, options)
+            readback = self._repository.get_committed_run_readback(result.extracted.source)
+            verification = verify_committed_archive(result.extracted, readback)
+            verified = quality["passed"] and verification["passed"]
+            item["quality"] = {
+                **quality,
+                "passed": verified,
+                "archive_state": "ARCHIVED_VERIFIED" if verified else "ARCHIVE_PENDING",
+                "failures": [*quality["failures"], *verification["failures"]],
+                "readback_sha256": verification.get("readback_sha256") if verified else None,
+            }
+            if not verified:
+                item["error"] = "archive readback did not match the source"
         if write:
             record_ingest_history(
                 source_system=decision.source_system,
@@ -832,13 +888,14 @@ class QEArchiveBackfillService:
                 source_sub_id=str(source_sub_id) if source_sub_id else None,
                 trigger_reason="backfill",
                 archive_policy=decision.archive_policy,
-                ingest_status="completed",
+                ingest_status="completed" if verified else ("failed" if options.validate_after_write else "started"),
                 run_id=result.run_id,
                 backfill_run_id=backfill_run_id,
                 payload_sha256=decision.payload_sha256,
                 runtime_config_sha256=decision.runtime_config_sha256,
-                result_fingerprint=result.run_id,
-                stats=result.stats,
+                result_fingerprint=item["quality"].get("readback_sha256") if verified else None,
+                stats={**result.stats, "quality": item.get("quality")},
+                error_message=item.get("error"),
                 repository=self._repository,
                 created_by="qe_archive_backfill",
             )
@@ -851,9 +908,10 @@ class QEArchiveBackfillService:
                         source_id=source_id,
                         source_sub_id=str(source_sub_id) if source_sub_id else None,
                         archive_policy=decision.archive_policy,
-                        status="ingested",
+                        status="ingested" if verified else ("failed" if options.validate_after_write else "candidate"),
                         run_id=result.run_id,
-                        stats=result.stats,
+                        stats={**result.stats, "quality": item.get("quality")},
+                        error_message=item.get("error"),
                     )
                 )
         return item
@@ -1002,7 +1060,9 @@ def _missing_loop_result(payload: Mapping[str, Any], *, dry_run: bool) -> dict[s
 def _result_counts(results: Sequence[Mapping[str, Any]], *, candidate_count: int | None = None) -> dict[str, int]:
     return {
         "candidate_count": len(results) if candidate_count is None else candidate_count,
-        "ingested_count": sum(1 for item in results if item.get("run_id") and not item.get("dry_run") and not item.get("error")),
+        "ingested_count": sum(
+            1 for item in results if item.get("quality", {}).get("archive_state") == "ARCHIVED_VERIFIED"
+        ),
         "skipped_count": sum(
             1
             for item in results

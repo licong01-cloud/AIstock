@@ -380,6 +380,30 @@ class QERunRegistry:
         except TypeError:
             return self._get_conn()
 
+
+    @staticmethod
+    def _check_single_archive_identity(conn, cur, custom_params, factor_names):
+        from contextlib import nullcontext
+
+        from backend.services.qe_archive.repository import QEArchiveRepository
+        from backend.services.qe_archive.semantic_identity import IDENTITY_PARAM, parse_identity
+
+        if IDENTITY_PARAM not in custom_params:
+            return None
+        spec = _mapping(custom_params[IDENTITY_PARAM])
+        identity = parse_identity(spec)
+        if identity.missing or spec.get("factor_list") != list(factor_names):
+            missing = list(identity.missing) or ["factor_list"]
+            raise QERunRegistryError("qe_experiment_identity_incomplete", ", ".join(missing))
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"qe.archive.admission/{identity.experiment_sha256}",),
+        )
+        decision = QEArchiveRepository(connection_provider=lambda: nullcontext(conn)).check_semantic_duplicate(spec)
+        if decision["state"] in {"EXACT_REUSE", "IN_FLIGHT_FOLLOW", "IDENTITY_INCOMPLETE"}:
+            raise QERunRegistryError("qe_experiment_semantic_duplicate", json.dumps(decision, ensure_ascii=False))
+        return decision
+
     def reserve_single(
         self,
         *,
@@ -407,6 +431,9 @@ class QERunRegistry:
         loop_index = prepared_workspace_loop_index(_mapping(custom_params)) or 1
         with self._transaction() as conn:
             with conn.cursor() as cur:
+                duplicate_check = self._check_single_archive_identity(
+                    conn, cur, _mapping(custom_params), factor_names,
+                )
                 cur.execute(
                     """
                     INSERT INTO qe_experiments
@@ -458,7 +485,11 @@ class QERunRegistry:
                         "qe_run_reservation_readback_failed",
                         f"single reservation not readable for {experiment_id}",
                     )
-        return {"experiment_id": str(row[0]), "status": str(row[1])}
+        return {
+            "experiment_id": str(row[0]),
+            "status": str(row[1]),
+            **({"duplicate_check": duplicate_check} if duplicate_check is not None else {}),
+        }
 
     def reserve_task(
         self,
