@@ -380,6 +380,9 @@
     "schema_version": "aistock_verification_budget_v1",
     "target_cost_percent_of_legacy": "30-45%"
   },
+  "validation_evidence": [
+    "validation-receipt: id=8acd50c7f20b0bf7 commit=aa5da667a5a77f56d23dc1d92c2cfd97ffaf9339 kind=pytest plan=direct status=passed command=`python -m pytest -q --tb=short -ra backend/tests/qe_archive/test_multi_alpha_archive_handler.py backend/tests/qe_archive/test_multi_alpha_result_evidence.py` result=`66 passed in 7.64s`"
+  ],
   "verification_run_id": null,
   "workflow_efficiency_recommendations": {
     "batch_candidate": false,
