@@ -13,6 +13,7 @@ from datetime import datetime
 from ..db.pg_pool import get_conn
 
 # Import RD-Agent LLM Config API client
+from backend.infra.deepseek_config import enforce_deepseek_model_policy
 from ..services.rdagent_llm_config_client import get_llm_config_client
 
 router = APIRouter(prefix="/rdagent/llm-config", tags=["rdagent-llm-config"])
@@ -151,12 +152,25 @@ def _infer_model_litellm_prefix(
 
 async def verify_model_api(full_model_id: str, api_key: str, api_base: Optional[str] = None, model_type: str = "chat") -> dict:
     """验证模型API可用性"""
+    requested_model_id = str(full_model_id or "").strip().strip("\"'")
+    if not requested_model_id:
+        return {
+            "success": False,
+            "message": "full_model_id is required before verification",
+        }
+    verified_model_id = enforce_deepseek_model_policy(requested_model_id)
+    if verified_model_id != requested_model_id:
+        return {
+            "success": False,
+            "message": "DeepSeek Pro is disabled; select deepseek-v4-flash before verification",
+            "effective_model_id": verified_model_id,
+        }
     try:
         import litellm
 
         if model_type == "embedding":
             kwargs = {
-                "model": full_model_id,
+                "model": verified_model_id,
                 "input": "test",
                 "timeout": 30,
                 "api_key": api_key,
@@ -167,7 +181,7 @@ async def verify_model_api(full_model_id: str, api_key: str, api_base: Optional[
             response = await litellm.aembedding(**kwargs)
         else:
             kwargs = {
-                "model": full_model_id,
+                "model": verified_model_id,
                 "messages": [{"role": "user", "content": "Test"}],
                 "max_tokens": 5,
                 "timeout": 30,
@@ -180,7 +194,7 @@ async def verify_model_api(full_model_id: str, api_key: str, api_base: Optional[
         return {
             "success": True,
             "message": "验证通过",
-            "response_model": response.model if hasattr(response, 'model') else full_model_id
+            "response_model": response.model if hasattr(response, 'model') else verified_model_id
         }
     except Exception as e:
         return {
@@ -272,7 +286,17 @@ async def comprehensive_model_verification(
         "rdagent_health_check": None,
         "errors": []
     }
-    
+
+    requested_model_id = str(full_model_id or "").strip().strip("\"'")
+    if not requested_model_id:
+        results["errors"].append("full_model_id is required before verification")
+        return results
+    verified_model_id = enforce_deepseek_model_policy(requested_model_id)
+    if verified_model_id != requested_model_id:
+        results["errors"].append("DeepSeek Pro is disabled; select deepseek-v4-flash before verification")
+        results["effective_model_id"] = verified_model_id
+        return results
+
     # 1. LiteLLM验证
     if run_litellm_test:
         try:
@@ -285,7 +309,7 @@ async def comprehensive_model_verification(
             
             # 测试调用
             response = await litellm.acompletion(
-                model=full_model_id,
+                model=verified_model_id,
                 messages=[{"role": "user", "content": "Test"}],
                 max_tokens=5,
                 timeout=30
@@ -294,7 +318,7 @@ async def comprehensive_model_verification(
             results["litellm_test"] = {
                 "success": True,
                 "message": "LiteLLM验证通过",
-                "response_model": response.model if hasattr(response, 'model') else full_model_id
+                "response_model": response.model if hasattr(response, 'model') else verified_model_id
             }
             
         except Exception as e:

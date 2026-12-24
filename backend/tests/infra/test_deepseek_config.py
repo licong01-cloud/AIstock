@@ -276,3 +276,149 @@ def test_policy_endpoint_has_config_semantics_and_no_model_call(monkeypatch, mod
         del broken[field]
         assert _validate_deepseek_flash_policy(broken)[0] == "failed"
     assert _validate_deepseek_flash_policy({"status": "ok"})[0] == "failed"
+
+
+def test_resolve_llm_model_override_enforces_policy_and_provider_boundary():
+    from backend.services.quantevolver.llm_client import (
+        LLMModelPolicyError,
+        resolve_llm_model_override,
+    )
+
+    base = {
+        "model": "deepseek/deepseek-v4-flash",
+        "api_key": "sk-dummy",
+        "api_base": "https://api.deepseek.com",
+    }
+    # Remaps DeepSeek Pro override to Flash without mutating base
+    remapped = resolve_llm_model_override(base, "deepseek/deepseek-v4-pro")
+    assert remapped["model"] == "deepseek/deepseek-v4-flash"
+    assert base["model"] == "deepseek/deepseek-v4-flash"
+
+    # Allows same-provider valid override
+    same_provider = resolve_llm_model_override(base, "deepseek/deepseek-chat")
+    assert same_provider["model"] == "deepseek/deepseek-chat"
+
+    # Remaps unguarded Pro in base kwargs even when override is None
+    guarded_base = resolve_llm_model_override({"model": "deepseek/deepseek-v4-pro"}, None)
+    assert guarded_base["model"] == "deepseek/deepseek-v4-flash"
+
+    # Rejects cross-provider override to prevent credential exfiltration / route bypass
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
+        resolve_llm_model_override(base, "openai/gpt-4o")
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
+        resolve_llm_model_override({"model": "deepseek/deepseek-v4-flash"}, "anthropic/claude-3-5-sonnet")
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
+        resolve_llm_model_override({"api_key": "sk-dummy"}, "openai/gpt-4o")
+
+    # Rejects malformed overrides
+    for bad in ("", "   ", "deepseek/", "/deepseek-chat", "deepseek/foo bar", "deepseek/a\nb", 123):
+        with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
+            resolve_llm_model_override(base, bad)  # type: ignore[arg-type]
+
+
+def test_factor_analyst_blocks_direct_llm_model_routing_bypass(monkeypatch):
+    from backend.services.quantevolver import factor_analyst, llm_client, prompt_manager
+    from backend.services.quantevolver.llm_client import LLMModelPolicyError
+
+    calls = []
+
+    def completion(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"category":"MOM"}'))]
+        )
+
+    monkeypatch.setattr(factor_analyst, "_get_llm_client", lambda: SimpleNamespace(completion=completion))
+    monkeypatch.setattr(
+        llm_client,
+        "get_llm_kwargs",
+        lambda _: {
+            "model": "deepseek/deepseek-v4-flash",
+            "api_key": "sk-dummy",
+            "api_base": "https://api.deepseek.com",
+        },
+    )
+    monkeypatch.setattr(prompt_manager.PromptManager, "get_active_prompt_text", lambda *args: None)
+
+    result = factor_analyst._analyze_factor_v2(
+        "mom_factor", "manual", None, "x=1", {}, None, llm_model="deepseek/deepseek-v4-pro"
+    )
+    assert result["category"] == "MOM"
+    assert calls[0]["model"] == "deepseek/deepseek-v4-flash"
+
+    calls.clear()
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
+        factor_analyst._analyze_factor_v2(
+            "mom_factor", "manual", None, "x=1", {}, None, llm_model="openai/gpt-4o"
+        )
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
+        factor_analyst._analyze_factor_v2(
+            "mom_factor", "manual", None, "x=1", {}, None, llm_model="   "
+        )
+    assert calls == []
+
+
+def test_factor_transformation_blocks_direct_model_id_routing_bypass(monkeypatch):
+    from backend.services.quantevolver import factor_transformation_service as fts
+    from backend.services.quantevolver import llm_client
+    from backend.services.quantevolver.llm_client import LLMModelPolicyError
+
+    calls = []
+
+    def completion(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="transformed"))]
+        )
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
+    monkeypatch.setattr(fts, "_get_agent_config", lambda _: (None, None))
+    monkeypatch.setattr(
+        llm_client,
+        "get_llm_kwargs",
+        lambda _: {
+            "model": "deepseek/deepseek-v4-flash",
+            "api_key": "sk-dummy",
+            "api_base": "https://api.deepseek.com",
+        },
+    )
+
+    out = fts._call_llm("sys", "usr", model_id="deepseek/deepseek-v4-pro", max_retries=2)
+    assert out == "transformed"
+    assert calls[0]["model"] == "deepseek/deepseek-v4-flash"
+
+    calls.clear()
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
+        fts._call_llm("sys", "usr", model_id="openai/gpt-4o", max_retries=2)
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
+        fts._call_llm("sys", "usr", model_id="   ", max_retries=2)
+    assert calls == []
+
+
+@pytest.mark.parametrize("selected", ["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4-flash", "   "])
+def test_legacy_rdagent_llm_config_verification_enforces_deepseek_policy(monkeypatch, selected):
+    from backend.routers import rdagent_llm_config
+
+    calls = []
+
+    async def complete(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(model=kwargs["model"])
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(acompletion=complete))
+
+    res_api = asyncio.run(rdagent_llm_config.verify_model_api(selected, "dummy"))
+    res_comp = asyncio.run(
+        rdagent_llm_config.comprehensive_model_verification(
+            "deepseek", "m", selected, "dummy", run_health_check=False
+        )
+    )
+    if selected.strip() == "deepseek/deepseek-v4-flash":
+        assert res_api["success"] is True
+        assert res_comp["litellm_test"]["success"] is True
+        assert [c["model"] for c in calls] == ["deepseek/deepseek-v4-flash", "deepseek/deepseek-v4-flash"]
+    else:
+        assert calls == []
+        assert res_api["success"] is False
+        assert res_comp["overall_success"] is False
+        assert res_comp["litellm_test"] is None

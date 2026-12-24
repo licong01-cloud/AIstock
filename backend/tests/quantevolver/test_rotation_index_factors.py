@@ -140,7 +140,7 @@ def test_catalog_keeps_evaluated_bytes_across_python_unparse_versions(tmp_path):
 def test_classification_model_override_is_per_call_only(monkeypatch, explicit):
     from types import SimpleNamespace
     from backend.services.quantevolver import factor_analyst, llm_client, prompt_manager
-    configured = {"model": "deepseek/deepseek-v4-pro"}
+    configured = {"model": "deepseek/deepseek-v4-flash"}
     calls = []
 
     def completion(**kwargs):
@@ -153,7 +153,7 @@ def test_classification_model_override_is_per_call_only(monkeypatch, explicit):
     result = factor_analyst._analyze_factor_v2("liquidity", "manual", None, "x=1", {}, None, llm_model=explicit)
     assert result["category"] == "LIQ"
     assert calls[0]["model"] == (explicit or configured["model"])
-    assert configured == {"model": "deepseek/deepseek-v4-pro"}
+    assert configured == {"model": "deepseek/deepseek-v4-flash"}
 
 
 def test_new_pair_dev_selection_is_complete_and_never_writes_old_pairs():

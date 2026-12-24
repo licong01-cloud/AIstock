@@ -6,6 +6,70 @@ from backend.infra.deepseek_config import DEFAULT_DEEPSEEK_LITELLM_MODEL, enforc
 
 logger = logging.getLogger(__name__)
 
+
+class LLMModelPolicyError(ValueError):
+    """Raised when an explicit LLM model override violates routing or provider policy."""
+
+
+def _effective_provider(model: str) -> str:
+    prefix, sep, _ = model.partition("/")
+    if sep:
+        return prefix.strip().lower()
+    lowered = model.lower()
+    if lowered == "deepseek" or lowered.startswith("deepseek-"):
+        return "deepseek"
+    return ""
+
+
+def _validate_model_identifier(model: str) -> str:
+    if not isinstance(model, str):
+        raise LLMModelPolicyError("llm_model_override_invalid: model override must be a string")
+    cleaned = model.strip().strip("\"'")
+    if not cleaned:
+        raise LLMModelPolicyError("llm_model_override_invalid: model override cannot be empty")
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise LLMModelPolicyError("llm_model_override_invalid: model override contains invalid characters")
+    if any(not segment for segment in cleaned.split("/")):
+        raise LLMModelPolicyError("llm_model_override_invalid: model override contains empty path segment")
+    return cleaned
+
+
+def resolve_llm_model_override(
+    kwargs: Dict[str, Any],
+    model_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return a copy of LiteLLM kwargs with unified DeepSeek/provider policy enforced.
+
+    - Never mutates the caller-supplied kwargs dictionary.
+    - Enforces DeepSeek Flash-only policy on both the base model and any override.
+    - Rejects malformed overrides and cross-provider overrides that diverge from the
+      configured agent route/credential provider.
+    """
+    resolved = dict(kwargs)
+    base_raw = resolved.get("model")
+    base_model = ""
+    if base_raw is not None and str(base_raw).strip():
+        base_model = enforce_deepseek_model_policy(str(base_raw))
+        resolved["model"] = base_model
+
+    if model_override is None:
+        return resolved
+
+    cleaned = _validate_model_identifier(model_override)
+    enforced = enforce_deepseek_model_policy(cleaned)
+    base_provider = _effective_provider(base_model) if base_model else ""
+    override_provider = _effective_provider(enforced)
+    has_bound_credentials = bool(resolved.get("api_key") or resolved.get("api_base"))
+    if (base_provider and override_provider != base_provider) or (
+        not base_provider and has_bound_credentials
+    ):
+        raise LLMModelPolicyError(
+            "llm_model_override_provider_mismatch: "
+            f"override provider '{override_provider or 'unknown'}' does not match configured route provider '{base_provider or 'untyped'}'"
+        )
+    resolved["model"] = enforced
+    return resolved
+
 def _find_provider_api_config(
     cursor: Any, provider_id: int, model_type: Optional[str] = None
 ) -> Optional[Dict[str, Any]]:
