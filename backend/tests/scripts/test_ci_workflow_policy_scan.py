@@ -562,17 +562,10 @@ def test_nightly_preflight_policy_rejects_unconditional_security_role(tmp_path: 
     for source in Path(".github/workflows").glob("*.yml"):
         text = source.read_text(encoding="utf-8")
         if source.name == "nightly.yml":
-            text = text.replace(
-                '            "${role_args[@]}" \\\n',
-                "            --required-role general=self-hosted,windows,aistock-ci \\\n"
-                "            --required-role security=self-hosted,windows,aistock-ci-security \\\n",
-                1,
-            )
+            text = text.replace('            "${role_args[@]}" \\\n',
+                                "            --required-role security=self-hosted,windows,aistock-ci-security \\\n", 1)
         (tmp_path / source.name).write_text(text, encoding="utf-8")
-
-    evidence = build_contract_evidence(sorted(tmp_path.glob("*.yml")))
-
-    assert evidence["nightly_preflight_requires_distinct_runner_roles"] is False
+    assert build_contract_evidence(sorted(tmp_path.glob("*.yml")))["nightly_preflight_requires_distinct_runner_roles"] is False
 
 
 def test_nightly_receipt_policy_rejects_non_scalar_candidate_stream(tmp_path: Path) -> None:
