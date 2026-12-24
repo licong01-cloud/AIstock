@@ -114,8 +114,8 @@
   },
   "first_seen_at": "2026-12-14T16:41:32.289987Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "f34176f6e7b86992ddecd27a0e2530bb0e5edef6",
+  "fixed_at": "2026-12-14T16:54:16Z",
   "github_issue_number": 7639,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7639",
   "last_seen_at": "2026-12-14T16:41:32.289987Z",
@@ -123,6 +123,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7641",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -149,6 +150,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -160,7 +162,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2334",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "f42accea05f5225c",
+    "recorded_at": "2026-12-14T16:55:11.360380Z",
+    "runtime_contract_digest": "559d144bb2757f7df8a8a3dce716fc8e0c8f82b85dd1115eedf3cbd6a0c43784",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "58a40da7bb879be10714737525601d214713c9c0",
+    "source_merge_commit": "f34176f6e7b86992ddecd27a0e2530bb0e5edef6",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7641",
+    "validation_evidence": [
+      "python -m nox -s l0 -> passed",
+      "rtk pytest backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py backend/tests/ingestion/test_tdx_go_integrity.py backend/tests/test_dataset_refresh_audit.py -q with AISTOCK_RUN_BUG2334_DEV_DB=1 -> 274 passed and 1 unrelated BUG-1106 migration skipped. GO-R1-01 and GO-R1-02 initially reproduced 6 failures against main, then all 8 DEV SQL interleavings and 3 added offline checks passed. Confirmed superseded writes cannot enqueue validation or publish success, unrelated sources retain their original upsert policy. Ruff, compile and git diff --check passed. No DB schema, production write, runtime or strategy changes."
+    ],
+    "validation_evidence_digest": "8afba100ce4bf89a4dfc1d87b2ae4d24e2c3339577ab2d64f7999d2b90340889"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "local_data"
   ],
@@ -169,6 +193,10 @@
     "fingerprint": "cb98f2e2dbbe0c8282d28be0",
     "source_event_id": "FE-20261214-cb98f2e2dbbe"
   },
+  "validation_evidence": [
+    "python -m nox -s l0 -> passed",
+    "rtk pytest backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py backend/tests/ingestion/test_tdx_go_integrity.py backend/tests/test_dataset_refresh_audit.py -q with AISTOCK_RUN_BUG2334_DEV_DB=1 -> 274 passed and 1 unrelated BUG-1106 migration skipped. GO-R1-01 and GO-R1-02 initially reproduced 6 failures against main, then all 8 DEV SQL interleavings and 3 added offline checks passed. Confirmed superseded writes cannot enqueue validation or publish success, unrelated sources retain their original upsert policy. Ruff, compile and git diff --check passed. No DB schema, production write, runtime or strategy changes."
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
