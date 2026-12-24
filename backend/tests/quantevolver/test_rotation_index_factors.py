@@ -136,11 +136,11 @@ def test_catalog_keeps_evaluated_bytes_across_python_unparse_versions(tmp_path):
         evaluated_sources(tmp_path, {"factor": "close, amount = (2, 1)\n"})
 
 
-@pytest.mark.parametrize("explicit", [None, "deepseek/deepseek-chat"])
+@pytest.mark.parametrize("explicit", [None, "siliconflow/Qwen/Qwen3-32B"])
 def test_classification_model_override_is_per_call_only(monkeypatch, explicit):
     from types import SimpleNamespace
     from backend.services.quantevolver import factor_analyst, llm_client, prompt_manager
-    configured = {"model": "deepseek/deepseek-v4-flash"}
+    configured = {"model": "siliconflow/Qwen/Qwen3-8B"}
     calls = []
 
     def completion(**kwargs):
@@ -153,7 +153,7 @@ def test_classification_model_override_is_per_call_only(monkeypatch, explicit):
     result = factor_analyst._analyze_factor_v2("liquidity", "manual", None, "x=1", {}, None, llm_model=explicit)
     assert result["category"] == "LIQ"
     assert calls[0]["model"] == (explicit or configured["model"])
-    assert configured == {"model": "deepseek/deepseek-v4-flash"}
+    assert configured == {"model": "siliconflow/Qwen/Qwen3-8B"}
 
 
 def test_new_pair_dev_selection_is_complete_and_never_writes_old_pairs():

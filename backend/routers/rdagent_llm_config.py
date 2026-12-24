@@ -13,7 +13,7 @@ from datetime import datetime
 from ..db.pg_pool import get_conn
 
 # Import RD-Agent LLM Config API client
-from backend.infra.deepseek_config import enforce_deepseek_model_policy
+from backend.infra.deepseek_config import DEFAULT_DEEPSEEK_MODEL, enforce_deepseek_model_policy
 from ..services.rdagent_llm_config_client import get_llm_config_client
 
 router = APIRouter(prefix="/rdagent/llm-config", tags=["rdagent-llm-config"])
@@ -35,9 +35,9 @@ def _find_provider_api_config(
     purposes: list[str] = []
     if model_type in {"chat", "reasoner", "embedding"}:
         purposes.append(model_type)
-    for fallback in ("chat", "default"):
-        if fallback not in purposes:
-            purposes.append(fallback)
+    for credential_purpose in ("chat", "default"):
+        if credential_purpose not in purposes:
+            purposes.append(credential_purpose)
 
     for purpose in purposes:
         cursor.execute(
@@ -150,21 +150,57 @@ def _infer_model_litellm_prefix(
     return default_prefix
 
 
+def _validate_verification_model_id(full_model_id: Any) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Validate and enforce DeepSeek Flash-only policy for model verification requests.
+
+    Returns (verified_model_id, error_message, effective_model_id).
+    """
+    if not isinstance(full_model_id, str) or not full_model_id:
+        return None, "full_model_id is required before verification", None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in full_model_id):
+        return None, "full_model_id cannot contain whitespace or control characters", None
+    if any(ch in {"'", '"'} for ch in full_model_id):
+        return None, "full_model_id cannot contain quote characters", None
+    if any(not segment for segment in full_model_id.split("/")):
+        return None, "full_model_id contains an empty path segment", None
+
+    verified_model_id = enforce_deepseek_model_policy(full_model_id)
+    if verified_model_id != full_model_id:
+        return (
+            None,
+            "DeepSeek Pro is disabled; select deepseek-v4-flash before verification",
+            verified_model_id,
+        )
+
+    prefix, sep, leaf = verified_model_id.rpartition("/")
+    first_segment = verified_model_id.partition("/")[0].lower() if sep else ""
+    leaf_lower = leaf.lower()
+    is_deepseek = (
+        first_segment == "deepseek"
+        or leaf_lower == "deepseek"
+        or leaf_lower.startswith(("deepseek-", "deepseek_", "deepseek."))
+    )
+    if is_deepseek and leaf_lower != DEFAULT_DEEPSEEK_MODEL:
+        effective = f"{prefix}/{DEFAULT_DEEPSEEK_MODEL}" if sep else DEFAULT_DEEPSEEK_MODEL
+        return (
+            None,
+            "Only approved DeepSeek Flash models (deepseek-v4-flash) are permitted before verification",
+            effective,
+        )
+    return verified_model_id, None, verified_model_id
+
+
 async def verify_model_api(full_model_id: str, api_key: str, api_base: Optional[str] = None, model_type: str = "chat") -> dict:
     """验证模型API可用性"""
-    requested_model_id = str(full_model_id or "").strip().strip("\"'")
-    if not requested_model_id:
-        return {
+    verified_model_id, error_message, effective_model_id = _validate_verification_model_id(full_model_id)
+    if error_message or not verified_model_id:
+        payload: dict[str, Any] = {
             "success": False,
-            "message": "full_model_id is required before verification",
+            "message": error_message or "Invalid model_id",
         }
-    verified_model_id = enforce_deepseek_model_policy(requested_model_id)
-    if verified_model_id != requested_model_id:
-        return {
-            "success": False,
-            "message": "DeepSeek Pro is disabled; select deepseek-v4-flash before verification",
-            "effective_model_id": verified_model_id,
-        }
+        if effective_model_id:
+            payload["effective_model_id"] = effective_model_id
+        return payload
     try:
         import litellm
 
@@ -287,14 +323,11 @@ async def comprehensive_model_verification(
         "errors": []
     }
 
-    requested_model_id = str(full_model_id or "").strip().strip("\"'")
-    if not requested_model_id:
-        results["errors"].append("full_model_id is required before verification")
-        return results
-    verified_model_id = enforce_deepseek_model_policy(requested_model_id)
-    if verified_model_id != requested_model_id:
-        results["errors"].append("DeepSeek Pro is disabled; select deepseek-v4-flash before verification")
-        results["effective_model_id"] = verified_model_id
+    verified_model_id, error_message, effective_model_id = _validate_verification_model_id(full_model_id)
+    if error_message or not verified_model_id:
+        results["errors"].append(error_message or "Invalid model_id")
+        if effective_model_id:
+            results["effective_model_id"] = effective_model_id
         return results
 
     # 1. LiteLLM验证
@@ -1133,9 +1166,18 @@ async def create_model(model: ModelCreate) -> dict[str, Any]:
                 if not verify_api_base:
                     verify_api_base = provider_api_config.get("api_base")
 
-            # 确保 full_model_id 包含 litellm provider 前缀
+            # 确保 full_model_id 非空且无非法字符/空段，再拼接 litellm provider 前缀
             # litellm 要求 model 格式为 <provider>/<model_name>
-            full_model_id = model.full_model_id
+            raw_full_model_id = model.full_model_id
+            if (
+                not isinstance(raw_full_model_id, str)
+                or not raw_full_model_id
+                or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_full_model_id)
+                or any(ch in {"'", '"'} for ch in raw_full_model_id)
+                or any(not segment for segment in raw_full_model_id.split("/"))
+            ):
+                raise HTTPException(status_code=400, detail="无效的 full_model_id: 不能为空或包含非法字符/空路径段")
+            full_model_id = raw_full_model_id
             if "/" not in full_model_id:
                 cursor.execute(
                     "SELECT litellm_prefix FROM aistock_llm_providers WHERE id = %s",
@@ -1145,6 +1187,10 @@ async def create_model(model: ModelCreate) -> dict[str, Any]:
                 if prefix_row and prefix_row[0]:
                     db_prefix = prefix_row[0].rstrip("/")
                     full_model_id = f"{db_prefix}/{full_model_id}"
+            verified_full_model_id, policy_error, _ = _validate_verification_model_id(full_model_id)
+            if policy_error or not verified_full_model_id:
+                raise HTTPException(status_code=400, detail=f"模型策略校验失败: {policy_error}")
+            full_model_id = verified_full_model_id
 
             if model.verify_on_add:
                 if verify_api_key:

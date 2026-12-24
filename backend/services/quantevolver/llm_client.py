@@ -2,9 +2,15 @@ import logging
 from typing import Any, Dict, Optional
 
 from backend.db.pg_pool import get_conn
-from backend.infra.deepseek_config import DEFAULT_DEEPSEEK_LITELLM_MODEL, enforce_deepseek_model_policy
+from backend.infra.deepseek_config import (
+    DEFAULT_DEEPSEEK_LITELLM_MODEL,
+    DEFAULT_DEEPSEEK_MODEL,
+    enforce_deepseek_model_policy,
+)
 
 logger = logging.getLogger(__name__)
+
+APPROVED_DEEPSEEK_FLASH_MODELS: frozenset[str] = frozenset({DEFAULT_DEEPSEEK_MODEL})
 
 
 class LLMModelPolicyError(ValueError):
@@ -16,56 +22,92 @@ def _effective_provider(model: str) -> str:
     if sep:
         return prefix.strip().lower()
     lowered = model.lower()
-    if lowered == "deepseek" or lowered.startswith("deepseek-"):
+    if lowered == "deepseek" or lowered.startswith(("deepseek-", "deepseek_", "deepseek.")):
         return "deepseek"
+    if lowered.startswith(("gpt-", "o1-", "o3-", "o4-", "chatgpt-", "text-embedding-")) or lowered in {
+        "o1",
+        "o3",
+        "o4",
+    }:
+        return "openai"
+    if lowered.startswith("claude-"):
+        return "anthropic"
+    if lowered.startswith("gemini-"):
+        return "gemini"
+    if lowered.startswith("qwen"):
+        return "qwen"
     return ""
+
+
+def _is_deepseek_model(model: str) -> bool:
+    if _effective_provider(model) == "deepseek":
+        return True
+    _, _, leaf = model.rpartition("/")
+    lowered = leaf.lower()
+    return lowered == "deepseek" or lowered.startswith(("deepseek-", "deepseek_", "deepseek."))
+
+
+def _enforce_deepseek_flash_only(model: str) -> str:
+    enforced = enforce_deepseek_model_policy(model)
+    if not _is_deepseek_model(enforced):
+        return enforced
+    _, _, leaf = enforced.rpartition("/")
+    if leaf.lower() not in APPROVED_DEEPSEEK_FLASH_MODELS:
+        raise LLMModelPolicyError(
+            "llm_model_not_allowed: only approved DeepSeek Flash models are permitted on DeepSeek routes"
+        )
+    return enforced
 
 
 def _validate_model_identifier(model: str) -> str:
     if not isinstance(model, str):
         raise LLMModelPolicyError("llm_model_override_invalid: model override must be a string")
-    cleaned = model.strip().strip("\"'")
-    if not cleaned:
+    if not model:
         raise LLMModelPolicyError("llm_model_override_invalid: model override cannot be empty")
-    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
-        raise LLMModelPolicyError("llm_model_override_invalid: model override contains invalid characters")
-    if any(not segment for segment in cleaned.split("/")):
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in model):
+        raise LLMModelPolicyError(
+            "llm_model_override_invalid: model override cannot contain whitespace or control characters"
+        )
+    if any(ch in {"'", '"'} for ch in model):
+        raise LLMModelPolicyError(
+            "llm_model_override_invalid: model override cannot contain quote characters"
+        )
+    if any(not segment for segment in model.split("/")):
         raise LLMModelPolicyError("llm_model_override_invalid: model override contains empty path segment")
-    return cleaned
+    return model
 
 
 def resolve_llm_model_override(
     kwargs: Dict[str, Any],
     model_override: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Return a copy of LiteLLM kwargs with unified DeepSeek/provider policy enforced.
+    """Return a copy of LiteLLM kwargs with unified DeepSeek Flash-only & provider policy enforced.
 
     - Never mutates the caller-supplied kwargs dictionary.
     - Enforces DeepSeek Flash-only policy on both the base model and any override.
-    - Rejects malformed overrides and cross-provider overrides that diverge from the
-      configured agent route/credential provider.
+    - Rejects malformed overrides (including leading/trailing whitespace, tabs/newlines,
+      DEL, control characters, quotes, or empty path segments) before normalization.
+    - Requires resolvable, matching provider identity between configured route and override.
     """
     resolved = dict(kwargs)
     base_raw = resolved.get("model")
     base_model = ""
     if base_raw is not None and str(base_raw).strip():
-        base_model = enforce_deepseek_model_policy(str(base_raw))
+        base_cleaned = _validate_model_identifier(str(base_raw).strip().strip("\"'"))
+        base_model = _enforce_deepseek_flash_only(base_cleaned)
         resolved["model"] = base_model
 
     if model_override is None:
         return resolved
 
-    cleaned = _validate_model_identifier(model_override)
-    enforced = enforce_deepseek_model_policy(cleaned)
+    validated = _validate_model_identifier(model_override)
+    enforced = _enforce_deepseek_flash_only(validated)
     base_provider = _effective_provider(base_model) if base_model else ""
     override_provider = _effective_provider(enforced)
-    has_bound_credentials = bool(resolved.get("api_key") or resolved.get("api_base"))
-    if (base_provider and override_provider != base_provider) or (
-        not base_provider and has_bound_credentials
-    ):
+    if not base_provider or not override_provider or override_provider != base_provider:
         raise LLMModelPolicyError(
             "llm_model_override_provider_mismatch: "
-            f"override provider '{override_provider or 'unknown'}' does not match configured route provider '{base_provider or 'untyped'}'"
+            f"override provider '{override_provider or 'unknown'}' does not match configured route provider '{base_provider or 'unknown'}'"
         )
     resolved["model"] = enforced
     return resolved
@@ -143,18 +185,26 @@ def get_llm_kwargs(agent_type: str, default_model: str = DEFAULT_DEEPSEEK_LITELL
                                     api_base = api_base or p_api.get("api_base")
                                     api_key = api_key or p_api.get("api_key")
 
-                        kwargs = {"model": enforce_deepseek_model_policy(full_model_id)}
+                        kwargs = {"model": _enforce_deepseek_flash_only(
+                            _validate_model_identifier(str(full_model_id).strip().strip("\"'"))
+                        )}
                         if api_base:
                             kwargs["api_base"] = api_base
                         if api_key:
                             kwargs["api_key"] = api_key
                         return kwargs
                 elif model_id_db and isinstance(model_id_db, str) and model_id_db.strip():
-                    # Fallback for old str format (e.g. direct full_model_id like "deepseek/deepseek-v4-flash")
-                    return {"model": enforce_deepseek_model_policy(model_id_db)}
+                    # Legacy str format (e.g. direct full_model_id like "deepseek/deepseek-v4-flash")
+                    return {"model": _enforce_deepseek_flash_only(
+                        _validate_model_identifier(model_id_db.strip().strip("\"'"))
+                    )}
 
+    except LLMModelPolicyError:
+        raise
     except Exception as e:
         raise RuntimeError(f"获取Agent '{agent_type}' 的LLM配置失败: {e}") from e
 
     # 未找到任何配置 → 使用默认模型
-    return {"model": enforce_deepseek_model_policy(default_model)}
+    return {"model": _enforce_deepseek_flash_only(
+        _validate_model_identifier(str(default_model).strip().strip("\"'"))
+    )}

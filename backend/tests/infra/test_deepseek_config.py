@@ -294,15 +294,31 @@ def test_resolve_llm_model_override_enforces_policy_and_provider_boundary():
     assert remapped["model"] == "deepseek/deepseek-v4-flash"
     assert base["model"] == "deepseek/deepseek-v4-flash"
 
-    # Allows same-provider valid override
-    same_provider = resolve_llm_model_override(base, "deepseek/deepseek-chat")
-    assert same_provider["model"] == "deepseek/deepseek-chat"
+    # Enforces DeepSeek Flash-only contract: rejects non-Flash DeepSeek models on both base and override
+    for disallowed_ds in (
+        "deepseek/deepseek-chat",
+        "deepseek/deepseek-reasoner",
+        "deepseek/deepseek-unknown-v9",
+        "deepseek-chat",
+        "deepseek-reasoner",
+        "openrouter/deepseek/deepseek-chat",
+    ):
+        with pytest.raises(LLMModelPolicyError, match="llm_model_not_allowed"):
+            resolve_llm_model_override(base, disallowed_ds)
+        with pytest.raises(LLMModelPolicyError, match="llm_model_not_allowed"):
+            resolve_llm_model_override({"model": disallowed_ds}, None)
 
     # Remaps unguarded Pro in base kwargs even when override is None
     guarded_base = resolve_llm_model_override({"model": "deepseek/deepseek-v4-pro"}, None)
     assert guarded_base["model"] == "deepseek/deepseek-v4-flash"
 
-    # Rejects cross-provider override to prevent credential exfiltration / route bypass
+    # Model-only routes: same-provider allowed for supported bare IDs; cross-provider & unknown rejected
+    assert resolve_llm_model_override({"model": "gpt-4o"}, "openai/gpt-4.1")["model"] == "openai/gpt-4.1"
+    assert resolve_llm_model_override({"model": "gpt-4o"}, "gpt-4.1")["model"] == "gpt-4.1"
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
+        resolve_llm_model_override({"model": "gpt-4o"}, "anthropic/claude-3-5-sonnet")
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
+        resolve_llm_model_override({"model": "custom-untyped-model"}, "openai/gpt-4o")
     with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
         resolve_llm_model_override(base, "openai/gpt-4o")
     with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
@@ -310,8 +326,23 @@ def test_resolve_llm_model_override_enforces_policy_and_provider_boundary():
     with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
         resolve_llm_model_override({"api_key": "sk-dummy"}, "openai/gpt-4o")
 
-    # Rejects malformed overrides
-    for bad in ("", "   ", "deepseek/", "/deepseek-chat", "deepseek/foo bar", "deepseek/a\nb", 123):
+    # Rejects malformed overrides BEFORE normalization (leading/trailing tabs/newlines, DEL, controls, empty segments)
+    for bad in (
+        "",
+        "   ",
+        "deepseek/",
+        "/deepseek-v4-flash",
+        "deepseek//deepseek-v4-flash",
+        "deepseek/deepseek-v4-flash\n",
+        "\tdeepseek/deepseek-v4-flash",
+        "deepseek/deepseek-v4-flash ",
+        "deepseek/deepseek-v4-flash\x7f",
+        "deepseek/a\x00b",
+        "deepseek/foo bar",
+        "deepseek/a\nb",
+        "'deepseek/deepseek-v4-flash'",
+        123,
+    ):
         with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
             resolve_llm_model_override(base, bad)  # type: ignore[arg-type]
 
@@ -347,15 +378,35 @@ def test_factor_analyst_blocks_direct_llm_model_routing_bypass(monkeypatch):
     assert calls[0]["model"] == "deepseek/deepseek-v4-flash"
 
     calls.clear()
+    for rejected in (
+        "openai/gpt-4o",
+        "deepseek/deepseek-chat",
+        "deepseek/deepseek-reasoner",
+        "deepseek/deepseek-unknown",
+        "   ",
+        "\tdeepseek/deepseek-v4-flash",
+        "deepseek/deepseek-v4-flash\n",
+        "deepseek/deepseek-v4-flash\x7f",
+        "deepseek/a\x07b",
+    ):
+        with pytest.raises(LLMModelPolicyError):
+            factor_analyst._analyze_factor_v2(
+                "mom_factor", "manual", None, "x=1", {}, None, llm_model=rejected
+            )
+    assert calls == []
+
+    # Model-only bare base route: same-provider succeeds, cross-provider rejected with zero calls
+    monkeypatch.setattr(llm_client, "get_llm_kwargs", lambda _: {"model": "gpt-4o"})
     with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
         factor_analyst._analyze_factor_v2(
-            "mom_factor", "manual", None, "x=1", {}, None, llm_model="openai/gpt-4o"
-        )
-    with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
-        factor_analyst._analyze_factor_v2(
-            "mom_factor", "manual", None, "x=1", {}, None, llm_model="   "
+            "mom_factor", "manual", None, "x=1", {}, None, llm_model="anthropic/claude-3-5-sonnet"
         )
     assert calls == []
+    ok = factor_analyst._analyze_factor_v2(
+        "mom_factor", "manual", None, "x=1", {}, None, llm_model="openai/gpt-4.1"
+    )
+    assert ok["category"] == "MOM"
+    assert calls[0]["model"] == "openai/gpt-4.1"
 
 
 def test_factor_transformation_blocks_direct_model_id_routing_bypass(monkeypatch):
@@ -388,37 +439,134 @@ def test_factor_transformation_blocks_direct_model_id_routing_bypass(monkeypatch
     assert calls[0]["model"] == "deepseek/deepseek-v4-flash"
 
     calls.clear()
-    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
-        fts._call_llm("sys", "usr", model_id="openai/gpt-4o", max_retries=2)
-    with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
-        fts._call_llm("sys", "usr", model_id="   ", max_retries=2)
+    for rejected in (
+        "openai/gpt-4o",
+        "deepseek/deepseek-chat",
+        "deepseek/deepseek-reasoner",
+        "deepseek/deepseek-unknown",
+        "   ",
+        "\tdeepseek/deepseek-v4-flash",
+        "deepseek/deepseek-v4-flash\n",
+        "deepseek/deepseek-v4-flash\x7f",
+        "deepseek/a\x00b",
+    ):
+        with pytest.raises(LLMModelPolicyError):
+            fts._call_llm("sys", "usr", model_id=rejected, max_retries=2)
     assert calls == []
 
 
-@pytest.mark.parametrize("selected", ["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4-flash", "   "])
-def test_legacy_rdagent_llm_config_verification_enforces_deepseek_policy(monkeypatch, selected):
+@pytest.mark.parametrize(
+    "selected,model_type,should_allow",
+    [
+        ("deepseek/deepseek-v4-flash", "chat", True),
+        ("openai/gpt-4o", "chat", True),
+        ("siliconflow/Qwen/Qwen3-Embedding-8B", "embedding", True),
+        ("deepseek/deepseek-v4-pro", "chat", False),
+        ("deepseek/deepseek-chat", "chat", False),
+        ("deepseek/deepseek-reasoner", "chat", False),
+        ("deepseek/deepseek-unknown", "chat", False),
+        ("deepseek/", "chat", False),
+        ("deepseek/", "embedding", False),
+        ("", "chat", False),
+        ("   ", "chat", False),
+        ("deepseek/deepseek-v4-flash\n", "chat", False),
+        ("deepseek/deepseek-v4-flash\x7f", "chat", False),
+    ],
+)
+def test_legacy_rdagent_llm_config_verification_enforces_deepseek_policy(
+    monkeypatch, selected, model_type, should_allow
+):
     from backend.routers import rdagent_llm_config
 
     calls = []
 
     async def complete(**kwargs):
-        calls.append(kwargs)
+        calls.append(("chat", kwargs))
         return SimpleNamespace(model=kwargs["model"])
 
-    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(acompletion=complete))
+    async def embed(**kwargs):
+        calls.append(("embedding", kwargs))
+        return SimpleNamespace(model=kwargs["model"])
 
-    res_api = asyncio.run(rdagent_llm_config.verify_model_api(selected, "dummy"))
+    monkeypatch.setitem(
+        sys.modules, "litellm", SimpleNamespace(acompletion=complete, aembedding=embed)
+    )
+
+    res_api = asyncio.run(
+        rdagent_llm_config.verify_model_api(selected, "dummy", model_type=model_type)
+    )
     res_comp = asyncio.run(
         rdagent_llm_config.comprehensive_model_verification(
             "deepseek", "m", selected, "dummy", run_health_check=False
         )
     )
-    if selected.strip() == "deepseek/deepseek-v4-flash":
+    if should_allow:
         assert res_api["success"] is True
         assert res_comp["litellm_test"]["success"] is True
-        assert [c["model"] for c in calls] == ["deepseek/deepseek-v4-flash", "deepseek/deepseek-v4-flash"]
+        assert calls[0][0] == model_type
+        assert calls[0][1]["model"] == selected
+        assert calls[1][1]["model"] == selected
     else:
         assert calls == []
         assert res_api["success"] is False
         assert res_comp["overall_success"] is False
         assert res_comp["litellm_test"] is None
+
+
+def test_create_model_rejects_empty_full_model_id_before_prefixing_and_verification(monkeypatch):
+    from fastapi import HTTPException
+    from backend.routers import rdagent_llm_config
+
+    litellm_calls = []
+
+    async def complete(**kwargs):
+        litellm_calls.append(kwargs)
+        return SimpleNamespace(model=kwargs["model"])
+
+    monkeypatch.setitem(
+        sys.modules, "litellm", SimpleNamespace(acompletion=complete, aembedding=complete)
+    )
+
+    class FakeCursor:
+        def execute(self, sql, params=None):
+            self._last_sql = sql
+
+        def fetchone(self):
+            if "FROM aistock_llm_providers WHERE id" in self._last_sql and "litellm_prefix" in self._last_sql:
+                return ("deepseek",)
+            if "FROM aistock_llm_providers WHERE id" in self._last_sql:
+                return (1,)
+            if "FROM aistock_llm_models" in self._last_sql:
+                return None
+            return None
+
+        def close(self):
+            pass
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr(rdagent_llm_config, "get_conn", lambda: contextlib.nullcontext(FakeConn()))
+    monkeypatch.setattr(
+        rdagent_llm_config,
+        "_find_provider_api_config",
+        lambda *args, **kwargs: {"api_key": "sk-dummy", "api_base": "https://api.deepseek.com"},
+    )
+
+    for bad_id in ("", "   ", "deepseek/", "deepseek-chat", "deepseek-v4-pro"):
+        req = rdagent_llm_config.ModelCreate(
+            provider_id=1,
+            model_name="m",
+            display_name="M",
+            full_model_id=bad_id,
+            model_type="chat",
+            verify_on_add=True,
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(rdagent_llm_config.create_model(req))
+        assert exc_info.value.status_code == 400
+    assert litellm_calls == []
