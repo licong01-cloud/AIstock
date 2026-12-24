@@ -16,8 +16,12 @@ from backend.services.simulation_execution.localsim import timing_campaign as ca
 from backend.services.simulation_execution.localsim.research_performance import ResearchPerformanceOptions
 from backend.services.simulation_execution.localsim.timing_research import ref
 from backend.services.simulation_execution.localsim.timing_store import publish, read_json
-from backend.tests.simulation_execution.test_localsim_period_continuation import continuation as inherited_continuation
+from backend.tests.simulation_execution.test_localsim_period_continuation import (
+    continuation as inherited_continuation,
+    continuation_parent as inherited_continuation_parent,
+)
 
+continuation_parent = inherited_continuation_parent
 continuation = inherited_continuation
 
 
@@ -27,12 +31,17 @@ def put(path, value):
 
 
 @pytest.fixture
-def period_fixture(continuation, monkeypatch):
-    return build_period_input(continuation, monkeypatch)
+def period_fixture(continuation, monkeypatch, tmp_path):
+    return build_period_input(
+        continuation,
+        monkeypatch,
+        workspace_root=tmp_path / "account_adapter",
+        output_root=tmp_path.with_name(tmp_path.name + "-account-studies"),
+    )
 
 
-def build_period_input(continuation, monkeypatch):
-    root = continuation["root"] / "account_adapter"
+def build_period_input(continuation, monkeypatch, *, workspace_root=None, output_root=None):
+    root = workspace_root if workspace_root is not None else continuation["root"] / "account_adapter"
     h = deepcopy(continuation["handoff"])
     for e in h["prior_endpoints"]:
         day = read_json(Path(e["day"]["path"]))
@@ -127,7 +136,11 @@ def build_period_input(continuation, monkeypatch):
         preflight_ref=pf_ref,
         templates_ref=tpl_ref,
         manifest_ref=manifest_ref,
-        output_root=continuation["root"].parent.parent / (continuation["root"].parent.name + "-account-studies"),
+        output_root=(
+            output_root
+            if output_root is not None
+            else continuation["root"].parent.parent / (continuation["root"].parent.name + "-account-studies")
+        ),
         producer_commit="4" * 40,
     )
     return FileRef.model_validate(frozen["request"]), root, prepared
