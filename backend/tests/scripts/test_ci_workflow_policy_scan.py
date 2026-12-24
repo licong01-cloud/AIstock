@@ -558,7 +558,7 @@ def test_security_runner_preflight_contract_rejects_direct_queueing(tmp_path: Pa
     assert evidence["no_linux_or_production_environment_fallback"] is False
 
 
-@pytest.mark.parametrize("mutation", ["unconditional", "swapped"])
+@pytest.mark.parametrize("mutation", ["unconditional", "swapped", "dropped", "hardcoded_general"])
 def test_nightly_preflight_policy_rejects_unconditional_or_swapped_security_role(tmp_path: Path, mutation: str) -> None:
     for source in Path(".github/workflows").glob("*.yml"):
         text = source.read_text(encoding="utf-8")
@@ -566,6 +566,11 @@ def test_nightly_preflight_policy_rejects_unconditional_or_swapped_security_role
             if mutation == "unconditional":
                 text = text.replace('            "${role_args[@]}" \\\n',
                                     "            --required-role security=self-hosted,windows,aistock-ci-security \\\n", 1)
+            elif mutation == "dropped":
+                text = text.replace('            "${role_args[@]}" \\\n', "", 1)
+            elif mutation == "hardcoded_general":
+                text = text.replace('            "${role_args[@]}" \\\n',
+                                    "            --required-role general=self-hosted,windows,aistock-ci \\\n", 1)
             else:
                 text = text.replace(
                     "role_args+=(--required-role security=self-hosted,windows,aistock-ci-security)\n"

@@ -539,9 +539,14 @@ def build_contract_evidence(
                 check_step,
             )
             is not None
+            and re.search(
+                r'python\s+scripts/aistock_runner_health\.py\s+doctor\b(?:[^\n]*\\\r?\n)*[^\n#]*"\$\{role_args\[@\]\}"',
+                check_step,
+            )
+            is not None
             and "--required-label aistock-ci" not in text
             and not re.search(
-                r"(?m)^\s+--required-role security=self-hosted,windows,aistock-ci-security\s*\\?\s*$",
+                r"(?m)^\s+--(?:required|advisory)-role\s+(?:general|security)=\S+\s*\\?\s*$",
                 check_step,
             )
         )
