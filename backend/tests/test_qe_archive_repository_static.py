@@ -1124,7 +1124,16 @@ def test_backfill_service_requires_confirmation_for_writes() -> None:
         raise AssertionError("write mode must require explicit confirmation text")
 
 
-def test_backfill_service_processes_explicit_loop_ids_without_manual_script() -> None:
+def _stub_committed_backfill_readback(monkeypatch):
+    def verify(expected, observed):
+        assert observed == {"source": expected.source}
+        return {"passed": True, "failures": []}
+
+    monkeypatch.setattr("backend.services.qe_archive.backfill_service.verify_committed_archive", verify)
+
+
+def test_backfill_service_processes_explicit_loop_ids_without_manual_script(monkeypatch) -> None:
+    _stub_committed_backfill_readback(monkeypatch)
     class FakeAssembler:
         def __init__(self) -> None:
             self.loop_ids: list[str] = []
@@ -1155,9 +1164,13 @@ def test_backfill_service_processes_explicit_loop_ids_without_manual_script() ->
             return SimpleNamespace(
                 run_id=f"run_{source_sub_id}",
                 stats={"written": not dry_run, "metric_count": 3},
+                extracted=SimpleNamespace(source=source_sub_id),
             )
 
     class FakeRepository:
+        def get_committed_run_readback(self, source):
+            return {"source": source}
+
         def get_archive_summary(self):  # type: ignore[no-untyped-def]
             return {"run_count": 1, "pending_outbox_count": 0}
 
@@ -1352,7 +1365,8 @@ def test_backfill_all_includes_multi_alpha_runs() -> None:
     assert result["multi_alpha_report"]["provenance_report"]["source_resolve_rate"] == 1.0
 
 
-def test_backfill_execute_records_audit_run_items_and_separate_counts() -> None:
+def test_backfill_execute_records_audit_run_items_and_separate_counts(monkeypatch) -> None:
+    _stub_committed_backfill_readback(monkeypatch)
     class FakeAssembler:
         def list_loop_refs_for_task_indices(self, task_id, loop_indices, *, status, include_archived):  # type: ignore[no-untyped-def]
             assert task_id == "task_audit"
@@ -1373,9 +1387,16 @@ def test_backfill_execute_records_audit_run_items_and_separate_counts() -> None:
 
     class FakeArchiveService:
         def process_payload(self, payload, *, event_type, source_system, source_id, source_sub_id, dry_run):  # type: ignore[no-untyped-def]
-            return SimpleNamespace(run_id=f"run_{source_sub_id}", stats={"written": not dry_run})
+            return SimpleNamespace(
+                run_id=f"run_{source_sub_id}",
+                stats={"written": not dry_run},
+                extracted=SimpleNamespace(source=source_sub_id),
+            )
 
     class FakeRepository:
+        def get_committed_run_readback(self, source):
+            return {"source": source}
+
         def __init__(self) -> None:
             self.backfill_runs: list[object] = []
             self.status_updates: list[dict[str, object]] = []
@@ -2307,6 +2328,7 @@ def test_worker_service_archives_loop_outbox_event_through_backfill_handler() ->
             assert kwargs["event_types"] == (
                 "qe.loop.completed",
                 "qe.experiment.completed",
+                "qe.research.result",
                 "qe.multi_alpha.combine.completed",
             )
             return [event]
@@ -2335,7 +2357,11 @@ def test_worker_service_archives_loop_outbox_event_through_backfill_handler() ->
             self.kwargs = kwargs
             return {
                 "processed_count": 1,
-                "results": [{"run_id": "run_loop_1", "quality": {"passed": True}}],
+                "results": [{
+                    "run_id": "run_loop_1",
+                    "stats": {"written": True},
+                    "quality": {"passed": True, "archive_state": "ARCHIVED_VERIFIED"},
+                }],
             }
 
     repository = FakeRepository()

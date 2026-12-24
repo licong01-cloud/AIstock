@@ -105,6 +105,28 @@ class QEArchiveEventCapture:
             payload=event_payload,
         )
 
+    def enqueue_research_result(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Capture an already produced external result. No experiment dispatch on replay."""
+        if payload.get("experiment_output") == "NO_EXPERIMENT_OUTPUT":
+            if any(payload.get(field) for field in (
+                "job_ids", "hub_archive_evidence", "metrics", "external_job_id", "experiment_id",
+                "experiment_runs", "result_sha256", "source_id", "run_id", "archive_required",
+            )):
+                raise ValueError("ARCHIVE_FALSE_EXEMPTION")
+            return {"inserted": False, "skipped_reason": "NO_EXPERIMENT_OUTPUT"}
+        if (
+            not all(isinstance(payload.get(key), str) and payload[key].strip()
+                    for key in ("source_id", "source_system", "task_id", "external_job_id"))
+            or not isinstance(payload.get("hub_archive_evidence"), Mapping)
+            or not payload["hub_archive_evidence"].get("result")
+        ):
+            raise ValueError("ARCHIVE_ORIGINAL_RESULT_MISSING")
+        return self._insert_event_result(
+            event_type="qe.research.result", source_system=payload["source_system"],
+            source_id=payload["source_id"], source_sub_id=payload.get("source_sub_id"),
+            payload={"routing_class": "archive", "original_result": dict(payload)},
+        )
+
     def enqueue_experiment_completed(
         self,
         *,

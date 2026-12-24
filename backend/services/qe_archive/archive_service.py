@@ -7,6 +7,7 @@ manual/backfill callers use the same classifier and idempotent writer.
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Mapping
@@ -24,7 +25,9 @@ from backend.services.quantevolver.qe_run_registry import (
 
 from .payload_extractor import ExtractedArchivePayload, QEArchivePayloadExtractor
 from .repository import QEArchiveRepository
+from .verified_readback import verify_committed_archive
 from .asset_lifecycle import (
+    FAILURE_STATUSES,
     QEAssetStatus,
     QEWarehouseStatus,
     attach_lifecycle,
@@ -51,6 +54,15 @@ class ArchivePayloadResult:
     dry_run: bool
     stats: dict[str, Any]
     extracted: ExtractedArchivePayload
+
+
+def is_reference_or_terminal(payload: Mapping[str, Any]) -> bool:
+    evidence = payload.get("hub_archive_evidence")
+    if not isinstance(evidence, Mapping) or not evidence:
+        return False
+    return payload.get("status") in FAILURE_STATUSES | {"skipped"} or (
+        payload.get("status") == "completed" and bool(evidence.get("reuse_ref"))
+    )
 
 
 class QEArchiveService:
@@ -147,6 +159,30 @@ class QEArchiveService:
         )
 
         if not dry_run:
+            if is_reference_or_terminal(payload) and payload.get("status") == "completed":
+                from .verified_readback import verify_reuse_owner
+
+                verify_reuse_owner(self._repository, payload, extracted.source)
+                key = self._repository.persist_terminal_event(extracted.source, payload)
+                stats.update(written=False, record_id=key, record_type="reuse_reference",
+                             archive_state="ARCHIVED_VERIFIED")
+                return ArchivePayloadResult(extracted.run.run_id, False, stats, extracted)
+            if is_reference_or_terminal(payload):
+                evidence = payload["hub_archive_evidence"]
+                result = evidence.get("result") if isinstance(evidence, Mapping) else None
+                expected_state = "SKIPPED" if payload["status"] == "skipped" else "FAILED"
+                if (
+                    not payload.get("task_id") or not isinstance(payload.get("metrics"), Mapping)
+                    or not isinstance(result, Mapping) or result.get("state") != expected_state
+                    or result.get("metrics") != payload["metrics"] or not str(result.get("reason") or "").strip()
+                    or result.get("source", {}).get("source_id") != extracted.source.source_id
+                    or result.get("source", {}).get("task_id") != payload["task_id"]
+                ):
+                    raise ValueError("ARCHIVE_TERMINAL_EVIDENCE_MISSING")
+                key = self._repository.persist_terminal_event(extracted.source, payload)
+                stats.update(written=False, record_id=key, record_type="ingest_history",
+                             archive_state=f"{expected_state}_ARCHIVED")
+                return ArchivePayloadResult(extracted.run.run_id, False, stats, extracted)
             if not lifecycle.archive_eligible:
                 stats["written"] = False
                 stats["not_eligible"] = True
@@ -163,7 +199,10 @@ class QEArchiveService:
                     archived_at=extracted.run.archived_at or datetime.now(timezone.utc),
                 ),
             )
-            self._write(extracted)
+            if not self._write(extracted):
+                stats["written"] = True
+                stats["reused_verified_archive"] = True
+                return ArchivePayloadResult(extracted.run.run_id, False, stats, extracted)
             publish_manifest = asset_publish_manifest(prepared_payload)
             if publish_manifest:
                 try:
@@ -474,25 +513,41 @@ class QEArchiveService:
         payload["mlflow_artifact_uri"] = primary.get("mlflow_artifact_uri") or primary.get("uri")
         return payload, resolution
 
-    def _write(self, extracted: ExtractedArchivePayload) -> None:
-        repo = self._repository
-        run_id = repo.upsert_run(extracted.run)
-        repo.upsert_run_source(extracted.source)
-        repo.upsert_run_config(extracted.config)
-        repo.upsert_reproducibility_manifest(extracted.reproducibility_manifest)
-        repo.upsert_artifact_manifest(run_id, extracted.artifact_manifest, replace_existing=True)
-        for context in extracted.data_contexts:
-            repo.upsert_data_context(context)
-        if extracted.account_summary is not None:
-            repo.upsert_account_summary(extracted.account_summary)
-        repo.upsert_metric_batch(extracted.metrics, replace_existing=True)
-        repo.replace_run_curves(run_id, extracted.curves)
-        repo.replace_run_factors(run_id, extracted.factors)
-        repo.replace_run_factor_importance(run_id, extracted.factor_importance)
-        repo.replace_run_symbol_summaries(run_id, extracted.symbol_summaries)
-        repo.replace_run_trades(run_id, extracted.trades)
-        repo.replace_run_execution_events(run_id, extracted.execution_events)
-        repo.replace_raw_payloads(run_id, extracted.raw_payloads)
+    def _write(self, extracted: ExtractedArchivePayload) -> bool:
+        repository = self._repository
+        transaction = (
+            repository.run_write_transaction(extracted.run.logical_experiment_id)
+            if isinstance(repository, QEArchiveRepository)
+            else nullcontext(repository)
+        )
+        with transaction as repo:
+            if isinstance(repo, QEArchiveRepository):
+                prior_digest = repo.get_verified_readback_sha256(extracted.run.run_id)
+                if prior_digest:
+                    prior = repo.get_committed_run_readback(extracted.source)
+                    verification = verify_committed_archive(extracted, prior)
+                    if verification["passed"] and verification["readback_sha256"] == prior_digest:
+                        return False
+                    raise ValueError(f"ARCHIVE_VERIFIED_RESULT_CONFLICT: {extracted.run.run_id}")
+            run_id = repo.upsert_run(extracted.run)
+            repo.upsert_run_source(replace(
+                extracted.source, metadata={**(extracted.source.metadata or {}), "requires_verified_readback": True},
+            ) if isinstance(repo, QEArchiveRepository) else extracted.source)
+            repo.upsert_run_config(extracted.config)
+            repo.upsert_reproducibility_manifest(extracted.reproducibility_manifest)
+            repo.upsert_artifact_manifest(run_id, extracted.artifact_manifest, replace_existing=True)
+            for context in extracted.data_contexts:
+                repo.upsert_data_context(context)
+            if extracted.account_summary is not None:
+                repo.upsert_account_summary(extracted.account_summary)
+            repo.upsert_metric_batch(extracted.metrics, replace_existing=True)
+            repo.replace_run_curves(run_id, extracted.curves)
+            repo.replace_run_factors(run_id, extracted.factors)
+            repo.replace_run_factor_importance(run_id, extracted.factor_importance)
+            repo.replace_run_symbol_summaries(run_id, extracted.symbol_summaries)
+            repo.replace_run_trades(run_id, extracted.trades)
+            repo.replace_run_execution_events(run_id, extracted.execution_events)
+            repo.replace_raw_payloads(run_id, extracted.raw_payloads)
         task_id = getattr(extracted.run, "task_id", None)
         loop_index = getattr(extracted.run, "loop_index", None)
         if task_id and loop_index is not None and self._resource_phase_service is not None:
@@ -511,6 +566,7 @@ class QEArchiveService:
                     RESOURCE_SCHEMA_REASON,
                     run_id,
                 )
+        return True
 
 
 def _manifest_artifact(manifest: Mapping[str, Any], artifact_type: str) -> Mapping[str, Any]:

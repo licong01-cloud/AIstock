@@ -13,7 +13,8 @@ from dataclasses import replace
 from typing import Any
 
 from .backfill_service import QEArchiveBackfillService
-from .asset_lifecycle import attach_lifecycle, classify_qe_result, has_lifecycle_evidence
+from .archive_service import is_reference_or_terminal
+from .asset_lifecycle import QEValueClass, attach_lifecycle, classify_qe_result, has_lifecycle_evidence
 from .event_capture import QEArchiveEventCapture
 from .ingest_history import record_decision_skip, record_ingest_history
 from .policy import resolve_archive_policy
@@ -112,13 +113,21 @@ class QEArchiveRealtimeIngestion:
         )
         if lifecycle is not None:
             payload = attach_lifecycle(payload, lifecycle)
-        if lifecycle is not None and not lifecycle.archive_eligible:
+        if (
+            lifecycle is not None
+            and not lifecycle.archive_eligible
+            and lifecycle.value_class is not QEValueClass.CLASSIFICATION_PENDING
+        ):
             decision = replace(
                 decision,
                 archive_policy="SKIP",
                 archive_policy_source="qe_asset_lifecycle",
                 reason=lifecycle.reason_code,
             )
+        if is_reference_or_terminal(payload):
+            if self.mode != REALTIME_MODE_OUTBOX:
+                return self._service.archive_loop_completed(task_id=task_id, loop_id=loop_id, loop_index=loop_index)
+            decision = replace(decision, archive_policy="AUTO", archive_policy_source="qe_terminal_event")
         if not decision.should_archive and not (lifecycle and lifecycle.archive_eligible):
             skip_id = record_policy_skip(decision, event_type="qe.loop.completed", trigger_reason="realtime")
             history_id = record_decision_skip(decision, trigger_reason="realtime")
@@ -195,13 +204,21 @@ class QEArchiveRealtimeIngestion:
         )
         if lifecycle is not None:
             payload = attach_lifecycle(payload, lifecycle)
-        if lifecycle is not None and not lifecycle.archive_eligible:
+        if (
+            lifecycle is not None
+            and not lifecycle.archive_eligible
+            and lifecycle.value_class is not QEValueClass.CLASSIFICATION_PENDING
+        ):
             decision = replace(
                 decision,
                 archive_policy="SKIP",
                 archive_policy_source="qe_asset_lifecycle",
                 reason=lifecycle.reason_code,
             )
+        if is_reference_or_terminal(payload):
+            if self.mode != REALTIME_MODE_OUTBOX:
+                return self._service.archive_experiment_completed(experiment_id=experiment_id)
+            decision = replace(decision, archive_policy="AUTO", archive_policy_source="qe_terminal_event")
         if not decision.should_archive and not (lifecycle and lifecycle.archive_eligible):
             skip_id = record_policy_skip(decision, event_type="qe.experiment.completed", trigger_reason="realtime")
             history_id = record_decision_skip(decision, trigger_reason="realtime")

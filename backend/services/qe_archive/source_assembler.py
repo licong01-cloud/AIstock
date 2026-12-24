@@ -1109,20 +1109,25 @@ class QEArchiveSourceAssembler:
         row = dict(row)
         metrics = _ensure_mapping(row.get("result_metrics"))
         custom_params = _ensure_mapping(row.get("custom_params"))
+
+        data_split = _ensure_mapping(row.get("data_split"))
+        factor_names = _ensure_list(row.get("factor_names"))
+        if row.get("factor_names") is None:
+            factor_names = _extract_factors_from_config(custom_params)
+        _capture_execution_identity(custom_params, factor_names, row.get("model_id"), data_split)
         custom_params = _merge_archive_runtime_contract(
             custom_params,
             config=_ensure_mapping(row.get("result_files")),
             source="qe_archive_experiment_payload",
         )
-        data_split = _ensure_mapping(row.get("data_split"))
-        factor_names = _ensure_list(row.get("factor_names"))
         task_id = row.get("qe_task_id") or row.get("task_id")
         loop_id = row.get("qe_loop_id")
         workspace_index = prepared_workspace_loop_index(custom_params, task_id=task_id, loop_id=loop_id)
-        repaired_ref = normalize_archive_replay_source(
-            _ensure_mapping(row.get("result_files")).get(QE_ARCHIVE_REPLAY_SOURCE_PARAM)
-        )
-        freq = _infer_freq(custom_params, _ensure_mapping(row.get("result_files")))
+        result_files = _ensure_mapping(row.get("result_files"))
+        repaired_ref = normalize_archive_replay_source(result_files.get(QE_ARCHIVE_REPLAY_SOURCE_PARAM))
+        delivery_evidence = _ensure_mapping(result_files.get("hub_archive_evidence"))
+        job = _capture_external_job(result_files, custom_params)
+        freq = _infer_freq(custom_params, result_files)
         limit_suspend_authoritative = _infer_limit_suspend_authoritative(custom_params)
 
         metric_overrides = {
@@ -1177,6 +1182,10 @@ class QEArchiveSourceAssembler:
             "loop_id": loop_id,
             "loop_index": workspace_index if workspace_index is not None else row.get("loop_index"),
             **({"prediction_replay_source_ref": repaired_ref} if repaired_ref and workspace_index else {}),
+            **({
+                "hub_archive_evidence": delivery_evidence,
+                "external_job_id": job,
+            } if delivery_evidence else {}),
             "run_type": "evolution_loop" if row.get("is_evolution_loop") else "single_experiment",
             "status": row.get("status") or "completed",
             "model_type": row.get("model_id"),
@@ -1217,6 +1226,10 @@ class QEArchiveSourceAssembler:
         task_id = loop.get("task_id") or task.get("task_id")
         loop_id = loop.get("loop_id")
         runtime_flags = _ensure_mapping(config_json.get("runtime_flags") or config_json.get("custom_params") or {})
+        from .semantic_identity import IDENTITY_PARAM
+
+        if IDENTITY_PARAM in config_json:
+            runtime_flags = {**runtime_flags, IDENTITY_PARAM: config_json[IDENTITY_PARAM]}
         strategy_params = _ensure_mapping(config_json.get("strategy_params"))
         model_params = _ensure_mapping(config_json.get("model_params"))
         for key in ("archive_policy", "archive_reason", "archive_allow_override"):
@@ -1225,6 +1238,22 @@ class QEArchiveSourceAssembler:
                     runtime_flags[key] = strategy_params[key]
                 elif key in model_params:
                     runtime_flags[key] = model_params[key]
+
+        factor_names = _extract_factors_from_config(config_json)
+        declared = any(k in config_json for k in ("factor_list", "factors", "factor_names", "features", "feature_names"))
+        if not factor_names and not declared:
+            factor_names = _ensure_list(
+                experiment.get("factor_names") if experiment.get("factor_names") is not None
+                else task.get("base_factor_names")
+            )
+        merged_config = dict(config_json)
+        if experiment.get("data_split") and not merged_config.get("data_split"):
+            merged_config["data_split"] = _ensure_mapping(experiment["data_split"])
+        merged_config.setdefault("factor_list", factor_names)
+        _capture_execution_identity(
+            runtime_flags, factor_names, config_json.get("model_id") or task.get("model_id"),
+            _ensure_mapping(merged_config.get("data_split")), config_json,
+        )
         runtime_flags = _merge_archive_runtime_contract(
             runtime_flags,
             config=config_json,
@@ -1232,15 +1261,9 @@ class QEArchiveSourceAssembler:
             execution_algo_params=task.get("execution_algo_params"),
             source="qe_archive_loop_payload",
         )
-        factor_names = _extract_factors_from_config(config_json)
-        if not factor_names:
-            factor_names = _ensure_list(task.get("base_factor_names"))
         freq = _infer_freq(runtime_flags, config_json)
         label_horizon = _resolve_loop_label_horizon(config_json, task)
         limit_suspend_authoritative = _infer_limit_suspend_authoritative(runtime_flags)
-
-        merged_config = dict(config_json)
-        merged_config.setdefault("factor_list", factor_names)
         merged_config["runtime_flags"] = runtime_flags
         execution_context = _execution_context(runtime_flags)
         execution_context.update(_ensure_mapping(merged_config.get("execution")))
@@ -1262,7 +1285,11 @@ class QEArchiveSourceAssembler:
         )
         merged_config["data_context"] = data_context
 
+        results = _ensure_mapping(experiment.get("result_files"))
+        job = _capture_external_job(results, runtime_flags)
         return {
+            **({"hub_archive_evidence": results["hub_archive_evidence"], "external_job_id": job}
+               if results.get("hub_archive_evidence") else {}),
             "source_system": "qe_evolution",
             "source_id": task_id,
             "source_sub_id": loop_id,
@@ -1338,8 +1365,19 @@ class QEArchiveSourceAssembler:
             """
             SELECT DISTINCT ON (run_id)
                 run_id,
-                payload_json->'_qe_asset_lifecycle' AS lifecycle
-            FROM qe_archive.raw_payload
+                (payload_json->'_qe_asset_lifecycle') || jsonb_build_object(
+                    'readback_pending', EXISTS (
+                        SELECT 1 FROM qe_archive.run_source s
+                        WHERE s.run_id = p.run_id AND s.metadata->>'requires_verified_readback' = 'true'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM qe_archive.ingest_history h
+                              WHERE h.run_id = p.run_id AND h.ingest_status = 'completed'
+                                AND h.stats #>> '{quality,archive_state}' = 'ARCHIVED_VERIFIED'
+                                AND h.result_fingerprint IS NOT NULL
+                          )
+                    )
+                ) AS lifecycle
+            FROM qe_archive.raw_payload p
             WHERE run_id = ANY(%s)
               AND payload_type = 'qe_completion_payload'
               AND payload_json ? '_qe_asset_lifecycle'
@@ -1361,15 +1399,16 @@ def _archived_status(
 ) -> dict[str, Any]:
     ids = [str(item) for item in (run_ids or [])]
     persisted = dict(lifecycle or {})
+    pending = persisted.get("readback_pending") is True
     return {
-        "archive_status": "archived",
+        "archive_status": "archive_pending" if pending else "archived",
         "run_ids": ids,
         "run_count": len(ids),
         "eligible": False,
         "recommended": False,
-        "reason": "archived",
+        "reason": "resume_archive_readback_only" if pending else "archived",
         "compute_status": "completed",
-        "warehouse_status": "persisted",
+        "warehouse_status": "pending" if pending else "persisted",
         "asset_status": persisted.get("asset_status") or "pending",
         "workspace_status": persisted.get("workspace_status") or "grace_period",
         "value_class": persisted.get("value_class") or "classification_pending",
@@ -1525,11 +1564,10 @@ def _first_lifecycle(
     run_ids: Sequence[str],
     lifecycle_by_run: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any] | None:
-    for run_id in run_ids:
-        lifecycle = lifecycle_by_run.get(str(run_id))
-        if lifecycle:
-            return dict(lifecycle)
-    return None
+    available = [lifecycle_by_run[str(run_id)] for run_id in run_ids if lifecycle_by_run.get(str(run_id))]
+    if not available:
+        return None
+    return dict(next((item for item in available if item.get("readback_pending")), available[0]))
 
 
 def _ensure_mapping(value: Any) -> dict[str, Any]:
@@ -1600,6 +1638,39 @@ def _ensure_list(value: Any) -> list[Any]:
     if isinstance(value, Mapping):
         return list(value.values())
     return [value]
+
+
+def _capture_external_job(results: Mapping[str, Any], flags: Mapping[str, Any]) -> str | None:
+    """Anchor native scheduler identity to the launch and completion receipts."""
+    submitted = flags.get("external_job_id")
+    finished = results.get("external_job_id")
+    if submitted is not None and finished is not None and submitted != finished:
+        raise ValueError("ARCHIVE_EXTERNAL_JOB_ID_CONFLICT")
+    job = finished if finished is not None else submitted
+    if job is not None and (not isinstance(job, str) or not job.strip()):
+        raise ValueError("ARCHIVE_EXTERNAL_JOB_ID_MISSING")
+    return job
+
+
+def _capture_execution_identity(flags, names, model, dates, config=None):
+    from .semantic_identity import IDENTITY_PARAM, capture_identity, parse_identity
+
+    fields = {**(config or {}), **flags}
+    if IDENTITY_PARAM in flags:
+        # Planner extras are not part of the declared algorithm. Validate only explicit execution facts.
+        fields = dict(flags)
+        for key in ("model_id", "random_seed", "execution_algo", "execution_algo_params"):
+            value = (config or {}).get(key)
+            if value is not None and value != {}:
+                if fields.get(key) is not None and fields[key] != value:
+                    raise ValueError(f"ARCHIVE_EXECUTION_IDENTITY_CONFLICT: {key}")
+                fields[key] = value
+    try:
+        spec = capture_identity(fields, names, model, dates)
+    except ValueError as exc:
+        raise ValueError(f"ARCHIVE_EXECUTION_IDENTITY_CONFLICT: {exc}") from exc
+    if not parse_identity(spec).missing or IDENTITY_PARAM in flags:
+        flags[IDENTITY_PARAM] = spec
 
 
 def _extract_factors_from_config(config: Mapping[str, Any]) -> list[Any]:
