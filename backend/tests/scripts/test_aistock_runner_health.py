@@ -74,6 +74,8 @@ def test_nightly_preflight_role_selection_matrix(tmp_path, capsys, monkeypatch, 
     ("in_progress", "aistock-ci", "2026-12-23T18:00:00Z", False, True),
     ("in_progress", "aistock-ci-security", "2026-12-23T18:00:00Z", False, False),
     ("in_progress", "aistock-ci", "2026-12-23T18:55:00Z", False, False),
+    ("in_progress", "aistock-ci", "2026-12-23T18:30:02Z", False, False),
+    ("in_progress", "aistock-ci", "2026-12-23T18:30:00Z", False, True),
     ("in_progress", "aistock-ci", "2026-12-23T18:00:00Z", True, False),
 ])
 def test_required_role_stale_queue_and_advisory_capacity_edges(run_status, job_label, job_created, general_busy, blocked) -> None:
@@ -89,8 +91,11 @@ def test_required_role_stale_queue_and_advisory_capacity_edges(run_status, job_l
                                                  "labels": ["self-hosted", "Windows", job_label]}]}})
     assert queued["workflow_gate"] == ("blocked" if blocked else "ready")
     assert queued["online_but_not_accepting_work"] is blocked
-    if job_created == "2026-12-23T18:55:00Z":
+    if job_created in {"2026-12-23T18:55:00Z", "2026-12-23T18:30:02Z"}:
         assert queued["stale_queued_runs"] == []
+    elif job_created == "2026-12-23T18:30:00Z":
+        assert queued["stale_queued_runs"][0]["queued_jobs"][0]["age_minutes"] == 30.0
+        assert queued["stale_queued_runs"][0]["queued_jobs"][0]["age_seconds"] == 1800.0
 
 
 def test_doctor_queries_in_progress_runs_and_checks_advisory_capacity_and_unrelated_runner(monkeypatch) -> None:

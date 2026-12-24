@@ -437,13 +437,15 @@ def _queued_job_summaries(payload: Mapping[str, Any], *, now: datetime | None = 
             continue
         created_raw = job.get("created_at") or job.get("createdAt")
         created_at = _parse_time(str(created_raw or ""))
-        age_minutes = round(max(0.0, (now - created_at).total_seconds() / 60.0), 1) if (now and created_at) else None
+        age_seconds = max(0.0, (now - created_at).total_seconds()) if (now and created_at) else None
+        age_minutes = round(age_seconds / 60.0, 1) if age_seconds is not None else None
         summaries.append(
             {
                 "job_id": job.get("id") or job.get("databaseId"),
                 "name": job.get("name"),
                 "status": status,
                 "created_at": created_raw,
+                "age_seconds": age_seconds,
                 "age_minutes": age_minutes,
                 "labels": sorted(_job_label_names(job)),
                 "url": job.get("html_url") or job.get("url"),
@@ -517,21 +519,15 @@ def _annotate_stale_runs_with_jobs(
             # In-progress runs are only stale if they contain a queued job whose own
             # queue wait exceeds stale_minutes (avoiding false positives on freshly
             # queued downstream jobs inside a long-running workflow).
+            stale_seconds = stale_minutes * 60.0
             queued_jobs = [
                 job
                 for job in queued_jobs
                 if (
-                    job.get("age_minutes")
-                    if job.get("age_minutes") is not None
-                    else run.get("age_minutes")
+                    job["age_seconds"] >= stale_seconds
+                    if job.get("age_seconds") is not None
+                    else (run.get("age_minutes") is None or float(run["age_minutes"]) >= stale_minutes)
                 )
-                is None
-                or float(
-                    job["age_minutes"]
-                    if job.get("age_minutes") is not None
-                    else run["age_minutes"]
-                )
-                >= stale_minutes
             ]
             if not queued_jobs:
                 continue
