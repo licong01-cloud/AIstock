@@ -24,6 +24,35 @@ class IntegritySchemaUnavailable(RuntimeError):
     """Rollout is pending; do not claim readiness from legacy job success."""
 
 
+MUTABLE_REFERENCE_DATASETS = frozenset({"stock_basic", "sw_index_classify", "sw_index_member"})
+UNRECOVERABLE_HISTORICAL_REFERENCE_REASONS = frozenset({
+    "historical_reference_snapshot_not_retained",
+    "complete_source_scan_not_bound_to_revision",
+})
+
+
+def validation_target_status(
+    dataset: str,
+    day: date,
+    result: ValidationResult,
+    *,
+    today: date,
+) -> str:
+    """Resolve persistent VALIDATE_ONLY target state without forging VALID."""
+    if result.state in {"VALID", "NOT_APPLICABLE"}:
+        return "reconciled"
+    if dataset == "adj_factor" and result.reason == "adj_factor_history_evidence_pending":
+        return "final_blocked"
+    if (
+        dataset in MUTABLE_REFERENCE_DATASETS
+        and day < today
+        and result.state == "UNVERIFIED"
+        and result.reason in UNRECOVERABLE_HISTORICAL_REFERENCE_REASONS
+    ):
+        return "final_blocked"
+    return "retry"
+
+
 def validation_retry_minutes(day: date, *, today: date, unchanged: bool, attempts: int) -> int:
     """Unchanged old verdicts need no half-hourly physical rescan.
 
@@ -99,9 +128,13 @@ def enqueue_validation(conn, dataset: str, day: date, *, source_completed: bool 
                     OR t.metadata->>'desired_rule' IS DISTINCT FROM EXCLUDED.metadata->>'desired_rule'
                     OR t.metadata->>'desired_revision' IS DISTINCT FROM EXCLUDED.metadata->>'desired_revision'
                     THEN clock_timestamp() ELSE t.next_retry_at END,
+                blocked_at=CASE WHEN %s OR t.target_status='reconciled' OR t.metadata->>'desired_scope' IS DISTINCT FROM EXCLUDED.metadata->>'desired_scope'
+                    OR t.metadata->>'desired_rule' IS DISTINCT FROM EXCLUDED.metadata->>'desired_rule'
+                    OR t.metadata->>'desired_revision' IS DISTINCT FROM EXCLUDED.metadata->>'desired_revision'
+                    THEN NULL ELSE t.blocked_at END,
                 updated_at=clock_timestamp()""", ("dst_"+key[:24], key, SCOPE_VERSION, RULE_VERSION, dataset, day,
                     SCOPE_VERSION, RULE_VERSION, list(DENSE_TRADED_DATASETS), DENSE_TRADED_BASIS,
-                    source_completed, source_completed, source_completed))
+                    source_completed, source_completed, source_completed, source_completed))
 
 
 class IntegrityRepository:
@@ -235,11 +268,11 @@ class IntegrityRepository:
                  counts.expected if counts else None, Json(metadata), validation_id, dataset, day))
             readback = dict(cur.fetchone())
             from .catalog import CN
-            retry_minutes = validation_retry_minutes(day, today=datetime.now(CN).date(),
+            today = datetime.now(CN).date()
+            retry_minutes = validation_retry_minutes(day, today=today,
                 unchanged=partition.get("validation_id") == validation_id,
                 attempts=int(target.get("attempt_count") or 0) + 1)
-            evidence_pending = dataset == "adj_factor" and result.reason == "adj_factor_history_evidence_pending"
-            target_status = "reconciled" if complete else "final_blocked" if evidence_pending else "retry"
+            target_status = validation_target_status(dataset, day, result, today=today)
             retry_at = None if target_status != "retry" else datetime.now(timezone.utc) + timedelta(minutes=retry_minutes)
             attempt_id = "dsa_"+uuid4().hex
             attempt_number = int(target.get("attempt_count") or 0)+1
@@ -255,8 +288,10 @@ class IntegrityRepository:
             cur.execute("""UPDATE market.data_sync_targets SET target_status=%s,next_retry_at=%s,
                 metadata=metadata-'lease_token'-'lease_until',updated_at=clock_timestamp(),
                 attempt_count=%s,last_attempt_id=%s,last_attempt_status=%s,
-                reconciled_at=CASE WHEN %s THEN clock_timestamp() ELSE NULL END WHERE target_id=%s""",
-                (target_status, retry_at, attempt_number, attempt_id, attempt_status, complete, target_id))
+                reconciled_at=CASE WHEN %s THEN clock_timestamp() ELSE NULL END,
+                blocked_at=CASE WHEN %s='final_blocked' THEN clock_timestamp() ELSE NULL END
+                WHERE target_id=%s""",
+                (target_status, retry_at, attempt_number, attempt_id, attempt_status, complete, target_status, target_id))
             return readback
 
     def append_day(self, conn, day: date, summary: Mapping[str, Any]) -> dict[str, Any]:
