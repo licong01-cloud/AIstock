@@ -29,6 +29,14 @@
   ],
   "created_at": "2026-12-05T04:29:45.460302Z",
   "description": "The Qlib fallback treats missing exact share quantities as known zero when only zero whole hands and positive turnover are present. Provider overlays discard share counts during normalization. Historic decoder residue requires exact scoped corrections.",
+  "dev_validation_evidence": {
+    "dev_receipt_sha256": "aa19550770b513e3afa908fd7fac051eb0e1561ba8233ad0051211adf64429f6",
+    "initial_exact_keys": 6,
+    "matched_rows": 6,
+    "plan_sha256": "456564b90188cf341a947bfdda1181945f184a36f18456141cfa45aac8a8e528",
+    "prod_mutation": false,
+    "production_dry_run_sha256": "fb3153895f011582c9ee007e96115a1a799bd59b0723ed94bd47f44b6f727d8c"
+  },
   "events": [
     {
       "action": "promote_candidate_to_bug",
@@ -42,27 +50,47 @@
   ],
   "expected": "Keep evidenced share quantities and corrected source amounts, preserve UNKNOWN without fabricating liquidity, leave real zero-turnover minutes and historic frozen datasets intact, and support a reproducible independently verified repair batch.",
   "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/dataset_release/artifact_ready_source.py",
+      "backend/services/dataset_release/candidate_validator.py",
+      "backend/services/dataset_release/canonical_stock_transformer.py",
+      "backend/services/dataset_release/daily_minute_materializer.py",
+      "backend/services/dataset_release/minute_overlay.py",
+      "backend/services/dataset_release/monthly_frozen_source_audit.py",
+      "backend/services/dataset_release/monthly_minute_coverage.py",
+      "backend/tests/dataset_release/test_canonical_stock_transformer.py",
+      "backend/tests/dataset_release/test_daily_minute_materializer.py",
+      "backend/tests/dataset_release/test_minute_overlay.py",
+      "backend/tests/dataset_release/test_monthly_minute_coverage.py",
+      "backend/tests/scripts/test_dataset_release_minute_fact_repair.py",
+      "docs/standards/aistock_runtime_targets_v1.yaml",
+      "noxfile.py",
+      "scripts/dataset_release_minute_fact_repair.py",
+      "tests/aistock_validation/bugs/20261205_BUG-2304-preserve-exact-minute-share-volumes-and-repair-evidenced-tdx-amount-resi.json"
+    ],
     "added_files": [
       "scripts/dataset_release_minute_fact_repair.py",
       "backend/tests/scripts/test_dataset_release_minute_fact_repair.py"
     ],
     "changed_files": [
-      "backend/services/dataset_release/minute_overlay.py",
       "backend/services/dataset_release/artifact_ready_source.py",
-      "backend/services/dataset_release/artifact_ready_build_source.py",
+      "backend/services/dataset_release/candidate_validator.py",
       "backend/services/dataset_release/canonical_stock_transformer.py",
       "backend/services/dataset_release/daily_minute_materializer.py",
-      "backend/services/dataset_release/candidate_validator.py",
+      "backend/services/dataset_release/minute_overlay.py",
       "backend/services/dataset_release/monthly_frozen_source_audit.py",
-      "backend/tests/dataset_release/test_minute_overlay.py",
+      "backend/services/dataset_release/monthly_minute_coverage.py",
       "backend/tests/dataset_release/test_canonical_stock_transformer.py",
       "backend/tests/dataset_release/test_daily_minute_materializer.py",
+      "backend/tests/dataset_release/test_minute_overlay.py",
+      "backend/tests/dataset_release/test_monthly_minute_coverage.py",
+      "backend/tests/scripts/test_dataset_release_minute_fact_repair.py",
       "docs/standards/aistock_runtime_targets_v1.yaml",
       "noxfile.py",
-      "backend/services/dataset_release/monthly_minute_coverage.py",
-      "backend/tests/dataset_release/test_monthly_minute_coverage.py"
+      "scripts/dataset_release_minute_fact_repair.py",
+      "tests/aistock_validation/bugs/20261205_BUG-2304-preserve-exact-minute-share-volumes-and-repair-evidenced-tdx-amount-resi.json"
     ],
-    "changed_files_source": "planned_intake",
+    "changed_files_source": "git_finish",
     "ownership": {
       "changed_files": [
         "backend/services/dataset_release/minute_overlay.py",
@@ -277,8 +305,9 @@
   },
   "first_seen_at": "2026-12-05T04:29:45.460302Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "6f2644ecd67e2afe29261348cbf2656200ee00e6",
+  "fix_summary": "Preserve normalized provider share quantities through immutable minute overlays and construction. Encode positive amount with unresolved zero/share quantity as native Qlib NaN, keep known zero-turnover volumes unchanged, and validate exactly the missing-volume mask. Provide a pinned exact-key operator for historical amount and share corrections with existing-DEV real SQL readback and independent production dry-run.",
+  "fixed_at": "2026-12-05T04:54:44Z",
   "github_issue_number": 7541,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7541",
   "last_seen_at": "2026-12-05T04:29:45.460302Z",
@@ -286,6 +315,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7542",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -302,16 +332,41 @@
       "WSL independent Qlib 0.9.6.99 D.features fresh process, 8 exact rows, canonical CSV/bin parity and source-byte pins; receipt SHA256 cd6dc262b23ad2ba5df4bd13e83653fb6518bd15fbb430a1804080b632992ff0"
     ],
     "inference_basis": "planned_scope",
+    "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": true,
+    "runtime_identity_match": "pending",
     "runtime_impact": "worker_scheduler",
-    "schema_version": "aistock_bug_runtime_contract_v1",
-    "operator_runbook_ref": "docs/operations/monthly_unified_dataset_release_v2_runbook.md"
+    "schema_version": "aistock_bug_runtime_contract_v1"
   },
   "schema_version": "aistock_validation_bug_v1",
+  "scope_expansion_reason": "The monthly CSV/bin materializer is invoked by the dataset release BUILD processor and worker, and needs an exact worker-scheduler catalog entry alongside its already catalogued BUILD callers. Add the directly changed tests to the existing Qlib CI collection. The monthly SOURCE factory owns MinuteOverlayBuilder; keep the legacy shared match without making that helper alone evidence of an active legacy worker. Historical gap materialization calls the shared minute transform and must preserve typed unknown volume without permitting finite predecessor overwrites.",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2304",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "198192048a6a961c",
+    "recorded_at": "2026-12-05T04:55:24.615287Z",
+    "runtime_contract_digest": "030e3dda72008edb83703df558ad43b6fa93b39b9343a3cb6f86efaa0a17af9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "014a985e6f56487604764479a511e1a4876821dd",
+    "source_merge_commit": "6f2644ecd67e2afe29261348cbf2656200ee00e6",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7542",
+    "validation_evidence": [
+      "python -m nox -s guardrail_changed_files -- --changed-only -> passed",
+      "python -m nox -s validation_catalog_integrity -> passed"
+    ],
+    "validation_evidence_digest": "8763146a071b2585fc887864b7902405bd11ca246ebfc2cc593d6f0446363f6e"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "local_data"
   ],
@@ -320,6 +375,10 @@
     "fingerprint": "de05ae5a776eeaca21db7303",
     "source_event_id": "FE-20261205-de05ae5a776e"
   },
+  "validation_evidence": [
+    "python -m nox -s guardrail_changed_files -- --changed-only -> passed",
+    "python -m nox -s validation_catalog_integrity -> passed"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
@@ -427,15 +486,5 @@
       "schema_version": "aistock_verification_budget_v1",
       "target_cost_percent_of_legacy": "30-45%"
     }
-  },
-  "scope_expansion_reason": "The monthly CSV/bin materializer is invoked by the dataset release BUILD processor and worker, and needs an exact worker-scheduler catalog entry alongside its already catalogued BUILD callers. Add the directly changed tests to the existing Qlib CI collection. The monthly SOURCE factory owns MinuteOverlayBuilder; keep the legacy shared match without making that helper alone evidence of an active legacy worker. Historical gap materialization calls the shared minute transform and must preserve typed unknown volume without permitting finite predecessor overwrites.",
-  "fix_summary": "Preserve normalized provider share quantities through immutable minute overlays and construction. Encode positive amount with unresolved zero/share quantity as native Qlib NaN, keep known zero-turnover volumes unchanged, and validate exactly the missing-volume mask. Provide a pinned exact-key operator for historical amount and share corrections with existing-DEV real SQL readback and independent production dry-run.",
-  "dev_validation_evidence": {
-    "initial_exact_keys": 6,
-    "prod_mutation": false,
-    "plan_sha256": "456564b90188cf341a947bfdda1181945f184a36f18456141cfa45aac8a8e528",
-    "dev_receipt_sha256": "aa19550770b513e3afa908fd7fac051eb0e1561ba8233ad0051211adf64429f6",
-    "production_dry_run_sha256": "fb3153895f011582c9ee007e96115a1a799bd59b0723ed94bd47f44b6f727d8c",
-    "matched_rows": 6
   }
 }
