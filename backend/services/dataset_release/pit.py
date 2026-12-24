@@ -568,22 +568,37 @@ def filter_frame_to_pit_spans(
             span_map.setdefault(str(code).upper(), []).append((eligible_start, eligible_end))
         spans_digest = pit_spans_sha256(spans)
 
-    dates = pd.to_datetime(frame.index.get_level_values("datetime"), errors="raise").date
     instruments = frame.index.get_level_values("instrument")
-    keep = np.zeros(len(frame), dtype=bool)
+    matched_positions: list[int] = []
+    matched_ranges: list[list[tuple[date, date]]] = []
     no_span = 0
-    outside_span = 0
-    for idx, (instrument, day) in enumerate(zip(instruments, dates, strict=True)):
+    for idx, instrument in enumerate(instruments):
+        # Preserve pandas groupby(level="instrument", dropna=True) semantics:
+        # missing instrument labels are excluded from both output and no_span,
+        # and unmatched instruments never trigger datetime parsing.
+        if pd.isna(instrument):
+            continue
         ranges = span_map.get(str(instrument).upper())
         if not ranges:
             no_span += 1
             continue
-        if any(eligible_start <= day <= eligible_end for eligible_start, eligible_end in ranges):
-            keep[idx] = True
-        else:
-            outside_span += 1
+        matched_positions.append(idx)
+        matched_ranges.append(ranges)
+
+    keep_positions: list[int] = []
+    outside_span = 0
+    if matched_positions:
+        matched_dates = pd.to_datetime(
+            frame.index.get_level_values("datetime").take(matched_positions),
+            errors="raise",
+        ).date
+        for idx, ranges, day in zip(matched_positions, matched_ranges, matched_dates, strict=True):
+            if any(eligible_start <= day <= eligible_end for eligible_start, eligible_end in ranges):
+                keep_positions.append(idx)
+            else:
+                outside_span += 1
     removed = {"no_span": no_span, "outside_span": outside_span}
-    output = frame.iloc[np.flatnonzero(keep)].sort_index() if keep.any() else frame.iloc[0:0].copy()
+    output = frame.iloc[keep_positions].sort_index() if keep_positions else frame.iloc[0:0].copy()
     if output.index.has_duplicates:
         raise PitSpanInvalid("PIT-masked frame contains duplicate index rows")
     return output, {

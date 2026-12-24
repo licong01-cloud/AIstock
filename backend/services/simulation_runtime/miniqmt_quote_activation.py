@@ -1980,10 +1980,9 @@ class MiniQMTQuoteIngressActivation:
                         **bounded_exception_summary_v1(exc),
                     }
                 )
-        if release_after_success:
-            failures.extend(
-                self._consume_kernel_auxiliary_workers(wait_seconds=float(self._kernel_watchdog_peer_wait_seconds))
-            )
+        failures.extend(
+            self._consume_kernel_auxiliary_workers(wait_seconds=float(self._kernel_watchdog_peer_wait_seconds))
+        )
         if failures:
             raise MiniQMTKernelProductSyncError(tuple(failures))
         return self._health(include_dependency_health=False)
