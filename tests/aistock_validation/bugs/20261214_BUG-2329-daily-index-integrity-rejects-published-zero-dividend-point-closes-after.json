@@ -120,8 +120,8 @@
   },
   "first_seen_at": "2026-12-14T10:40:52.955746Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "701d0653320bb7a50aa553df1a41a14e959edfe1",
+  "fixed_at": "2026-12-14T16:40:32Z",
   "github_issue_number": 7621,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7621",
   "last_seen_at": "2026-12-14T10:40:52.955746Z",
@@ -129,6 +129,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7625",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -152,6 +153,7 @@
     "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -163,7 +165,29 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2329",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "3235ae1b70236cef",
+    "recorded_at": "2026-12-14T16:41:14.583515Z",
+    "runtime_contract_digest": "559d144bb2757f7df8a8a3dce716fc8e0c8f82b85dd1115eedf3cbd6a0c43784",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "71c5ed34c8b905876e731f13218296d3725542e3",
+    "source_merge_commit": "701d0653320bb7a50aa553df1a41a14e959edfe1",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7625",
+    "validation_evidence": [
+      "python -m nox -s l0 -> passed",
+      "rtk pytest backend/tests/test_daily_data_integrity.py backend/tests/test_tushare_sync_engine.py -q -> 494 passed plus both skipped DEV tests passed separately on aistock_dev, 496 total. Direct regression red then green. Ruff, Python compilation and diff check passed. Fresh DEV replay 1262/1262 valid, both original dividend point zeros preserved, ordinary zero and stale proof refused. Historical 1713 published zero quotes identified 61 resets and 1652 continuations, no historical rewrite. Production only read, 8001 activation pending user restart."
+    ],
+    "validation_evidence_digest": "b7d91faf2148f6d3ea8df47f435a74edc1d6143cfba8567dc73bb6a4de254fc8"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "local_data"
   ],
@@ -172,6 +196,10 @@
     "fingerprint": "dd387011347192811654daa8",
     "source_event_id": "FE-20261214-dd3870113471"
   },
+  "validation_evidence": [
+    "python -m nox -s l0 -> passed",
+    "rtk pytest backend/tests/test_daily_data_integrity.py backend/tests/test_tushare_sync_engine.py -q -> 494 passed plus both skipped DEV tests passed separately on aistock_dev, 496 total. Direct regression red then green. Ruff, Python compilation and diff check passed. Fresh DEV replay 1262/1262 valid, both original dividend point zeros preserved, ordinary zero and stale proof refused. Historical 1713 published zero quotes identified 61 resets and 1652 continuations, no historical rewrite. Production only read, 8001 activation pending user restart."
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
