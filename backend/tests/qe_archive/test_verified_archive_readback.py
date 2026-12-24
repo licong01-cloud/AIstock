@@ -17,7 +17,10 @@ from zipfile import ZipFile
 import pytest
 
 from backend.services.qe_archive.archive_service import QEArchiveService
+from backend.services.qe_archive.event_capture import QEArchiveEventCapture
 from backend.services.qe_archive.ingest_history import record_ingest_history
+from backend.services.qe_archive.source_assembler import QEArchiveSourceAssembler
+from backend.services.qe_archive.worker_service import QEArchiveWorkerService
 from backend.services.qe_archive.models import canonical_json_dumps, sha256_json, to_record_dict
 from backend.services.qe_archive.payload_extractor import QEArchivePayloadExtractor
 from backend.services.qe_archive.realtime_ingestion import QEArchiveRealtimeIngestion
@@ -27,6 +30,7 @@ from backend.services.qe_archive.verified_readback import (
     HUB_ARCHIVE_SCHEMA,
     HubArchiveExportError,
     export_hub_readback,
+    assemble_hub_delivery,
     verify_committed_archive,
 )
 from backend.services.qe_archive.worker_service import _archive_report_to_worker_result
@@ -161,7 +165,7 @@ def test_committed_archive_rejects_a_changed_result(contaminate, error):
 
 
 
-def _add_hub_result(payload, factor_names):
+def _add_hub_result(payload, factor_names, *, suffix=""):
     identity = _locked_identity(factor_names[0])
     identity["factor_list"] = factor_names
     identity["factor_versions"] = {
@@ -173,8 +177,8 @@ def _add_hub_result(payload, factor_names):
         "node_id": "isolated-native-node",
         "stage": "RUNNING",
         "node_revision": 3,
-        "attempt_id": "isolated-native-attempt",
-        "job_id": "isolated-native-job",
+        "attempt_id": "isolated-native-attempt" + suffix,
+        "job_id": "isolated-native-job" + suffix,
     }
     source = {
         "task_id": payload["task_id"],
@@ -269,6 +273,37 @@ except Exception as exc:
     assert str(exc) == "ARCHIVE_EVIDENCE_UNVERIFIED"
 else:
     raise AssertionError("Hub accepted a mismatched content digest")
+
+# Exercise the pinned delivery gate against an isolated evidence ledger.
+# The in-memory view contains the Hub tables only and cannot dispatch.
+import sqlite3
+from backend.review_and_delivery import archive_delivery_status_on_conn
+connection = sqlite3.connect(":memory:")
+connection.row_factory = sqlite3.Row
+connection.executescript('''
+CREATE TABLE research_trees(tree_id,tree_kind);
+INSERT INTO research_trees VALUES ('test','RESEARCH');
+CREATE TABLE dispatch_attempts(attempt_id,node_id,target_role,stage,node_revision);
+CREATE TABLE node_progress_reports(node_id,attempt_id,job_ids_json);
+CREATE TABLE dispatch_events(event_id INTEGER PRIMARY KEY,node_id,event_type,payload_json);
+''')
+node.update(tree_id="test", contract={}, metrics={}, workflow_version=2, status="RUNNING")
+connection.execute("INSERT INTO dispatch_attempts VALUES (?,?,?,?,?)",
+                   (request.attempt_id,node["node_id"],"executor",request.stage,request.node_revision))
+connection.execute("INSERT INTO node_progress_reports VALUES (?,?,?)",
+                   (node["node_id"],request.attempt_id,json.dumps([receipt["job_id"],"absent-job"])))
+def gate():
+    return archive_delivery_status_on_conn(connection, node, {"experiment_output":"NO_EXPERIMENT_OUTPUT"})
+assert gate()["state"] == "ARCHIVE_PENDING"
+for kind, body in [("EXPERIMENT_ARCHIVE_DECLARED", data), ("EXPERIMENT_ARCHIVE_READBACK", verified)]:
+    connection.execute("INSERT INTO dispatch_events(node_id,event_type,payload_json) VALUES (?,?,?)",
+                       (node["node_id"],kind,json.dumps(body)))
+assert gate()["missing_job_ids"] == ["absent-job"]
+connection.execute("UPDATE node_progress_reports SET job_ids_json=?", (json.dumps([receipt["job_id"]]),))
+assert gate()["state"] == ("ARCHIVED_VERIFIED" if run["state"] == "SUCCEEDED" else "ARCHIVED_NON_SUCCESS")
+connection.execute("UPDATE dispatch_attempts SET node_revision=node_revision+1")
+assert gate()["state"] == "ARCHIVE_PENDING"
+connection.close()
 """
     env = {
         **os.environ,
@@ -291,7 +326,14 @@ else:
     assert process.returncode == 0, process.stderr
 
 
-def test_postgres_worker_readback_uses_the_exact_native_source(dev_conn_provider, tmp_path, monkeypatch):
+@pytest.mark.parametrize("status, state, archive_state", [
+    ("completed", "SUCCEEDED", "ARCHIVED_VERIFIED"),
+    ("failed", "FAILED", "FAILED_ARCHIVED"),
+    ("skipped", "SKIPPED", "SKIPPED_ARCHIVED"),
+])
+def test_postgres_worker_readback_uses_the_exact_native_source(
+    dev_conn_provider, tmp_path, monkeypatch, status, state, archive_state,
+):
     source_id = f"qe-archive-verify-dev-{uuid4().hex}"
 
     @contextmanager
@@ -306,7 +348,13 @@ def test_postgres_worker_readback_uses_the_exact_native_source(dev_conn_provider
     repository = QEArchiveRepository(connection_provider=committed_connection)
     service = QEArchiveService(repository=repository, resource_phase_service=object())
     payload = _completed_payload(source_id)
+    payload["status"] = status
+    if status != "completed":
+        payload["research_valid"] = False
     binding = _add_hub_result(payload, payload["config"]["factor_list"])
+    payload["hub_archive_evidence"]["result"]["state"] = state
+    if status != "completed":
+        payload["hub_archive_evidence"]["result"]["reason"] = "DEV terminal test event"
     preview = service.process_payload(payload)
     assert preview.extracted.config.config_capture_complete
     assert repository.get_committed_run_readback(preview.extracted.source) is None
@@ -316,6 +364,25 @@ def test_postgres_worker_readback_uses_the_exact_native_source(dev_conn_provider
         def disconnect(*args, **kwargs):
             raise ConnectionError("test interruption before archive commit")
 
+        if status != "completed":
+            event = service.process_payload(payload, dry_run=False)
+            assert event.stats["archive_state"] == archive_state
+            assert not event.stats["written"]
+            assert repository.get_committed_run_readback(preview.extracted.source) is None
+            replay = service.process_payload(payload, dry_run=False)
+            assert replay.stats["record_id"] == event.stats["record_id"]
+            with pytest.raises(ValueError, match="ARCHIVE_TERMINAL_EVIDENCE_MISSING"):
+                service.process_payload({**payload, "metrics": {"annualized_return": 1}}, dry_run=False)
+            late = deepcopy(payload)
+            late["hub_archive_evidence"]["result"]["reason"] = "changed reason"
+            with pytest.raises(ValueError, match="ARCHIVE_VERIFIED_RESULT_CONFLICT"):
+                service.process_payload(late, dry_run=False)
+            event_source = replace(preview.extracted.source, run_id=event.stats["record_id"])
+            export = export_hub_readback(repository, event_source, environment="DEV", **binding)
+            assert export["archive_readback"][0]["archive_state"] == archive_state
+            if repo_path := os.environ.get("AISTOCK_HUB_ARCHIVE_COMPAT_REPO"):
+                _verify_with_hub_pr42(export, tmp_path, repo_path)
+            return
         with monkeypatch.context() as cut:
             cut.setattr(QEArchiveRepository, "replace_raw_payloads", disconnect)
             with pytest.raises(ConnectionError, match="test interruption"):
@@ -327,7 +394,7 @@ def test_postgres_worker_readback_uses_the_exact_native_source(dev_conn_provider
         assert first.run_id == second.run_id == preview.run_id
         committed = repository.get_committed_run_readback(second.extracted.source)
         verification = verify_committed_archive(second.extracted, committed)
-        assert verification["archive_state"] == "ARCHIVED_VERIFIED"
+        assert verification["archive_state"] == archive_state
         history_id = record_ingest_history(
             source_system=second.extracted.source.source_system,
             source_type=second.extracted.source.source_type,
@@ -340,6 +407,20 @@ def test_postgres_worker_readback_uses_the_exact_native_source(dev_conn_provider
             stats={"quality": verification},
         )
         assert service.process_payload(payload, dry_run=False).stats["reused_verified_archive"]
+        capture = QEArchiveEventCapture(repository=repository, enabled=True)
+        assert capture.enqueue_research_result({"experiment_output": "NO_EXPERIMENT_OUTPUT"})["inserted"] is False
+        with pytest.raises(ValueError, match="FALSE_EXEMPTION"):
+            capture.enqueue_research_result({"experiment_output": "NO_EXPERIMENT_OUTPUT", "job_ids": ["a"]})
+        with monkeypatch.context() as isolated:
+            # Call the registered handler directly. Never claim another DEV user's event.
+            isolated.setattr(repository, "insert_outbox_event", lambda event: captured.append(event) or True)
+            captured = []
+            response = capture.enqueue_research_result(payload)
+            assert response["inserted"] and "archive_state" not in response
+            worker = QEArchiveWorkerService(repository=repository, enabled=False)
+            verdict = worker._handle_research_result(captured[0])
+            assert verdict.success, verdict.error
+            assert verdict.run_id == second.run_id
         changed = {**payload, "metrics": {"annualized_return": 0.20}}
         with pytest.raises(ValueError, match="ARCHIVE_VERIFIED_RESULT_CONFLICT"):
             service.process_payload(changed, dry_run=False)
@@ -349,17 +430,79 @@ def test_postgres_worker_readback_uses_the_exact_native_source(dev_conn_provider
         assert any(row["value_num"] == -0.13 for row in committed["metrics"])
         export = export_hub_readback(repository, second.extracted.source, environment="DEV", **binding)
         assert export["experiment_runs"][0]["metrics"]["annualized_return"] == -0.13
+        assert export["archive_readback"][0]["archive_state"] == archive_state
         with pytest.raises(HubArchiveExportError, match="ARCHIVE_ENVIRONMENT_MISMATCH"):
             export_hub_readback(repository, second.extracted.source, environment="PRODUCTION", **binding)
         with pytest.raises(HubArchiveExportError, match="ARCHIVE_ORIGINAL_RESULT_MISMATCH"):
             export_hub_readback(
                 repository, second.extracted.source, environment="DEV", **{**binding, "node_revision": 2},
             )
+        scope = dict(attempt_id=binding["attempt_id"], stage=binding["stage"],
+                     node_revision=binding["node_revision"], node_id=binding["node_id"], environment="DEV")
+        jobs = [binding["job_id"]]
+        assert assemble_hub_delivery([export], expected_jobs=jobs, **scope) == export
+        for candidates, expected, error in [
+            ([export], [*jobs, "missing"], "JOB_MAPPING"),
+            ([export, export], [*jobs, "missing"], "JOB_MAPPING"),
+            ([export], [], "JOB_MAPPING"),
+            ([], jobs, "JOB_MAPPING"),
+        ]:
+            with pytest.raises(HubArchiveExportError, match=error):
+                assemble_hub_delivery(candidates, expected_jobs=expected, **scope)
+        with pytest.raises(HubArchiveExportError, match="AMBIGUOUS"):
+            assemble_hub_delivery([export], expected_jobs=jobs, legacy_blocked_ids=["a", "b"], **scope)
+        with pytest.raises(HubArchiveExportError, match="SCOPE"):
+            assemble_hub_delivery([export], expected_jobs=jobs, **{**scope, "node_revision": 1})
+        with pytest.raises(HubArchiveExportError, match="SCOPE"):
+            assemble_hub_delivery([export], expected_jobs=jobs, **{**scope, "environment": "PRODUCTION"})
+        damaged = deepcopy(export)
+        damaged["objects"][export["archive_readback"][0]["readback_sha256"]]["metrics"] = {}
+        with pytest.raises(HubArchiveExportError, match="DIGEST"):
+            assemble_hub_delivery([damaged], expected_jobs=jobs, **scope)
+        alias_id = source_id + "-ref"
+        alias = _completed_payload(alias_id)
+        alias["task_id"] += "-ref"
+        alias_binding = _add_hub_result(alias, alias["config"]["factor_list"], suffix="-ref")
+        sealed = alias["hub_archive_evidence"]
+        sealed["duplicate_check"]["state"] = sealed["warehouse"]["state"] = "EXACT_REUSE"
+        sealed["reuse_ref"] = {
+            "record_id": second.run_id, "source_system": second.extracted.source.source_system,
+            "source_type": second.extracted.source.source_type, "source_id": source_id,
+            "result_sha256": export["experiment_runs"][0]["result_sha256"],
+        }
+        invalid = deepcopy(alias)
+        invalid["hub_archive_evidence"]["reuse_ref"]["result_sha256"] = "0" * 64
+        with pytest.raises(HubArchiveExportError, match="REUSE_OWNER_MISMATCH"):
+            service.process_payload(invalid, dry_run=False)
+        reference = service.process_payload(alias, dry_run=False)
+        ref_source = replace(reference.extracted.source, run_id=reference.stats["record_id"])
+        assert repository.get_committed_run_readback(reference.extracted.source) is None
+        linked = export_hub_readback(repository, ref_source, environment="DEV", **alias_binding)
+        ref_body = linked["objects"][linked["archive_readback"][0]["readback_sha256"]]
+        assert ref_body["reuse_ref"]["source"] == export["experiment_runs"][0]["source"]
+        assert ref_body["source"]["task_id"] == alias["task_id"]
         if repo_path := os.environ.get("AISTOCK_HUB_ARCHIVE_COMPAT_REPO"):
             _verify_with_hub_pr42(export, tmp_path, repo_path)
+            reuse_dir = tmp_path / "reference"
+            reuse_dir.mkdir()
+            _verify_with_hub_pr42(linked, reuse_dir, repo_path)
     finally:
         with committed_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM qe_archive.ingest_history WHERE history_id=%s AND source_id=%s",
+                (repository.terminal_history_id(preview.extracted.source), source_id),
+            )
+            if status == "completed":
+                ref_source = replace(preview.extracted.source, source_id=source_id + "-ref")
+                cur.execute(
+                    "DELETE FROM qe_archive.ingest_history WHERE history_id=%s AND source_id=%s",
+                    (repository.terminal_history_id(ref_source), ref_source.source_id),
+                )
             if history_id:
+                cur.execute(
+                    "DELETE FROM qe_archive.ingest_history WHERE run_id=%s AND source_id=%s",
+                    (preview.run_id, source_id),
+                )
                 cur.execute(
                     "DELETE FROM qe_archive.ingest_history WHERE history_id = %s AND source_id = %s",
                     (history_id, source_id),
@@ -368,6 +511,18 @@ def test_postgres_worker_readback_uses_the_exact_native_source(dev_conn_provider
                 "DELETE FROM qe_archive.run WHERE run_id = %s AND experiment_id = %s",
                 (preview.run_id, source_id),
             )
+
+def test_loop_keeps_linked_execution_columns_and_rejects_stale_parent_fallback():
+    loop = {"loop_id": "testLoop1", "task_id": "test", "experiment_id": "linked", "config_json": {}}
+    linked = {"experiment_id": "linked", "factor_names": ["second", "first"],
+              "data_split": {"backtest_start": "2025-02-11", "backtest_end": "2025-02-28"}}
+    task = {"task_id": "test", "base_factor_names": ["stale"]}
+    built = QEArchiveSourceAssembler.build_loop_payload(loop, task, linked)
+    assert built["factor_list"] == ["second", "first"]
+    assert built["config"]["data_split"] == linked["data_split"]
+    loop["config_json"] = {"factor_list": []}
+    assert QEArchiveSourceAssembler.build_loop_payload(loop, task, linked)["factor_list"] == []
+
 
 def _locked_identity(factor):
     return {
@@ -383,6 +538,16 @@ def _locked_identity(factor):
         "account": {"rule_version": "account-v1", "starting_cash": 10000},
         "execution": {"algorithm": "TWAP", "version": "engine-v3", "interval_minutes": 5},
     }
+
+
+def test_unversioned_recipe_is_not_admitted_as_distinct_or_reusable():
+    decision = QERunRegistry._check_single_archive_identity(None, None, {}, [])
+    assert decision["state"] == "IDENTITY_INCOMPLETE"
+    assert "factor_list" in decision["missing_identity"]
+    with pytest.raises(QERunRegistryError, match="model.seed"):
+        QERunRegistry._check_single_archive_identity(
+            None, None, {IDENTITY_PARAM: _locked_identity("f"), "random_seed": 812}, ["f"],
+        )
 
 
 def test_recipe_identity_survives_seed_change_but_experiment_identity_does_not():
@@ -430,7 +595,7 @@ def test_postgres_single_admission_serializes_same_identity_across_request_ids(d
                 experiment_name="archive admission test",
                 workspace_path=None,
                 factor_names=[replay_key],
-                model_id="LGBModel",
+                model_id=spec["model"]["id"],
                 strategy_id=None,
                 data_split={},
                 custom_params={QE_RUN_REGISTRATION_PARAM: {"purpose": "validation"}, IDENTITY_PARAM: spec},

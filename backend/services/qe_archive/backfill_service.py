@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Mapping, Sequence
 
 from .archive_service import QEArchiveService
+from .archive_service import is_reference_or_terminal
 from .asset_lifecycle import QEValueClass, classify_qe_result
 from .bootstrap_marker import REBOOTSTRAP_CONFIRM_TEXT, assert_can_broad_backfill, mark_bootstrap
 from .handlers.multi_alpha_combine_archive_handler import MultiAlphaCombineArchiveHandler
@@ -480,6 +481,14 @@ class QEArchiveBackfillService:
         )
         return self.process_backfill(options)
 
+    def archive_research_result(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Resume only persistence against the immutable outbox copy, including native research."""
+        item = self._process_candidate(
+            {"event_type": "qe.research.result", "payload": payload},
+            write=True, options=QEArchiveBackfillOptions(write=True, confirm_write=WRITE_CONFIRM_TEXT),
+        )
+        return {"results": [item], **_result_counts([item])}
+
     def archive_multi_alpha_combine_completed(
         self,
         *,
@@ -700,6 +709,10 @@ class QEArchiveBackfillService:
             runtime_config=payload.get("config") if isinstance(payload.get("config"), Mapping) else {},
         )
         preliminary_lifecycle = classify_qe_result(payload)
+        if write and is_reference_or_terminal(payload):
+            terminal = self._archive_service.process_payload(payload, event_type=event_type, dry_run=False)
+            return {"run_id": None, "dry_run": False, "event_type": event_type, "source_id": source_id,
+                    "stats": terminal.stats, "archive_state": terminal.stats["archive_state"]}
         if write and not decision.should_archive and not preliminary_lifecycle.archive_eligible:
             skip_id = record_policy_skip(
                 decision,

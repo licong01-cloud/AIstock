@@ -135,6 +135,115 @@ class HubArchiveExportError(ValueError):
     """The persisted result cannot be presented as Hub delivery evidence."""
 
 
+def assemble_hub_delivery(
+    exports: Sequence[Mapping[str, Any]], *, expected_jobs: Sequence[str], attempt_id: str,
+    stage: str, node_revision: int, node_id: str, environment: str,
+    legacy_blocked_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Validate a complete declaration against the job inventory frozen before export."""
+    if len(set(legacy_blocked_ids)) > 1:
+        raise HubArchiveExportError("ARCHIVE_AMBIGUOUS_BLOCKED_RECEIPTS")
+    jobs = set(expected_jobs)
+    if not jobs or len(jobs) != len(expected_jobs) or len(exports) != len(jobs):
+        raise HubArchiveExportError("ARCHIVE_JOB_MAPPING_CONFLICT")
+    scope = {"attempt_id": attempt_id, "stage": stage, "node_revision": node_revision}
+    expected = {"node_id": node_id, "stage": stage, "node_revision": node_revision,
+                "schema_version": HUB_ARCHIVE_SCHEMA}
+    objects = {}
+    runs = []
+    receipts = []
+    for bundle in exports:
+        if any(bundle.get(key) != value for key, value in scope.items()):
+            raise HubArchiveExportError("ARCHIVE_SCOPE_MISMATCH")
+        if len(bundle.get("experiment_runs", [])) != 1 or len(bundle.get("archive_readback", [])) != 1:
+            raise HubArchiveExportError("ARCHIVE_JOB_MAPPING_CONFLICT")
+        run = bundle["experiment_runs"][0]
+        receipt = bundle["archive_readback"][0]
+        job = receipt.get("job_id")
+        if job not in jobs or run["source"].get("job_id") != job or run["source"].get("attempt_id") != attempt_id:
+            raise HubArchiveExportError("ARCHIVE_JOB_MAPPING_CONFLICT")
+        jobs.remove(job)
+        archive_state = {"SUCCEEDED": "ARCHIVED_VERIFIED", "FAILED": "FAILED_ARCHIVED",
+                         "SKIPPED": "SKIPPED_ARCHIVED"}.get(run.get("state"))
+        if not archive_state or receipt.get("archive_state") != archive_state:
+            raise HubArchiveExportError("ARCHIVE_RESULT_STATE_MISMATCH")
+        evidence = bundle["objects"]
+        references = {
+            run["result_sha256"]: "EXPERIMENT_RESULT",
+            receipt["readback_sha256"]: "EXPERIMENT_ARCHIVE_READBACK",
+            receipt["duplicate_check"]["warehouse_ref"]: "EXPERIMENT_DUPLICATE_CHECK",
+            receipt["duplicate_check"]["in_flight_ref"]: "EXPERIMENT_DUPLICATE_CHECK",
+        }
+        for ref, kind in references.items():
+            body = evidence.get(ref)
+            if not body or sha256_json(body) != ref or body.get("type") != kind:
+                raise HubArchiveExportError("ARCHIVE_DIGEST_MISMATCH")
+            objects[ref] = body
+        original = evidence[run["result_sha256"]]
+        proof = evidence[receipt["readback_sha256"]]
+        if (
+            proof.get("environment") != environment
+            or any(obj.get(k) != v for obj in (original, proof) for k, v in expected.items())
+            or any(original.get(k) != run[k] for k in ("source", "state", "metrics"))
+            or any(proof.get(k) != v for k, v in run.items())
+            or any(proof.get(k) != v for k, v in receipt.items() if k not in {"readback_sha256", "job_id"})
+        ):
+            raise HubArchiveExportError("ARCHIVE_SCOPE_MISMATCH")
+        runs.append(run)
+        receipts.append(receipt)
+    return {**scope, "experiment_runs": runs, "archive_readback": receipts, "objects": objects}
+
+
+def verify_reuse_owner(
+    repository: QEArchiveRepository, raw: Mapping[str, Any], source: RunSourceRecord, environment: str | None = None,
+) -> dict[str, Any]:
+    """A reference owns only its binding. Metrics, semantic identity and digests belong to the original."""
+    sealed = raw["hub_archive_evidence"]
+    ref = sealed.get("reuse_ref")
+    if not isinstance(ref, Mapping) or not all(
+        ref.get(key) for key in ("record_id", "source_system", "source_type", "source_id", "result_sha256")
+    ):
+        raise HubArchiveExportError("ARCHIVE_REUSE_OWNER_READBACK_REQUIRED")
+    owner = RunSourceRecord(ref["record_id"], ref["source_system"], ref["source_type"],
+                            ref["source_id"], ref.get("source_sub_id"))
+    if owner.run_id == source.run_id or owner.run_id == repository.terminal_history_id(owner):
+        raise HubArchiveExportError("ARCHIVE_REUSE_OWNER_READBACK_REQUIRED")
+    committed = repository.get_committed_run_readback(owner)
+    if not committed or not committed["research_valid"] or not committed["config_capture_complete"]:
+        raise HubArchiveExportError("ARCHIVE_REUSE_OWNER_UNVERIFIED")
+    owner_env = {"aistock": "PRODUCTION", "aistock_dev": "DEV"}.get(committed["database_name"])
+    if not owner_env or (environment and owner_env != environment):
+        raise HubArchiveExportError("ARCHIVE_ENVIRONMENT_MISMATCH")
+    original = next((row["payload_json"] for row in committed["raw_payloads"]
+                     if row["payload_type"] == "qe_completion_payload"), {})
+    original_result = original.get("hub_archive_evidence", {}).get("result", {})
+    if (
+        original_result.get("state") != "SUCCEEDED" or original_result.get("metrics") != raw["metrics"]
+        or ref["result_sha256"] != sha256_json(original_result)
+        or raw["task_id"] == committed["task_id"]
+        or (source.source_system, source.source_id, source.source_sub_id)
+        == (owner.source_system, owner.source_id, owner.source_sub_id)
+    ):
+        raise HubArchiveExportError("ARCHIVE_REUSE_OWNER_MISMATCH")
+    owner_export = export_hub_readback(
+        repository, owner, node_id=original_result["node_id"], stage=original_result["stage"],
+        node_revision=original_result["node_revision"], attempt_id=original_result["source"]["attempt_id"],
+        job_id=original_result["source"]["job_id"], environment=owner_env,
+    )
+    checked = owner_export["archive_readback"][0]["duplicate_check"]
+    target = QEArchivePayloadExtractor().extract(raw)
+    signature = parse_identity((target.config.runtime_flags or {}).get(IDENTITY_PARAM) or {})
+    if (
+        signature.missing or signature.experiment_sha256 != checked["identity_sha256"]
+        or signature.experiment_sha256 != sealed["duplicate_check"]["identity_sha256"]
+        or checked["factor_list"] != target.config.factor_list
+        or sha256_json(original_result) != owner_export["experiment_runs"][0]["result_sha256"]
+    ):
+        raise HubArchiveExportError("ARCHIVE_REUSE_IDENTITY_MISMATCH")
+    return {"record_id": owner.run_id, "source": original_result["source"],
+            "result_sha256": ref["result_sha256"], "identity_sha256": signature.experiment_sha256}
+
+
 def export_hub_readback(
     repository: QEArchiveRepository,
     source: RunSourceRecord,
@@ -149,8 +258,17 @@ def export_hub_readback(
     """Export content-addressed objects from an independent read of the persisted run."""
 
     observed = repository.get_committed_run_readback(source)
+    if observed is None and source.run_id == repository.terminal_history_id(source):
+        observed = repository.get_terminal_event(source)
     if observed is None:
         raise HubArchiveExportError("ARCHIVE_SOURCE_MAPPING_MISSING")
+    terminal = "record_id" in observed
+    state = {"completed": "SUCCEEDED", "succeeded": "SUCCEEDED", "success": "SUCCEEDED",
+             "failed": "FAILED", "skipped": "SKIPPED", "cancelled": "FAILED", "canceled": "FAILED",
+             "timeout": "FAILED", "interrupted": "FAILED"}.get(observed["status"])
+    is_reference = terminal and state == "SUCCEEDED"
+    if state is None or (not terminal and state != "SUCCEEDED"):
+        raise HubArchiveExportError("ARCHIVE_RESULT_STATE_MISMATCH")
     database_environment = {"aistock": "PRODUCTION", "aistock_dev": "DEV"}.get(observed["database_name"])
     if database_environment is None or database_environment != environment:
         raise HubArchiveExportError("ARCHIVE_ENVIRONMENT_MISMATCH")
@@ -166,6 +284,8 @@ def export_hub_readback(
     result = sealed.get("result")
     if not isinstance(result, Mapping):
         raise HubArchiveExportError("ARCHIVE_ORIGINAL_RESULT_MISSING")
+    if terminal and not is_reference and not str(result.get("reason") or "").strip():
+        raise HubArchiveExportError("ARCHIVE_NON_SUCCESS_REASON_REQUIRED")
     expected_source = {
         "task_id": observed["task_id"],
         "attempt_id": attempt_id,
@@ -183,7 +303,7 @@ def export_hub_readback(
         "stage": stage,
         "node_revision": node_revision,
         "source": expected_source,
-        "state": "SUCCEEDED",
+        "state": state,
     }
     if any(result.get(key) != value for key, value in expected_result.items()):
         raise HubArchiveExportError("ARCHIVE_ORIGINAL_RESULT_MISMATCH")
@@ -198,12 +318,18 @@ def export_hub_readback(
 
     extracted = QEArchivePayloadExtractor().extract(
         raw,
-        event_type=observed["source_metadata"].get("event_type"),
+        event_type=observed.get("source_metadata", {}).get("event_type"),
         source_system=source.source_system,
         source_id=source.source_id,
         source_sub_id=source.source_sub_id,
     )
-    if extracted.run.run_id != source.run_id or not verify_committed_archive(extracted, observed)["passed"]:
+    if terminal and repository.terminal_history_id(extracted.source) != source.run_id:
+        raise HubArchiveExportError("ARCHIVE_SOURCE_MAPPING_MISSING")
+    if not terminal and (
+        extracted.run.run_id != source.run_id
+        or not verify_committed_archive(extracted, observed)["passed"]
+        or repository.get_verified_readback_sha256(source.run_id) != committed_readback_sha256(observed)
+    ):
         raise HubArchiveExportError("ARCHIVE_READBACK_UNVERIFIED")
 
     duplicate_check = sealed.get("duplicate_check")
@@ -215,14 +341,21 @@ def export_hub_readback(
 
     objects: dict[str, dict[str, Any]] = {}
     check = {field: duplicate_check[field] for field in fields}
-    if check["factor_list"] != observed["factor_list"]:
+    if check["factor_list"] != (extracted.config.factor_list if terminal else observed["factor_list"]):
         raise HubArchiveExportError("ARCHIVE_DUPLICATE_EVIDENCE_MISMATCH")
     raw_identity = (extracted.config.runtime_flags or {}).get(IDENTITY_PARAM)
     identity = parse_identity(raw_identity if isinstance(raw_identity, Mapping) else {})
     if check["identity_sha256"] != identity.experiment_sha256:
         raise HubArchiveExportError("ARCHIVE_DUPLICATE_IDENTITY_UNVERIFIED")
-    if check["state"] == "EXACT_REUSE":
+    reuse_ref = None
+    if is_reference != (check["state"] == "EXACT_REUSE"):
         raise HubArchiveExportError("ARCHIVE_REUSE_OWNER_READBACK_REQUIRED")
+    if is_reference:
+        reuse_ref = verify_reuse_owner(repository, raw, source, database_environment)
+    if check["state"] == "NOT_APPLICABLE" and not (
+        raw.get("experiment_kind") in {"evidence", "preflight", "grouping", "analysis"} and not check["factor_list"]
+    ):
+        raise HubArchiveExportError("ARCHIVE_FALSE_EXEMPTION")
     if check["state"] in {"DISTINCT", "NEAR_MATCH"} and identity.missing:
         raise HubArchiveExportError("ARCHIVE_DUPLICATE_IDENTITY_UNVERIFIED")
 
@@ -257,9 +390,9 @@ def export_hub_readback(
     receipt = {
         "job_id": job_id,
         "warehouse": "qe_archive",
-        "record_type": "run",
-        "record_id": source.run_id,
-        "archive_state": "ARCHIVED_VERIFIED",
+        "record_type": "reuse_reference" if is_reference else "ingest_history" if terminal else "run",
+        "record_id": observed["record_id"] if terminal else source.run_id,
+        "archive_state": "ARCHIVED_VERIFIED" if state == "SUCCEEDED" else f"{state}_ARCHIVED",
         "duplicate_check": check,
     }
     readback = {
@@ -270,7 +403,7 @@ def export_hub_readback(
         "node_revision": node_revision,
         "environment": database_environment,
         "observed_at": observed["observed_at"].isoformat(),
-        "reuse_ref": None,
+        "reuse_ref": reuse_ref,
         **{key: value for key, value in receipt.items() if key != "job_id"},
         **declaration,
     }

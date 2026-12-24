@@ -15,7 +15,11 @@
     "backend/services/qe_archive/verified_readback.py",
     "tests/aistock_validation/bugs/20261224_BUG-2338-qe-archive-semantic-duplicate-admission-and-verified-terminal-readback.json",
     "backend/tests/test_qe_archive_repository_static.py",
-    "backend/services/qe_archive/semantic_identity.py"
+    "backend/services/qe_archive/semantic_identity.py",
+    "backend/services/multi_alpha/durable_repository.py",
+    "backend/services/multi_alpha/durable_submission.py",
+    "backend/tests/qe_archive/test_multi_alpha_archive_admission.py",
+    "backend/services/qe_archive/event_capture.py"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2338",
@@ -43,7 +47,8 @@
     "added_files": [
       "backend/tests/qe_archive/test_verified_archive_readback.py",
       "backend/services/qe_archive/verified_readback.py",
-      "backend/services/qe_archive/semantic_identity.py"
+      "backend/services/qe_archive/semantic_identity.py",
+      "backend/tests/qe_archive/test_multi_alpha_archive_admission.py"
     ],
     "changed_files": [
       "backend/services/qe_archive/archive_service.py",
@@ -56,7 +61,10 @@
       "backend/services/quantevolver/qe_run_registry.py",
       "backend/routers/qe_archive.py",
       "backend/mcp/modules/qe_archive.py",
-      "backend/tests/test_qe_archive_repository_static.py"
+      "backend/tests/test_qe_archive_repository_static.py",
+      "backend/services/multi_alpha/durable_repository.py",
+      "backend/services/multi_alpha/durable_submission.py",
+      "backend/services/qe_archive/event_capture.py"
     ],
     "changed_files_source": "planned_intake",
     "ownership": {
@@ -245,7 +253,11 @@
       "backend/tests/qe_archive/test_verified_archive_readback.py",
       "backend/services/qe_archive/verified_readback.py",
       "backend/tests/test_qe_archive_repository_static.py",
-      "backend/services/qe_archive/semantic_identity.py"
+      "backend/services/qe_archive/semantic_identity.py",
+      "backend/services/multi_alpha/durable_repository.py",
+      "backend/services/multi_alpha/durable_submission.py",
+      "backend/tests/qe_archive/test_multi_alpha_archive_admission.py",
+      "backend/services/qe_archive/event_capture.py"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
@@ -262,7 +274,11 @@
       "backend/tests/qe_archive/test_verified_archive_readback.py",
       "backend/services/qe_archive/verified_readback.py",
       "backend/tests/test_qe_archive_repository_static.py",
-      "backend/services/qe_archive/semantic_identity.py"
+      "backend/services/qe_archive/semantic_identity.py",
+      "backend/services/multi_alpha/durable_repository.py",
+      "backend/services/multi_alpha/durable_submission.py",
+      "backend/tests/qe_archive/test_multi_alpha_archive_admission.py",
+      "backend/services/qe_archive/event_capture.py"
     ]
   },
   "first_seen_at": "2026-12-24T07:44:42.495873Z",

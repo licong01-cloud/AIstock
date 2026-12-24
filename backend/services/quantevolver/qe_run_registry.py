@@ -382,15 +382,35 @@ class QERunRegistry:
 
 
     @staticmethod
-    def _check_single_archive_identity(conn, cur, custom_params, factor_names):
+    def _check_single_archive_identity(conn, cur, custom_params, factor_names, *, model_id=None, data_split=None):
         from contextlib import nullcontext
 
         from backend.services.qe_archive.repository import QEArchiveRepository
         from backend.services.qe_archive.semantic_identity import IDENTITY_PARAM, parse_identity
 
         if IDENTITY_PARAM not in custom_params:
-            return None
+            missing = ["factor_versions", "pit", "account", "execution", "model.version"]
+            if not factor_names:
+                missing.append("factor_list")
+            decision = {"state": "IDENTITY_INCOMPLETE", "missing_identity": missing}
+            if custom_params.get("hub_archive_evidence") or custom_params.get("external_job_id"):
+                raise QERunRegistryError("qe_experiment_identity_incomplete", json.dumps(decision))
+            return decision
         spec = _mapping(custom_params[IDENTITY_PARAM])
+        model = _mapping(spec.get("model"))
+        dates = _mapping(spec.get("dates"))
+        split = _mapping(data_split)
+        seed = custom_params.get("random_seed", custom_params.get("seed"))
+        actual = {
+            "model.id": (model_id, model.get("id")),
+            "model.seed": (seed, model.get("seed")),
+            "dates.start": (split.get("backtest_start") or split.get("test_start"), dates.get("start")),
+            "dates.end": (split.get("backtest_end") or split.get("test_end"), dates.get("end")),
+            "execution.algorithm": (custom_params.get("execution_algo"), _mapping(spec.get("execution")).get("algorithm")),
+        }
+        conflicts = [key for key, (value, declared) in actual.items() if value is not None and value != declared]
+        if conflicts:
+            raise QERunRegistryError("qe_experiment_identity_incomplete", ", ".join(conflicts))
         identity = parse_identity(spec)
         if identity.missing or spec.get("factor_list") != list(factor_names):
             missing = list(identity.missing) or ["factor_list"]
@@ -432,7 +452,7 @@ class QERunRegistry:
         with self._transaction() as conn:
             with conn.cursor() as cur:
                 duplicate_check = self._check_single_archive_identity(
-                    conn, cur, _mapping(custom_params), factor_names,
+                    conn, cur, _mapping(custom_params), factor_names, model_id=model_id, data_split=data_split,
                 )
                 cur.execute(
                     """
@@ -461,7 +481,7 @@ class QERunRegistry:
                         model_id,
                         strategy_id,
                         json.dumps(dict(data_split or {})),
-                        json.dumps(dict(custom_params or {})),
+                        json.dumps({**dict(custom_params or {}), "_qe_archive_admission": duplicate_check}),
                         workspace_path,
                         evolution_goal,
                         json.dumps(dict(llm_hypothesis)) if llm_hypothesis else None,
@@ -572,6 +592,25 @@ class QERunRegistry:
                         "qe_run_task_reservation_missing",
                         f"evolution task {task_id} is not durable",
                     )
+                from backend.services.qe_archive.semantic_identity import IDENTITY_PARAM, parse_identity
+
+                # Acquire the batch in a deterministic order even if planners reverse two loops.
+                admissions = {}
+                for planned in planned_loops:
+                    config = dict(planned.config or {})
+                    flags = _mapping(config.get("runtime_flags") or config.get("custom_params"))
+                    if IDENTITY_PARAM not in config and IDENTITY_PARAM not in flags:
+                        continue
+                    spec = _mapping(config.get(IDENTITY_PARAM, flags.get(IDENTITY_PARAM)))
+                    digest = parse_identity(spec).experiment_sha256
+                    if digest in admissions:
+                        raise QERunRegistryError("qe_experiment_semantic_duplicate", "duplicate planned loop")
+                    names = config.get("factor_list") or config.get("factor_names") or _factor_names(parent_row[0])
+                    admissions[digest] = (planned.loop_index, spec, names)
+                loop_identities = {}
+                for _, (index, spec, names) in sorted(admissions.items(), key=lambda item: item[0] or ""):
+                    self._check_single_archive_identity(conn, cur, {IDENTITY_PARAM: spec}, names)
+                    loop_identities[index] = spec
                 expected_loops: dict[int, tuple[dict[str, Any], str, str]] = {}
                 for planned in planned_loops:
                     if planned.loop_index < 1:
@@ -592,6 +631,8 @@ class QERunRegistry:
                         task_id=task_id,
                         loop_index=planned.loop_index,
                     )
+                    if planned.loop_index in loop_identities:
+                        loop_config[IDENTITY_PARAM] = loop_identities[planned.loop_index]
                     expected_loops[planned.loop_index] = (
                         _mapping(loop_config.get(QE_RUN_REGISTRATION_PARAM)),
                         str(planned.node_id or ""),
@@ -706,6 +747,9 @@ class QERunRegistry:
         )
         with self._transaction() as conn:
             with conn.cursor() as cur:
+                self._check_single_archive_identity(
+                    conn, cur, _mapping(custom_params), factor_names, model_id=model_id, data_split=data_split,
+                )
                 cur.execute(
                     """
                     INSERT INTO qe_experiments

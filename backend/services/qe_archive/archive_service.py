@@ -27,6 +27,7 @@ from .payload_extractor import ExtractedArchivePayload, QEArchivePayloadExtracto
 from .repository import QEArchiveRepository
 from .verified_readback import verify_committed_archive
 from .asset_lifecycle import (
+    FAILURE_STATUSES,
     QEAssetStatus,
     QEWarehouseStatus,
     attach_lifecycle,
@@ -53,6 +54,15 @@ class ArchivePayloadResult:
     dry_run: bool
     stats: dict[str, Any]
     extracted: ExtractedArchivePayload
+
+
+def is_reference_or_terminal(payload: Mapping[str, Any]) -> bool:
+    evidence = payload.get("hub_archive_evidence")
+    if not isinstance(evidence, Mapping) or not evidence:
+        return False
+    return payload.get("status") in FAILURE_STATUSES | {"skipped"} or (
+        payload.get("status") == "completed" and bool(evidence.get("reuse_ref"))
+    )
 
 
 class QEArchiveService:
@@ -149,6 +159,30 @@ class QEArchiveService:
         )
 
         if not dry_run:
+            if is_reference_or_terminal(payload) and payload.get("status") == "completed":
+                from .verified_readback import verify_reuse_owner
+
+                verify_reuse_owner(self._repository, payload, extracted.source)
+                key = self._repository.persist_terminal_event(extracted.source, payload)
+                stats.update(written=False, record_id=key, record_type="reuse_reference",
+                             archive_state="ARCHIVED_VERIFIED")
+                return ArchivePayloadResult(extracted.run.run_id, False, stats, extracted)
+            if is_reference_or_terminal(payload):
+                evidence = payload["hub_archive_evidence"]
+                result = evidence.get("result") if isinstance(evidence, Mapping) else None
+                expected_state = "SKIPPED" if payload["status"] == "skipped" else "FAILED"
+                if (
+                    not payload.get("task_id") or not isinstance(payload.get("metrics"), Mapping)
+                    or not isinstance(result, Mapping) or result.get("state") != expected_state
+                    or result.get("metrics") != payload["metrics"] or not str(result.get("reason") or "").strip()
+                    or result.get("source", {}).get("source_id") != extracted.source.source_id
+                    or result.get("source", {}).get("task_id") != payload["task_id"]
+                ):
+                    raise ValueError("ARCHIVE_TERMINAL_EVIDENCE_MISSING")
+                key = self._repository.persist_terminal_event(extracted.source, payload)
+                stats.update(written=False, record_id=key, record_type="ingest_history",
+                             archive_state=f"{expected_state}_ARCHIVED")
+                return ArchivePayloadResult(extracted.run.run_id, False, stats, extracted)
             if not lifecycle.archive_eligible:
                 stats["written"] = False
                 stats["not_eligible"] = True
@@ -496,7 +530,9 @@ class QEArchiveService:
                         return False
                     raise ValueError(f"ARCHIVE_VERIFIED_RESULT_CONFLICT: {extracted.run.run_id}")
             run_id = repo.upsert_run(extracted.run)
-            repo.upsert_run_source(extracted.source)
+            repo.upsert_run_source(replace(
+                extracted.source, metadata={**(extracted.source.metadata or {}), "requires_verified_readback": True},
+            ) if isinstance(repo, QEArchiveRepository) else extracted.source)
             repo.upsert_run_config(extracted.config)
             repo.upsert_reproducibility_manifest(extracted.reproducibility_manifest)
             repo.upsert_artifact_manifest(run_id, extracted.artifact_manifest, replace_existing=True)

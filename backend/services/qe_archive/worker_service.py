@@ -20,6 +20,7 @@ WORKER_CONFIRM_TEXT = "QE_ARCHIVE_WORKER_RUN"
 SUPPORTED_WORKER_EVENT_TYPES = (
     "qe.loop.completed",
     "qe.experiment.completed",
+    "qe.research.result",
     MULTI_ALPHA_COMBINE_EVENT_TYPE,
 )
 
@@ -49,10 +50,19 @@ class QEArchiveWorkerService:
             handlers={
                 "qe.loop.completed": self._handle_loop_completed,
                 "qe.experiment.completed": self._handle_experiment_completed,
+                "qe.research.result": self._handle_research_result,
                 MULTI_ALPHA_COMBINE_EVENT_TYPE: archive_handler_adapter(self._multi_alpha_handler),
             },
         )
         return _worker_result_to_dict(worker.run_once(limit=limit))
+
+    def _handle_research_result(self, event: ClaimedOutboxEvent) -> ArchiveWorkerEventResult:
+        payload = _payload_dict(event.payload)
+        if (payload.get("source_system"), payload.get("source_id"), payload.get("source_sub_id")) != (
+            event.source_system, event.source_id, event.source_sub_id,
+        ) or not payload.get("hub_archive_evidence"):
+            return ArchiveWorkerEventResult(success=False, error="ARCHIVE_SOURCE_MAPPING_MISSING")
+        return _archive_report_to_worker_result(self._backfill_service.archive_research_result(payload))
 
     def _handle_loop_completed(self, event: ClaimedOutboxEvent) -> ArchiveWorkerEventResult:
         payload = _payload_dict(event.payload)
@@ -94,6 +104,16 @@ def _archive_report_to_worker_result(report: Mapping[str, Any]) -> ArchiveWorker
         )
     run_id = _non_empty(first.get("run_id"))
     stats = first.get("stats")
+    if (
+        not run_id and isinstance(stats, Mapping)
+        and _non_empty(stats.get("record_id")) and stats.get("written") is False
+        and (stats.get("record_type"), first.get("archive_state")) in {
+            ("ingest_history", "FAILED_ARCHIVED"), ("ingest_history", "SKIPPED_ARCHIVED"),
+            ("reuse_reference", "ARCHIVED_VERIFIED"),
+        }
+        and stats.get("archive_state") == first["archive_state"]
+    ):
+        return ArchiveWorkerEventResult(success=True, stats={"archive_report": dict(report)})
     quality = first.get("quality")
     if (
         not run_id

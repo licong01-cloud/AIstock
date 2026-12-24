@@ -1116,6 +1116,8 @@ class QEArchiveSourceAssembler:
         )
         data_split = _ensure_mapping(row.get("data_split"))
         factor_names = _ensure_list(row.get("factor_names"))
+        if row.get("factor_names") is None:
+            factor_names = _extract_factors_from_config(custom_params)
         task_id = row.get("qe_task_id") or row.get("task_id")
         loop_id = row.get("qe_loop_id")
         workspace_index = prepared_workspace_loop_index(custom_params, task_id=task_id, loop_id=loop_id)
@@ -1221,6 +1223,10 @@ class QEArchiveSourceAssembler:
         task_id = loop.get("task_id") or task.get("task_id")
         loop_id = loop.get("loop_id")
         runtime_flags = _ensure_mapping(config_json.get("runtime_flags") or config_json.get("custom_params") or {})
+        from .semantic_identity import IDENTITY_PARAM
+
+        if IDENTITY_PARAM in config_json:
+            runtime_flags = {**runtime_flags, IDENTITY_PARAM: config_json[IDENTITY_PARAM]}
         strategy_params = _ensure_mapping(config_json.get("strategy_params"))
         model_params = _ensure_mapping(config_json.get("model_params"))
         for key in ("archive_policy", "archive_reason", "archive_allow_override"):
@@ -1237,13 +1243,19 @@ class QEArchiveSourceAssembler:
             source="qe_archive_loop_payload",
         )
         factor_names = _extract_factors_from_config(config_json)
-        if not factor_names:
-            factor_names = _ensure_list(task.get("base_factor_names"))
+        declared = any(k in config_json for k in ("factor_list", "factors", "factor_names", "features", "feature_names"))
+        if not factor_names and not declared:
+            factor_names = _ensure_list(
+                experiment.get("factor_names") if experiment.get("factor_names") is not None
+                else task.get("base_factor_names")
+            )
         freq = _infer_freq(runtime_flags, config_json)
         label_horizon = _resolve_loop_label_horizon(config_json, task)
         limit_suspend_authoritative = _infer_limit_suspend_authoritative(runtime_flags)
 
         merged_config = dict(config_json)
+        if experiment.get("data_split") and not merged_config.get("data_split"):
+            merged_config["data_split"] = _ensure_mapping(experiment["data_split"])
         merged_config.setdefault("factor_list", factor_names)
         merged_config["runtime_flags"] = runtime_flags
         execution_context = _execution_context(runtime_flags)
@@ -1266,7 +1278,10 @@ class QEArchiveSourceAssembler:
         )
         merged_config["data_context"] = data_context
 
+        results = _ensure_mapping(experiment.get("result_files"))
         return {
+            **({key: results.get(key) for key in ("hub_archive_evidence", "external_job_id")}
+               if results.get("hub_archive_evidence") else {}),
             "source_system": "qe_evolution",
             "source_id": task_id,
             "source_sub_id": loop_id,
@@ -1342,8 +1357,19 @@ class QEArchiveSourceAssembler:
             """
             SELECT DISTINCT ON (run_id)
                 run_id,
-                payload_json->'_qe_asset_lifecycle' AS lifecycle
-            FROM qe_archive.raw_payload
+                (payload_json->'_qe_asset_lifecycle') || jsonb_build_object(
+                    'readback_pending', EXISTS (
+                        SELECT 1 FROM qe_archive.run_source s
+                        WHERE s.run_id = p.run_id AND s.metadata->>'requires_verified_readback' = 'true'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM qe_archive.ingest_history h
+                              WHERE h.run_id = p.run_id AND h.ingest_status = 'completed'
+                                AND h.stats #>> '{quality,archive_state}' = 'ARCHIVED_VERIFIED'
+                                AND h.result_fingerprint IS NOT NULL
+                          )
+                    )
+                ) AS lifecycle
+            FROM qe_archive.raw_payload p
             WHERE run_id = ANY(%s)
               AND payload_type = 'qe_completion_payload'
               AND payload_json ? '_qe_asset_lifecycle'
@@ -1365,15 +1391,16 @@ def _archived_status(
 ) -> dict[str, Any]:
     ids = [str(item) for item in (run_ids or [])]
     persisted = dict(lifecycle or {})
+    pending = persisted.get("readback_pending") is True
     return {
-        "archive_status": "archived",
+        "archive_status": "archive_pending" if pending else "archived",
         "run_ids": ids,
         "run_count": len(ids),
         "eligible": False,
         "recommended": False,
-        "reason": "archived",
+        "reason": "resume_archive_readback_only" if pending else "archived",
         "compute_status": "completed",
-        "warehouse_status": "persisted",
+        "warehouse_status": "pending" if pending else "persisted",
         "asset_status": persisted.get("asset_status") or "pending",
         "workspace_status": persisted.get("workspace_status") or "grace_period",
         "value_class": persisted.get("value_class") or "classification_pending",
@@ -1529,11 +1556,10 @@ def _first_lifecycle(
     run_ids: Sequence[str],
     lifecycle_by_run: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any] | None:
-    for run_id in run_ids:
-        lifecycle = lifecycle_by_run.get(str(run_id))
-        if lifecycle:
-            return dict(lifecycle)
-    return None
+    available = [lifecycle_by_run[str(run_id)] for run_id in run_ids if lifecycle_by_run.get(str(run_id))]
+    if not available:
+        return None
+    return dict(next((item for item in available if item.get("readback_pending")), available[0]))
 
 
 def _ensure_mapping(value: Any) -> dict[str, Any]:

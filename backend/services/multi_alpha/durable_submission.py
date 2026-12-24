@@ -165,9 +165,17 @@ class DurableCombineSubmissionService:
                 persist_execution_identity=p0_2_schema_health.ready,
                 idempotency_key=normalized_idempotency_key,
             )
+            admission = {}
+
+            def reserve():
+                row = self._repository.create_run(run_spec)
+                if "duplicate_check" in row:
+                    admission.update(row["duplicate_check"])
+                return row
+
             run = QERunRegistry().reserve_durable(
                 run_id=run_spec.run_id,
-                reserve=lambda: self._repository.create_run(run_spec),
+                reserve=reserve,
                 readback=self._repository.get_run,
             )
             # The repository transaction has committed before this point.
@@ -208,6 +216,8 @@ class DurableCombineSubmissionService:
             execution_identity_evidence=execution_identity.evidence,
             execution_identity_persisted=p0_2_schema_health.ready,
         )
+        if admission:
+            response["duplicate_check"] = admission
         if request.run_async:
             return response
         if wait_timeout_seconds is None:

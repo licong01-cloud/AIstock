@@ -29,6 +29,7 @@ from backend.services.multi_alpha.durable_models import (
     make_cancel_delivery_id,
     process_identity_hash_for,
     durable_task_identity_payload,
+    sha256_identity,
     make_attempt_id,
 )
 
@@ -171,6 +172,213 @@ def _merge_schema_health(*items: SchemaHealth) -> SchemaHealth:
         missing_indexes=tuple(sorted({name for item in items for name in item.missing_indexes})),
         missing_table_comments=tuple(sorted({name for item in items for name in item.missing_table_comments})),
     )
+
+
+def _seed_configs(cur: Any, roster: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Use captured feature order and model evidence, independent of leg display labels."""
+    from backend.services.qe_archive.models import sha256_json
+
+    seeds = sorted({seed for leg in roster for seed in leg["seed_run_ids"]})
+    cur.execute(
+        """
+        SELECT wanted.seed, r.run_id, c.factor_list, c.config_sha256, c.canonical_config
+        FROM unnest(%s::text[]) AS wanted(seed)
+        JOIN qe_archive.run r ON r.run_id = wanted.seed OR r.experiment_id = wanted.seed
+        JOIN qe_archive.run_config c USING (run_id)
+        WHERE c.config_capture_complete AND r.research_valid AND r.factor_count > 0
+          AND jsonb_array_length(c.factor_list) = r.factor_count
+        """,
+        (seeds,),
+    )
+    found = {}
+    for row in cur.fetchall():
+        seed = row["seed"]
+        if seed in found or sha256_json(row["canonical_config"]) != row["config_sha256"]:
+            found[seed] = None
+        else:
+            found[seed] = {"factors": row["factor_list"], "config_sha256": row["config_sha256"]}
+    return found
+
+
+def _combine_signature(roster, config, identity, *, start, end, normalize, walk_forward, baseline, seed_configs):
+    """Bind the ordered, versioned legs to the frozen PIT and account/execution manifests."""
+    from .durable_identity import validate_execution_identity
+
+    if not identity:
+        return {}, ["execution_identity"]
+    validate_execution_identity(payload=identity, identity_hash=sha256_identity(identity))
+    evidence = {
+        (item["leg_id"], item["seed_run_id"]): item["artifact_sha256"]
+        for item in identity["prediction_sources"]
+    }
+    legs = []
+    missing = []
+    for leg in roster:
+        leg_id = leg["leg_id"]
+        seeds = leg["seed_run_ids"]
+        metadata = leg.get("metadata") or {}
+        configs = [seed_configs.get(seed) for seed in seeds]
+        factors = configs[0]["factors"] if configs and configs[0] else None
+        if not factors or not all(config and config["factors"] == factors for config in configs):
+            missing.append(f"roster.{leg_id}.factor_list")
+        for field in ("factor_names", "factor_list"):
+            if field in metadata and metadata[field] != factors:
+                missing.append(f"roster.{leg_id}.{field}")
+        if not seeds or any((leg_id, seed) not in evidence for seed in seeds):
+            missing.append(f"roster.{leg_id}.prediction_sources")
+        legs.append({
+            "leg_id": leg_id,
+            "factor_list": factors,
+            "model": metadata.get("model_type"),
+            "versions": metadata.get("factor_versions"),
+            "seeds": [(seed, evidence.get((leg_id, seed)), seed_configs.get(seed)) for seed in seeds],
+        })
+    if not legs:
+        missing.append("roster")
+    if set(evidence) != {(leg["leg_id"], seed) for leg in roster for seed in leg["seed_run_ids"]}:
+        missing.append("prediction_source_binding")
+    if not config or not identity["dataset"].get("st_pit_manifest_sha256"):
+        missing.append("execution_config_or_pit")
+    snapshot = config.get("_combine_request_v1", {})
+    experiment = {
+        "recipe": {"ordered_legs": legs, "normalize_method": normalize,
+                   "walk_forward": walk_forward, "baseline_leg_id": baseline,
+                   "weighting_schemes": snapshot.get("weighting_schemes"),
+                   "business_formula": identity["business_formula"]},
+        "dates": [str(start), str(end)],
+        "backtest_config": {key: value for key, value in config.items() if key != "_combine_request_v1"},
+        "dataset": identity["dataset"],
+        "runtime": identity["runtime"],
+        "materializer": identity["materializer"],
+    }
+    return experiment, missing
+
+
+def _verified_combine_result(cur: Any, run_id: str) -> bool:
+    """Recheck every scheme and the chosen original manifests before allowing reuse."""
+    cur.execute(
+        """
+        SELECT EXISTS (
+            SELECT 1 FROM qe_archive.multi_alpha_scheme WHERE run_id = %(id)s
+              AND NOT skipped AND sharpe IS NOT NULL
+        ) AND NOT EXISTS (
+            SELECT 1 FROM
+              (SELECT * FROM strategy_pkg.multi_alpha_combine_backtest_scheme_result WHERE run_id = %(id)s) src
+            FULL JOIN
+              (SELECT * FROM qe_archive.multi_alpha_scheme WHERE run_id = %(id)s) stored
+            USING (weighting_scheme)
+            WHERE src.run_id IS NULL OR stored.run_id IS NULL
+              OR (src.weights_json, src.per_window_weights_json, src.cagr, src.max_drawdown,
+                  src.sharpe, src.calmar, src.skipped, src.skipped_reason)
+                 IS DISTINCT FROM
+                 (stored.weights_json, stored.per_window_weights_json, stored.cagr, stored.max_drawdown,
+                  stored.sharpe, stored.calmar, stored.skipped, stored.skipped_reason)
+        ) AS metrics_match
+        """,
+        {"id": run_id},
+    )
+    if not cur.fetchone()["metrics_match"]:
+        return False
+    cur.execute(
+        """
+        SELECT c.selected_attempt_id, a.result_manifest_json AS original,
+               w.result_manifest_json AS stored, w.result_manifest_hash,
+               a.artifact_manifest_json AS assets, w.artifact_manifest_json AS archived_assets
+        FROM strategy_pkg.multi_alpha_combine_backtest_child c
+        LEFT JOIN strategy_pkg.multi_alpha_combine_backtest_child_attempt a
+          ON a.run_id = c.run_id AND a.attempt_id = c.selected_attempt_id AND a.child_id = c.child_id
+        LEFT JOIN qe_archive.multi_alpha_recovery_attempt w
+          ON w.run_id = a.run_id AND w.child_id = a.child_id AND w.attempt_id = a.attempt_id
+        WHERE c.run_id = %s AND c.status = 'succeeded'
+        """,
+        (run_id,),
+    )
+    attempts = cur.fetchall()
+    return bool(attempts) and all(
+        row["selected_attempt_id"] and row["assets"] and row["assets"] == row["archived_assets"]
+        and row["original"] and row["original"] == row["stored"]
+        and sha256_identity(row["original"]) == row["result_manifest_hash"]
+        for row in attempts
+    )
+
+
+def _check_combine_admission(cur: Any, spec: DurableRunSpec) -> dict[str, Any]:
+    """Use the submitting transaction, including the completed-but-not-archived interval."""
+    from backend.services.qe_archive.semantic_identity import _diff_fields
+
+    seed_configs = _seed_configs(cur, spec.roster)
+    signature, missing = _combine_signature(
+        spec.roster, spec.backtest_config, spec.execution_identity, seed_configs=seed_configs,
+        start=spec.oos_start, end=spec.oos_end, normalize=spec.normalize_method,
+        walk_forward=spec.walk_forward, baseline=spec.baseline_leg_id,
+    )
+    if missing:
+        return {"state": "IDENTITY_INCOMPLETE", "missing_identity": missing}
+    stamp = sha256_identity(signature)
+    result = {"identity_sha256": stamp, "recipe_sha256": sha256_identity(signature["recipe"])}
+    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"macb.admission/{stamp}",))
+    cur.execute(
+        """
+        SELECT d.*, a.run_id AS archive_id, a.status AS archive_status, a.execution_identity_hash AS archive_hash,
+               a.oos_start AS archive_start, a.oos_end AS archive_end,
+               a.normalize_method AS archive_normalization, a.walk_forward_json AS archive_walk_forward,
+               a.baseline_leg_id AS archive_baseline, a.execution_identity_json AS archive_identity,
+               a.leg_count AS archive_leg_count, r.research_valid, r.status AS run_status
+        FROM strategy_pkg.multi_alpha_combine_backtest_run d
+        FULL JOIN qe_archive.multi_alpha_run a ON a.run_id=d.id
+        LEFT JOIN qe_archive.run r ON r.run_id=a.run_id
+        WHERE (d.roster_hash=%s OR a.roster_hash=%s OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements(d.roster_json) AS leg
+            WHERE (leg->'seed_run_ids') ?| %s::text[]
+        ))
+          AND (d.id IS NULL OR d.status NOT IN ('cancelled','failed','partial_failed'))
+        ORDER BY COALESCE(d.id, a.run_id)
+        """,
+        (spec.roster_hash, spec.roster_hash, list(seed_configs)),
+    )
+    near = []
+    unverified = []
+    for row in cur.fetchall():
+        reference = row["id"] or row["archive_id"]
+        if not row["id"] or not row["execution_identity_json"]:
+            unverified.append(reference)
+            continue
+        other, gaps = _combine_signature(
+            row["roster_json"], row["backtest_config_json"], row["execution_identity_json"],
+            seed_configs=seed_configs,
+            start=row["oos_start"], end=row["oos_end"], normalize=row["normalize_method"],
+            walk_forward=row["walk_forward_json"], baseline=row["baseline_leg_id"],
+        )
+        if gaps or sha256_identity(row["execution_identity_json"]) != row["execution_identity_hash"]:
+            unverified.append(reference)
+            continue
+        if sha256_identity(other) != stamp:
+            near.append((_diff_fields(signature, other), reference))
+            continue
+        if row["status"] != "succeeded" or not row["archive_id"]:
+            return {**result, "state": "IN_FLIGHT_FOLLOW", "reference": reference,
+                    "phase": "archive_only" if row["status"] == "succeeded" else row["phase"]}
+        if (
+            row["research_valid"] is True
+            and row["archive_status"] == row["run_status"] == "succeeded"
+            and row["archive_identity"] == row["execution_identity_json"]
+            and row["archive_hash"] == row["execution_identity_hash"]
+            and row["archive_start"] == row["oos_start"] and row["archive_end"] == row["oos_end"]
+            and row["archive_normalization"] == row["normalize_method"]
+            and row["archive_walk_forward"] == row["walk_forward_json"]
+            and row["archive_baseline"] == row["baseline_leg_id"]
+            and row["archive_leg_count"] == len(spec.roster)
+            and _verified_combine_result(cur, reference)
+        ):
+            return {**result, "state": "EXACT_REUSE", "reference": reference}
+        unverified.append(reference)
+    if unverified:
+        return {**result, "state": "IDENTITY_INCOMPLETE", "reference": unverified[0],
+                "missing_identity": ["candidate_identity_or_verified_result"]}
+    if near:
+        differences, reference = min(near, key=lambda item: (len(item[0]), item[1]))
+        return {**result, "state": "NEAR_MATCH", "reference": reference, "differences": differences}
+    return {**result, "state": "NO_MATCH"}
 
 
 class MultiAlphaDurableRepository:
@@ -944,6 +1152,26 @@ class MultiAlphaDurableRepository:
         }
         with self._connection_provider() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT * FROM strategy_pkg.multi_alpha_combine_backtest_run WHERE id = %s FOR UPDATE",
+                            (spec.run_id,))
+                existing = cur.fetchone()
+                if existing:
+                    self._assert_run_identity(existing, spec)
+                    return dict(existing)
+                check = _check_combine_admission(cur, spec)
+                if check.get("reference") == spec.run_id:
+                    cur.execute("SELECT * FROM strategy_pkg.multi_alpha_combine_backtest_run WHERE id = %s FOR UPDATE",
+                                (spec.run_id,))
+                    owner = cur.fetchone()
+                    if owner:
+                        self._assert_run_identity(owner, spec)
+                        return dict(owner)
+                if check["state"] not in {"NO_MATCH", "NEAR_MATCH"}:
+                    raise MultiAlphaDurableRepositoryError(
+                        "The combination already has an owner or requires further identity evidence",
+                        reason_code="multi_alpha_identity_duplicate_admission",
+                        context={"duplicate_check": check},
+                    )
                 p0_2_columns = _run_uses_p0_2_columns(spec)
                 columns = [
                     "id",
@@ -1048,9 +1276,10 @@ class MultiAlphaDurableRepository:
                             "recovery_scope_hash": spec.recovery_scope_hash,
                             "execution_identity_hash": spec.execution_identity_hash,
                             "execution_identity_complete": bool(spec.execution_identity),
+                            "duplicate_check": check,
                         },
                     )
-                    return row
+                    return {**row, "duplicate_check": check}
                 cur.execute(
                     "SELECT * FROM strategy_pkg.multi_alpha_combine_backtest_run WHERE id = %s FOR UPDATE",
                     (spec.run_id,),
@@ -1865,7 +2094,15 @@ class MultiAlphaDurableRepository:
                         attempt_specs=attempt_specs,
                     )
                 else:
+                    check = _check_combine_admission(cur, run_spec)
+                    if check["state"] not in {"NO_MATCH", "NEAR_MATCH"}:
+                        raise MultiAlphaDurableRepositoryError(
+                            "Successor identity already claimed or incomplete",
+                            reason_code="multi_alpha_semantic_duplicate_admission",
+                            context={"duplicate_check": check},
+                        )
                     recovery_reason = {
+                        "duplicate_check": check,
                         "phase": "recovery_children_published",
                         "progress": {"planned_child_count": len(child_specs)},
                         "logical_status": "running",

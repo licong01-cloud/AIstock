@@ -2433,6 +2433,19 @@ class QEArchiveRepository:
                 (names, names),
             )
             candidates.extend({**row, "channel": "IN_FLIGHT"} for row in self._fetch_dicts(cur))
+            cur.execute(
+                """
+                SELECT loop_id AS record_id, config_json::jsonb -> '_qe_archive_semantic_identity' AS identity,
+                       config_json::jsonb -> 'factor_list' AS legacy_factors
+                FROM qe_evolution_loops
+                WHERE status IN ('created','pending','queued','claimed','running','processing',
+                                 'completed','succeeded','success','waiting','waiting_capacity')
+                  AND (config_json::jsonb #> '{_qe_archive_semantic_identity,factor_list}') ?| %s
+                ORDER BY loop_id
+                """,
+                (names,),
+            )
+            candidates.extend({**row, "channel": "IN_FLIGHT"} for row in self._fetch_dicts(cur))
 
         for row in archived:
             candidate = {
@@ -2453,6 +2466,57 @@ class QEArchiveRepository:
                 )
             candidates.append(candidate)
         return decide_duplicate(identity, candidates)
+
+    @staticmethod
+    def terminal_history_id(source: RunSourceRecord) -> str:
+        return "qear_hist_" + sha256_json([
+            "terminal-v1", source.source_system, source.source_type, source.source_id, source.source_sub_id,
+        ])[:24]
+
+    def persist_terminal_event(self, source: RunSourceRecord, payload: Mapping[str, Any]) -> str:
+        """Reserve a stable history key, then independently read back the committed original."""
+        key = self.terminal_history_id(source)
+        digest = sha256_json(payload)
+        with self._connection_provider() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO qe_archive.ingest_history
+                    (history_id, source_system, source_type, source_id, source_sub_id,
+                     trigger_reason, ingest_status, result_fingerprint, stats)
+                VALUES (%s,%s,%s,%s,%s,'realtime',%s,%s,%s)
+                ON CONFLICT (history_id) DO NOTHING
+                """,
+                (key, source.source_system, source.source_type, source.source_id, source.source_sub_id,
+                 payload["status"], digest, self._adapt_value("stats", {"terminal_event": payload})),
+            )
+        row = self.get_terminal_event(source)
+        if not row or row["result_fingerprint"] != digest:
+            raise ValueError("ARCHIVE_VERIFIED_RESULT_CONFLICT")
+        return key
+
+    def get_terminal_event(self, source: RunSourceRecord) -> dict[str, Any] | None:
+        with self._connection_provider() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT history_id, stats->'terminal_event', result_fingerprint, current_database(),
+                       statement_timestamp(), ingest_status
+                FROM qe_archive.ingest_history
+                WHERE history_id=%s AND source_system=%s AND source_type=%s AND source_id=%s
+                  AND source_sub_id IS NOT DISTINCT FROM %s AND run_id IS NULL
+                """,
+                (self.terminal_history_id(source), source.source_system, source.source_type, source.source_id,
+                 source.source_sub_id),
+            )
+            row = cur.fetchone()
+        if not row:
+            return None
+        key, raw, digest, database, observed, status = row
+        if not isinstance(raw, Mapping) or sha256_json(raw) != digest or raw.get("status") != status:
+            raise ValueError("ARCHIVE_TERMINAL_EVIDENCE_MISMATCH")
+        return {"record_id": key, "database_name": database, "observed_at": observed, "status": status,
+                "task_id": raw["task_id"], "result_fingerprint": digest,
+                "raw_payloads": [{"payload_type": "qe_completion_payload", "payload_json": raw},
+                                 {"payload_type": "qe_metrics_payload", "payload_json": raw["metrics"]}]}
 
     def get_verified_readback_sha256(self, run_id: str) -> str | None:
         with self._connection_provider() as conn, conn.cursor() as cur:

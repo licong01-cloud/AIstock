@@ -13,6 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from .backfill_service import QEArchiveBackfillService
+from .archive_service import is_reference_or_terminal
 from .asset_lifecycle import QEValueClass, attach_lifecycle, classify_qe_result, has_lifecycle_evidence
 from .event_capture import QEArchiveEventCapture
 from .ingest_history import record_decision_skip, record_ingest_history
@@ -123,6 +124,8 @@ class QEArchiveRealtimeIngestion:
                 archive_policy_source="qe_asset_lifecycle",
                 reason=lifecycle.reason_code,
             )
+        if is_reference_or_terminal(payload):
+            return self._service.archive_loop_completed(task_id=task_id, loop_id=loop_id, loop_index=loop_index)
         if not decision.should_archive and not (lifecycle and lifecycle.archive_eligible):
             skip_id = record_policy_skip(decision, event_type="qe.loop.completed", trigger_reason="realtime")
             history_id = record_decision_skip(decision, trigger_reason="realtime")
@@ -210,6 +213,8 @@ class QEArchiveRealtimeIngestion:
                 archive_policy_source="qe_asset_lifecycle",
                 reason=lifecycle.reason_code,
             )
+        if is_reference_or_terminal(payload):
+            return self._service.archive_experiment_completed(experiment_id=experiment_id)
         if not decision.should_archive and not (lifecycle and lifecycle.archive_eligible):
             skip_id = record_policy_skip(decision, event_type="qe.experiment.completed", trigger_reason="realtime")
             history_id = record_decision_skip(decision, trigger_reason="realtime")

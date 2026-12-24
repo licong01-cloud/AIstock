@@ -2328,6 +2328,7 @@ def test_worker_service_archives_loop_outbox_event_through_backfill_handler() ->
             assert kwargs["event_types"] == (
                 "qe.loop.completed",
                 "qe.experiment.completed",
+                "qe.research.result",
                 "qe.multi_alpha.combine.completed",
             )
             return [event]
