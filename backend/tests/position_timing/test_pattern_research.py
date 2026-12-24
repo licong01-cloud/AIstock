@@ -1106,3 +1106,125 @@ def test_pattern_bundle_rejects_unmanifested_file(tmp_path: Path):
     (bundle / "unexpected.txt").write_text("unexpected", encoding="utf-8")
     with pytest.raises(ActionValueError, match="BUNDLE_FILE_SET_MISMATCH"):
         inspect_pattern_bundle(bundle)
+
+
+def test_terminal_liquidation_defers_both_sleeves_symmetrically_with_sell_fees_and_schedule():
+    bars = _bars(45)
+    # Block first post-terminal session (ordinal 36) with limit-down so both sleeves defer together to ordinal 37.
+    down = bars.iloc[36]["down_limit"]
+    for column in ("open", "high", "low", "close"):
+        bars.iloc[36, bars.columns.get_loc(column)] = down
+    features = pattern_feature_frame(bars, symbol="000001.SZ")
+    terminal_month = bars.index[36].strftime("%Y-%m")
+    rows, fills, counts = replay_full_policy_symbol(
+        symbol="000001.SZ",
+        bars=bars,
+        features=features,
+        calendar_dates=tuple(bars.index.date),
+        corporate_actions=CorporateActionBook.empty(),
+        start_ordinal=20,
+        terminal_ordinal=35,
+        template_id="R0",
+        template_schedule={terminal_month: "R1"},
+        entry_observer=lambda _features, ordinal: ordinal == 22,
+        entry_selector=lambda **_kwargs: {"choice": "E0", "authority": "TEST_ENTRY"},
+        supplemental_exit_enabled=False,
+        terminal_liquidation_enabled=True,
+    )
+
+    policy_terminal = [item for item in fills if item["path_role"] == "FULL_POLICY_TERMINAL"]
+    bh_terminal = [item for item in fills if item["path_role"] == "FULL_BUY_AND_HOLD_TERMINAL"]
+    assert [item["fill_status"] for item in policy_terminal] == ["NO_FILL", "FILLED"]
+    assert [item["fill_status"] for item in bh_terminal] == ["NO_FILL", "FILLED"]
+    assert policy_terminal[-1]["target_date"] == bars.index[37].date()
+    assert bh_terminal[-1]["target_date"] == bars.index[37].date()
+    assert policy_terminal[-1]["fill_fee_cny"] > 0
+    assert bh_terminal[-1]["fill_fee_cny"] > 0
+    assert counts["TERMINAL_LIQUIDATED"] == 1
+    assert counts["TERMINAL_DEFERRED_TRADING_DAYS"] == 1
+    assert rows[-1]["policy_authority"] == "TERMINAL_LIQUIDATED"
+    assert rows[-1]["policy_quantity"] == 0
+    assert rows[-1]["baseline_quantity"] == 0
+    assert rows[-1]["template_id"] == "R1"
+
+
+def test_terminal_liquidation_maps_reference_price_across_ex_date_split():
+    from backend.services.position_timing.contracts import canonical_sha256
+
+    bars = _bars(45)
+    ex_ordinal = 36
+    bars.iloc[ex_ordinal:, bars.columns.get_loc("open")] /= 2
+    bars.iloc[ex_ordinal:, bars.columns.get_loc("high")] /= 2
+    bars.iloc[ex_ordinal:, bars.columns.get_loc("low")] /= 2
+    bars.iloc[ex_ordinal:, bars.columns.get_loc("close")] /= 2
+    bars.iloc[ex_ordinal:, bars.columns.get_loc("up_limit")] /= 2
+    bars.iloc[ex_ordinal:, bars.columns.get_loc("down_limit")] /= 2
+    bars.iloc[ex_ordinal:, bars.columns.get_loc("factor")] = 2.0
+    action = CorporateAction(
+        symbol="000001.SZ",
+        effective_trade_date=bars.index[ex_ordinal].date(),
+        quantity_multiplier=Decimal("2"),
+        cashflow_yuan_per_share=Decimal("0"),
+        reference_price_cash_yuan_per_share=Decimal("0"),
+        cash_pay_date=None,
+        share_listing_date=bars.index[ex_ordinal].date(),
+        source_available_at=cutoff_on(bars.index[ex_ordinal].date() - timedelta(days=5)),
+        source_row_count=1,
+        source_rows_sha256="b" * 64,
+    )
+    actions = CorporateActionBook((action,), canonical_sha256({"test": "terminal-split"}))
+    features = pattern_feature_frame(bars, symbol="000001.SZ", corporate_actions=actions)
+    rows, fills, counts = replay_full_policy_symbol(
+        symbol="000001.SZ",
+        bars=bars,
+        features=features,
+        calendar_dates=tuple(bars.index.date),
+        corporate_actions=actions,
+        start_ordinal=20,
+        terminal_ordinal=35,
+        terminal_liquidation_enabled=True,
+    )
+    bh_entry = [item for item in fills if item["path_role"] == "FULL_BUY_AND_HOLD" and item["fill_status"] == "FILLED"]
+    bh_terminal = [item for item in fills if item["path_role"] == "FULL_BUY_AND_HOLD_TERMINAL"]
+    assert len(bh_entry) == 1
+    assert len(bh_terminal) == 1
+    assert bh_terminal[0]["fill_status"] == "FILLED"
+    assert bh_terminal[0]["fill_delta_qty"] == -2 * bh_entry[0]["fill_delta_qty"]
+    assert bh_terminal[0]["fill_price_raw"] == pytest.approx(float(bars.iloc[36]["open"]), rel=1e-4)
+    assert bh_terminal[0]["fill_fee_cny"] > 0
+    assert counts["TERMINAL_LIQUIDATED"] == 1
+    assert rows[-1]["baseline_quantity"] == 0
+
+
+def test_policy_sells_held_inventory_outside_pit_then_blocks_reentry_until_pit_resumes():
+    bars = _bars(50)
+    # Enter inside PIT at ordinal 20 (fills on 21). Drop price sharply on ordinal 24 outside PIT to trigger stop-loss.
+    bars.loc[bars.index[23:32], "pit_active"] = False
+    for ordinal in range(24, 50):
+        for column in ("open", "high", "low", "close"):
+            bars.iloc[ordinal, bars.columns.get_loc(column)] = bars.iloc[ordinal][column] * 0.75
+        bars.iloc[ordinal, bars.columns.get_loc("up_limit")] = round(bars.iloc[ordinal]["close"] * 1.1, 2)
+        bars.iloc[ordinal, bars.columns.get_loc("down_limit")] = round(bars.iloc[ordinal]["close"] * 0.9, 2)
+    features = pattern_feature_frame(bars, symbol="000001.SZ")
+    _, fills, _ = replay_full_policy_symbol(
+        symbol="000001.SZ",
+        bars=bars,
+        features=features,
+        calendar_dates=tuple(bars.index.date),
+        corporate_actions=CorporateActionBook.empty(),
+        start_ordinal=20,
+        terminal_ordinal=42,
+        entry_observer=lambda _features, ordinal: ordinal in (20, 28, 35),
+        entry_selector=lambda **_kwargs: {"choice": "E0", "authority": "TEST_ENTRY"},
+        supplemental_exit_enabled=False,
+    )
+    policy_fills = [item for item in fills if item["path_role"] == "FULL_POLICY" and item["fill_status"] == "FILLED"]
+    # 1) Initial entry inside PIT (decision 20), 2) risk exit outside PIT (decision 24),
+    # 3) blocked at ordinal 28 (outside PIT despite BUY_AND_HOLD holding inventory),
+    # 4) allowed again once PIT resumes (decision 35).
+    buy_dates = [item["decision_date"] for item in policy_fills if item["fill_delta_qty"] > 0]
+    sell_dates = [item["decision_date"] for item in policy_fills if item["fill_delta_qty"] < 0]
+    assert bars.index[20].date() in buy_dates
+    assert bars.index[28].date() not in buy_dates
+    assert bars.index[35].date() in buy_dates
+    assert any(bars.index[23].date() <= dt <= bars.index[31].date() for dt in sell_dates)

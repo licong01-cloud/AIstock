@@ -255,6 +255,71 @@ def test_snapshot_keeps_distinct_non_null_fiscal_periods_on_same_base_date() -> 
     assert payload["actions"][0]["cashflow_yuan_per_share"] == "0.312"
 
 
+def test_snapshot_supersedes_revisions_per_fiscal_period_then_sums_same_day_annual_and_q1() -> None:
+    payload = _snapshot_payload(
+        [
+            # 2025 annual preliminary + implemented
+            _row(
+                end_date=date(2025, 12, 31),
+                imp_ann_date=None,
+                ann_date=date(2026, 3, 25),
+                base_date=date(2025, 12, 31),
+                stk_div=Decimal("0"),
+                stk_bo_rate=Decimal("0"),
+                stk_co_rate=Decimal("0"),
+                cash_div=Decimal("0.10"),
+                cash_div_tax=Decimal("0.10"),
+                div_listdate=None,
+            ),
+            _row(
+                end_date=date(2025, 12, 31),
+                imp_ann_date=date(2026, 5, 20),
+                base_date=date(2026, 5, 20),
+                stk_div=Decimal("0"),
+                stk_bo_rate=Decimal("0"),
+                stk_co_rate=Decimal("0"),
+                cash_div=Decimal("0.132"),
+                cash_div_tax=Decimal("0.132"),
+                div_listdate=None,
+            ),
+            # 2026 Q1 preliminary + implemented sharing the same base_date and record_date
+            _row(
+                end_date=date(2026, 3, 31),
+                imp_ann_date=None,
+                ann_date=date(2026, 4, 28),
+                base_date=date(2026, 5, 20),
+                stk_div=Decimal("0"),
+                stk_bo_rate=Decimal("0"),
+                stk_co_rate=Decimal("0"),
+                cash_div=Decimal("0.15"),
+                cash_div_tax=Decimal("0.15"),
+                div_listdate=None,
+            ),
+            _row(
+                end_date=date(2026, 3, 31),
+                imp_ann_date=date(2026, 5, 22),
+                ann_date=date(2026, 5, 2),
+                base_date=date(2026, 5, 20),
+                stk_div=Decimal("0"),
+                stk_bo_rate=Decimal("0"),
+                stk_co_rate=Decimal("0"),
+                cash_div=Decimal("0.18"),
+                cash_div_tax=Decimal("0.18"),
+                div_listdate=None,
+            ),
+        ],
+        symbols=("000001.SZ",),
+        start=date(2026, 1, 1),
+        end=date(2026, 12, 31),
+    )
+
+    assert payload["canonical_economic_action_count"] == 2
+    assert payload["canonicalized_equivalent_revision_count"] == 2
+    assert payload["combined_same_day_economic_action_count"] == 1
+    assert payload["actions"][0]["cashflow_yuan_per_share"] == "0.312"
+    assert payload["actions"][0]["source_available_at"] == cutoff_on(date(2026, 5, 22)).isoformat()
+
+
 def test_snapshot_uses_base_date_identity_when_fiscal_end_is_missing() -> None:
     payload = _snapshot_payload(
         [
