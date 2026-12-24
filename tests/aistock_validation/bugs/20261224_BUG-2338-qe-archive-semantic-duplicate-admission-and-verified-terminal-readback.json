@@ -11,14 +11,14 @@
     "backend/services/quantevolver/qe_run_registry.py",
     "backend/routers/qe_archive.py",
     "backend/mcp/modules/qe_archive.py",
-    "backend/tests/qe_archive/test_verified_archive_readback.py",
+    "backend/tests/qe_archive/test_multi_alpha_result_evidence.py",
     "backend/services/qe_archive/verified_readback.py",
     "tests/aistock_validation/bugs/20261224_BUG-2338-qe-archive-semantic-duplicate-admission-and-verified-terminal-readback.json",
     "backend/tests/test_qe_archive_repository_static.py",
     "backend/services/qe_archive/semantic_identity.py",
     "backend/services/multi_alpha/durable_repository.py",
     "backend/services/multi_alpha/durable_submission.py",
-    "backend/tests/qe_archive/test_multi_alpha_archive_admission.py",
+    "backend/tests/qe_archive/test_multi_alpha_archive_handler.py",
     "backend/services/qe_archive/event_capture.py"
   ],
   "assigned_agent": null,
@@ -45,10 +45,8 @@
   "expected": "Use ordered and complete semantic identity with atomic claims and independently verified terminal archive evidence.",
   "file_scope_contract": {
     "added_files": [
-      "backend/tests/qe_archive/test_verified_archive_readback.py",
       "backend/services/qe_archive/verified_readback.py",
-      "backend/services/qe_archive/semantic_identity.py",
-      "backend/tests/qe_archive/test_multi_alpha_archive_admission.py"
+      "backend/services/qe_archive/semantic_identity.py"
     ],
     "changed_files": [
       "backend/services/qe_archive/archive_service.py",
@@ -64,7 +62,9 @@
       "backend/tests/test_qe_archive_repository_static.py",
       "backend/services/multi_alpha/durable_repository.py",
       "backend/services/multi_alpha/durable_submission.py",
-      "backend/services/qe_archive/event_capture.py"
+      "backend/services/qe_archive/event_capture.py",
+      "backend/tests/qe_archive/test_multi_alpha_result_evidence.py",
+      "backend/tests/qe_archive/test_multi_alpha_archive_handler.py"
     ],
     "changed_files_source": "planned_intake",
     "ownership": {
@@ -79,7 +79,7 @@
         "backend/services/quantevolver/qe_run_registry.py",
         "backend/routers/qe_archive.py",
         "backend/mcp/modules/qe_archive.py",
-        "backend/tests/qe_archive/test_verified_archive_readback.py",
+        "backend/tests/qe_archive/test_multi_alpha_result_evidence.py",
         "backend/services/qe_archive/verified_readback.py"
       ],
       "impacted_modules": [
@@ -199,7 +199,7 @@
           "rule_id": "qe_archive_mcp_contract"
         },
         {
-          "file": "backend/tests/qe_archive/test_verified_archive_readback.py",
+          "file": "backend/tests/qe_archive/test_multi_alpha_result_evidence.py",
           "impact_modules": [
             "qe.archive",
             "qe.data_completeness",
@@ -234,7 +234,7 @@
         "backend/services/quantevolver/qe_run_registry.py",
         "backend/routers/qe_archive.py",
         "backend/mcp/modules/qe_archive.py",
-        "backend/tests/qe_archive/test_verified_archive_readback.py",
+        "backend/tests/qe_archive/test_multi_alpha_result_evidence.py",
         "backend/services/qe_archive/verified_readback.py"
       ],
       "unmatched_files": []
@@ -250,13 +250,13 @@
       "backend/services/quantevolver/qe_run_registry.py",
       "backend/routers/qe_archive.py",
       "backend/mcp/modules/qe_archive.py",
-      "backend/tests/qe_archive/test_verified_archive_readback.py",
+      "backend/tests/qe_archive/test_multi_alpha_result_evidence.py",
       "backend/services/qe_archive/verified_readback.py",
       "backend/tests/test_qe_archive_repository_static.py",
       "backend/services/qe_archive/semantic_identity.py",
       "backend/services/multi_alpha/durable_repository.py",
       "backend/services/multi_alpha/durable_submission.py",
-      "backend/tests/qe_archive/test_multi_alpha_archive_admission.py",
+      "backend/tests/qe_archive/test_multi_alpha_archive_handler.py",
       "backend/services/qe_archive/event_capture.py"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
@@ -271,13 +271,13 @@
       "backend/services/quantevolver/qe_run_registry.py",
       "backend/routers/qe_archive.py",
       "backend/mcp/modules/qe_archive.py",
-      "backend/tests/qe_archive/test_verified_archive_readback.py",
+      "backend/tests/qe_archive/test_multi_alpha_result_evidence.py",
       "backend/services/qe_archive/verified_readback.py",
       "backend/tests/test_qe_archive_repository_static.py",
       "backend/services/qe_archive/semantic_identity.py",
       "backend/services/multi_alpha/durable_repository.py",
       "backend/services/multi_alpha/durable_submission.py",
-      "backend/tests/qe_archive/test_multi_alpha_archive_admission.py",
+      "backend/tests/qe_archive/test_multi_alpha_archive_handler.py",
       "backend/services/qe_archive/event_capture.py"
     ]
   },
