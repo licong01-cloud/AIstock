@@ -118,13 +118,25 @@ jobs:
           # If the default GITHUB_TOKEN is insufficient, configure this repository secret.
           AISTOCK_RUNNER_HEALTH_TOKEN: ${{ secrets.AISTOCK_RUNNER_HEALTH_TOKEN }}
           GH_TOKEN: ${{ github.token }}
+          RUN_GENERAL_LANE: ${{ github.event_name != 'workflow_dispatch' || inputs.run_dr || inputs.run_nightly_l3 }}
+          RUN_CODE_INTELLIGENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.run_code_intelligence }}
         run: |
           mkdir -p tmp/validation/runner_health
+          role_args=()
+          if [ "${RUN_GENERAL_LANE}" = "true" ] || [ "${RUN_CODE_INTELLIGENCE}" != "true" ]; then
+            role_args+=(--required-role general=self-hosted,windows,aistock-ci)
+          else
+            role_args+=(--advisory-role general=self-hosted,windows,aistock-ci)
+          fi
+          if [ "${RUN_CODE_INTELLIGENCE}" = "true" ]; then
+            role_args+=(--required-role security=self-hosted,windows,aistock-ci-security)
+          else
+            role_args+=(--advisory-role security=self-hosted,windows,aistock-ci-security)
+          fi
           python scripts/aistock_runner_health.py doctor \
             --repo "${{ github.repository }}" \
             --workflow "nightly.yml" \
-            --required-role general=self-hosted,windows,aistock-ci \
-            --required-role security=self-hosted,windows,aistock-ci-security \
+            "${role_args[@]}" \
             --stale-queued-minutes 30 \
             --output-json tmp/validation/runner_health/runner-health.json \
             --output-md tmp/validation/runner_health/runner-health.md
@@ -1277,6 +1289,26 @@ jobs:
 
           Run: ${RUN_URL}
           EOF
+          RUNNER_HEALTH_JSON="tmp/validation/runner_health/runner-health.json"
+          if [ -f "${RUNNER_HEALTH_JSON}" ]; then
+            python - "${RUNNER_HEALTH_JSON}" >> "${SUMMARY_DIR}/nightly_${RUN_ID}.md" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          warnings = list(payload.get("warnings") or [])
+          advisory = payload.get("advisory_runner_roles") or {}
+          missing_advisory = [role for role, runners in advisory.items() if not runners]
+          if warnings or missing_advisory:
+              print("\n## Runner Health Advisory\n")
+              print(f"- workflow_gate: `{payload.get('workflow_gate', 'unknown')}`")
+              if missing_advisory:
+                  print(f"- missing_advisory_roles: `{', '.join(missing_advisory)}`")
+              for item in warnings:
+                  print(f"- warning: {item}")
+          PY
+          fi
           NIGHTLY_L3_RESULTS_MD="tmp/validation/nightly_l3/session-results.md"
           if [ -f "${NIGHTLY_L3_RESULTS_MD}" ]; then
             cat <<EOF >> "${SUMMARY_DIR}/nightly_${RUN_ID}.md"
