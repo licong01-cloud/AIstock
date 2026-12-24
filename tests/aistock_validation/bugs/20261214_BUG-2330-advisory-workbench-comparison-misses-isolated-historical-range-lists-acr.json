@@ -40,10 +40,10 @@
       "backend/tests/advisory_workbench/test_api.py",
       "backend/tests/advisory_workbench/test_range_comparison.py",
       "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/Overview.tsx",
       "frontend/src/components/advisory/workbench/RangeComparison.tsx",
       "frontend/tests/paper-v2/advisory-workbench.spec.ts",
-      "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json",
-      "frontend/src/components/advisory/workbench/Overview.tsx"
+      "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json"
     ],
     "added_files": [
       "backend/services/advisory_workbench/range_comparison.py",
@@ -56,10 +56,10 @@
       "backend/tests/advisory_workbench/test_api.py",
       "backend/tests/advisory_workbench/test_range_comparison.py",
       "frontend/src/components/advisory/workbench/Comparison.tsx",
+      "frontend/src/components/advisory/workbench/Overview.tsx",
       "frontend/src/components/advisory/workbench/RangeComparison.tsx",
       "frontend/tests/paper-v2/advisory-workbench.spec.ts",
-      "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json",
-      "frontend/src/components/advisory/workbench/Overview.tsx"
+      "tests/aistock_validation/bugs/20261214_BUG-2330-advisory-workbench-comparison-misses-isolated-historical-range-lists-acr.json"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -167,8 +167,8 @@
   },
   "first_seen_at": "2026-12-14T10:44:57.801183Z",
   "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_commit": "439bdc09b2a7c420b814500f55aadf4f4e6ec8b5",
+  "fixed_at": "2026-12-14T17:13:49Z",
   "github_issue_number": 7622,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7622",
   "last_seen_at": "2026-12-14T10:44:57.801183Z",
@@ -176,6 +176,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/7626",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -205,6 +206,7 @@
       "backend-main"
     ],
     "post_restart_effective_gate": "pending_user_restart",
+    "post_restart_receipt_ref": null,
     "provisional": false,
     "runtime_identity_match": "pending",
     "runtime_impact": "backend",
@@ -216,7 +218,28 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "source_merge_receipt": {
+    "bug_id": "BUG-2330",
+    "production_gates": {
+      "production_backend_dependency_gate": "noop",
+      "production_ddl_gate": "noop",
+      "production_frontend_dependency_gate": "noop"
+    },
+    "receipt_id": "ff57cc5da4f5dc54",
+    "recorded_at": "2026-12-14T17:22:22.118089Z",
+    "runtime_contract_digest": "0733eddaf2395804c293a15848bcfddd045fc6c81141d0efa0fe5cc30dc1ad9e",
+    "runtime_identity_match": "pending",
+    "runtime_verification": "pending_user_restart",
+    "schema_version": "aistock_source_merge_receipt_v1",
+    "source_head_oid": "07510efe4cab2604288e180f2863fdd02a1420c7",
+    "source_merge_commit": "439bdc09b2a7c420b814500f55aadf4f4e6ec8b5",
+    "source_pr_url": "https://github.com/licong01-cloud/AIstock/pull/7626",
+    "validation_evidence": [
+      "GitHub AIstock CI SUCCESS (l0 + advisory_workbench); nox 164 backend + 96 playwright passed; CODE_AUDITOR R2 PASS"
+    ],
+    "validation_evidence_digest": "a1b5ede31676d590c77a8a22ca756891eb97cce25a91c2a2a43009c4e312a6cd"
+  },
+  "status": "fixed_source_pending_user_restart",
   "suspected_modules": [
     "watchlist"
   ],
@@ -257,6 +280,9 @@
     ],
     "visual_acceptance_required": true
   },
+  "validation_evidence": [
+    "GitHub AIstock CI SUCCESS (l0 + advisory_workbench); nox 164 backend + 96 playwright passed; CODE_AUDITOR R2 PASS"
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
