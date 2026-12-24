@@ -441,6 +441,41 @@ def test_postgres_worker_readback_uses_the_exact_native_source(
                      node_revision=binding["node_revision"], node_id=binding["node_id"], environment="DEV")
         jobs = [binding["job_id"]]
         assert assemble_hub_delivery([export], expected_jobs=jobs, **scope) == export
+        from backend.services.qe_archive.verified_readback import export_job_manifest
+
+        declared = {"job_id": jobs[0], "record_id": second.run_id, **export["experiment_runs"][0]["source"]}
+        first_receipt = {**scope, "kind": "BLOCKED", "report_id": "r1", "path": "same.json", "jobs": [declared]}
+        last_receipt = {**first_receipt, "report_id": "r2", "jobs": [{**declared, "external_job_id": "wrong"}]}
+        history = [first_receipt, last_receipt]
+        selection = {"report_id": "r1", "sha256": sha256_json(first_receipt), "path": "same.json"}
+        def deliver(ref, entries=history):
+            return export_job_manifest(repository, jobs=[declared], reports=entries, receipt=ref, **scope)
+
+        superseded = {**first_receipt, "job_ids": [*jobs, "previously-declared"]}
+        with pytest.raises(HubArchiveExportError, match="JOB_MAPPING"):
+            deliver({**selection, "sha256": sha256_json(superseded)}, [superseded])
+        stale = {**first_receipt, "node_revision": first_receipt["node_revision"] - 1}
+        with pytest.raises(HubArchiveExportError, match="SCOPE"):
+            deliver({**selection, "sha256": sha256_json(stale)}, [stale])
+        result = deliver(selection)
+        assert result["manifest"]["jobs"] == [declared]
+        assert result["manifest"]["receipt"] == selection
+        from backend.routers import qe_archive as api
+
+        with monkeypatch.context() as local:
+            local.setattr(api, "get_repository", lambda: repository)
+            request = api.QEArchiveDeliveryRequest(jobs=[declared], reports=history, receipt=selection, **scope)
+            response = api.read_qe_archive_delivery(request)
+            assert response["data"]["manifest_sha256"] == result["manifest_sha256"]
+            assert response["data"]["manifest"]["jobs"][0]["external_job_id"] == source_id
+        assert result["delivery"]["experiment_runs"] == export["experiment_runs"]
+        for bad in ({"path": "same.json"}, {**selection, "sha256": "0" * 64}, {**selection, "report_id": "r2"}):
+            with pytest.raises(HubArchiveExportError, match="RECEIPT"):
+                deliver(bad)
+        with pytest.raises(HubArchiveExportError, match="RECEIPT"):
+            deliver(selection, [first_receipt, first_receipt])
+        with pytest.raises(HubArchiveExportError, match="JOB_MAPPING"):
+            deliver({"report_id": "r2", "sha256": sha256_json(last_receipt), "path": "same.json"})
         for candidates, expected, error in [
             ([export], [*jobs, "missing"], "JOB_MAPPING"),
             ([export, export], [*jobs, "missing"], "JOB_MAPPING"),
@@ -538,6 +573,38 @@ def _locked_identity(factor):
         "account": {"rule_version": "account-v1", "starting_cash": 10000},
         "execution": {"algorithm": "TWAP", "version": "engine-v3", "interval_minutes": 5},
     }
+
+
+def test_legacy_identity_from_execution_fields():
+    from backend.services.qe_archive.semantic_identity import capture_identity
+
+    original = _locked_identity("x")
+    flags = {k: v for k, v in original.items() if k not in {
+        "schema_version", "config_capture_complete", "model", "dates", "factor_list",
+    }}
+    flags.update(random_seed=0, model_version=original["model"]["version"])
+    split = {"test_start": original["dates"]["start"], "test_end": original["dates"]["end"]}
+    spec = capture_identity(flags, ["x"], original["model"]["id"], split)
+    assert parse_identity(spec).experiment_sha256 == parse_identity(original).experiment_sha256
+    with pytest.raises(ValueError, match="model.seed"):
+        capture_identity({**flags, IDENTITY_PARAM: original, "random_seed": 2}, ["x"], original["model"]["id"], split)
+    assert not capture_identity({}, [], None, {})["config_capture_complete"]
+    incomplete = capture_identity({**flags, "config_capture_complete": False}, ["x"], original["model"]["id"], split)
+    assert parse_identity(incomplete).experiment_sha256 is None
+    assembled = QEArchiveSourceAssembler.build_experiment_payload({
+        "experiment_id": "legacy-experiment", "model_id": original["model"]["id"], "custom_params": flags,
+        "factor_names": ["x"], "data_split": split, "status": "completed",
+    })
+    captured = assembled["config"]["runtime_flags"][IDENTITY_PARAM]
+    assert parse_identity(captured).experiment_sha256 == parse_identity(original).experiment_sha256
+    row = {"experiment_id": "source", "custom_params": {"external_job_id": "native-before"},
+           "result_files": {"hub_archive_evidence": {"result": {"state": "SUCCEEDED"}}}}
+    assert QEArchiveSourceAssembler.build_experiment_payload(row)["external_job_id"] == "native-before"
+    row["result_files"]["external_job_id"] = "swapped"
+    with pytest.raises(ValueError, match="EXTERNAL_JOB_ID_CONFLICT"):
+        QEArchiveSourceAssembler.build_experiment_payload(row)
+    with pytest.raises(QERunRegistryError, match="incomplete"):
+        QERunRegistry._check_single_archive_identity(None, None, {"external_job_id": "external-missing"}, ["x"])
 
 
 def test_unversioned_recipe_is_not_admitted_as_distinct_or_reusable():

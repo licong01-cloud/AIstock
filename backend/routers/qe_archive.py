@@ -17,7 +17,7 @@ from backend.services.qe_archive.backfill_service import (
 )
 from backend.services.qe_archive.models import RunSourceRecord
 from backend.services.qe_archive.repository import QEArchiveRepository
-from backend.services.qe_archive.verified_readback import HubArchiveExportError, export_hub_readback
+from backend.services.qe_archive.verified_readback import HubArchiveExportError, export_hub_readback, export_job_manifest
 from backend.services.qe_archive.long_trend_repository import (
     QELongTrendEvaluationResultRepository,
     QELongTrendResultQueryError,
@@ -44,6 +44,17 @@ class QEHubReadbackRequest(BaseModel):
     attempt_id: str = Field(min_length=1, max_length=160)
     job_id: str = Field(min_length=1, max_length=256)
     environment: Literal["DEV", "PRODUCTION"]
+
+
+class QEArchiveDeliveryRequest(BaseModel):
+    node_id: str = Field(min_length=1, max_length=256)
+    stage: Literal["DRAFTING_CONTRACT", "RUNNING"]
+    node_revision: int = Field(ge=1)
+    attempt_id: str = Field(min_length=1, max_length=160)
+    environment: Literal["DEV", "PRODUCTION"]
+    jobs: list[dict[str, Any]] = Field(min_length=1, max_length=500)
+    reports: list[dict[str, Any]] = Field(min_length=1)
+    receipt: dict[str, str]
 
 
 class QEArchiveBackfillRequest(BaseModel):
@@ -479,6 +490,17 @@ def run_qe_archive_worker_once(request: QEArchiveWorkerRunRequest):
         "status": "success",
         "data": get_worker_service(worker_id=request.worker_id, enabled=True).run_once(limit=request.limit),
     }
+
+
+@router.post("/hub-delivery", summary="Read a frozen native job manifest and its committed Hub objects")
+def read_qe_archive_delivery(request: QEArchiveDeliveryRequest):
+    try:
+        response = export_job_manifest(get_repository(), **request.model_dump())
+    except HubArchiveExportError as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": str(exc), "next_action": "RESUME_ARCHIVE_READBACK_ONLY",
+        }) from exc
+    return {"success": True, "data": response}
 
 
 @router.post("/runs/{run_id}/hub-readback", summary="Read committed experiment evidence for Research Hub")

@@ -1118,12 +1118,14 @@ class QEArchiveSourceAssembler:
         factor_names = _ensure_list(row.get("factor_names"))
         if row.get("factor_names") is None:
             factor_names = _extract_factors_from_config(custom_params)
+        _capture_execution_identity(custom_params, factor_names, row.get("model_id"), data_split)
         task_id = row.get("qe_task_id") or row.get("task_id")
         loop_id = row.get("qe_loop_id")
         workspace_index = prepared_workspace_loop_index(custom_params, task_id=task_id, loop_id=loop_id)
         result_files = _ensure_mapping(row.get("result_files"))
         repaired_ref = normalize_archive_replay_source(result_files.get(QE_ARCHIVE_REPLAY_SOURCE_PARAM))
         delivery_evidence = _ensure_mapping(result_files.get("hub_archive_evidence"))
+        job = _capture_external_job(result_files, custom_params)
         freq = _infer_freq(custom_params, result_files)
         limit_suspend_authoritative = _infer_limit_suspend_authoritative(custom_params)
 
@@ -1181,7 +1183,7 @@ class QEArchiveSourceAssembler:
             **({"prediction_replay_source_ref": repaired_ref} if repaired_ref and workspace_index else {}),
             **({
                 "hub_archive_evidence": delivery_evidence,
-                "external_job_id": result_files.get("external_job_id"),
+                "external_job_id": job,
             } if delivery_evidence else {}),
             "run_type": "evolution_loop" if row.get("is_evolution_loop") else "single_experiment",
             "status": row.get("status") or "completed",
@@ -1257,6 +1259,10 @@ class QEArchiveSourceAssembler:
         if experiment.get("data_split") and not merged_config.get("data_split"):
             merged_config["data_split"] = _ensure_mapping(experiment["data_split"])
         merged_config.setdefault("factor_list", factor_names)
+        _capture_execution_identity(
+            runtime_flags, factor_names, config_json.get("model_id") or task.get("model_id"),
+            _ensure_mapping(merged_config.get("data_split")), config_json,
+        )
         merged_config["runtime_flags"] = runtime_flags
         execution_context = _execution_context(runtime_flags)
         execution_context.update(_ensure_mapping(merged_config.get("execution")))
@@ -1279,8 +1285,9 @@ class QEArchiveSourceAssembler:
         merged_config["data_context"] = data_context
 
         results = _ensure_mapping(experiment.get("result_files"))
+        job = _capture_external_job(results, runtime_flags)
         return {
-            **({key: results.get(key) for key in ("hub_archive_evidence", "external_job_id")}
+            **({"hub_archive_evidence": results["hub_archive_evidence"], "external_job_id": job}
                if results.get("hub_archive_evidence") else {}),
             "source_system": "qe_evolution",
             "source_id": task_id,
@@ -1630,6 +1637,30 @@ def _ensure_list(value: Any) -> list[Any]:
     if isinstance(value, Mapping):
         return list(value.values())
     return [value]
+
+
+def _capture_external_job(results: Mapping[str, Any], flags: Mapping[str, Any]) -> str | None:
+    """Anchor native scheduler identity to the launch and completion receipts."""
+    submitted = flags.get("external_job_id")
+    finished = results.get("external_job_id")
+    if submitted is not None and finished is not None and submitted != finished:
+        raise ValueError("ARCHIVE_EXTERNAL_JOB_ID_CONFLICT")
+    job = finished if finished is not None else submitted
+    if job is not None and (not isinstance(job, str) or not job.strip()):
+        raise ValueError("ARCHIVE_EXTERNAL_JOB_ID_MISSING")
+    return job
+
+
+def _capture_execution_identity(flags, names, model, dates, config=None):
+    from .semantic_identity import IDENTITY_PARAM, capture_identity, parse_identity
+
+    fields = {**(config or {}), **flags}
+    try:
+        spec = capture_identity(fields, names, model, dates)
+    except ValueError as exc:
+        raise ValueError(f"ARCHIVE_EXECUTION_IDENTITY_CONFLICT: {exc}") from exc
+    if not parse_identity(spec).missing or IDENTITY_PARAM in flags:
+        flags[IDENTITY_PARAM] = spec
 
 
 def _extract_factors_from_config(config: Mapping[str, Any]) -> list[Any]:

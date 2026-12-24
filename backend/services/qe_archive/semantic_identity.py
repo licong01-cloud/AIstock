@@ -45,6 +45,57 @@ def _valid_date_range(value: Mapping[str, Any]) -> bool:
     return start <= end
 
 
+def capture_identity(
+    params: Mapping[str, Any], factor_names: Sequence[str], model_id: str | None, data_split: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Freeze resolved runtime fields. A release name or an empty recipe never supplies missing evidence."""
+    flags = _mapping(params.get("runtime_flags") or params.get("custom_params"))
+    evidence = {**flags, **params}
+    declared = _mapping(evidence.get(IDENTITY_PARAM))
+    spec = dict(declared) if declared else {
+        "schema_version": IDENTITY_SCHEMA, "factor_list": list(factor_names),
+        **{key: evidence.get(key) for key in
+           ("factor_versions", "recipe_config", "config", "pit", "dates", "model", "account", "execution")},
+    }
+    if not declared:
+        spec["config_capture_complete"] = evidence.get("config_capture_complete", True) is True
+    if evidence.get("config_capture_complete") is False:
+        spec["config_capture_complete"] = False
+
+    def bind(section: str, key: str, actual: Any) -> None:
+        if actual is None:
+            return
+        block = dict(_mapping(spec.get(section)))
+        if key in block and block[key] != actual:
+            raise ValueError(f"{section}.{key}")
+        block[key] = actual
+        spec[section] = block
+
+    if declared and declared.get("factor_list") is None and not factor_names:
+        spec["factor_list"] = []
+    if spec.get("factor_list") != list(factor_names):
+        raise ValueError("factor_list")
+    bind("model", "id", model_id)
+    bind("model", "seed", evidence.get("random_seed", evidence.get("seed")))
+    bind("model", "version", evidence.get("model_version"))
+    bind("dates", "start", data_split.get("backtest_start") or data_split.get("test_start"))
+    bind("dates", "end", data_split.get("backtest_end") or data_split.get("test_end"))
+    bind("execution", "algorithm", evidence.get("execution_algo"))
+    bind("account", "initial_cash", evidence.get("initial_cash"))
+    bind("pit", "snapshot_id", evidence.get("snapshot_id"))
+    bind("pit", "policy_version", evidence.get("pit_policy_version"))
+    for key in ("topk", "n_drop", "freq", "label_horizon", "execution_algo_params"):
+        bind("config", key, evidence.get(key))
+    for key in ("pit", "account", "execution", "model", "config", "factor_versions", "recipe_config", "dates"):
+        for name, value in _mapping(evidence.get(key)).items():
+            bind(key, name, value)
+    if declared and not all(name in declared for name in ("schema_version", "factor_list", "config_capture_complete")):
+        spec["config_capture_complete"] = False
+    if parse_identity(spec).missing:
+        spec["config_capture_complete"] = False
+    return spec
+
+
 def parse_identity(value: Mapping[str, Any]) -> SemanticIdentity:
     """Require independently captured version information before exact comparison."""
 

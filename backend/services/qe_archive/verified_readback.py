@@ -194,6 +194,56 @@ def assemble_hub_delivery(
     return {**scope, "experiment_runs": runs, "archive_readback": receipts, "objects": objects}
 
 
+def export_job_manifest(
+    repository: QEArchiveRepository, *, jobs: Sequence[Mapping[str, Any]],
+    reports: Sequence[Mapping[str, Any]], receipt: Mapping[str, Any], **scope: Any,
+) -> dict[str, Any]:
+    """Join frozen jobs to one original report, then independently read each native record."""
+    if not receipt.get("path") or not receipt.get("report_id") or not receipt.get("sha256"):
+        raise HubArchiveExportError("ARCHIVE_RECEIPT_BINDING_REQUIRED")
+    matches = [row for row in reports if row.get("report_id") == receipt["report_id"]]
+    if len(matches) != 1 or matches[0].get("path") != receipt["path"] or sha256_json(matches[0]) != receipt["sha256"]:
+        raise HubArchiveExportError("ARCHIVE_RECEIPT_ORIGINAL_MISMATCH")
+    report = matches[0]
+    if any(report.get(key) != value for key, value in scope.items()):
+        raise HubArchiveExportError("ARCHIVE_RECEIPT_SCOPE_MISMATCH")
+    if report.get("kind") not in {"BLOCKED", "PROGRESS", "CHECKPOINT", "COMPLETED"}:
+        raise HubArchiveExportError("ARCHIVE_RECEIPT_KIND_MISMATCH")
+    if report.get("job_ids") is not None and report["job_ids"] != [job.get("job_id") for job in jobs]:
+        raise HubArchiveExportError("ARCHIVE_JOB_MAPPING_CONFLICT")
+    if not jobs or list(jobs) != report.get("jobs"):
+        raise HubArchiveExportError("ARCHIVE_JOB_MAPPING_CONFLICT")
+
+    bundles = []
+    external = set()
+    job_ids = []
+    required = ("record_id", "job_id", "attempt_id", "task_id", "source_system", "source_type", "source_id")
+    for job in jobs:
+        if any(not isinstance(job.get(k), str) or not job[k].strip() for k in required):
+            raise HubArchiveExportError("ARCHIVE_JOB_MAPPING_CONFLICT")
+        native_id = job.get("external_job_id")
+        if native_id is not None and (not isinstance(native_id, str) or not native_id.strip()):
+            raise HubArchiveExportError("ARCHIVE_JOB_MAPPING_CONFLICT")
+        if job.get("source_sub_id") is not None and not isinstance(job["source_sub_id"], str):
+            raise HubArchiveExportError("ARCHIVE_JOB_MAPPING_CONFLICT")
+        native_key = (job["source_system"], native_id or job["source_id"], job.get("source_sub_id"))
+        if native_key in external or job["attempt_id"] != scope["attempt_id"]:
+            raise HubArchiveExportError("ARCHIVE_JOB_MAPPING_CONFLICT")
+        external.add(native_key)
+        job_ids.append(job["job_id"])
+        source = RunSourceRecord(job["record_id"], job["source_system"], job["source_type"],
+                                 job["source_id"], job.get("source_sub_id"))
+        bundle = export_hub_readback(repository, source, job_id=job["job_id"], **scope)
+        actual = bundle["experiment_runs"][0]["source"]
+        if (set(job) - {"record_id"} != set(actual)
+                or any(job.get(key) != value for key, value in actual.items())):
+            raise HubArchiveExportError("ARCHIVE_JOB_MAPPING_CONFLICT")
+        bundles.append(bundle)
+    delivery = assemble_hub_delivery(bundles, expected_jobs=job_ids, **scope)
+    manifest = {"schema_version": HUB_ARCHIVE_SCHEMA, **scope, "jobs": list(jobs), "receipt": dict(receipt)}
+    return {"manifest": manifest, "manifest_sha256": sha256_json(manifest), "delivery": delivery}
+
+
 def verify_reuse_owner(
     repository: QEArchiveRepository, raw: Mapping[str, Any], source: RunSourceRecord, environment: str | None = None,
 ) -> dict[str, Any]:
