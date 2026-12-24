@@ -1181,6 +1181,44 @@ def test_sw_by_code_scan_uses_the_committed_projection_keys(monkeypatch):
     assert verify_scan(SW_INDEX_MEMBER, scan, [raw])[0] == [["801081.SI", "688691.SH", "2026-09-28"]]
 
 
+def test_sw_by_code_audit_records_omitted_delisted_active_retained(monkeypatch):
+    from backend.services import sw_industry_history_store
+
+    engine, conn = TushareSyncEngine(), _FakeConn()
+    live = _member_row("000002.SZ", l2_code="801101.SI", in_date="20210730")
+    scans, logs = [], []
+    _patch_by_code_loop(engine, monkeypatch, conn, ["801101.SI"], [live])
+    monkeypatch.setattr(engine, "_log", lambda _conn, _job, level, msg: logs.append((level, msg)))
+    monkeypatch.setattr(engine._refresh_audit, "record_success", lambda **kw: scans.append(kw))
+
+    def _fake_store(_conn, rows, _write_projection, *, retained_omissions=None, **_kwargs):
+        if retained_omissions is not None:
+            retained_omissions.append({
+                "l1_code": "801750.SI",
+                "l2_code": "801101.SI",
+                "l3_code": "851014.SI",
+                "ts_code": "002898.SZ",
+                "in_date": "2026-07-01",
+                "out_date": None,
+                "is_new": "Y",
+                "list_status": "D",
+                "delist_date": "2026-07-17",
+            })
+        return len(rows), rows
+
+    monkeypatch.setattr(sw_industry_history_store, "store_member_refresh", _fake_store)
+
+    result = engine._sync_by_code_batched(SW_INDEX_MEMBER, None, None, uuid.uuid4())
+
+    assert result.ok and result.success_batches == 1 and result.failed_batches == 0
+    assert any(level == "info" and "omitted_delisted_active_retained=1 (002898.SZ)" in msg for level, msg in logs)
+    assert len(scans) == 1
+    retained_audit = scans[0]["metadata"]["omitted_delisted_active_retained"]
+    assert retained_audit["count"] == 1
+    assert retained_audit["items"][0]["ts_code"] == "002898.SZ"
+    assert retained_audit["items"][0]["out_date"] is None
+
+
 def test_by_code_batched_refuses_to_mirror_empty_payload(monkeypatch):
     engine = TushareSyncEngine()
     conn = _FakeConn()

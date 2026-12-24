@@ -10,8 +10,10 @@ from backend.services.sw_industry_history_store import (
     _sector_revision_rows,
     canonical_bytes,
     digest,
+    plan_member_refresh,
     prepare_member_refresh,
     source_fact,
+    store_member_refresh,
 )
 
 
@@ -66,6 +68,184 @@ def test_industry_identity_conflict_is_reported_separately():
 def test_disappearing_current_member_is_not_an_inferred_end_date():
     with pytest.raises(ValueError, match="unexplained active"):
         prepare_member_refresh([member()], [member("000002.SZ")], "801783.SI")
+
+
+def test_omitted_confirmed_delisted_active_member_is_retained_unchanged_and_audited():
+    delisted_old_closed = member("002411.SZ", start="20100101", end="20230703", current="N")
+    delisted_old_active = member("002411.SZ", start="20230704", end=None, current="Y")
+    live_member = member("000002.SZ", start="20210730", end=None, current="Y")
+    existing = [delisted_old_closed, delisted_old_active, live_member]
+    before = deepcopy(existing)
+    incoming = [delisted_old_closed, live_member]
+
+    accepted, retained = plan_member_refresh(
+        existing,
+        incoming,
+        "801783.SI",
+        delisted_stocks={"002411.SZ": {"list_status": "D", "delist_date": date(2023, 7, 12)}},
+        as_of_date=date(2026, 12, 25),
+    )
+
+    assert accepted == incoming
+    assert existing == before
+    assert delisted_old_active["in_date"] == "20230704"
+    assert delisted_old_active["out_date"] is None
+    assert retained == [
+        {
+            "l1_code": "801780.SI",
+            "l2_code": "801783.SI",
+            "l3_code": "851783.SI",
+            "ts_code": "002411.SZ",
+            "in_date": "2023-07-04",
+            "out_date": None,
+            "is_new": "Y",
+            "list_status": "D",
+            "delist_date": "2023-07-12",
+        }
+    ]
+    out_retained = []
+    assert prepare_member_refresh(
+        existing,
+        incoming,
+        "801783.SI",
+        delisted_stocks={"002411.SZ": {"list_status": "D", "delist_date": "20230712"}},
+        as_of_date=date(2026, 12, 25),
+        retained_omissions=out_retained,
+    ) == incoming
+    assert out_retained == retained
+
+
+@pytest.mark.parametrize(
+    "delisted_stocks",
+    [
+        {},
+        {"000001.SZ": {"list_status": "L", "delist_date": None}},
+        {"000001.SZ": {"list_status": "L", "delist_date": date(2023, 7, 12)}},
+        {"000001.SZ": {"list_status": "P", "delist_date": date(2023, 7, 12)}},
+        {"000001.SZ": {"list_status": "D", "delist_date": None}},
+        {"000001.SZ": {"list_status": "D", "delist_date": ""}},
+        {"000001.SZ": {"list_status": "D", "delist_date": date(2026, 12, 25)}},
+        {"000001.SZ": {"list_status": "D", "delist_date": date(2026, 12, 26)}},
+    ],
+)
+def test_omitted_active_member_without_confirmed_prior_delisting_still_fails(delisted_stocks):
+    with pytest.raises(ValueError, match="SW unexplained active member omission: 000001.SZ/801783.SI"):
+        plan_member_refresh(
+            [member("000001.SZ"), member("000002.SZ")],
+            [member("000002.SZ")],
+            "801783.SI",
+            delisted_stocks=delisted_stocks,
+            as_of_date=date(2026, 12, 25),
+        )
+
+
+def test_omitted_delisted_member_does_not_mask_listed_omission_or_overlap():
+    delisted = member("002411.SZ", start="20230704", end=None, current="Y")
+    listed = member("000001.SZ", start="20210730", end=None, current="Y")
+    kept = member("000002.SZ", start="20210730", end=None, current="Y")
+    evidence = {
+        "002411.SZ": {"list_status": "D", "delist_date": date(2023, 7, 12)},
+        "000001.SZ": {"list_status": "L", "delist_date": None},
+    }
+    with pytest.raises(ValueError, match="000001.SZ"):
+        plan_member_refresh([delisted, listed, kept], [kept], "801783.SI",
+                            delisted_stocks=evidence, as_of_date=date(2026, 12, 25))
+    overlapping = member("002411.SZ", start="20230710", end=None, current="Y")
+    with pytest.raises(ValueError, match="overlap"):
+        plan_member_refresh([delisted, kept], [overlapping, kept], "801783.SI",
+                            delisted_stocks=evidence, as_of_date=date(2026, 12, 25))
+
+
+def test_store_member_refresh_retains_delisted_omission_and_records_source_fact(monkeypatch):
+    from backend.services import sector_data_repair, sw_industry_history_store as store
+
+    cols = [
+        "l1_code", "l1_name", "l2_code", "l2_name", "l3_code", "l3_name",
+        "ts_code", "name", "in_date", "out_date", "is_new",
+    ]
+    old_delisted = member("002898.SZ", start=date(2026, 7, 1), end=None, current="Y")
+    old_delisted.update(l2_code="801101.SI")
+    old_live = member("000002.SZ", start=date(2021, 7, 30), end=None, current="Y")
+    old_live.update(l2_code="801101.SI")
+    incoming_live = member("000002.SZ", start="20210730", end=None, current="Y")
+    incoming_live.update(l2_code="801101.SI")
+
+    executed = []
+    appended_facts = []
+    written_projections = []
+
+    class _Col:
+        def __init__(self, name):
+            self.name = name
+
+    class _Cur:
+        def __init__(self):
+            self.description = []
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+            if "FROM market.sw_index_member" in sql:
+                self.description = [_Col(c) for c in cols]
+                self._rows = [
+                    tuple(old_delisted[c] for c in cols),
+                    tuple(old_live[c] for c in cols),
+                ]
+            elif "FROM market.stock_basic" in sql:
+                self.description = [_Col("ts_code"), _Col("list_status"), _Col("delist_date")]
+                self._rows = [("002898.SZ", "D", date(2026, 7, 17))]
+            else:
+                self.description = []
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _Conn:
+        autocommit = True
+        commits = 0
+        rollbacks = 0
+
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            self.commits += 1
+
+        def rollback(self):
+            self.rollbacks += 1
+
+    monkeypatch.setattr(store, "append_source_facts", lambda _conn, facts: appended_facts.extend(facts))
+    monkeypatch.setattr(sector_data_repair, "mark_membership_revision", lambda *_args: None)
+
+    conn = _Conn()
+    retained = []
+    count, accepted = store_member_refresh(
+        conn,
+        [incoming_live],
+        lambda rows: written_projections.extend(rows) or len(rows),
+        as_of_date=date(2026, 12, 25),
+        retained_omissions=retained,
+    )
+
+    assert count == 1 and accepted == [incoming_live]
+    assert written_projections == [incoming_live]
+    assert conn.commits == 1 and conn.rollbacks == 0 and conn.autocommit is True
+    assert any("FROM market.stock_basic" in sql and params == (["002898.SZ"], date(2026, 12, 25))
+               for sql, params in executed)
+    assert len(retained) == 1 and retained[0]["ts_code"] == "002898.SZ" and retained[0]["out_date"] is None
+    retention_facts = [f for f in appended_facts if f["source_id"] == "aistock:omitted_delisted_active_retained"]
+    assert len(retention_facts) == 1
+    assert retention_facts[0]["payload"]["row"]["out_date"] is None
+    assert retention_facts[0]["payload"]["row"]["in_date"] == "2026-07-01"
+    assert retention_facts[0]["payload"]["request"]["delist_date"] == "2026-07-17"
+    assert retention_facts[0]["payload"]["request"]["event"] == "omitted_delisted_active_retained"
 
 
 @pytest.mark.parametrize("symbol", ["920021.BJ", "BJ920021", "200002.SZ", "900901.SH"])

@@ -1674,3 +1674,122 @@ def test_historical_factor_absence_requires_dated_evidence_and_keeps_real_gaps()
         historical_traded={"000002.SZ"}, suspension_evidence={"601268.SH": "verified full-day suspension"})
     assert confirmed.state == "VALID"
     assert confirmed.counts[0].legal_na == 1
+
+
+@pytest.mark.parametrize("dataset", ["sw_index_member", "sw_index_classify", "stock_basic"])
+@pytest.mark.parametrize(
+    "reason",
+    ["historical_reference_snapshot_not_retained", "complete_source_scan_not_bound_to_revision"],
+)
+def test_historical_mutable_reference_validate_only_converges_to_final_blocked_while_today_retries(dataset, reason):
+    from backend.services.data_integrity.reference_validation import _REFERENCES
+    from backend.services.data_integrity.repository import (
+        MUTABLE_REFERENCE_DATASETS,
+        validation_target_status,
+    )
+    from backend.services.tushare_dataset_specs import DATASET_REGISTRY
+
+    assert MUTABLE_REFERENCE_DATASETS == frozenset(
+        ds for ds in _REFERENCES if DATASET_REGISTRY[ds].snapshot_date_column is None
+    )
+    today = date(2026, 12, 25)
+    unverified_result = ValidationResult(PartitionState.UNVERIFIED, (), {}, reason=reason)
+    assert validation_target_status(dataset, date(2026, 12, 24), unverified_result, today=today) == "final_blocked"
+    assert validation_target_status(dataset, today, unverified_result, today=today) == "retry"
+    incomplete_result = ValidationResult(PartitionState.INCOMPLETE, (), {}, reason=reason)
+    assert validation_target_status(dataset, date(2026, 12, 24), incomplete_result, today=today) == "retry"
+    assert validation_target_status("etf_basic_snapshots", date(2026, 12, 24), unverified_result, today=today) == "retry"
+
+
+@pytest.mark.parametrize(
+    "day,expected_status,expect_retry_at",
+    [
+        (date(2026, 12, 24), "final_blocked", False),
+        (date(2026, 12, 25), "retry", True),
+    ],
+)
+def test_repository_publish_blocks_historical_mutable_reference_and_retries_today(
+    monkeypatch, day, expected_status, expect_retry_at
+):
+    from contextlib import contextmanager
+    from backend.services.data_integrity import repository as repo_mod
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            base = datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc)
+            return base.astimezone(tz) if tz is not None else base.replace(tzinfo=None)
+
+    monkeypatch.setattr(repo_mod, "datetime", _FixedDatetime)
+    executed = []
+
+    class _Cur:
+        def __init__(self):
+            self._row = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+            if "FROM market.dataset_date_refresh_audit" in sql:
+                self._row = {"data_revision": 0, "row_count": 0, "metadata": {}, "validation_id": None}
+            elif "FROM market.data_sync_targets" in sql:
+                self._row = {
+                    "target_id": "dst_1",
+                    "dataset": "sw_index_member",
+                    "target_date": day,
+                    "attempt_count": 20,
+                    "updated_at": datetime(2026, 12, 25, 9, 0, tzinfo=timezone.utc),
+                    "lease_valid": True,
+                    "metadata": {
+                        "desired_revision": 0,
+                        "desired_scope": "s1",
+                        "desired_rule": "r1",
+                        "lease_token": "tok",
+                    },
+                }
+            elif "UPDATE market.dataset_date_refresh_audit" in sql:
+                self._row = {"dataset": "sw_index_member", "trade_date": day, "validation_status": "UNVERIFIED"}
+            else:
+                self._row = None
+
+        def fetchone(self):
+            return self._row
+
+    class _Conn:
+        def cursor(self, **_kwargs):
+            return _Cur()
+
+    repo = repo_mod.IntegrityRepository()
+
+    @contextmanager
+    def _fake_tx(*, readonly=False):
+        yield _Conn()
+
+    monkeypatch.setattr(repo, "transaction", _fake_tx)
+    result = ValidationResult(
+        PartitionState.UNVERIFIED,
+        (),
+        {"physical_rows": 10},
+        reason="historical_reference_snapshot_not_retained",
+    )
+    readback = repo.publish(
+        dataset="sw_index_member",
+        day=day,
+        revision=0,
+        scope_version="s1",
+        rule_version="r1",
+        target_id="dst_1",
+        token="tok",
+        result=result,
+    )
+
+    assert readback["validation_status"] == "UNVERIFIED"
+    update_target = next(params for sql, params in executed if "UPDATE market.data_sync_targets" in sql)
+    assert update_target[0] == expected_status
+    assert (update_target[1] is not None) is expect_retry_at
+    assert update_target[6] == expected_status

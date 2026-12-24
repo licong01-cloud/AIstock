@@ -14,6 +14,7 @@ import os
 import time
 import uuid
 from zoneinfo import ZoneInfo
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
@@ -58,6 +59,10 @@ NULL_PRESERVING_DATASETS = frozenset(LATE_PUBLICATION_TAIL_DAYS) | DENSE_STOCK_P
 # Bound one repair attempt, not completeness. Remaining keys retain the same
 # existing date retry target and already committed facts are reused next time.
 DENSE_PANEL_REPAIR_BATCH = 32
+_SW_RETAINED_OMISSIONS_COLLECTOR: ContextVar[Optional[List[Dict[str, Any]]]] = ContextVar(
+    "_SW_RETAINED_OMISSIONS_COLLECTOR",
+    default=None,
+)
 DENSE_CYQ_FIELDS = ("his_low", "his_high", "cost_15pct", "cost_50pct",
                     "cost_85pct", "weight_avg", "winner_rate")
 
@@ -769,7 +774,17 @@ class TushareSyncEngine:
     def _upsert_sw_member_batch(self, conn, spec: DatasetSpec, rows: List[Dict[str, Any]]):
         from .sw_industry_history_store import store_member_refresh
 
-        return store_member_refresh(conn, rows, lambda accepted: self._upsert_plain_batch(conn, spec, accepted))
+        retained: List[Dict[str, Any]] = []
+        count, accepted = store_member_refresh(
+            conn,
+            rows,
+            lambda accepted_rows: self._upsert_plain_batch(conn, spec, accepted_rows),
+            retained_omissions=retained,
+        )
+        collector = _SW_RETAINED_OMISSIONS_COLLECTOR.get()
+        if collector is not None and retained:
+            collector.extend(retained)
+        return count, accepted
 
     def _upsert_plain_batch(self, conn, spec: DatasetSpec, rows: List[Dict[str, Any]], *, fill_only_reference=False) -> int:
         """Upsert rows into target table using execute_values + ON CONFLICT."""
@@ -2307,6 +2322,7 @@ class TushareSyncEngine:
         end_ymd = end_date.strftime("%Y%m%d") if end_date else None
 
         reference_scans = []
+        omitted_delisted_retained: List[Dict[str, Any]] = []
         index_rows_by_day = {}
         from .data_integrity.index_quote_calendar import HK_EQUITY_INDICES
 
@@ -2392,7 +2408,22 @@ class TushareSyncEngine:
                         elif spec.name == "sw_index_member":
                             # The scan verifies written identities. Original observations
                             # are retained separately by the source writer.
-                            inserted, rows = self._upsert_sw_member_batch(conn, spec, rows)
+                            batch_retained: List[Dict[str, Any]] = []
+                            token = _SW_RETAINED_OMISSIONS_COLLECTOR.set(batch_retained)
+                            try:
+                                inserted, rows = self._upsert_sw_member_batch(conn, spec, rows)
+                            finally:
+                                _SW_RETAINED_OMISSIONS_COLLECTOR.reset(token)
+                            if batch_retained:
+                                omitted_delisted_retained.extend(batch_retained)
+                                self._log(
+                                    conn,
+                                    job_id,
+                                    "info",
+                                    f"{spec.name} {code_val} omitted_delisted_active_retained="
+                                    f"{len(batch_retained)} "
+                                    f"({','.join(item['ts_code'] for item in batch_retained)})",
+                                )
                         else:
                             if not rows and local_history_exists:
                                 # BUG-947: upsert-mode datasets (e.g. sw_daily)
@@ -2439,12 +2470,27 @@ class TushareSyncEngine:
                 self._record_by_code_audit(spec, start_date, end_date, job_id, result)
             if spec.skip_date_params and result.ok:
                 from .data_integrity.provider import merge_scans
+                audit_metadata: Dict[str, Any] = {
+                    "mode": spec.query_mode.value,
+                    "provider_scan": merge_scans(
+                        spec,
+                        reference_scans,
+                        parameters={"requested_codes": list(codes), "skip_date_params": True},
+                    ),
+                }
+                if spec.name == "sw_index_member" and omitted_delisted_retained:
+                    audit_metadata["omitted_delisted_active_retained"] = {
+                        "count": len(omitted_delisted_retained),
+                        "items": sorted(
+                            omitted_delisted_retained,
+                            key=lambda item: (item["l2_code"], item["ts_code"], item["in_date"]),
+                        ),
+                    }
                 with get_conn() as conn:
                     self._refresh_audit.record_success(dataset=spec.name,
                         trade_date=dt.datetime.now(ZoneInfo("Asia/Shanghai")).date(), row_count=result.inserted_rows,
                         job_id=str(job_id), data_source="tushare", conn=conn,
-                        metadata={"mode": spec.query_mode.value, "provider_scan": merge_scans(spec, reference_scans,
-                            parameters={"requested_codes": list(codes), "skip_date_params": True})})
+                        metadata=audit_metadata)
         except Exception as exc:
             result.failed_batches += 1
             result.error = f"refresh audit failed: {exc}"
