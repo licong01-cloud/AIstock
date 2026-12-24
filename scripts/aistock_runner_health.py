@@ -462,12 +462,19 @@ def _annotate_stale_runs_with_jobs(
     *,
     repo: str,
     required_labels: list[str],
+    required_roles: Mapping[str, list[str]] | None = None,
     token: str | None,
     jobs_payloads: Mapping[int | str, Mapping[str, Any]] | None,
     fetch_jobs: bool,
     errors: list[str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    required = {label.lower() for label in required_labels}
+    role_label_sets = [
+        {label.lower() for label in labels}
+        for labels in (required_roles or {}).values()
+        if labels
+    ]
+    if not role_label_sets:
+        role_label_sets = [{label.lower() for label in required_labels}]
     matching: list[dict[str, Any]] = []
     other_role: list[dict[str, Any]] = []
     for run in stale_runs:
@@ -489,7 +496,11 @@ def _annotate_stale_runs_with_jobs(
         queued_jobs = _queued_job_summaries(jobs_payload)
         run["queued_jobs"] = queued_jobs
         jobs_with_labels = [job for job in queued_jobs if job.get("labels")]
-        matching_jobs = [job for job in jobs_with_labels if required.issubset(set(job["labels"]))]
+        matching_jobs = [
+            job
+            for job in jobs_with_labels
+            if any(role_set.issubset(set(job["labels"])) for role_set in role_label_sets)
+        ]
         if matching_jobs:
             run["queue_role_match"] = "matching"
             run["matching_queued_jobs"] = matching_jobs
@@ -505,12 +516,30 @@ def _annotate_stale_runs_with_jobs(
     return matching, other_role
 
 
+def _idle_runner_can_accept_stale_run(
+    run: Mapping[str, Any],
+    idle_runners: list[dict[str, Any]],
+) -> bool:
+    if not idle_runners:
+        return False
+    if run.get("queue_role_match") != "matching":
+        return True
+    for job in run.get("matching_queued_jobs") or []:
+        job_labels = set(job.get("labels") or [])
+        if not job_labels:
+            return True
+        if any(job_labels.issubset(set(runner.get("labels") or [])) for runner in idle_runners):
+            return True
+    return False
+
+
 def build_runner_health_report(
     *,
     repo: str = DEFAULT_REPO,
     workflow: str = DEFAULT_WORKFLOW,
     required_labels: list[str] | None = None,
     required_roles: Mapping[str, list[str]] | None = None,
+    advisory_roles: Mapping[str, list[str]] | None = None,
     stale_queued_minutes: int = 10,
     runners_payload: dict[str, Any] | None = None,
     runs_payload: dict[str, Any] | None = None,
@@ -540,20 +569,39 @@ def build_runner_health_report(
 
     runners = list(runners_payload.get("runners") or [])
     matching = _matching_runners(runners, required)
-    role_matches = _runner_role_matches(runners, required_roles or {})
+    effective_required_roles = dict(required_roles or {})
+    effective_advisory_roles = {
+        role: labels
+        for role, labels in (advisory_roles or {}).items()
+        if role not in effective_required_roles
+    }
+    role_matches = _runner_role_matches(runners, effective_required_roles)
+    advisory_role_matches = _runner_role_matches(runners, effective_advisory_roles)
     queued_runs = list(runs_payload.get("workflow_runs") or runs_payload.get("runs") or [])
     stale_runs = _stale_queued_runs(queued_runs, stale_minutes=stale_queued_minutes, now=current_time)
     matching_stale_runs, other_role_stale_runs = _annotate_stale_runs_with_jobs(
         stale_runs,
         repo=repo,
         required_labels=required,
+        required_roles=effective_required_roles,
         token=token,
         jobs_payloads=jobs_payloads,
         fetch_jobs=fetch_jobs,
         errors=errors,
     )
-    idle_matching = [runner for runner in matching if not bool(runner.get("busy"))]
-    online_but_not_accepting_work = bool(matching_stale_runs and idle_matching)
+    idle_matching = (
+        [
+            runner
+            for matches in role_matches.values()
+            for runner in matches
+            if not bool(runner.get("busy"))
+        ]
+        if role_matches
+        else [runner for runner in matching if not bool(runner.get("busy"))]
+    )
+    online_but_not_accepting_work = any(
+        _idle_runner_can_accept_stale_run(run, idle_matching) for run in matching_stale_runs
+    )
     blocking: list[str] = []
     warnings: list[str] = []
     if errors:
@@ -571,7 +619,7 @@ def build_runner_health_report(
         if not matches:
             blocking.append(
                 f"no online GitHub Actions runner matches role {role}: "
-                + ", ".join((required_roles or {})[role])
+                + ", ".join(effective_required_roles[role])
             )
     if role_matches and all(role_matches.values()):
         role_runner_ids = {
@@ -582,6 +630,24 @@ def build_runner_health_report(
         }
         if len(role_runner_ids) < len(role_matches):
             blocking.append("runner roles do not provide distinct online capacity")
+    missing_advisory_roles: list[str] = []
+    for role, matches in advisory_role_matches.items():
+        if not matches:
+            missing_advisory_roles.append(role)
+            warnings.append(
+                f"advisory role {role} has no online GitHub Actions runner: "
+                + ", ".join(effective_advisory_roles[role])
+            )
+    all_matched_roles = {**role_matches, **advisory_role_matches}
+    if advisory_role_matches and all_matched_roles and all(all_matched_roles.values()):
+        all_role_runner_ids = {
+            int(runner["id"])
+            for matches in all_matched_roles.values()
+            for runner in matches
+            if runner.get("id") is not None
+        }
+        if len(all_role_runner_ids) < len(all_matched_roles):
+            warnings.append("advisory runner roles do not have distinct online capacity from required roles")
     if stale_runs:
         warnings.append(f"{len(stale_runs)} queued {workflow} run(s) exceed {stale_queued_minutes} minutes")
     if other_role_stale_runs:
@@ -609,10 +675,11 @@ def build_runner_health_report(
         "online_matching_runners": matching,
         "online_but_not_accepting_work": online_but_not_accepting_work,
         "runner_roles": role_matches,
+        "advisory_runner_roles": advisory_role_matches,
         "stale_queued_runs": stale_runs,
         "matching_stale_queued_runs": matching_stale_runs,
         "other_role_stale_queued_runs": other_role_stale_runs,
-        "next_actions": _next_actions(gate, required),
+        "next_actions": _next_actions(gate, required, missing_advisory_roles=missing_advisory_roles),
         "production_gates": {
             "production_ddl_gate": "noop",
             "production_frontend_dependency_gate": "noop",
@@ -621,9 +688,19 @@ def build_runner_health_report(
     }
 
 
-def _next_actions(gate: str, required_labels: list[str]) -> list[str]:
+def _next_actions(
+    gate: str,
+    required_labels: list[str],
+    *,
+    missing_advisory_roles: list[str] | None = None,
+) -> list[str]:
     if gate == "ready":
-        return ["continue AIstock Nightly L3 + DR on the matching self-hosted runner"]
+        actions = ["continue AIstock Nightly L3 + DR on the matching self-hosted runner"]
+        if missing_advisory_roles:
+            actions.append(
+                "inspect offline advisory runner role(s): " + ", ".join(missing_advisory_roles)
+            )
+        return actions
     return [
         "configure AISTOCK_RUNNER_HEALTH_TOKEN with repository Administration read permission if runner API access is denied",
         "inspect runner self-update state and the supervised listener before restarting or re-registering it",
@@ -666,6 +743,12 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- `{role}`: `{', '.join(names) if names else 'missing'}`")
     else:
         lines.append("- not requested")
+    advisory_roles = report.get("advisory_runner_roles") or {}
+    if advisory_roles:
+        lines.extend(["", "## Advisory Runner Roles"])
+        for role, role_matches in advisory_roles.items():
+            names = [str(item.get("name")) for item in role_matches]
+            lines.append(f"- `{role}`: `{', '.join(names) if names else 'missing (advisory)'}`")
     lines.extend(["", "## Stale Queued Runs"])
     stale = report.get("stale_queued_runs") or []
     if stale:
@@ -794,6 +877,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="ROLE=LABEL,LABEL",
         help="Require one distinct online runner per named role.",
     )
+    doctor.add_argument(
+        "--advisory-role",
+        action="append",
+        default=[],
+        metavar="ROLE=LABEL,LABEL",
+        help="Observe an optional runner role and warn when offline without blocking.",
+    )
     doctor.add_argument("--stale-queued-minutes", type=int, default=10)
     doctor.add_argument("--runners-json", help="Use a local runners API payload for tests/offline dry-runs.")
     doctor.add_argument("--runs-json", help="Use a local workflow-runs API payload for tests/offline dry-runs.")
@@ -879,13 +969,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if receipt["workflow_gate"] == "ready" else 2
 
     required = args.required_label or ["self-hosted", "windows"]
-    required_roles: dict[str, list[str]] = {}
-    for raw in args.required_role:
-        role, separator, labels_text = raw.partition("=")
-        labels = [item.strip() for item in labels_text.split(",") if item.strip()]
-        if not separator or not role.strip() or not labels:
-            raise SystemExit(f"invalid --required-role value: {raw}")
-        required_roles[role.strip()] = labels
+    required_roles = _parse_role_specs(args.required_role, "--required-role")
+    advisory_roles = _parse_role_specs(args.advisory_role, "--advisory-role")
     runners_payload = _read_json(args.runners_json) if args.runners_json else None
     runs_payload = _read_json(args.runs_json) if args.runs_json else None
     jobs_payloads = _read_json(args.jobs_json) if args.jobs_json else None
@@ -894,6 +979,7 @@ def main(argv: list[str] | None = None) -> int:
         workflow=args.workflow,
         required_labels=required,
         required_roles=required_roles,
+        advisory_roles=advisory_roles,
         stale_queued_minutes=args.stale_queued_minutes,
         runners_payload=runners_payload,
         runs_payload=runs_payload,
@@ -903,10 +989,24 @@ def main(argv: list[str] | None = None) -> int:
     report["token_source"] = token_source
     _write_outputs(report, output_json=args.output_json, output_md=args.output_md)
     print(json.dumps(report, indent=2, ensure_ascii=True))
-    if report["workflow_gate"] != "ready" and os.environ.get("GITHUB_ACTIONS"):
-        message = "; ".join(report.get("blocking") or ["runner health blocked"])
-        print(f"::error::{message}", file=sys.stderr)
+    if os.environ.get("GITHUB_ACTIONS"):
+        for warning in report.get("warnings") or []:
+            print(f"::warning title=Runner health advisory::{warning}", file=sys.stderr)
+        if report["workflow_gate"] != "ready":
+            message = "; ".join(report.get("blocking") or ["runner health blocked"])
+            print(f"::error::{message}", file=sys.stderr)
     return 0 if report["workflow_gate"] == "ready" else 2
+
+
+def _parse_role_specs(values: list[str], flag: str) -> dict[str, list[str]]:
+    parsed: dict[str, list[str]] = {}
+    for raw in values:
+        role, separator, labels_text = raw.partition("=")
+        labels = [item.strip() for item in labels_text.split(",") if item.strip()]
+        if not separator or not role.strip() or not labels:
+            raise SystemExit(f"invalid {flag} value: {raw}")
+        parsed[role.strip()] = labels
+    return parsed
 
 
 if __name__ == "__main__":  # pragma: no cover

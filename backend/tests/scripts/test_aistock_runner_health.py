@@ -15,13 +15,237 @@ def _online_runner(identifier, name, *roles):
             "labels": [{"name": label} for label in ("self-hosted", "Windows", *roles)]}
 
 
-def test_nightly_preflight_requires_distinct_general_and_security_roles() -> None:
-    root = Path(__file__).resolve().parents[3]
-    workflow = (root / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8")
+def test_nightly_preflight_decouples_optional_security_role_from_dr_and_l3() -> None:
+    import yaml
 
-    assert "--required-role general=self-hosted,windows,aistock-ci" in workflow
-    assert "--required-role security=self-hosted,windows,aistock-ci-security" in workflow
-    assert "--required-label aistock-ci" not in workflow
+    root = Path(__file__).resolve().parents[3]
+    workflow_text = (root / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8")
+    workflow = yaml.safe_load(workflow_text)
+    preflight_steps = workflow["jobs"]["runner-preflight"]["steps"]
+    check_step = next(step for step in preflight_steps if step.get("name") == "Check self-hosted runner availability")
+    compose_step = next(
+        step for step in workflow["jobs"]["full-summary"]["steps"] if step.get("name") == "Compose nightly summary"
+    )
+
+    assert check_step["env"]["RUN_GENERAL_LANE"] == (
+        "${{ github.event_name != 'workflow_dispatch' || inputs.run_dr || inputs.run_nightly_l3 }}"
+    )
+    assert check_step["env"]["RUN_CODE_INTELLIGENCE"] == (
+        "${{ github.event_name == 'workflow_dispatch' && inputs.run_code_intelligence }}"
+    )
+    assert "--required-role general=self-hosted,windows,aistock-ci" in check_step["run"]
+    assert "--advisory-role general=self-hosted,windows,aistock-ci" in check_step["run"]
+    assert "--required-role security=self-hosted,windows,aistock-ci-security" in check_step["run"]
+    assert "--advisory-role security=self-hosted,windows,aistock-ci-security" in check_step["run"]
+    assert "--required-label aistock-ci" not in workflow_text
+    assert "## Runner Health Advisory" in compose_step["run"]
+    assert "tmp/validation/runner_health/runner-health.json" in compose_step["run"]
+
+
+@pytest.mark.parametrize(
+    "event_name,run_dr,run_l3,run_ci,general_online,security_online,expected_rc,expected_advisory_missing",
+    [
+        # Scheduled / repository_dispatch: security offline must NEVER block DR + L3, but must warn.
+        ("repository_dispatch", False, True, False, True, False, 0, ["security"]),
+        ("schedule", False, True, False, True, False, 0, ["security"]),
+        # Manual workflow_dispatch without run_code_intelligence: security offline must NOT block DR + L3.
+        ("workflow_dispatch", False, True, False, True, False, 0, ["security"]),
+        ("workflow_dispatch", True, True, False, True, False, 0, ["security"]),
+        ("workflow_dispatch", False, False, False, True, False, 0, ["security"]),
+        # Manual workflow_dispatch WITH run_code_intelligence=true: security offline MUST block.
+        ("workflow_dispatch", False, True, True, True, False, 2, []),
+        ("workflow_dispatch", True, True, True, True, False, 2, []),
+        ("workflow_dispatch", False, False, True, True, False, 2, []),
+        # Manual workflow_dispatch WITH run_code_intelligence=true and both distinct runners online: ready.
+        ("workflow_dispatch", False, True, True, True, True, 0, []),
+        # Code-intelligence-only manual dispatch with only security runner online: ready.
+        ("workflow_dispatch", False, False, True, False, True, 0, []),
+        # General runner offline on scheduled or normal manual run: MUST block DR + L3.
+        ("repository_dispatch", False, True, False, False, False, 2, ["security"]),
+        ("workflow_dispatch", True, True, False, False, False, 2, ["security"]),
+    ],
+)
+def test_nightly_preflight_role_selection_matrix(
+    tmp_path: Path,
+    capsys,
+    monkeypatch,
+    event_name: str,
+    run_dr: bool,
+    run_l3: bool,
+    run_ci: bool,
+    general_online: bool,
+    security_online: bool,
+    expected_rc: int,
+    expected_advisory_missing: list[str],
+) -> None:
+    run_general_lane = event_name != "workflow_dispatch" or run_dr or run_l3
+    run_code_intelligence = event_name == "workflow_dispatch" and run_ci
+
+    role_args: list[str] = []
+    if run_general_lane or not run_code_intelligence:
+        role_args.extend(["--required-role", "general=self-hosted,windows,aistock-ci"])
+    else:
+        role_args.extend(["--advisory-role", "general=self-hosted,windows,aistock-ci"])
+    if run_code_intelligence:
+        role_args.extend(["--required-role", "security=self-hosted,windows,aistock-ci-security"])
+    else:
+        role_args.extend(["--advisory-role", "security=self-hosted,windows,aistock-ci-security"])
+
+    runners = []
+    if general_online:
+        runners.append(_online_runner(10, "aistock-general", "aistock-ci"))
+    if security_online:
+        runners.append(_online_runner(11, "aistock-security", "aistock-ci", "aistock-ci-security"))
+    runners_file = tmp_path / "runners.json"
+    runs_file = tmp_path / "runs.json"
+    out_json = tmp_path / "runner-health.json"
+    out_md = tmp_path / "runner-health.md"
+    runners_file.write_text(json.dumps({"total_count": len(runners), "runners": runners}), encoding="utf-8")
+    runs_file.write_text(json.dumps({"workflow_runs": []}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+
+    rc = health.main(
+        [
+            "doctor",
+            "--workflow",
+            "nightly.yml",
+            *role_args,
+            "--stale-queued-minutes",
+            "30",
+            "--runners-json",
+            str(runners_file),
+            "--runs-json",
+            str(runs_file),
+            "--output-json",
+            str(out_json),
+            "--output-md",
+            str(out_md),
+        ]
+    )
+
+    assert rc == expected_rc
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    captured = capsys.readouterr()
+    assert report["workflow_gate"] == ("ready" if expected_rc == 0 else "blocked")
+    for role in expected_advisory_missing:
+        assert report["advisory_runner_roles"][role] == []
+        assert any(f"advisory role {role} has no online GitHub Actions runner" in w for w in report["warnings"])
+        assert f"::warning title=Runner health advisory::advisory role {role}" in captured.err
+        assert "## Advisory Runner Roles" in out_md.read_text(encoding="utf-8")
+        assert f"- `{role}`: `missing (advisory)`" in out_md.read_text(encoding="utf-8")
+    if expected_rc == 0 and expected_advisory_missing:
+        assert any("inspect offline advisory runner role(s): security" in a for a in report["next_actions"])
+
+
+def test_runner_health_required_role_ignores_stale_security_queue_but_blocks_stale_general_queue() -> None:
+    runners_payload = {
+        "total_count": 2,
+        "runners": [
+            _online_runner(26, "aistock-general", "aistock-ci"),
+            {
+                "id": 27,
+                "name": "aistock-security",
+                "os": "Windows",
+                "status": "offline",
+                "busy": False,
+                "labels": [
+                    {"name": "self-hosted"},
+                    {"name": "Windows"},
+                    {"name": "aistock-ci-security"},
+                ],
+            },
+        ],
+    }
+    runs_payload = {
+        "workflow_runs": [
+            {"id": 51414778112, "status": "queued", "created_at": "2026-12-23T18:00:00Z"},
+        ]
+    }
+    now = datetime(2026, 12, 23, 19, 0, tzinfo=timezone.utc)
+
+    # Stale queued job belongs to offline security role: must NOT block general-only preflight.
+    security_queued = health.build_runner_health_report(
+        workflow="nightly.yml",
+        required_roles={"general": ["self-hosted", "windows", "aistock-ci"]},
+        advisory_roles={"security": ["self-hosted", "windows", "aistock-ci-security"]},
+        stale_queued_minutes=30,
+        now=now,
+        runners_payload=runners_payload,
+        runs_payload=runs_payload,
+        jobs_payloads={
+            "51414778112": {
+                "jobs": [
+                    {
+                        "id": 1001,
+                        "name": "Code intelligence daily graph refresh and summary",
+                        "status": "queued",
+                        "labels": ["self-hosted", "Windows", "aistock-ci-security"],
+                    }
+                ]
+            }
+        },
+    )
+    assert security_queued["workflow_gate"] == "ready"
+    assert security_queued["online_but_not_accepting_work"] is False
+    assert security_queued["matching_stale_queued_runs"] == []
+    assert security_queued["other_role_stale_queued_runs"][0]["run_id"] == 51414778112
+
+    # Stale queued job belongs to online idle general role: MUST still fail closed.
+    general_queued = health.build_runner_health_report(
+        workflow="nightly.yml",
+        required_roles={"general": ["self-hosted", "windows", "aistock-ci"]},
+        advisory_roles={"security": ["self-hosted", "windows", "aistock-ci-security"]},
+        stale_queued_minutes=30,
+        now=now,
+        runners_payload=runners_payload,
+        runs_payload=runs_payload,
+        jobs_payloads={
+            "51414778112": {
+                "jobs": [
+                    {
+                        "id": 1002,
+                        "name": "DR snapshot prod DB",
+                        "status": "queued",
+                        "labels": ["self-hosted", "Windows", "aistock-ci"],
+                    }
+                ]
+            }
+        },
+    )
+    assert general_queued["workflow_gate"] == "blocked"
+    assert general_queued["online_but_not_accepting_work"] is True
+
+
+def test_runner_health_warns_when_advisory_role_shares_capacity_with_required_role() -> None:
+    payload = health.build_runner_health_report(
+        workflow="nightly.yml",
+        required_roles={"general": ["self-hosted", "windows", "aistock-ci"]},
+        advisory_roles={"security": ["self-hosted", "windows", "aistock-ci-security"]},
+        runners_payload={
+            "total_count": 1,
+            "runners": [_online_runner(11, "aistock-security", "aistock-ci", "aistock-ci-security")],
+        },
+        runs_payload={"workflow_runs": []},
+    )
+    assert payload["workflow_gate"] == "ready"
+    assert payload["blocking"] == []
+    assert any("distinct online capacity" in item for item in payload["warnings"])
+
+
+def test_runner_health_blocks_general_role_when_only_unrelated_windows_runner_is_online() -> None:
+    payload = health.build_runner_health_report(
+        workflow="nightly.yml",
+        required_roles={"general": ["self-hosted", "windows", "aistock-ci"]},
+        advisory_roles={"security": ["self-hosted", "windows", "aistock-ci-security"]},
+        runners_payload={
+            "total_count": 1,
+            "runners": [_online_runner(99, "unrelated-win-runner", "other-role")],
+        },
+        runs_payload={"workflow_runs": []},
+    )
+    assert payload["workflow_gate"] == "blocked"
+    assert any("no online GitHub Actions runner matches role general" in item for item in payload["blocking"])
+    assert any("advisory role security has no online GitHub Actions runner" in item for item in payload["warnings"])
 
 
 @pytest.mark.parametrize("online", [False, True])
