@@ -17,6 +17,7 @@ Reference:
 from __future__ import annotations
 
 import logging
+import numbers
 from typing import Any
 
 import numpy as np
@@ -177,6 +178,9 @@ class MetaModelCombiner:
         model = Ridge(alpha=float(ridge_alpha))
         model.fit(X.values, y.values)
 
+        if self._is_degenerate_ols_fit(X.to_numpy(dtype=float), y.to_numpy(dtype=float), model.coef_):
+            raise ValueError("qe_meta_fit_degenerate_coefficients: no finite nonzero signal")
+
         coefs = dict(zip(X.columns, model.coef_))
         total = sum(abs(float(v)) for v in coefs.values())
         if not np.isfinite(total) or total <= 0:
@@ -253,6 +257,7 @@ class MetaModelCombiner:
                 raise ValueError(
                     "qe_meta_fit_index_invalid: nonempty unique observation index required"
                 )
+            self._canonical_observation_dates(series.index)
         common_idx = fit_actual_returns.index
         for series in fit_aligned.values():
             common_idx = common_idx.intersection(series.index)
@@ -262,40 +267,20 @@ class MetaModelCombiner:
         y = fit_actual_returns.loc[common_idx]
         full_X = pd.DataFrame(aligned)
 
-        def observation_dates(index: pd.Index) -> pd.DatetimeIndex:
-            values = index.get_level_values(0) if isinstance(index, pd.MultiIndex) else index
-            if pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values):
-                raise ValueError(
-                    "qe_meta_fit_index_invalid: observation dates must be datetime-like"
-                )
-            try:
-                dates = pd.DatetimeIndex(pd.to_datetime(values, errors="raise", utc=True))
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    "qe_meta_fit_index_invalid: observation dates must be datetime-convertible"
-                ) from exc
-            if dates.hasnans:
-                raise ValueError("qe_meta_fit_index_invalid: missing observation dates")
-            return dates
-
-        fit_dates = observation_dates(X.index)
-        apply_dates = observation_dates(full_X.index)
+        fit_dates = self._canonical_observation_dates(X.index)
+        apply_dates = self._canonical_observation_dates(full_X.index)
         apply_start = apply_dates.min()
         if fit_dates.max() >= apply_start:
             raise ValueError("qe_meta_fit_apply_overlap: fit observations must precede application")
         if not common_idx.isin(fit_label_end.index).all():
             raise ValueError("qe_meta_fit_maturity_incomplete: each fit label needs an end date")
         raw_maturity = fit_label_end.loc[common_idx]
-        if pd.api.types.is_numeric_dtype(raw_maturity) or pd.api.types.is_bool_dtype(raw_maturity):
-            raise ValueError("qe_meta_fit_maturity_invalid: label end dates must be datetime-like")
-        try:
-            maturity = pd.to_datetime(raw_maturity, errors="raise", utc=True)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "qe_meta_fit_maturity_invalid: label end dates must be datetime-convertible"
-            ) from exc
-        if maturity.isna().any():
-            raise ValueError("qe_meta_fit_maturity_incomplete: missing label end date")
+        maturity = self._parse_utc_datetimes(
+            raw_maturity,
+            invalid_prefix="qe_meta_fit_maturity_invalid",
+            missing_prefix="qe_meta_fit_maturity_incomplete",
+            kind="label end dates",
+        )
         if (maturity.to_numpy() < fit_dates.to_numpy()).any():
             raise ValueError("qe_meta_fit_maturity_invalid: label cannot mature before observation")
         if maturity.max() >= apply_start:
@@ -309,7 +294,7 @@ class MetaModelCombiner:
             dates = fit_dates.unique().sort_values()
             if len(dates) > self.lookback_days:
                 mask = fit_dates >= dates[-self.lookback_days]
-                X, y, maturity = X.loc[mask], y.loc[mask], maturity.loc[mask]
+                X, y, maturity = X.loc[mask], y.loc[mask], maturity[mask]
                 fit_dates = fit_dates[mask]
         minimum = 30 if self.method == "ols" else 100
         if len(X) < minimum:
@@ -327,6 +312,110 @@ class MetaModelCombiner:
         return aligned, X, y, full_X
 
     # ── Helpers ───────────────────────────────────────────────────────
+
+    @staticmethod
+    def _reject_numeric_or_bool_elements(values: pd.Index | pd.Series, error_prefix: str, kind: str) -> None:
+        """Reject numeric or boolean values, including inside object/category/mixed containers."""
+        if isinstance(values, pd.DatetimeIndex) or pd.api.types.is_datetime64_any_dtype(values):
+            return
+        if pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values):
+            raise ValueError(f"{error_prefix}: {kind} must be datetime-like")
+        if isinstance(values.dtype, pd.CategoricalDtype):
+            categories = values.cat.categories if isinstance(values, pd.Series) else values.categories
+            MetaModelCombiner._reject_numeric_or_bool_elements(categories, error_prefix, kind)
+            return
+        for item in values.unique():
+            if pd.isna(item):
+                continue
+            if isinstance(item, (bool, np.bool_, numbers.Number)):
+                raise ValueError(f"{error_prefix}: {kind} cannot contain numeric or boolean values")
+
+    @classmethod
+    def _parse_utc_datetimes(
+        cls,
+        values: pd.Index | pd.Series,
+        *,
+        invalid_prefix: str,
+        missing_prefix: str,
+        kind: str,
+    ) -> pd.DatetimeIndex:
+        cls._reject_numeric_or_bool_elements(values, invalid_prefix, kind)
+        try:
+            dates = pd.DatetimeIndex(pd.to_datetime(values, errors="raise", utc=True))
+        except ValueError:
+            try:
+                dates = pd.DatetimeIndex(
+                    pd.to_datetime(values, errors="raise", utc=True, format="mixed")
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{invalid_prefix}: {kind} must be datetime-convertible") from exc
+        except TypeError as exc:
+            raise ValueError(f"{invalid_prefix}: {kind} must be datetime-convertible") from exc
+        if dates.hasnans:
+            raise ValueError(f"{missing_prefix}: missing {kind}")
+        return dates
+
+    @classmethod
+    def _canonical_observation_dates(cls, index: pd.Index) -> pd.DatetimeIndex:
+        values = index.get_level_values(0) if isinstance(index, pd.MultiIndex) else index
+        dates = cls._parse_utc_datetimes(
+            values,
+            invalid_prefix="qe_meta_fit_index_invalid",
+            missing_prefix="qe_meta_fit_index_invalid",
+            kind="observation dates",
+        )
+        if isinstance(index, pd.MultiIndex):
+            canonical = pd.MultiIndex.from_arrays(
+                [dates, *[index.get_level_values(i) for i in range(1, index.nlevels)]]
+            )
+            if not canonical.is_unique:
+                raise ValueError(
+                    "qe_meta_fit_index_invalid: duplicate observation after timestamp canonicalization"
+                )
+        elif not dates.is_unique:
+            raise ValueError(
+                "qe_meta_fit_index_invalid: duplicate observation after timestamp canonicalization"
+            )
+        return dates
+
+    @staticmethod
+    def _is_degenerate_ols_fit(
+        X_vals: np.ndarray,
+        y_vals: np.ndarray,
+        coefs: np.ndarray,
+        *,
+        tol: float = 1e-12,
+    ) -> bool:
+        """Detect constant target, all-constant features, or rounding-residual-only OLS fits."""
+        if not np.all(np.isfinite(coefs)):
+            return True
+        y_scale = float(np.max(np.abs(y_vals)))
+        if y_scale == 0.0 or float(np.ptp(y_vals)) <= tol * y_scale:
+            return True
+        y_centered = y_vals - float(np.mean(y_vals))
+        y_norm = float(np.linalg.norm(y_centered))
+        if not np.isfinite(y_norm) or y_norm <= tol * y_scale * np.sqrt(len(y_vals)):
+            return True
+
+        max_abs_corr = 0.0
+        has_varying_feature = False
+        for col_idx in range(X_vals.shape[1]):
+            col = X_vals[:, col_idx]
+            col_scale = float(np.max(np.abs(col)))
+            if col_scale == 0.0 or float(np.ptp(col)) <= tol * col_scale:
+                continue
+            col_centered = col - float(np.mean(col))
+            col_norm = float(np.linalg.norm(col_centered))
+            if not np.isfinite(col_norm) or col_norm <= tol * col_scale * np.sqrt(len(col)):
+                continue
+            has_varying_feature = True
+            corr = abs(float(np.dot(col_centered, y_centered)) / (col_norm * y_norm))
+            if corr > max_abs_corr:
+                max_abs_corr = corr
+
+        if not has_varying_feature or max_abs_corr <= tol:
+            return True
+        return False
 
     def _align_predictions(
         self,

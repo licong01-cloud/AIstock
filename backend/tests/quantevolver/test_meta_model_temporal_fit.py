@@ -77,6 +77,13 @@ def test_explicit_past_fit_ignores_application_labels(method):
         "early_maturity",
         "apply_nan",
         "numeric_index",
+        "object_numeric_fit_index",
+        "category_numeric_fit_index",
+        "object_numeric_apply_index",
+        "object_numeric_maturity",
+        "object_bool_maturity",
+        "canonical_dup_fit_multiindex",
+        "canonical_dup_apply_multiindex",
         "non_series_labels",
     ],
 )
@@ -139,6 +146,71 @@ def test_invalid_training_contract_fails_before_fitting(method, invalid, monkeyp
         args["fit_actual_returns"] = pd.Series(labels.to_numpy(), index=bad_idx)
         args["fit_label_end"] = pd.Series(ends.to_numpy(), index=bad_idx)
         reason = "qe_meta_fit_index_invalid"
+    elif invalid == "object_numeric_fit_index":
+        bad_idx = pd.Index([20250101 + i for i in range(len(labels))], dtype=object)
+        args["fit_group_predictions"] = {
+            g: pd.DataFrame({"score": df["score"].to_numpy()}, index=bad_idx)
+            for g, df in fit.items()
+        }
+        args["fit_actual_returns"] = pd.Series(labels.to_numpy(), index=bad_idx)
+        args["fit_label_end"] = pd.Series([20250202] * len(labels), index=bad_idx, dtype=object)
+        reason = "qe_meta_fit_index_invalid"
+    elif invalid == "category_numeric_fit_index":
+        bad_idx = pd.CategoricalIndex([20250101 + i for i in range(len(labels))])
+        args["fit_group_predictions"] = {
+            g: pd.DataFrame({"score": df["score"].to_numpy()}, index=bad_idx)
+            for g, df in fit.items()
+        }
+        args["fit_actual_returns"] = pd.Series(labels.to_numpy(), index=bad_idx)
+        args["fit_label_end"] = pd.Series(ends.to_numpy(), index=bad_idx)
+        reason = "qe_meta_fit_index_invalid"
+    elif invalid == "object_numeric_apply_index":
+        bad_apply = pd.Index([20250301 + i for i in range(len(application["a"]))], dtype=object)
+        application = {
+            g: pd.DataFrame({"score": df["score"].to_numpy()}, index=bad_apply)
+            for g, df in application.items()
+        }
+        reason = "qe_meta_fit_index_invalid"
+    elif invalid == "object_numeric_maturity":
+        args["fit_label_end"] = pd.Series([20250202] * len(labels), index=labels.index, dtype=object)
+        reason = "qe_meta_fit_maturity_invalid"
+    elif invalid == "object_bool_maturity":
+        bad_ends = ends.astype(object)
+        bad_ends.iloc[0] = True
+        args["fit_label_end"] = bad_ends
+        reason = "qe_meta_fit_maturity_invalid"
+    elif invalid == "canonical_dup_fit_multiindex":
+        dup_tuples = [
+            ("2024-01-01T00:00:00+00:00", "stock00"),
+            ("2024-01-01T08:00:00+08:00", "stock00"),
+            *[
+                (f"{dt.isoformat()}+00:00", inst)
+                for dt, inst in list(fit["a"].index)[2:]
+            ],
+        ]
+        dup_idx = pd.MultiIndex.from_tuples(dup_tuples, names=["datetime", "instrument"])
+        args["fit_group_predictions"] = {
+            g: pd.DataFrame({"score": df["score"].to_numpy()}, index=dup_idx)
+            for g, df in fit.items()
+        }
+        args["fit_actual_returns"] = pd.Series(labels.to_numpy(), index=dup_idx)
+        args["fit_label_end"] = pd.Series(ends.to_numpy(), index=dup_idx)
+        reason = "qe_meta_fit_index_invalid: duplicate observation after timestamp canonicalization"
+    elif invalid == "canonical_dup_apply_multiindex":
+        dup_tuples = [
+            ("2024-03-01T00:00:00+00:00", "stock00"),
+            ("2024-03-01T08:00:00+08:00", "stock00"),
+            *[
+                (f"{dt.isoformat()}+00:00", inst)
+                for dt, inst in list(application["a"].index)[2:]
+            ],
+        ]
+        dup_idx = pd.MultiIndex.from_tuples(dup_tuples, names=["datetime", "instrument"])
+        application = {
+            g: pd.DataFrame({"score": df["score"].to_numpy()}, index=dup_idx)
+            for g, df in application.items()
+        }
+        reason = "qe_meta_fit_index_invalid: duplicate observation after timestamp canonicalization"
     elif invalid == "non_series_labels":
         args["fit_actual_returns"] = labels.to_frame("ret")
         reason = "qe_meta_fit_inputs_invalid"
@@ -146,15 +218,79 @@ def test_invalid_training_contract_fails_before_fitting(method, invalid, monkeyp
         MetaModelCombiner(method=method).fit_and_combine(application, **args)
 
 
-def test_ols_degenerate_fit_does_not_silently_turn_into_equal_weights():
+@pytest.mark.parametrize("case", ["zero_labels", "constant_nonzero", "constant_features", "orthogonal_residual"])
+def test_ols_degenerate_fit_does_not_silently_turn_into_equal_weights(case):
     application, fit, labels, ends = panels()
+    if case == "zero_labels":
+        fit_y = labels * 0
+        fit_x = fit
+    elif case == "constant_nonzero":
+        idx = pd.bdate_range("2024-01-01", periods=30)
+        apply_idx = pd.bdate_range("2024-03-01", periods=5)
+        fit_x = {"a": pd.DataFrame({"score": [0.1] * len(idx)}, index=idx)}
+        application = {"a": pd.DataFrame({"score": [0.2] * len(apply_idx)}, index=apply_idx)}
+        fit_y = pd.Series([0.1] * len(idx), index=idx)
+        ends = pd.Series(idx + pd.Timedelta(days=1), index=idx)
+    elif case == "constant_features":
+        fit_x = {g: pd.DataFrame({"score": np.full(len(labels), 0.1)}, index=labels.index) for g in fit}
+        fit_y = labels
+    elif case == "orthogonal_residual":
+        idx = pd.bdate_range("2024-01-01", periods=32)
+        apply_idx = pd.bdate_range("2024-03-01", periods=4)
+        # Exact zero dot product with constant offset (floating-point rounding residual only)
+        x_vals = np.array(([0.1, 0.3, 0.1, 0.3] * 8), dtype=float)
+        y_vals = np.array(([0.2, 0.2, 0.4, 0.4] * 8), dtype=float)
+        fit_x = {"a": pd.DataFrame({"score": x_vals}, index=idx)}
+        application = {"a": pd.DataFrame({"score": np.linspace(1.0, 4.0, len(apply_idx))}, index=apply_idx)}
+        fit_y = pd.Series(y_vals, index=idx)
+        ends = pd.Series(idx + pd.Timedelta(days=1), index=idx)
     with pytest.raises(ValueError, match="qe_meta_fit_degenerate_coefficients"):
         MetaModelCombiner(method="ols").fit_and_combine(
             application,
-            fit_group_predictions=fit,
-            fit_actual_returns=labels * 0,
+            fit_group_predictions=fit_x,
+            fit_actual_returns=fit_y,
             fit_label_end=ends,
         )
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1.0, 1e6])
+def test_ols_valid_signals_across_magnitudes_preserve_signs(scale):
+    application, fit, labels, ends = panels()
+    scaled_fit = {g: df * scale for g, df in fit.items()}
+    scaled_apply = {g: df * scale for g, df in application.items()}
+    scaled_labels = labels * scale
+    combined, weights = MetaModelCombiner(method="ols").fit_and_combine(
+        scaled_apply,
+        fit_group_predictions=scaled_fit,
+        fit_actual_returns=scaled_labels,
+        fit_label_end=ends,
+    )
+    assert weights["a"] < 0 and weights["b"] > 0
+    assert sum(abs(v) for v in weights.values()) == pytest.approx(1.0)
+    assert len(combined) == len(scaled_apply["a"])
+
+
+def test_canonical_timestamp_allows_distinct_instruments_at_same_instant():
+    application, fit, labels, ends = panels()
+    # Replace first two observations (same timestamp, different instruments) with equivalent TZ strings
+    tuples = list(fit["a"].index)
+    str_tuples = [
+        ("2024-01-01T00:00:00+00:00", tuples[0][1]),
+        ("2024-01-01T08:00:00+08:00", tuples[1][1]),
+        *[(dt.isoformat(), inst) for dt, inst in tuples[2:]],
+    ]
+    tz_idx = pd.MultiIndex.from_tuples(str_tuples, names=["datetime", "instrument"])
+    tz_fit = {g: pd.DataFrame({"score": df["score"].to_numpy()}, index=tz_idx) for g, df in fit.items()}
+    tz_labels = pd.Series(labels.to_numpy(), index=tz_idx)
+    tz_ends = pd.Series(ends.to_numpy(), index=tz_idx)
+    combined, weights = MetaModelCombiner(method="ols").fit_and_combine(
+        application,
+        fit_group_predictions=tz_fit,
+        fit_actual_returns=tz_labels,
+        fit_label_end=tz_ends,
+    )
+    assert weights["a"] < 0 and weights["b"] > 0
+    assert len(combined) == len(application["a"])
 
 
 def test_ols_invalid_ridge_alpha_rejected():
