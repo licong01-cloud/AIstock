@@ -7,7 +7,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-1338",
-  "closed_at": null,
+  "closed_at": "2026-09-03T11:47:07Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -21,6 +21,12 @@
       "actor": "issue_flow",
       "note": "Promoted from IC-20260903-03e674e98bb8",
       "timestamp": "2026-09-03T11:28:49.881606Z"
+    },
+    {
+      "action": "sync_closed_github_issue",
+      "actor": "ops_cleanup_20261225",
+      "note": "Synced stale local BUG-1338 JSON status with already-closed GitHub Issue #4236 (merged PR #4237, commit 20626f727ad1e9e5d3c73dffa7d680c10f2d5a17).",
+      "timestamp": "2026-12-24T21:04:16.446515Z"
     }
   ],
   "evidence_uris": [
@@ -89,9 +95,9 @@
     ]
   },
   "first_seen_at": "2026-09-03T11:28:49.881618Z",
-  "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_branch": "bug/BUG-1338-hmm-readback-multiindex-20260903",
+  "fix_commit": "20626f727ad1e9e5d3c73dffa7d680c10f2d5a17",
+  "fixed_at": "2026-09-03T11:47:06Z",
   "github_issue_number": 4236,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/4236",
   "last_seen_at": "2026-09-03T11:28:49.881618Z",
@@ -99,6 +105,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/4237",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -123,7 +130,7 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "status": "closed",
   "suspected_modules": [
     "aistock_backend"
   ],
