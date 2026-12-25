@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from .models import RunSourceRecord, canonical_json_dumps, sha256_json, sha256_text, to_record_dict
 from .payload_extractor import ExtractedArchivePayload, QEArchivePayloadExtractor
-from .semantic_identity import IDENTITY_PARAM, parse_identity
+from .semantic_identity import IDENTITY_PARAM, MANUAL_SIM_IDENTITY_SCHEMA, parse_identity
 
 if TYPE_CHECKING:
     from .repository import QEArchiveRepository
@@ -395,6 +395,23 @@ def export_hub_readback(
         raise HubArchiveExportError("ARCHIVE_DUPLICATE_EVIDENCE_MISMATCH")
     raw_identity = (extracted.config.runtime_flags or {}).get(IDENTITY_PARAM)
     identity = parse_identity(raw_identity if isinstance(raw_identity, Mapping) else {})
+    is_manual_sim = (
+        source.source_system == "manual_offline_sim"
+        and isinstance(raw_identity, Mapping)
+        and raw_identity.get("schema_version") == MANUAL_SIM_IDENTITY_SCHEMA
+    )
+    if source.source_system == "manual_offline_sim" and not is_manual_sim:
+        raise HubArchiveExportError("ARCHIVE_DUPLICATE_IDENTITY_UNVERIFIED")
+    if is_manual_sim:
+        if check["factor_list"] != []:
+            raise HubArchiveExportError("ARCHIVE_DUPLICATE_EVIDENCE_MISMATCH")
+        if (
+            duplicate_check.get("source_system") != "manual_offline_sim"
+            or duplicate_check.get("identity_protocol") != MANUAL_SIM_IDENTITY_SCHEMA
+        ):
+            raise HubArchiveExportError("ARCHIVE_DUPLICATE_EVIDENCE_MISMATCH")
+        check["source_system"] = "manual_offline_sim"
+        check["identity_protocol"] = MANUAL_SIM_IDENTITY_SCHEMA
     if check["identity_sha256"] != identity.experiment_sha256:
         raise HubArchiveExportError("ARCHIVE_DUPLICATE_IDENTITY_UNVERIFIED")
     reuse_ref = None
@@ -403,7 +420,9 @@ def export_hub_readback(
     if is_reference:
         reuse_ref = verify_reuse_owner(repository, raw, source, database_environment)
     if check["state"] == "NOT_APPLICABLE" and not (
-        raw.get("experiment_kind") in {"evidence", "preflight", "grouping", "analysis"} and not check["factor_list"]
+        not is_manual_sim
+        and raw.get("experiment_kind") in {"evidence", "preflight", "grouping", "analysis"}
+        and not check["factor_list"]
     ):
         raise HubArchiveExportError("ARCHIVE_FALSE_EXEMPTION")
     if check["state"] in {"DISTINCT", "NEAR_MATCH"} and identity.missing:
@@ -420,6 +439,13 @@ def export_hub_readback(
             or proof.get("state") not in PROOF_STATES
             or proof.get("identity_sha256") != check["identity_sha256"]
             or proof.get("factor_list") != check["factor_list"]
+            or (
+                is_manual_sim
+                and (
+                    proof.get("source_system") != "manual_offline_sim"
+                    or proof.get("identity_protocol") != MANUAL_SIM_IDENTITY_SCHEMA
+                )
+            )
         ):
             raise HubArchiveExportError("ARCHIVE_DUPLICATE_EVIDENCE_MISMATCH")
         proof_states.add(proof["state"])

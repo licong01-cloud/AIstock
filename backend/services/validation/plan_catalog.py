@@ -73,6 +73,7 @@ ALLOWED_COMMAND_KEYS: dict[str, str] = {
     "nox_paper_v2_backend": "paper_v2_backend",
     "nox_paper_v2_l3": "paper_v2_l3",
     "nox_simulation_core_l2": "simulation_core_l2",
+    "nox_manual_offline_sim_backend": "manual_offline_sim_backend",
     "nox_localsim_successor_core_dev_db": "localsim_successor_core_dev_db",
     "nox_localsim_control_plane_ui": "localsim_control_plane_ui",
     "nox_localsim_workbench_ui": "localsim_workbench_ui",

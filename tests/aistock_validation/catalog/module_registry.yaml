@@ -216,6 +216,15 @@ modules:
     description_zh: LocalSIM 数据层、信号层、执行层基础迁移的跨模块契约、数据源隔离、import 边界和无漂移测试。
     test_plans:
       required_on_change: [l0, simulation_core_l2]
+  - module_id: simulation.manual_offline_sim
+    display_name: Pure-manual offline trading simulation engine
+    parent_module: simulation_runtime
+    module_type: data_pipeline
+    risk_level: high
+    description: Declarative pure-manual offline trading simulation package (C01-C08, D-04/D-05/D-06), strict next-minute matcher, itemized fees, symmetric corporate actions, delisting freeze, and factorless qe_archive bridge.
+    description_zh: 纯人工离线交易模拟独立包（C01-C08、D-04/D-05/D-06），含声明式十账编译器、严格下一完整分钟撮合、单一分项扣费、对称公司行为、退市冻结与无因子数仓读回桥接。
+    test_plans:
+      required_on_change: [l0, manual_offline_sim_backend]
   - module_id: paper_v2
     display_name: Paper Trading v2
     module_type: product_feature

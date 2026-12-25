@@ -2382,8 +2382,11 @@ class QEArchiveRepository:
 
 
     def check_semantic_duplicate(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        from .semantic_identity import decide_duplicate, parse_identity
+        from .semantic_identity import MANUAL_SIM_IDENTITY_SCHEMA, decide_duplicate, parse_identity
         from .verified_readback import committed_readback_sha256
+
+        if payload.get("schema_version") == MANUAL_SIM_IDENTITY_SCHEMA:
+            return self.check_manual_sim_duplicate(payload)
 
         identity = parse_identity(payload)
         if identity.missing:
@@ -2466,6 +2469,111 @@ class QEArchiveRepository:
                 )
             candidates.append(candidate)
         return decide_duplicate(identity, candidates)
+
+    def check_manual_sim_duplicate(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        config_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Dual-channel manual_offline_sim duplicate check (config_sha256 index + full economic identity).
+
+        CRITICAL (D-05): config_sha256 is ONLY an optional index prefilter; every candidate MUST
+        be verified against the full canonical economic identity ``experiment_sha256`` and
+        committed readback fingerprint (never hit on config_sha256 alone).
+        """
+        from .semantic_identity import MANUAL_SIM_IDENTITY_SCHEMA, decide_duplicate, parse_identity
+        from .verified_readback import committed_readback_sha256
+
+        identity = parse_identity(payload)
+        if identity.missing or payload.get("schema_version") != MANUAL_SIM_IDENTITY_SCHEMA:
+            return decide_duplicate(identity, [])
+
+        candidates: list[dict[str, Any]] = []
+        base_warehouse_sql = """
+            SELECT r.run_id, s.source_system, s.source_type, s.source_id, s.source_sub_id,
+                   done.result_fingerprint, c.factor_list AS legacy_factors,
+                   c.config_sha256,
+                   c.runtime_flags -> '_qe_archive_semantic_identity' AS identity
+            FROM qe_archive.run r
+            JOIN qe_archive.run_config c USING (run_id)
+            JOIN qe_archive.run_source s USING (run_id)
+            LEFT JOIN LATERAL (
+                SELECT h.result_fingerprint
+                FROM qe_archive.ingest_history h
+                WHERE h.run_id = r.run_id AND h.ingest_status = 'completed'
+                  AND h.stats #>> '{quality,archive_state}' = 'ARCHIVED_VERIFIED'
+                  AND h.result_fingerprint IS NOT NULL
+                ORDER BY h.created_at DESC, h.history_id DESC
+                LIMIT 1
+            ) done ON TRUE
+            WHERE r.status IN ('completed', 'succeeded', 'success', 'finished')
+              AND r.research_valid AND r.archived_at IS NOT NULL
+              AND s.source_system = 'manual_offline_sim'
+              AND c.config_capture_complete = TRUE
+              AND (c.runtime_flags #>> '{_qe_archive_semantic_identity,schema_version}') = %s
+        """
+        with self._connection_provider() as conn, conn.cursor() as cur:
+            archived: list[dict[str, Any]] = []
+            if config_sha256:
+                cur.execute(
+                    base_warehouse_sql + " AND c.config_sha256 = %s ORDER BY r.run_id",
+                    (MANUAL_SIM_IDENTITY_SCHEMA, config_sha256),
+                )
+                archived = self._fetch_dicts(cur)
+                has_exact = any(
+                    isinstance(r.get("identity"), Mapping)
+                    and parse_identity(r["identity"]).experiment_sha256 == identity.experiment_sha256
+                    for r in archived
+                )
+                # P1-5: Never let a mismatched/stale config_sha256 prefilter hide an exact economic owner!
+                if not has_exact:
+                    cur.execute(base_warehouse_sql + " ORDER BY r.run_id", (MANUAL_SIM_IDENTITY_SCHEMA,))
+                    archived = self._fetch_dicts(cur)
+            else:
+                cur.execute(base_warehouse_sql + " ORDER BY r.run_id", (MANUAL_SIM_IDENTITY_SCHEMA,))
+                archived = self._fetch_dicts(cur)
+
+            cur.execute(
+                """
+                SELECT experiment_id AS record_id,
+                       custom_params::jsonb -> '_qe_archive_semantic_identity' AS identity,
+                       factor_names::jsonb AS legacy_factors
+                FROM qe_experiments
+                WHERE status IN ('created', 'pending', 'queued', 'claimed', 'running', 'processing',
+                                 'completed', 'succeeded', 'success', 'waiting', 'waiting_capacity')
+                  AND (custom_params::jsonb #>> '{_qe_archive_semantic_identity,schema_version}') = %s
+                ORDER BY experiment_id
+                """,
+                (MANUAL_SIM_IDENTITY_SCHEMA,),
+            )
+            candidates.extend({**row, "channel": "IN_FLIGHT"} for row in self._fetch_dicts(cur))
+
+        for row in archived:
+            candidate: dict[str, Any] = {
+                "identity": row["identity"],
+                "record_id": row["run_id"],
+                "channel": "WAREHOUSE",
+                "legacy_factors": row["legacy_factors"],
+            }
+            if (
+                row["result_fingerprint"]
+                and isinstance(row["identity"], Mapping)
+                and parse_identity(row["identity"]).experiment_sha256 == identity.experiment_sha256
+            ):
+                source = RunSourceRecord(
+                    row["run_id"], row["source_system"], row["source_type"], row["source_id"], row["source_sub_id"],
+                )
+                observed = self.get_committed_run_readback(source)
+                candidate["readback_verified"] = (
+                    observed is not None and committed_readback_sha256(observed) == row["result_fingerprint"]
+                )
+            candidates.append(candidate)
+
+        decision = decide_duplicate(identity, candidates)
+        decision["source_system"] = "manual_offline_sim"
+        decision["identity_protocol"] = MANUAL_SIM_IDENTITY_SCHEMA
+        return decision
 
     @staticmethod
     def terminal_history_id(source: RunSourceRecord) -> str:

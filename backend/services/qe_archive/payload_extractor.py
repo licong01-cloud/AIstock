@@ -134,8 +134,23 @@ class QEArchivePayloadExtractor:
         factor_list = [_factor_display_value(item) for item in factor_items]
         factor_set_hash = build_factor_set_hash(factor_list)
 
+        runtime_flags_section = _section(data, config_source, "runtime_flags", "flags")
+        raw_identity = _ensure_mapping(runtime_flags_section.get("_qe_archive_semantic_identity"))
+        is_manual_sim = (
+            source_system == "manual_offline_sim"
+            and raw_identity.get("schema_version") == "manual_sim_semantic_identity_v1"
+        )
+
         data_context = self._extract_data_context(data, config_source, metrics, factor_set_hash)
-        missing_items = self._missing_items(config_source, factor_list, metrics, enhanced, data_context)
+        missing_items = self._missing_items(
+            config_source,
+            factor_list,
+            metrics,
+            enhanced,
+            data_context,
+            is_manual_sim=is_manual_sim,
+            raw_identity=raw_identity,
+        )
         config_capture_complete = len(missing_items) == 0
 
         run_type = _run_type(data, event_type)
@@ -304,7 +319,11 @@ class QEArchivePayloadExtractor:
         source = RunSourceRecord(
             run_id=run_id,
             source_system=source_system,
-            source_type="evolution_loop_completion" if run_type == "evolution_loop" else "experiment_completion",
+            source_type=(
+                "manual_account_study"
+                if source_system == "manual_offline_sim"
+                else ("evolution_loop_completion" if run_type == "evolution_loop" else "experiment_completion")
+            ),
             source_id=source_id,
             source_sub_id=source_sub_id,
             source_status=run.status,
@@ -438,11 +457,22 @@ class QEArchivePayloadExtractor:
         metrics: Mapping[str, Any],
         enhanced: Mapping[str, Any],
         data_context: DataContextRecord,
+        *,
+        is_manual_sim: bool = False,
+        raw_identity: Mapping[str, Any] | None = None,
     ) -> list[str]:
         missing = []
         if not config:
             missing.append("canonical_config")
-        if not factor_list:
+        if is_manual_sim:
+            from .semantic_identity import parse_identity
+
+            if factor_list:
+                missing.append("unexpected_non_empty_factor_list")
+            parsed_manual = parse_identity(raw_identity or {})
+            for field_name in parsed_manual.missing:
+                missing.append(f"manual_identity.{field_name}")
+        elif not factor_list:
             missing.append("factor_list")
         if not metrics:
             missing.append("metrics")
