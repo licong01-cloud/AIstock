@@ -2047,6 +2047,17 @@ def replay_full_policy_symbol(
                 terminal_ordinal + TERMINAL_MAX_DEFER + 1,
             ):
                 decision_ordinal = target_ordinal - 1
+                terminal_month = calendar_dates[decision_ordinal].strftime("%Y-%m")
+                terminal_template_id = (
+                    str(template_schedule.get(terminal_month, template_id))
+                    if template_schedule is not None
+                    else template_id
+                )
+                if terminal_template_id not in TEMPLATE_BY_ID:
+                    raise ActionValueError(
+                        "PATTERN_TEMPLATE_SCHEDULE_INVALID",
+                        month=terminal_month,
+                    )
                 target_action = corporate_actions.on(
                     symbol, calendar_dates[target_ordinal]
                 )
@@ -2067,7 +2078,17 @@ def replay_full_policy_symbol(
                     if not state.quantity:
                         states[role] = state
                         continue
-                    reference = last_prices[role] or target_price
+                    mapped_reference = (
+                        _mapped_reference_to_target(
+                            last_prices[role],
+                            bars=bars,
+                            decision_ordinal=decision_ordinal,
+                            action=target_action,
+                        )
+                        if last_prices[role] is not None and target_action is not None
+                        else last_prices[role]
+                    )
+                    reference = mapped_reference or target_price
                     if reference is None:
                         raise ActionValueError(
                             "PATTERN_TERMINAL_REFERENCE_UNAVAILABLE",
@@ -2216,7 +2237,7 @@ def replay_full_policy_symbol(
                                 / wealth["POLICY"]
                             ),
                             "policy_authority": terminal_authority,
-                            "template_id": template_id,
+                            "template_id": terminal_template_id,
                         }
                     )
                 if terminal_authority == "TERMINAL_LIQUIDATED":
