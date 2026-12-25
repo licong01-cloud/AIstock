@@ -14990,12 +14990,19 @@ def _is_protected_worktree_cleanup_path(worktree_path: Path, *, canonical_root: 
     if resolved.name == ".locks" or ".locks" in resolved.parts:
         return f"refusing to clean protected lock directory: {worktree_path}"
     ci_root_env = str(os.environ.get("AISTOCK_GITHUB_RUNNER_PREBUILT_ROOT") or "").strip()
+    pytest_tmp_env = str(os.environ.get("PYTEST_DEBUG_TEMPROOT") or "").strip()
+    pytest_tmp_root = Path(pytest_tmp_env).resolve(strict=False) if pytest_tmp_env else None
+    in_pytest_sandbox = bool(
+        pytest_tmp_root
+        and resolved.is_relative_to(pytest_tmp_root)
+        and canonical.is_relative_to(pytest_tmp_root)
+    )
     protected_ci_roots = [Path("X:/AIstock-CI")]
     if ci_root_env:
         protected_ci_roots.append(Path(ci_root_env))
     for ci_root in protected_ci_roots:
         ci_resolved = ci_root.resolve(strict=False)
-        if resolved == ci_resolved or resolved.is_relative_to(ci_resolved):
+        if resolved == ci_resolved or (resolved.is_relative_to(ci_resolved) and not in_pytest_sandbox):
             return f"refusing to clean protected CI runner path: {worktree_path}"
     return None
 
