@@ -74,6 +74,15 @@ class CheckpointStore:
         daily_navs: list[dict[str, Any]] | None = None,
         total_fills: int = 0,
         total_fees_cny: Decimal = Decimal("0.00"),
+        total_commission_cny: Decimal = Decimal("0.00"),
+        total_stamp_tax_cny: Decimal = Decimal("0.00"),
+        total_transfer_fee_cny: Decimal = Decimal("0.00"),
+        max_conservation_residual_cny: Decimal = Decimal("0.00"),
+        operator_click_count: int = 0,
+        operator_active_seconds: int = 0,
+        operator_missed_busy_count: int = 0,
+        operator_missed_cutoff_count: int = 0,
+        daily_operator_workload: list[dict[str, Any]] | None = None,
         last_marked_nav_cny: Decimal | None = None,
         has_partial_unknown: bool = False,
         unknown_evidence_reasons: list[str] | None = None,
@@ -139,6 +148,9 @@ class CheckpointStore:
                     "frozen_plan_order": o.frozen_plan_order,
                     "is_early_board_order": o.is_early_board_order,
                     "is_twap_slice": o.is_twap_slice,
+                    "replaces_order_id": o.replaces_order_id,
+                    "replacement_attempt": o.replacement_attempt,
+                    "original_limit_price": str(o.original_limit_price) if o.original_limit_price is not None else None,
                 }
                 for o in active_orders
             ],
@@ -146,6 +158,15 @@ class CheckpointStore:
             "daily_navs": list(daily_navs or []),
             "total_fills": int(total_fills),
             "total_fees_cny": str(total_fees_cny),
+            "total_commission_cny": str(total_commission_cny),
+            "total_stamp_tax_cny": str(total_stamp_tax_cny),
+            "total_transfer_fee_cny": str(total_transfer_fee_cny),
+            "max_conservation_residual_cny": str(max_conservation_residual_cny),
+            "operator_click_count": int(operator_click_count),
+            "operator_active_seconds": int(operator_active_seconds),
+            "operator_missed_busy_count": int(operator_missed_busy_count),
+            "operator_missed_cutoff_count": int(operator_missed_cutoff_count),
+            "daily_operator_workload": list(daily_operator_workload or []),
             "last_marked_nav_cny": str(last_marked_nav_cny) if last_marked_nav_cny is not None else None,
             "has_partial_unknown": bool(has_partial_unknown),
             "unknown_evidence_reasons": list(unknown_evidence_reasons or []),
@@ -249,12 +270,21 @@ class CheckpointStore:
                 is_early_board_order=bool(o["is_early_board_order"]),
                 is_twap_slice=bool(o["is_twap_slice"]),
                 is_recovered_order=True,
+                replaces_order_id=o.get("replaces_order_id"),
+                replacement_attempt=int(o.get("replacement_attempt", 0)),
+                original_limit_price=(
+                    Decimal(o["original_limit_price"]) if o.get("original_limit_price") is not None else None
+                ),
             )
             stamp_order_exemption_proof(restored_order, source="checkpoint_restore")
             restored_orders.append(restored_order)
         busy_until = (
             datetime.fromisoformat(raw["operator_busy_until"]) if raw.get("operator_busy_until") else None
         )
+        restored_fee_states = raw.get("parent_order_fee_states", [])
+        inferred_comm = sum((Decimal(str(fs.get("charged_commission", "0.00"))) for fs in restored_fee_states), Decimal("0.00"))
+        inferred_stamp = sum((Decimal(str(fs.get("charged_stamp_tax", "0.00"))) for fs in restored_fee_states), Decimal("0.00"))
+        inferred_xfer = sum((Decimal(str(fs.get("charged_transfer_fee", "0.00"))) for fs in restored_fee_states), Decimal("0.00"))
         return {
             "trade_date": date.fromisoformat(raw["trade_date"]),
             "event_seq": int(raw["event_seq"]),
@@ -263,6 +293,21 @@ class CheckpointStore:
             "daily_navs": list(raw.get("daily_navs", [])),
             "total_fills": int(raw.get("total_fills", 0)),
             "total_fees_cny": Decimal(raw.get("total_fees_cny", "0.00")),
+            "total_commission_cny": (
+                Decimal(raw["total_commission_cny"]) if "total_commission_cny" in raw else inferred_comm
+            ),
+            "total_stamp_tax_cny": (
+                Decimal(raw["total_stamp_tax_cny"]) if "total_stamp_tax_cny" in raw else inferred_stamp
+            ),
+            "total_transfer_fee_cny": (
+                Decimal(raw["total_transfer_fee_cny"]) if "total_transfer_fee_cny" in raw else inferred_xfer
+            ),
+            "max_conservation_residual_cny": Decimal(raw.get("max_conservation_residual_cny", "0.00")),
+            "operator_click_count": int(raw.get("operator_click_count", 0)),
+            "operator_active_seconds": int(raw.get("operator_active_seconds", 0)),
+            "operator_missed_busy_count": int(raw.get("operator_missed_busy_count", 0)),
+            "operator_missed_cutoff_count": int(raw.get("operator_missed_cutoff_count", 0)),
+            "daily_operator_workload": list(raw.get("daily_operator_workload", [])),
             "last_marked_nav_cny": (
                 Decimal(raw["last_marked_nav_cny"]) if raw.get("last_marked_nav_cny") is not None else None
             ),
