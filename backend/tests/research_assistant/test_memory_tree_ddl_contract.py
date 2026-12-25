@@ -29,15 +29,15 @@ TREE_COLUMNS = {
 
 
 def test_phase1_plan_is_runner_enabled_and_allowlisted() -> None:
-    plan = ValidationPlanCatalog().get_plan("ra_phase1_memory_tree")
+    plan = ValidationPlanCatalog().get_plan("research_assistant_backend")
 
     assert plan is not None
     assert plan["runner_enabled"] is True
-    assert plan["command_key"] == "nox_ra_phase1_memory_tree"
-    assert plan["nox_session"] == "ra_phase1_memory_tree"
+    assert plan["command_key"] == "nox_research_assistant_backend"
+    assert plan["nox_session"] == "research_assistant_backend"
     assert plan["writes_database"] is False
     assert plan["writes_business_state"] is False
-    assert ALLOWED_COMMAND_KEYS["nox_ra_phase1_memory_tree"] == "ra_phase1_memory_tree"
+    assert ALLOWED_COMMAND_KEYS["nox_research_assistant_backend"] == "research_assistant_backend"
 
 
 def test_memory_tree_migration_declares_all_columns_indexes_comments_and_backfill() -> None:

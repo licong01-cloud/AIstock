@@ -460,8 +460,8 @@ def test_validation_select_keeps_backend_only_changes_off_frontend_l3(capsys: py
     ra_payload = json.loads(capsys.readouterr().out)
 
     assert "research_assistant_backend" in ra_payload["required_plans"]
-    assert "ra_phase7_full_accept" not in ra_payload["required_plans"]
-    assert "ra_phase7_full_accept" in ra_payload["recommended_plans"]
+    assert "research_assistant_l3" not in ra_payload["required_plans"]
+    assert "research_assistant_l3" in ra_payload["recommended_plans"]
 
 
 def test_validation_select_reaches_simulation_runtime_direct_plan(capsys: pytest.CaptureFixture[str]) -> None:
@@ -653,14 +653,13 @@ def test_validation_dev_db_plans_require_database_boundaries() -> None:
 def test_validation_research_assistant_phase_does_not_repeat_full_suite() -> None:
     payload = flow.select_validation(["backend/services/research_assistant/memory_tree.py"])
 
-    assert payload["required_plans"] == ["l0", "ra_phase1_memory_tree"]
-    assert "research_assistant_backend" in payload["recommended_plans"]
-    assert "ra_phase0_baseline" not in payload["required_plans"]
+    assert payload["required_plans"] == ["l0", "research_assistant_backend"]
+    assert "research_assistant_l3" in payload["recommended_plans"]
+    assert "research_assistant_l3" not in payload["required_plans"]
 
 
 def test_nox_phase_plans_do_not_repeat_global_or_cross_phase_suites() -> None:
     source = Path("noxfile.py").read_text(encoding="utf-8")
-    phase0 = source.split("def ra_phase0_baseline", 1)[1].split("def ra_phase1_memory_tree", 1)[0]
     phase3 = source.split("def qe_long_trend_phase3_platform", 1)[1].split(
         "def qe_long_trend_phase4_ui", 1
     )[0]
@@ -668,9 +667,9 @@ def test_nox_phase_plans_do_not_repeat_global_or_cross_phase_suites() -> None:
         "def rl_execution_smoke", 1
     )[0]
 
-    assert '"backend/tests/research_assistant/test_phase0_blueprint_baseline.py"' in phase0
-    assert '"backend/tests/research_assistant",' not in phase0
-    assert "aistock_validation_catalog_integrity.py" not in phase0
+    assert "def ra_phase0_baseline" not in source
+    assert "def ra_phase7_full_accept" not in source
+    assert "def research_assistant_l3" in source
     assert "test_qe_long_trend_phase2_orchestration.py" not in phase3
     assert '"backend/tests/position_timing"' not in position_ui
     assert "compileall" not in position_ui

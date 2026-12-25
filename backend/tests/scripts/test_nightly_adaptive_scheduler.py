@@ -458,7 +458,7 @@ def test_nightly_execution_plan_empty_window_without_retry_is_noop() -> None:
 @pytest.mark.parametrize("full_run,changed_files,retry", [
     (True, [], []),
     (False, ["backend/mcp/profiles.py"], []),
-    (False, [], ["mcp_gateway_phase5_assistant", "mcp_gateway_phase6_resource_monitor", "research_mcp_contract"]),
+    (False, [], ["research_assistant_l3", "mcp_gateway_phase6_resource_monitor", "research_mcp_contract"]),
 ])
 def test_nightly_respects_explicit_catalog_automation_prohibition(full_run, changed_files, retry):
     plans = scheduler.issue_flow._plans_by_key()
@@ -466,7 +466,7 @@ def test_nightly_respects_explicit_catalog_automation_prohibition(full_run, chan
     plan = scheduler.build_nightly_execution_plan(changed_files, full_run=full_run, retry_context={"failed_sessions": retry})
     assert not denied.intersection(plan["selected_plan_keys"])
     assert set(plan["excluded_automation_plans"]) <= denied
-    assert "mcp_gateway_phase5_assistant" in plan["excluded_automation_plans"]
+    assert "research_assistant_l3" in plan["excluded_automation_plans"]
     assert all(value == "not_executed: catalog allow_github_actions=false" for value in plan["excluded_automation_plans"].values())
     assert plan["selected_sessions"]  # Allowed regression still executes.
     if retry:
