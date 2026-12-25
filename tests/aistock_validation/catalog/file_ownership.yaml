@@ -1062,15 +1062,6 @@ rules:
     layer: trading_runtime
     risk_level: critical
     ownership_reason: The canonical MiniQMT event-loop runtime owns durable algorithm state, tick-driven child creation, and broker synchronization.
-  - rule_id: miniqmt_execution_runtime_tests
-    priority: 95
-    include:
-      - backend/tests/miniqmt_execution_runtime/**
-    primary_module: miniqmt_execution_runtime
-    impact_modules: [paper_v2]
-    layer: backend_test
-    risk_level: critical
-    ownership_reason: Dedicated MiniQMT broker tests are archived under the retired runtime owner.
   - rule_id: miniqmt_diagnostic_scripts
     priority: 96
     include:

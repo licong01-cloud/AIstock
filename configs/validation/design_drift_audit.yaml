@@ -42,7 +42,6 @@ modules:
       - backend/services/miniqmt_execution_runtime
       - backend/services/trading_core
       - backend/services/qmt_strategy_ledger
-      - backend/tests/miniqmt_execution_runtime
       - backend/tests/trading_core
     requirement_keywords:
       - MiniQMTExecutionRuntime
