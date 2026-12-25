@@ -364,8 +364,8 @@ class FactorTransformationService:
                     sample = exec_result.head(60).reset_index()
                 sample = sample.astype(str)
                 return sample.to_dict(orient="records")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("提取执行结果样本失败，降级为文本截断: %s", exc)
         return str(exec_result)[:500]
 
     def _select_effective_test_window(

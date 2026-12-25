@@ -5,6 +5,7 @@ This module provides API endpoints for managing RD-Agent LLM configurations.
 It acts as a proxy to RD-Agent's LLM config API and manages local database records.
 """
 
+import logging
 import os
 from typing import Any, Optional
 from fastapi import APIRouter, HTTPException
@@ -14,8 +15,16 @@ from ..db.pg_pool import get_conn
 
 # Import RD-Agent LLM Config API client
 from backend.infra.deepseek_config import DEFAULT_DEEPSEEK_MODEL, enforce_deepseek_model_policy
+from backend.services.quantevolver.llm_client import (
+    LLMModelPolicyError,
+    effective_provider,
+    is_deepseek_model,
+    is_valid_deepseek_flash_route,
+    validate_model_identifier,
+)
 from ..services.rdagent_llm_config_client import get_llm_config_client
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/rdagent/llm-config", tags=["rdagent-llm-config"])
 
 
@@ -151,41 +160,39 @@ def _infer_model_litellm_prefix(
 
 
 def _validate_verification_model_id(full_model_id: Any) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    """Validate and enforce DeepSeek Flash-only policy for model verification requests.
+    """Validate and enforce DeepSeek Flash-only & controlled provider policy for model verification requests.
 
     Returns (verified_model_id, error_message, effective_model_id).
     """
-    if not isinstance(full_model_id, str) or not full_model_id:
-        return None, "full_model_id is required before verification", None
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in full_model_id):
-        return None, "full_model_id cannot contain whitespace or control characters", None
-    if any(ch in {"'", '"'} for ch in full_model_id):
-        return None, "full_model_id cannot contain quote characters", None
-    if any(not segment for segment in full_model_id.split("/")):
-        return None, "full_model_id contains an empty path segment", None
+    try:
+        validated = validate_model_identifier(full_model_id)
+    except LLMModelPolicyError as exc:
+        return None, str(exc), None
 
-    verified_model_id = enforce_deepseek_model_policy(full_model_id)
-    if verified_model_id != full_model_id:
+    verified_model_id = enforce_deepseek_model_policy(validated)
+    if verified_model_id != validated:
+        effective = verified_model_id if is_valid_deepseek_flash_route(verified_model_id) else None
         return (
             None,
             "DeepSeek Pro is disabled; select deepseek-v4-flash before verification",
-            verified_model_id,
+            effective,
         )
 
-    prefix, sep, leaf = verified_model_id.rpartition("/")
-    first_segment = verified_model_id.partition("/")[0].lower() if sep else ""
-    leaf_lower = leaf.lower()
-    is_deepseek = (
-        first_segment == "deepseek"
-        or leaf_lower == "deepseek"
-        or leaf_lower.startswith(("deepseek-", "deepseek_", "deepseek."))
-    )
-    if is_deepseek and leaf_lower != DEFAULT_DEEPSEEK_MODEL:
-        effective = f"{prefix}/{DEFAULT_DEEPSEEK_MODEL}" if sep else DEFAULT_DEEPSEEK_MODEL
+    if is_deepseek_model(verified_model_id) and not is_valid_deepseek_flash_route(verified_model_id):
+        prefix, sep, _ = verified_model_id.rpartition("/")
+        candidate_effective = f"{prefix}/{DEFAULT_DEEPSEEK_MODEL}" if sep else DEFAULT_DEEPSEEK_MODEL
+        effective = candidate_effective if is_valid_deepseek_flash_route(candidate_effective) else None
         return (
             None,
             "Only approved DeepSeek Flash models (deepseek-v4-flash) are permitted before verification",
             effective,
+        )
+
+    if not effective_provider(verified_model_id):
+        return (
+            None,
+            f"Unsupported or uncontrolled LLM provider route: '{verified_model_id}'",
+            None,
         )
     return verified_model_id, None, verified_model_id
 
@@ -841,8 +848,8 @@ async def get_current_config() -> dict[str, Any]:
                 if embedding_row and embedding_row[0]:
                     embedding_stage_mappings["default"] = {"model": embedding_row[0]}
                 cursor.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("读取数据库 embedding 阶段映射失败，回退 RD-Agent 配置: %s", exc)
         
         if not embedding_stage_mappings:
             # Fallback to old embedding_config if DB fails
@@ -1169,15 +1176,12 @@ async def create_model(model: ModelCreate) -> dict[str, Any]:
             # 确保 full_model_id 非空且无非法字符/空段，再拼接 litellm provider 前缀
             # litellm 要求 model 格式为 <provider>/<model_name>
             raw_full_model_id = model.full_model_id
-            if (
-                not isinstance(raw_full_model_id, str)
-                or not raw_full_model_id
-                or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_full_model_id)
-                or any(ch in {"'", '"'} for ch in raw_full_model_id)
-                or any(not segment for segment in raw_full_model_id.split("/"))
-            ):
-                raise HTTPException(status_code=400, detail="无效的 full_model_id: 不能为空或包含非法字符/空路径段")
-            full_model_id = raw_full_model_id
+            try:
+                full_model_id = validate_model_identifier(raw_full_model_id)
+            except LLMModelPolicyError as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"无效的 full_model_id: {exc}"
+                ) from exc
             if "/" not in full_model_id:
                 cursor.execute(
                     "SELECT litellm_prefix FROM aistock_llm_providers WHERE id = %s",

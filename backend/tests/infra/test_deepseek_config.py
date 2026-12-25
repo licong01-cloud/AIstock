@@ -294,39 +294,89 @@ def test_resolve_llm_model_override_enforces_policy_and_provider_boundary():
     assert remapped["model"] == "deepseek/deepseek-v4-flash"
     assert base["model"] == "deepseek/deepseek-v4-flash"
 
-    # Enforces DeepSeek Flash-only contract: rejects non-Flash DeepSeek models on both base and override
+    # Enforces DeepSeek Flash-only & route-shape contract across every path segment on both base and override
     for disallowed_ds in (
         "deepseek/deepseek-chat",
         "deepseek/deepseek-reasoner",
         "deepseek/deepseek-unknown-v9",
         "deepseek-chat",
         "deepseek-reasoner",
+        "deepseek/chat",
+        "deepseek/other/deepseek-v4-flash",
+        "deepseek/other/deepseek-v4-pro",
+        "deepseek/deepseek/deepseek-v4-flash",
+        "DeepSeek/Other/DeepSeek-V4-Flash",
+        "openrouter/deepseek/chat",
+        "OpenRouter/DeepSeek/Chat",
         "openrouter/deepseek/deepseek-chat",
+        "openrouter/deepseek-ai/chat",
+        "openrouter/deepseek-ai/deepseek-v4-flash",
+        "openrouter/foo/deepseek/deepseek-v4-flash",
+        "siliconflow/deepseek/reasoner",
+        "unknown/deepseek-v4-flash",
+        "unknown/deepseek/deepseek-v4-flash",
     ):
         with pytest.raises(LLMModelPolicyError, match="llm_model_not_allowed"):
             resolve_llm_model_override(base, disallowed_ds)
         with pytest.raises(LLMModelPolicyError, match="llm_model_not_allowed"):
             resolve_llm_model_override({"model": disallowed_ds}, None)
 
+    # Allows valid aggregator-routed DeepSeek Flash and remaps Pro to Flash within the same controlled aggregator
+    assert (
+        resolve_llm_model_override(
+            {"model": "openrouter/deepseek/deepseek-v4-flash"},
+            "openrouter/deepseek/deepseek-v4-pro:online",
+        )["model"]
+        == "openrouter/deepseek/deepseek-v4-flash"
+    )
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
+        resolve_llm_model_override(base, "openrouter/deepseek/deepseek-v4-flash")
+
     # Remaps unguarded Pro in base kwargs even when override is None
     guarded_base = resolve_llm_model_override({"model": "deepseek/deepseek-v4-pro"}, None)
     assert guarded_base["model"] == "deepseek/deepseek-v4-flash"
 
-    # Model-only routes: same-provider allowed for supported bare IDs; cross-provider & unknown rejected
+    # Controlled provider allowlist & explicit bare model registry:
+    # same-provider allowed for registered controlled models; unknown slash prefixes & forged broad prefixes rejected
     assert resolve_llm_model_override({"model": "gpt-4o"}, "openai/gpt-4.1")["model"] == "openai/gpt-4.1"
-    assert resolve_llm_model_override({"model": "gpt-4o"}, "gpt-4.1")["model"] == "gpt-4.1"
-    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
-        resolve_llm_model_override({"model": "gpt-4o"}, "anthropic/claude-3-5-sonnet")
-    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
-        resolve_llm_model_override({"model": "custom-untyped-model"}, "openai/gpt-4o")
-    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
-        resolve_llm_model_override(base, "openai/gpt-4o")
-    with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
-        resolve_llm_model_override({"model": "deepseek/deepseek-v4-flash"}, "anthropic/claude-3-5-sonnet")
+    assert resolve_llm_model_override({"model": "gpt-4o"}, "gpt-4.1-mini")["model"] == "gpt-4.1-mini"
+    assert (
+        resolve_llm_model_override({"model": "claude-3-5-sonnet"}, "anthropic/claude-3-5-haiku")["model"]
+        == "anthropic/claude-3-5-haiku"
+    )
+    assert (
+        resolve_llm_model_override({"model": "gemini-2.5-pro"}, "gemini/gemini-2.5-flash")["model"]
+        == "gemini/gemini-2.5-flash"
+    )
+    assert (
+        resolve_llm_model_override({"model": "qwen-plus"}, "qwen/qwen-turbo")["model"]
+        == "qwen/qwen-turbo"
+    )
+    for base_candidate, override_candidate in (
+        ("gpt-4o", "anthropic/claude-3-5-sonnet"),
+        ("custom-untyped-model", "openai/gpt-4o"),
+        ("unknown/foo", "unknown/bar"),
+        ("unknown/foo", "openai/gpt-4o"),
+        ("openai/gpt-4o", "unknown/bar"),
+        ("gpt-unknown-zz", "openai/gpt-4o"),
+        ("openai/gpt-4o", "gpt-unknown-zz"),
+        ("gpt-unknown-zz", "gpt-unknown-yy"),
+        ("claude-unknown-zz", "anthropic/claude-3-5-sonnet"),
+        ("gemini-unknown-zz", "gemini/gemini-2.5-pro"),
+        ("qwen-unknown-zz", "qwen/qwen-plus"),
+        ("o1-unknown", "openai/o1"),
+        ("chatgpt-unknown", "openai/gpt-4o"),
+        ("text-embedding-unknown", "openai/text-embedding-3-small"),
+        ("deepseek/deepseek-v4-flash", "openai/gpt-4o"),
+        ("deepseek/deepseek-v4-flash", "anthropic/claude-3-5-sonnet"),
+    ):
+        with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
+            resolve_llm_model_override({"model": base_candidate}, override_candidate)
     with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
         resolve_llm_model_override({"api_key": "sk-dummy"}, "openai/gpt-4o")
 
-    # Rejects malformed overrides BEFORE normalization (leading/trailing tabs/newlines, DEL, controls, empty segments)
+    # Rejects malformed overrides AND base models BEFORE any strip()
+    # (leading/trailing whitespace, tabs/newlines/CR, DEL, control chars, Unicode Cf, quotes, empty segments)
     for bad in (
         "",
         "   ",
@@ -341,10 +391,64 @@ def test_resolve_llm_model_override_enforces_policy_and_provider_boundary():
         "deepseek/foo bar",
         "deepseek/a\nb",
         "'deepseek/deepseek-v4-flash'",
+        "openai/gpt-4o\n",
+        "openai/gpt-4o\r",
+        "\topenai/gpt-4o",
+        " openai/gpt-4o",
+        "openai/gpt-4o ",
+        "openai/gpt-4o\x7f",
+        "openai/gpt-4o\u200b",
         123,
     ):
         with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
             resolve_llm_model_override(base, bad)  # type: ignore[arg-type]
+        with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
+            resolve_llm_model_override({"model": bad}, None)  # type: ignore[arg-type]
+        with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
+            resolve_llm_model_override({"model": bad}, "openai/gpt-4.1")  # type: ignore[arg-type]
+
+
+def test_get_llm_kwargs_rejects_malformed_and_disallowed_base_models_without_strip(monkeypatch):
+    from backend.services.quantevolver import llm_client
+    from backend.services.quantevolver.llm_client import LLMModelPolicyError
+
+    def _run(rows, default_model="deepseek/deepseek-v4-flash"):
+        values = iter(rows)
+
+        class Cursor:
+            def execute(self, *args):
+                pass
+
+            def fetchone(self):
+                return next(values)
+
+        with contextlib.ExitStack() as stack:
+            cursor = stack.enter_context(contextlib.nullcontext(Cursor()))
+            conn = SimpleNamespace(cursor=lambda: contextlib.nullcontext(cursor))
+            monkeypatch.setattr(llm_client, "get_conn", lambda: contextlib.nullcontext(conn))
+            return llm_client.get_llm_kwargs("test", default_model=default_model)
+
+    for bad_ws in (
+        "openai/gpt-4o\n",
+        "openai/gpt-4o\r",
+        "\topenai/gpt-4o",
+        " openai/gpt-4o",
+        "openai/gpt-4o\x7f",
+        "   ",
+        "",
+    ):
+        with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
+            _run([None], default_model=bad_ws)
+        with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
+            _run([(bad_ws,)])
+        with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
+            _run([("12",), (bad_ws, 1, "chat", 1, "https://example.invalid", "dummy")])
+
+    for bad_ds in ("deepseek/other/deepseek-v4-flash", "openrouter/deepseek/chat"):
+        with pytest.raises(LLMModelPolicyError, match="llm_model_not_allowed"):
+            _run([None], default_model=bad_ds)
+        with pytest.raises(LLMModelPolicyError, match="llm_model_not_allowed"):
+            _run([(bad_ds,)])
 
 
 def test_factor_analyst_blocks_direct_llm_model_routing_bypass(monkeypatch):
@@ -383,9 +487,14 @@ def test_factor_analyst_blocks_direct_llm_model_routing_bypass(monkeypatch):
         "deepseek/deepseek-chat",
         "deepseek/deepseek-reasoner",
         "deepseek/deepseek-unknown",
+        "deepseek/other/deepseek-v4-flash",
+        "openrouter/deepseek/chat",
+        "unknown/bar",
+        "gpt-unknown-zz",
         "   ",
         "\tdeepseek/deepseek-v4-flash",
         "deepseek/deepseek-v4-flash\n",
+        "deepseek/deepseek-v4-flash\r",
         "deepseek/deepseek-v4-flash\x7f",
         "deepseek/a\x07b",
     ):
@@ -444,9 +553,14 @@ def test_factor_transformation_blocks_direct_model_id_routing_bypass(monkeypatch
         "deepseek/deepseek-chat",
         "deepseek/deepseek-reasoner",
         "deepseek/deepseek-unknown",
+        "deepseek/other/deepseek-v4-flash",
+        "openrouter/deepseek/chat",
+        "unknown/bar",
+        "gpt-unknown-zz",
         "   ",
         "\tdeepseek/deepseek-v4-flash",
         "deepseek/deepseek-v4-flash\n",
+        "deepseek/deepseek-v4-flash\r",
         "deepseek/deepseek-v4-flash\x7f",
         "deepseek/a\x00b",
     ):
@@ -465,11 +579,18 @@ def test_factor_transformation_blocks_direct_model_id_routing_bypass(monkeypatch
         ("deepseek/deepseek-chat", "chat", False),
         ("deepseek/deepseek-reasoner", "chat", False),
         ("deepseek/deepseek-unknown", "chat", False),
+        ("deepseek/other/deepseek-v4-flash", "chat", False),
+        ("openrouter/deepseek/chat", "chat", False),
+        ("unknown/foo", "chat", False),
+        ("gpt-unknown-zz", "chat", False),
         ("deepseek/", "chat", False),
         ("deepseek/", "embedding", False),
         ("", "chat", False),
         ("   ", "chat", False),
         ("deepseek/deepseek-v4-flash\n", "chat", False),
+        ("openai/gpt-4o\n", "chat", False),
+        ("openai/gpt-4o\r", "chat", False),
+        ("\topenai/gpt-4o", "chat", False),
         ("deepseek/deepseek-v4-flash\x7f", "chat", False),
     ],
 )
@@ -557,7 +678,21 @@ def test_create_model_rejects_empty_full_model_id_before_prefixing_and_verificat
         lambda *args, **kwargs: {"api_key": "sk-dummy", "api_base": "https://api.deepseek.com"},
     )
 
-    for bad_id in ("", "   ", "deepseek/", "deepseek-chat", "deepseek-v4-pro"):
+    for bad_id in (
+        "",
+        "   ",
+        "deepseek/",
+        "deepseek-chat",
+        "deepseek-v4-pro",
+        "deepseek/other/deepseek-v4-flash",
+        "openrouter/deepseek/chat",
+        "unknown/foo",
+        "gpt-unknown-zz",
+        "openai/gpt-4o\n",
+        "openai/gpt-4o\r",
+        "\topenai/gpt-4o",
+        "openai/gpt-4o\x7f",
+    ):
         req = rdagent_llm_config.ModelCreate(
             provider_id=1,
             model_name="m",
