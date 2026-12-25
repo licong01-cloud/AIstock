@@ -2,22 +2,33 @@
 
 Strictly separates engineering fixture verification from economic strategy performance
 and preserves uncertainty-gated ranking verdicts (`NO_DEFINITIVE_WINNER` on any
-`PARTIAL_UNKNOWN` / `INVALID` / `UNKNOWN_RECOVERY` state).
+missing slot, missing return metric, `PARTIAL_UNKNOWN` / `INVALID`, or `UNKNOWN_RECOVERY`).
 """
 
 from __future__ import annotations
 
-from decimal import Decimal
-from typing import Mapping
+from decimal import Decimal, InvalidOperation
+from typing import Mapping, Sequence
 
 from .archive_bridge import SimulationAccountBundle
 from .attribution_engine import AccountAttributionSummary, AccountReturnInput, AttributionEngine
+from .ten_accounts_catalog import TEN_ACCOUNT_SLOTS
 
 
 def _fmt_pct(value: float | Decimal | None) -> str:
     if value is None:
         return "N/A"
     return f"{float(value) * 100.0:.4f}%"
+
+
+def _parse_optional_decimal(value: object) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return dec if dec.is_finite() else None
 
 
 def render_account_report_markdown(
@@ -52,14 +63,14 @@ def render_account_report_markdown(
         "|---|---|",
         f"| Initial Cash (CNY) | `{m.get('initial_cash_cny', 'N/A')}` |",
         f"| Final Verified NAV (CNY) | `{m.get('final_nav_cny', 'N/A')}` |",
-        f"| Fee-Adjusted Net Return | `{_fmt_pct(m.get('total_return'))}` |",
-        f"| Max Drawdown (MDD) | `{_fmt_pct(m.get('max_drawdown', 0.0))}` |",
+        f"| Fee-Adjusted Net Return | `{_fmt_pct(_parse_optional_decimal(m.get('total_return')))}` |",
+        f"| Max Drawdown (MDD) | `{_fmt_pct(_parse_optional_decimal(m.get('max_drawdown')))}` |",
         f"| MDD Peak / Trough Date | `{m.get('mdd_peak_date') or 'N/A'}` -> `{m.get('mdd_trough_date') or 'N/A'}` |",
         f"| Trading Days | `{m.get('trading_days', 0)}` |",
         f"| Total Fills | `{m.get('total_fills', 0)}` |",
-        f"| Total Fees (CNY) | `{m.get('total_fees_cny', '0.00')}` |",
-        f"| Commission / Stamp Tax / Transfer Fee (CNY) | `{m.get('total_commission_cny', '0.00')}` / `{m.get('total_stamp_tax_cny', '0.00')}` / `{m.get('total_transfer_fee_cny', '0.00')}` |",
-        f"| Max Daily Conservation Residual (CNY) | `{m.get('max_conservation_residual_cny', '0.00')}` |",
+        f"| Total Fees (CNY) | `{m.get('total_fees_cny', 'N/A')}` |",
+        f"| Commission / Stamp Tax / Transfer Fee (CNY) | `{m.get('total_commission_cny', 'N/A')}` / `{m.get('total_stamp_tax_cny', 'N/A')}` / `{m.get('total_transfer_fee_cny', 'N/A')}` |",
+        f"| Max Daily Conservation Residual (CNY) | `{m.get('max_conservation_residual_cny', 'N/A')}` |",
         "",
         "## 3. Single-Operator Human Workload",
         "| Workload Metric | Value |",
@@ -96,11 +107,19 @@ def render_ten_account_summary_markdown(
     bundles: Mapping[str, SimulationAccountBundle],
     *,
     attribution_engine: AttributionEngine | None = None,
+    expected_slots: Sequence[str] = TEN_ACCOUNT_SLOTS,
     evidence_label: str = "ENGINEERING_FIXTURE_NON_ECONOMIC",
 ) -> str:
-    """Render a deterministic cross-account comparison & interaction summary across slots `01-10`."""
+    """Render a deterministic cross-account comparison & interaction summary across slots `01-10`.
+
+    Fail-closed uncertainty gating:
+    - Any missing slot from ``expected_slots`` or missing numeric ``total_return`` injects
+      missing-evidence uncertainty so ranking strictly returns ``NO_DEFINITIVE_WINNER``.
+    - Interaction decomposition (``I_early``, ``I_res``, ``I_all``, ``delta_repl``) is emitted
+      ONLY when all required slots ``02-10`` are present, ``VALID``, and have finite returns.
+    """
     engine = attribution_engine or AttributionEngine()
-    ordered_slots = sorted(bundles.keys())
+    all_slots = sorted(set(expected_slots) | set(bundles.keys()))
     lines: list[str] = [
         "# Pure-Manual Offline Simulation — Cross-Account Summary (`01-10`)",
         "",
@@ -111,28 +130,45 @@ def render_ten_account_summary_markdown(
     ]
 
     rank_inputs: list[AccountReturnInput] = []
-    returns_by_slot: dict[str, Decimal] = {}
-    for slot in ordered_slots:
-        b = bundles[slot]
+    valid_returns_by_slot: dict[str, Decimal] = {}
+    for slot in all_slots:
+        b = bundles.get(slot)
+        if b is None:
+            rank_inputs.append(
+                AccountReturnInput(
+                    account_slot=slot,
+                    cumulative_return=Decimal("0"),
+                    has_missing_evidence=True,
+                    unprovable_upper_bound=True,
+                )
+            )
+            lines.append(
+                f"| `{slot}` | `MISSING` | `MISSING` | `N/A` | `N/A` | `N/A` | `N/A` | `N/A` | `N/A` | `N/A` | `N/A` |"
+            )
+            continue
+
         m = b.metrics
-        ret_dec = Decimal(str(m.get("total_return", 0.0)))
-        mdd_dec = Decimal(str(m.get("max_drawdown", 0.0)))
-        returns_by_slot[slot] = ret_dec
+        ret_dec = _parse_optional_decimal(m.get("total_return"))
+        mdd_dec = _parse_optional_decimal(m.get("max_drawdown"))
+        has_missing = ret_dec is None or b.status != "completed"
         has_unknown = b.three_state.economic_validity_state != "VALID"
+        if not has_missing and not has_unknown and ret_dec is not None:
+            valid_returns_by_slot[slot] = ret_dec
+
         rank_inputs.append(
             AccountReturnInput(
                 account_slot=slot,
-                cumulative_return=ret_dec,
-                max_drawdown=mdd_dec,
+                cumulative_return=ret_dec if ret_dec is not None else Decimal("0"),
+                max_drawdown=mdd_dec if mdd_dec is not None else Decimal("0"),
                 has_unknown_recovery=has_unknown,
-                has_missing_evidence=has_unknown,
-                unprovable_upper_bound=has_unknown,
+                has_missing_evidence=has_missing or has_unknown,
+                unprovable_upper_bound=has_missing or has_unknown,
             )
         )
         lines.append(
             f"| `{slot}` | `{b.scenario_id}` | `{b.three_state.economic_validity_state}` | "
             f"`{_fmt_pct(ret_dec)}` | `{_fmt_pct(mdd_dec)}` | `{m.get('total_fills', 0)}` | "
-            f"`{m.get('total_fees_cny', '0.00')}` | `{m.get('max_conservation_residual_cny', '0.00')}` | "
+            f"`{m.get('total_fees_cny', 'N/A')}` | `{m.get('max_conservation_residual_cny', 'N/A')}` | "
             f"`{m.get('operator_click_count', 0)}` | `{m.get('operator_active_seconds', 0)}` | "
             f"`{b.manual_semantic_identity_sha256[:16]}` |"
         )
@@ -150,17 +186,20 @@ def render_ten_account_summary_markdown(
         lines.append(f"- **Blocking Reasons**: `{list(ranking.blocking_reasons)}`")
 
     required_interaction_slots = {"02", "03", "04", "05", "06", "07", "08", "09", "10"}
-    if required_interaction_slots.issubset(returns_by_slot.keys()):
-        inter = engine.compute_interactions(returns_by_slot)
+    lines.extend(["", "## Interaction Decomposition (Slots `02-10`)"])
+    if ranking.verdict == "DEFINITIVE_RANKING" and required_interaction_slots.issubset(valid_returns_by_slot.keys()):
+        inter = engine.compute_interactions(valid_returns_by_slot)
         lines.extend(
             [
-                "",
-                "## Interaction Decomposition (Slots `02-10`)",
                 f"- `I_early` (`R05 - R03 - R04 + R02`): `{_fmt_pct(inter['I_early'])}`",
                 f"- `I_res` (`R08 - R06 - R07 + R02`): `{_fmt_pct(inter['I_res'])}`",
                 f"- `I_all` (`R09 - R05 - R08 + R02`): `{_fmt_pct(inter['I_all'])}`",
                 f"- `delta_repl` (`R10 - R09`): `{_fmt_pct(inter['delta_repl'])}`",
             ]
+        )
+    else:
+        lines.append(
+            "- **Status**: `GATED (NON_DEFINITIVE_OR_INCOMPLETE_EVIDENCE)` — interaction deltas suppressed while any required slot is missing or non-`VALID`."
         )
 
     lines.append("")

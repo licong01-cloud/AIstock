@@ -1094,15 +1094,27 @@ class ManualOfflineSimulator:
                 if reconciled_trackers:
                     self._apply_early_board_reconciliations_to_orders(day_orders, reconciled_trackers)
 
-            # P1-1 & P1-2: Enforce compiled scenario rules (incl. cancel-replace) and board-lot admission!
+            # P1-1, P1-2 & R1-P1-3: Enforce compiled scenario rules (incl. strict cancel-replace counts & authoritative original price) and board-lot admission!
             orders_by_id = {o.order_id: o for o in day_orders}
+            replacement_counts_by_root: dict[str, int] = {}
             for order in day_orders:
-                self._validate_order_against_scenario(
-                    plan=plan,
-                    order=order,
-                    verified_twap_slice_ids=verified_twap_slice_ids,
-                    orders_by_id=orders_by_id,
-                )
+                if order.replacement_attempt > 0 or order.replaces_order_id is not None:
+                    root_oid = self._resolve_replacement_root(order, orders_by_id)
+                    replacement_counts_by_root[root_oid] = replacement_counts_by_root.get(root_oid, 0) + 1
+                    self._validate_order_against_scenario(
+                        plan=plan,
+                        order=order,
+                        verified_twap_slice_ids=verified_twap_slice_ids,
+                        orders_by_id=orders_by_id,
+                        root_replacement_count=replacement_counts_by_root[root_oid],
+                    )
+                else:
+                    self._validate_order_against_scenario(
+                        plan=plan,
+                        order=order,
+                        verified_twap_slice_ids=verified_twap_slice_ids,
+                        orders_by_id=orders_by_id,
+                    )
                 held_qty = ledger.positions[order.symbol].quantity if order.symbol in ledger.positions else 0
                 matcher.admit_new_order(order, held_qty=held_qty)
 
@@ -1111,10 +1123,19 @@ class ManualOfflineSimulator:
                 if order.remaining_qty > 0:
                     orders_by_sym.setdefault(order.symbol, []).append(order)
 
-            # Cross-symbol chronological minute-by-minute matching with receipt_confirmed_at settlement clock!
+            # Global cross-symbol chronological event loop (R1 P1-1, P1-2, P2-1):
+            # 1) Activate/cancel-replace/reserve orders in strict global `order_effective_at` order across ALL symbols
+            #    so an earlier BUY on symbol B can NEVER consume sell proceeds flushed by a later BUY on symbol A.
+            # 2) Cancel replaced original order at `repl.order_effective_at` and cap `repl` strictly to `orig.remaining_qty`
+            #    so a single intent can NEVER double-fill across original + replacement.
+            # 3) Match minute bars chronologically across all symbols; hold SELL proceeds/seat releases until `receipt_confirmed_at`.
             sym_bars_by_sym: dict[str, list[ObservedMinuteBar]] = {}
             pools: dict[tuple[str, int], AccountMinuteCapacityPool] = {}
-            chronological_bars: list[tuple[datetime, str, ObservedMinuteBar]] = []
+            # Event tuple: (event_ts, event_kind, sort_order, tie_id, payload)
+            # event_kind: 0 = ORDER_ACTIVATE (cancel-replace + BUY reserve), 1 = MINUTE_BAR_MATCH
+            events: list[tuple[datetime, int, int, str, Any]] = []
+            all_day_bars: list[ObservedMinuteBar] = []
+
             for symbol, sym_orders in sorted(orders_by_sym.items()):
                 sym_bars = sorted(day_bars_map.get(symbol, ()), key=lambda b: b.bar_start)
                 if not sym_bars:
@@ -1130,9 +1151,17 @@ class ManualOfflineSimulator:
                         vol_cap_ratio=plan.base_contract.vol_cap_ratio,
                         amount_cap_ratio=plan.base_contract.amount_cap_ratio,
                     )
-                    chronological_bars.append((b.bar_start, symbol, b))
+                    events.append((b.bar_start, 1, 0, symbol, (symbol, b)))
+                    all_day_bars.append(b)
+                for o in sym_orders:
+                    has_future_bar = any(
+                        b.bar_start > o.order_effective_at and b.bar_start.time() < o.terminal_cutoff_time
+                        for b in sym_bars
+                    )
+                    if has_future_bar and (o.side == OrderSide.BUY or o.replaces_order_id is not None):
+                        events.append((o.order_effective_at, 0, o.frozen_plan_order, o.order_id, o))
 
-            chronological_bars.sort(key=lambda item: (item[0], item[1]))
+            events.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
             reserved_order_ids: set[str] = set()
             reserved_parents: dict[str, tuple[str, datetime]] = {}
             pending_sell_fills: list[tuple[datetime, datetime, str, str, int, Decimal]] = []
@@ -1168,33 +1197,49 @@ class ManualOfflineSimulator:
                         remaining_pending.append(item)
                 pending_sell_fills[:] = remaining_pending
 
-            for _, symbol, b in chronological_bars:
-                sym_orders = orders_by_sym[symbol]
-                # Reserve eligible BUY orders JUST IN TIME, settling only confirmed sells (receipt_confirmed_at <= order_effective_at)
-                eligible_buys = sorted(
-                    (
-                        o
-                        for o in sym_orders
-                        if o.side == OrderSide.BUY
-                        and o.remaining_qty > 0
-                        and o.order_id not in reserved_order_ids
-                        and b.bar_start > o.order_effective_at
-                        and b.bar_start.time() < o.terminal_cutoff_time
-                    ),
-                    key=lambda o: (o.order_effective_at, o.frozen_plan_order, o.order_id),
-                )
-                for buy_o in eligible_buys:
-                    _flush_pending_sells(buy_o.order_effective_at)
-                    ledger.reserve_buy(
-                        parent_order_id=buy_o.parent_order_id,
-                        symbol=buy_o.symbol,
-                        qty=buy_o.remaining_qty,
-                        limit_price=buy_o.limit_price,
-                        timestamp=buy_o.order_effective_at,
-                    )
-                    reserved_order_ids.add(buy_o.order_id)
-                    reserved_parents.setdefault(buy_o.parent_order_id, (buy_o.symbol, buy_o.order_effective_at))
+            for ev_ts, ev_kind, _, _, ev_payload in events:
+                if ev_kind == 0:
+                    ord_obj: MatcherOrder = ev_payload
+                    if ord_obj.remaining_qty <= 0 or ord_obj.order_id in reserved_order_ids:
+                        continue
+                    # R1 P1-2: Cancel replaced original order at replacement effective time and cap replacement to remaining qty!
+                    if ord_obj.replaces_order_id is not None:
+                        orig_ord = orders_by_id[ord_obj.replaces_order_id]
+                        orig_rem = orig_ord.remaining_qty
+                        orig_ord.remaining_qty = 0
+                        if orig_ord.side == OrderSide.BUY and orig_ord.parent_order_id in reserved_parents:
+                            orig_sym, orig_lock_ts = reserved_parents.pop(orig_ord.parent_order_id)
+                            ledger.release_buy_reservation(
+                                parent_order_id=orig_ord.parent_order_id,
+                                symbol=orig_sym,
+                                timestamp=max(ev_ts, orig_lock_ts),
+                                reason="CANCELLED_FOR_NORMAL_REPLACEMENT",
+                            )
+                        if orig_rem <= 0:
+                            ord_obj.remaining_qty = 0
+                            continue
+                        if ord_obj.remaining_qty > orig_rem:
+                            deducted = ord_obj.remaining_qty - orig_rem
+                            ord_obj.competing_reconciled_deduction_qty += deducted
+                            ord_obj.remaining_qty = orig_rem
+                            stamp_order_exemption_proof(ord_obj, source="early_board_reconciled")
 
+                    if ord_obj.side == OrderSide.BUY and ord_obj.remaining_qty > 0:
+                        _flush_pending_sells(ord_obj.order_effective_at)
+                        ledger.reserve_buy(
+                            parent_order_id=ord_obj.parent_order_id,
+                            symbol=ord_obj.symbol,
+                            qty=ord_obj.remaining_qty,
+                            limit_price=ord_obj.limit_price,
+                            timestamp=ord_obj.order_effective_at,
+                        )
+                        reserved_order_ids.add(ord_obj.order_id)
+                        reserved_parents.setdefault(ord_obj.parent_order_id, (ord_obj.symbol, ord_obj.order_effective_at))
+                    continue
+
+                # ev_kind == 1: MINUTE_BAR_MATCH
+                symbol, b = ev_payload
+                sym_orders = orders_by_sym[symbol]
                 held_map = {
                     sym_k: max(0, lot.quantity - pending_sold_by_sym.get(sym_k, 0))
                     for sym_k, lot in ledger.positions.items()
@@ -1258,18 +1303,19 @@ class ManualOfflineSimulator:
                             total_stamp_tax += breakdown.stamp_tax
                             total_transfer_fee += breakdown.transfer_fee
 
-            # Flush all end-of-day confirmed sell fills before releasing unused buy reservations
+            # Flush all end-of-day confirmed sell fills before releasing unused buy reservations (R1 P2-1: release >= lock_ts!)
             _flush_pending_sells(None)
             if reserved_parents:
-                latest_visible_bar = max((item[2] for item in chronological_bars), key=lambda bar: bar.visible_at)
-                release_ts = last_confirm_at or (
-                    latest_visible_bar.visible_at + timedelta(seconds=plan.base_contract.account_feedback_delay_sec)
+                latest_visible_bar = max(all_day_bars, key=lambda bar: bar.visible_at)
+                eod_bar_confirm = latest_visible_bar.visible_at + timedelta(
+                    seconds=plan.base_contract.account_feedback_delay_sec
                 )
-                for pid, (sym, _) in sorted(reserved_parents.items()):
+                base_release_ts = max(last_confirm_at, eod_bar_confirm) if last_confirm_at is not None else eod_bar_confirm
+                for pid, (sym, lock_ts) in sorted(reserved_parents.items()):
                     ledger.release_buy_reservation(
                         parent_order_id=pid,
                         symbol=sym,
-                        timestamp=release_ts,
+                        timestamp=max(base_release_ts, lock_ts),
                         reason="END_OF_DAY_UNUSED_RESERVATION_RELEASE",
                     )
 
@@ -1525,12 +1571,35 @@ class ManualOfflineSimulator:
         return float(max_dd), mdd_peak_date, mdd_trough_date
 
     @staticmethod
+    def _resolve_replacement_root(
+        order: MatcherOrder,
+        orders_by_id: Mapping[str, MatcherOrder],
+    ) -> str:
+        """Walk replacement pointers to root original order_id; fail closed on missing/cyclic references."""
+        if not order.replaces_order_id:
+            raise ValueError("CANCEL_REPLACE_ORIGINAL_ORDER_NOT_FOUND")
+        seen = {order.order_id}
+        cur_id: str | None = order.replaces_order_id
+        while cur_id is not None:
+            if cur_id in seen:
+                raise ValueError("CANCEL_REPLACE_CYCLE_FORBIDDEN")
+            seen.add(cur_id)
+            parent = orders_by_id.get(cur_id)
+            if parent is None:
+                raise ValueError("CANCEL_REPLACE_ORIGINAL_ORDER_NOT_FOUND")
+            if parent.replaces_order_id is None:
+                return parent.order_id
+            cur_id = parent.replaces_order_id
+        raise ValueError("CANCEL_REPLACE_ORIGINAL_ORDER_NOT_FOUND")
+
+    @staticmethod
     def _validate_order_against_scenario(
         *,
         plan: CompiledManualPlan,
         order: MatcherOrder,
         verified_twap_slice_ids: set[int] | None = None,
         orders_by_id: Mapping[str, MatcherOrder] | None = None,
+        root_replacement_count: int = 0,
     ) -> None:
         if plan.scenario.mode == "twap_matched":
             if not order.is_twap_slice:
@@ -1561,20 +1630,26 @@ class ManualOfflineSimulator:
 
         if order.replacement_attempt > 0 or order.replaces_order_id is not None:
             repl_cfg = plan.scenario.normal_window_replacement
-            attempt_no = max(1, order.replacement_attempt)
-            if attempt_no > repl_cfg.max_cancel_replace_per_normal_order:
+            effective_attempt = max(1, order.replacement_attempt, root_replacement_count)
+            if effective_attempt > repl_cfg.max_cancel_replace_per_normal_order:
                 raise ValueError("SCENARIO_FORBIDS_NORMAL_CANCEL_REPLACE")
-            replaced = orders_by_id.get(order.replaces_order_id) if (orders_by_id and order.replaces_order_id) else None
-            if replaced is not None:
-                if order.order_effective_at <= replaced.order_effective_at:
-                    raise ValueError("CANCEL_REPLACE_CHRONOLOGY_VIOLATION")
-                if order.parent_order_id == replaced.parent_order_id:
-                    raise ValueError("CANCEL_REPLACE_REQUIRES_FRESH_PARENT_ORDER_ID")
-            ref_limit = order.original_limit_price
-            if ref_limit is None and replaced is not None:
-                ref_limit = replaced.limit_price
-            if repl_cfg.forbid_chase_price and ref_limit is not None:
-                if order.side == OrderSide.BUY and order.limit_price > ref_limit:
+            if not orders_by_id or not order.replaces_order_id or order.replaces_order_id not in orders_by_id:
+                raise ValueError("CANCEL_REPLACE_ORIGINAL_ORDER_NOT_FOUND")
+            replaced = orders_by_id[order.replaces_order_id]
+            if replaced.is_early_board_order:
+                raise ValueError("EARLY_BOARD_CANCEL_REPLACE_FORBIDDEN")
+            if replaced.symbol != order.symbol or replaced.side != order.side:
+                raise ValueError("CANCEL_REPLACE_SCOPE_MISMATCH")
+            if order.order_effective_at <= replaced.order_effective_at:
+                raise ValueError("CANCEL_REPLACE_CHRONOLOGY_VIOLATION")
+            if order.parent_order_id == replaced.parent_order_id:
+                raise ValueError("CANCEL_REPLACE_REQUIRES_FRESH_PARENT_ORDER_ID")
+            # Authoritative original price comes strictly from `replaced.limit_price` (never caller-forged!)
+            authoritative_orig_price = replaced.limit_price
+            if order.original_limit_price is not None and order.original_limit_price != authoritative_orig_price:
+                raise ValueError("CANCEL_REPLACE_ORIGINAL_PRICE_MISMATCH")
+            if repl_cfg.forbid_chase_price:
+                if order.side == OrderSide.BUY and order.limit_price > authoritative_orig_price:
                     raise ValueError("CANCEL_REPLACE_CHASE_PRICE_FORBIDDEN")
-                if order.side == OrderSide.SELL and order.limit_price < ref_limit:
+                if order.side == OrderSide.SELL and order.limit_price < authoritative_orig_price:
                     raise ValueError("CANCEL_REPLACE_CHASE_PRICE_FORBIDDEN")

@@ -281,6 +281,10 @@ class CheckpointStore:
         busy_until = (
             datetime.fromisoformat(raw["operator_busy_until"]) if raw.get("operator_busy_until") else None
         )
+        restored_fee_states = raw.get("parent_order_fee_states", [])
+        inferred_comm = sum((Decimal(str(fs.get("charged_commission", "0.00"))) for fs in restored_fee_states), Decimal("0.00"))
+        inferred_stamp = sum((Decimal(str(fs.get("charged_stamp_tax", "0.00"))) for fs in restored_fee_states), Decimal("0.00"))
+        inferred_xfer = sum((Decimal(str(fs.get("charged_transfer_fee", "0.00"))) for fs in restored_fee_states), Decimal("0.00"))
         return {
             "trade_date": date.fromisoformat(raw["trade_date"]),
             "event_seq": int(raw["event_seq"]),
@@ -289,9 +293,15 @@ class CheckpointStore:
             "daily_navs": list(raw.get("daily_navs", [])),
             "total_fills": int(raw.get("total_fills", 0)),
             "total_fees_cny": Decimal(raw.get("total_fees_cny", "0.00")),
-            "total_commission_cny": Decimal(raw.get("total_commission_cny", "0.00")),
-            "total_stamp_tax_cny": Decimal(raw.get("total_stamp_tax_cny", "0.00")),
-            "total_transfer_fee_cny": Decimal(raw.get("total_transfer_fee_cny", "0.00")),
+            "total_commission_cny": (
+                Decimal(raw["total_commission_cny"]) if "total_commission_cny" in raw else inferred_comm
+            ),
+            "total_stamp_tax_cny": (
+                Decimal(raw["total_stamp_tax_cny"]) if "total_stamp_tax_cny" in raw else inferred_stamp
+            ),
+            "total_transfer_fee_cny": (
+                Decimal(raw["total_transfer_fee_cny"]) if "total_transfer_fee_cny" in raw else inferred_xfer
+            ),
             "max_conservation_residual_cny": Decimal(raw.get("max_conservation_residual_cny", "0.00")),
             "operator_click_count": int(raw.get("operator_click_count", 0)),
             "operator_active_seconds": int(raw.get("operator_active_seconds", 0)),
