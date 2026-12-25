@@ -175,6 +175,17 @@ def _validate_model_identifier(model: Any) -> str:
     return validate_model_identifier(model)
 
 
+def _enforce_controlled_model_route(model: Any) -> str:
+    validated = validate_model_identifier(model)
+    enforced = _enforce_deepseek_flash_only(validated)
+    if not effective_provider(enforced):
+        raise LLMModelPolicyError(
+            "llm_model_provider_not_allowed: "
+            f"unsupported or uncontrolled LLM provider route '{enforced}'"
+        )
+    return enforced
+
+
 def resolve_llm_model_override(
     kwargs: Dict[str, Any],
     model_override: Optional[str] = None,
@@ -182,25 +193,34 @@ def resolve_llm_model_override(
     """Return a copy of LiteLLM kwargs with unified DeepSeek Flash-only & provider policy enforced.
 
     - Never mutates the caller-supplied kwargs dictionary.
-    - Enforces DeepSeek Flash-only & route-shape policy on both the base model and any override.
-    - Rejects malformed base or override identifiers (including leading/trailing whitespace,
-      tabs/newlines/CR, DEL, control characters, quotes, or empty path segments) before any strip().
+    - Enforces DeepSeek Flash-only, route-shape, and controlled provider allowlist policy on
+      both the base model (including when model_override is None) and any override.
+    - Rejects missing/None/malformed base or override identifiers (including leading/trailing
+      whitespace, tabs/newlines/CR, DEL, control characters, quotes, or empty path segments)
+      before any strip().
     - Requires resolvable, matching controlled provider identity between configured route and override.
     """
     resolved = dict(kwargs)
-    base_raw = resolved.get("model")
-    base_model = ""
-    if base_raw is not None:
-        base_validated = validate_model_identifier(base_raw)
-        base_model = _enforce_deepseek_flash_only(base_validated)
-        resolved["model"] = base_model
+    if "model" not in resolved:
+        if model_override is None:
+            raise LLMModelPolicyError(
+                "llm_model_override_invalid: missing base model identifier"
+            )
+        enforced_override = _enforce_controlled_model_route(model_override)
+        override_provider = effective_provider(enforced_override)
+        raise LLMModelPolicyError(
+            "llm_model_override_provider_mismatch: "
+            f"override provider '{override_provider or 'unknown'}' does not match configured route provider 'unknown'"
+        )
+
+    base_model = _enforce_controlled_model_route(resolved["model"])
+    resolved["model"] = base_model
 
     if model_override is None:
         return resolved
 
-    validated = validate_model_identifier(model_override)
-    enforced = _enforce_deepseek_flash_only(validated)
-    base_provider = effective_provider(base_model) if base_model else ""
+    enforced = _enforce_controlled_model_route(model_override)
+    base_provider = effective_provider(base_model)
     override_provider = effective_provider(enforced)
     if not base_provider or not override_provider or override_provider != base_provider:
         raise LLMModelPolicyError(
@@ -287,9 +307,7 @@ def get_llm_kwargs(agent_type: str, default_model: str = DEFAULT_DEEPSEEK_LITELL
                                     api_base = api_base or p_api.get("api_base")
                                     api_key = api_key or p_api.get("api_key")
 
-                        kwargs = {"model": _enforce_deepseek_flash_only(
-                            validate_model_identifier(full_model_id)
-                        )}
+                        kwargs = {"model": _enforce_controlled_model_route(full_model_id)}
                         if api_base:
                             kwargs["api_base"] = api_base
                         if api_key:
@@ -297,9 +315,7 @@ def get_llm_kwargs(agent_type: str, default_model: str = DEFAULT_DEEPSEEK_LITELL
                         return kwargs
                 elif model_id_db is not None:
                     # Legacy str format (e.g. direct full_model_id like "deepseek/deepseek-v4-flash")
-                    return {"model": _enforce_deepseek_flash_only(
-                        validate_model_identifier(model_id_db)
-                    )}
+                    return {"model": _enforce_controlled_model_route(model_id_db)}
 
     except LLMModelPolicyError:
         raise
@@ -307,6 +323,4 @@ def get_llm_kwargs(agent_type: str, default_model: str = DEFAULT_DEEPSEEK_LITELL
         raise RuntimeError(f"获取Agent '{agent_type}' 的LLM配置失败: {e}") from e
 
     # 未找到任何配置 → 使用默认模型
-    return {"model": _enforce_deepseek_flash_only(
-        validate_model_identifier(default_model)
-    )}
+    return {"model": _enforce_controlled_model_route(default_model)}

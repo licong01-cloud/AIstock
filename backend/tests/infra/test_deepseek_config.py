@@ -354,19 +354,6 @@ def test_resolve_llm_model_override_enforces_policy_and_provider_boundary():
     )
     for base_candidate, override_candidate in (
         ("gpt-4o", "anthropic/claude-3-5-sonnet"),
-        ("custom-untyped-model", "openai/gpt-4o"),
-        ("unknown/foo", "unknown/bar"),
-        ("unknown/foo", "openai/gpt-4o"),
-        ("openai/gpt-4o", "unknown/bar"),
-        ("gpt-unknown-zz", "openai/gpt-4o"),
-        ("openai/gpt-4o", "gpt-unknown-zz"),
-        ("gpt-unknown-zz", "gpt-unknown-yy"),
-        ("claude-unknown-zz", "anthropic/claude-3-5-sonnet"),
-        ("gemini-unknown-zz", "gemini/gemini-2.5-pro"),
-        ("qwen-unknown-zz", "qwen/qwen-plus"),
-        ("o1-unknown", "openai/o1"),
-        ("chatgpt-unknown", "openai/gpt-4o"),
-        ("text-embedding-unknown", "openai/text-embedding-3-small"),
         ("deepseek/deepseek-v4-flash", "openai/gpt-4o"),
         ("deepseek/deepseek-v4-flash", "anthropic/claude-3-5-sonnet"),
     ):
@@ -374,6 +361,33 @@ def test_resolve_llm_model_override_enforces_policy_and_provider_boundary():
             resolve_llm_model_override({"model": base_candidate}, override_candidate)
     with pytest.raises(LLMModelPolicyError, match="llm_model_override_provider_mismatch"):
         resolve_llm_model_override({"api_key": "sk-dummy"}, "openai/gpt-4o")
+
+    # Uncontrolled providers & forged broad prefixes must fail on BOTH base (even when model_override is None)
+    # and explicit overrides
+    for uncontrolled in (
+        "custom-untyped-model",
+        "unknown/foo",
+        "gpt-unknown-zz",
+        "claude-unknown-zz",
+        "gemini-unknown-zz",
+        "qwen-unknown-zz",
+        "o1-unknown",
+        "chatgpt-unknown",
+        "text-embedding-unknown",
+    ):
+        with pytest.raises(LLMModelPolicyError, match="llm_model_provider_not_allowed"):
+            resolve_llm_model_override({"model": uncontrolled}, None)
+        with pytest.raises(LLMModelPolicyError, match="llm_model_provider_not_allowed"):
+            resolve_llm_model_override({"model": uncontrolled}, "openai/gpt-4o")
+        with pytest.raises(LLMModelPolicyError, match="llm_model_provider_not_allowed"):
+            resolve_llm_model_override({"model": "openai/gpt-4o"}, uncontrolled)
+
+    # Explicitly reject missing or None base model when model_override is None (and None base with override)
+    for bad_missing_kwargs in ({"model": None}, {}, {"api_key": "sk-dummy"}):
+        with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
+            resolve_llm_model_override(bad_missing_kwargs, None)
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
+        resolve_llm_model_override({"model": None}, "openai/gpt-4o")
 
     # Rejects malformed overrides AND base models BEFORE any strip()
     # (leading/trailing whitespace, tabs/newlines/CR, DEL, control chars, Unicode Cf, quotes, empty segments)
@@ -449,6 +463,21 @@ def test_get_llm_kwargs_rejects_malformed_and_disallowed_base_models_without_str
             _run([None], default_model=bad_ds)
         with pytest.raises(LLMModelPolicyError, match="llm_model_not_allowed"):
             _run([(bad_ds,)])
+        with pytest.raises(LLMModelPolicyError, match="llm_model_not_allowed"):
+            _run([("12",), (bad_ds, 1, "chat", 1, "https://example.invalid", "dummy")])
+
+    for uncontrolled in ("unknown/foo", "gpt-unknown-zz", "custom-untyped-model"):
+        with pytest.raises(LLMModelPolicyError, match="llm_model_provider_not_allowed"):
+            _run([None], default_model=uncontrolled)
+        with pytest.raises(LLMModelPolicyError, match="llm_model_provider_not_allowed"):
+            _run([(uncontrolled,)])
+        with pytest.raises(LLMModelPolicyError, match="llm_model_provider_not_allowed"):
+            _run([("12",), (uncontrolled, 1, "chat", 1, "https://example.invalid", "dummy")])
+
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
+        _run([None], default_model=None)  # type: ignore[arg-type]
+    with pytest.raises(LLMModelPolicyError, match="llm_model_override_invalid"):
+        _run([("12",), (None, 1, "chat", 1, "https://example.invalid", "dummy")])
 
 
 def test_factor_analyst_blocks_direct_llm_model_routing_bypass(monkeypatch):
@@ -648,15 +677,31 @@ def test_create_model_rejects_empty_full_model_id_before_prefixing_and_verificat
         sys.modules, "litellm", SimpleNamespace(acompletion=complete, aembedding=complete)
     )
 
+    provider_prefixes = {
+        1: ("deepseek",),
+        2: ("openai",),
+        3: (None,),
+    }
+    provider_names = {
+        1: ("deepseek",),
+        2: ("openai",),
+        3: ("custom",),
+    }
+
     class FakeCursor:
         def execute(self, sql, params=None):
             self._last_sql = sql
+            self._last_params = params or ()
 
         def fetchone(self):
             if "FROM aistock_llm_providers WHERE id" in self._last_sql and "litellm_prefix" in self._last_sql:
-                return ("deepseek",)
+                pid = self._last_params[0]
+                return provider_prefixes.get(pid, (None,))
             if "FROM aistock_llm_providers WHERE id" in self._last_sql:
-                return (1,)
+                pid = self._last_params[0]
+                return provider_names.get(pid, ("openai",))
+            if "INSERT INTO aistock_llm_models" in self._last_sql:
+                return (99,)
             if "FROM aistock_llm_models" in self._last_sql:
                 return None
             return None
@@ -675,26 +720,32 @@ def test_create_model_rejects_empty_full_model_id_before_prefixing_and_verificat
     monkeypatch.setattr(
         rdagent_llm_config,
         "_find_provider_api_config",
-        lambda *args, **kwargs: {"api_key": "sk-dummy", "api_base": "https://api.deepseek.com"},
+        lambda *args, **kwargs: {"api_key": "sk-dummy", "api_base": "https://api.example.invalid"},
     )
 
-    for bad_id in (
-        "",
-        "   ",
-        "deepseek/",
-        "deepseek-chat",
-        "deepseek-v4-pro",
-        "deepseek/other/deepseek-v4-flash",
-        "openrouter/deepseek/chat",
-        "unknown/foo",
-        "gpt-unknown-zz",
-        "openai/gpt-4o\n",
-        "openai/gpt-4o\r",
-        "\topenai/gpt-4o",
-        "openai/gpt-4o\x7f",
-    ):
+    # (provider_id, bad_full_model_id) — tests deepseek prefix, independent openai prefix, and unprefixed provider
+    rejected_cases = [
+        (1, ""),
+        (1, "   "),
+        (1, "deepseek/"),
+        (1, "deepseek-chat"),
+        (1, "deepseek-v4-pro"),
+        (1, "deepseek/other/deepseek-v4-flash"),
+        (1, "openrouter/deepseek/chat"),
+        (1, "unknown/foo"),
+        (2, "gpt-unknown-zz"),
+        (2, "claude-3-5-sonnet"),
+        (2, "unknown/foo"),
+        (2, "openai/gpt-4o\n"),
+        (2, "openai/gpt-4o\r"),
+        (2, "\topenai/gpt-4o"),
+        (2, "openai/gpt-4o\x7f"),
+        (3, "gpt-unknown-zz"),
+        (3, "custom-untyped-model"),
+    ]
+    for provider_id, bad_id in rejected_cases:
         req = rdagent_llm_config.ModelCreate(
-            provider_id=1,
+            provider_id=provider_id,
             model_name="m",
             display_name="M",
             full_model_id=bad_id,
@@ -705,3 +756,269 @@ def test_create_model_rejects_empty_full_model_id_before_prefixing_and_verificat
             asyncio.run(rdagent_llm_config.create_model(req))
         assert exc_info.value.status_code == 400
     assert litellm_calls == []
+
+    # Valid registered bare model under independent openai prefix succeeds and prefixes to openai/gpt-4o
+    ok_req = rdagent_llm_config.ModelCreate(
+        provider_id=2,
+        model_name="gpt-4o",
+        display_name="GPT-4o",
+        full_model_id="gpt-4o",
+        model_type="chat",
+        verify_on_add=True,
+    )
+    ok_res = asyncio.run(rdagent_llm_config.create_model(ok_req))
+    assert ok_res["success"] is True
+    assert litellm_calls[0]["model"] == "openai/gpt-4o"
+
+
+def test_update_model_enforces_shared_policy_before_db_write(monkeypatch):
+    from fastapi import HTTPException
+    from backend.routers import rdagent_llm_config
+
+    executed_updates = []
+    commits = []
+
+    class FakeCursor:
+        def execute(self, sql, params=None):
+            self._last_sql = sql
+            if "UPDATE aistock_llm_models" in sql:
+                executed_updates.append((sql, params))
+
+        def fetchone(self):
+            if "SELECT id FROM aistock_llm_models" in self._last_sql:
+                return (1,)
+            return None
+
+        def close(self):
+            pass
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def commit(self):
+            commits.append(True)
+
+    monkeypatch.setattr(rdagent_llm_config, "get_conn", lambda: contextlib.nullcontext(FakeConn()))
+
+    for bad_id in (
+        "openrouter/deepseek/chat",
+        "deepseek/deepseek-v4-pro",
+        "deepseek/other/deepseek-v4-flash",
+        "unknown/foo",
+        "gpt-unknown-zz",
+        "custom-untyped-model",
+        "openai/gpt-4o\n",
+        "   ",
+        "",
+    ):
+        req = rdagent_llm_config.ModelUpdate(
+            model_name="m",
+            display_name="M",
+            full_model_id=bad_id,
+            model_type="chat",
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            rdagent_llm_config.update_model(1, req)
+        assert exc_info.value.status_code == 400
+    assert executed_updates == []
+    assert commits == []
+
+    ok_req = rdagent_llm_config.ModelUpdate(
+        model_name="deepseek-v4-flash",
+        display_name="DeepSeek V4 Flash",
+        full_model_id="deepseek/deepseek-v4-flash",
+        model_type="chat",
+    )
+    ok_res = rdagent_llm_config.update_model(1, ok_req)
+    assert ok_res["success"] is True
+    assert len(executed_updates) == 1
+    assert executed_updates[0][1][2] == "deepseek/deepseek-v4-flash"
+    assert commits == [True]
+
+
+def test_update_config_blocks_disallowed_requested_and_existing_stage_models(monkeypatch):
+    from fastapi import HTTPException
+    from backend.routers import rdagent_llm_config
+
+    def _run_update_config(
+        models_by_id,
+        active_stage_rows,
+        stage_mappings,
+        embedding_model_id=None,
+        *,
+        published_calls=None,
+        commits=None,
+        writes=None,
+    ):
+        if published_calls is None:
+            published_calls = []
+        if commits is None:
+            commits = []
+        if writes is None:
+            writes = []
+
+        class FakeClient:
+            async def update_config(self, **kwargs):
+                published_calls.append(kwargs)
+                return {"ok": True, "backup_path": "/tmp/backup", "updated_keys": []}
+
+        class FakeCursor:
+            def execute(self, sql, params=None):
+                self._last_sql = sql
+                self._last_params = params or ()
+                normalized = sql.strip().upper()
+                if normalized.startswith(("INSERT", "UPDATE")):
+                    writes.append((sql, params))
+
+            def fetchone(self):
+                if "SELECT id, full_model_id, api_config_id, provider_id, model_type FROM aistock_llm_models" in self._last_sql:
+                    return models_by_id.get(self._last_params[0])
+                if "SELECT m.full_model_id, m.provider_id, m.model_type, m.api_config_id" in self._last_sql:
+                    row = models_by_id.get(self._last_params[0])
+                    if not row:
+                        return None
+                    return (row[1], row[3], row[4], row[2])
+                if "FROM aistock_llm_api_configs" in self._last_sql:
+                    return (10, "https://api.example.invalid", "sk-dummy", "TEST_API_BASE", "TEST_API_KEY")
+                if "SELECT id, model_id FROM aistock_llm_stage_mappings" in self._last_sql:
+                    return None
+                if "SELECT id FROM aistock_llm_stage_mappings" in self._last_sql:
+                    return None
+                return None
+
+            def fetchall(self):
+                if "FROM aistock_llm_stage_mappings sm" in self._last_sql:
+                    return active_stage_rows
+                return []
+
+            def close(self):
+                pass
+
+        class FakeConn:
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self):
+                commits.append(True)
+
+        monkeypatch.setattr(rdagent_llm_config, "get_llm_config_client", lambda: FakeClient())
+        monkeypatch.setattr(rdagent_llm_config, "get_conn", lambda: contextlib.nullcontext(FakeConn()))
+
+        req = rdagent_llm_config.ConfigUpdate(
+            stage_mappings=[
+                rdagent_llm_config.StageMappingUpdate(stage_name=stage, model_id=mid)
+                for stage, mid in stage_mappings
+            ],
+            embedding_model_id=embedding_model_id,
+            change_reason="policy test",
+        )
+        return asyncio.run(rdagent_llm_config.update_config(req)), published_calls, commits
+
+    # Case 1: Requested stage mapping or embedding model points to a disallowed stored full_model_id
+    for bad_model in ("openrouter/deepseek/chat", "unknown/foo", "gpt-unknown-zz", "deepseek/deepseek-v4-pro"):
+        published = []
+        commits = []
+        writes = []
+        with pytest.raises(HTTPException) as exc_info:
+            _run_update_config(
+                models_by_id={1: (1, bad_model, 10, 1, "chat")},
+                active_stage_rows=[("coding", bad_model, 0.2, 4096, 1, "chat", 10)],
+                stage_mappings=[("coding", 1)],
+                published_calls=published,
+                commits=commits,
+                writes=writes,
+            )
+        assert exc_info.value.status_code == 400
+        assert published == []
+        assert commits == []
+        assert writes == []
+
+        with pytest.raises(HTTPException) as exc_info:
+            _run_update_config(
+                models_by_id={2: (2, bad_model, 10, 1, "embedding")},
+                active_stage_rows=[],
+                stage_mappings=[],
+                embedding_model_id=2,
+                published_calls=published,
+                commits=commits,
+                writes=writes,
+            )
+        assert exc_info.value.status_code == 400
+        assert published == []
+        assert commits == []
+        assert writes == []
+
+    # Case 2: Requested model is valid, but a pre-existing active stage mapping in DB has a disallowed route
+    published_calls = []
+    commits = []
+
+    class SpyClient:
+        async def update_config(self, **kwargs):
+            published_calls.append(kwargs)
+            return {"ok": True, "backup_path": "/tmp/backup", "updated_keys": []}
+
+    class StaleRowCursor:
+        def execute(self, sql, params=None):
+            self._last_sql = sql
+            self._last_params = params or ()
+
+        def fetchone(self):
+            if "SELECT id, full_model_id, api_config_id, provider_id, model_type FROM aistock_llm_models" in self._last_sql:
+                return (1, "deepseek/deepseek-v4-flash", 10, 1, "chat")
+            if "FROM aistock_llm_api_configs" in self._last_sql:
+                return (10, "https://api.deepseek.com", "sk-dummy", "DEEPSEEK_API_BASE", "DEEPSEEK_API_KEY")
+            return None
+
+        def fetchall(self):
+            if "FROM aistock_llm_stage_mappings sm" in self._last_sql:
+                return [
+                    ("coding", "deepseek/deepseek-v4-flash", 0.2, 4096, 1, "chat", 10),
+                    ("legacy_stage", "openrouter/deepseek/chat", 0.2, 4096, 1, "chat", 10),
+                ]
+            return []
+
+        def close(self):
+            pass
+
+    class StaleRowConn:
+        def cursor(self):
+            return StaleRowCursor()
+
+        def commit(self):
+            commits.append(True)
+
+    monkeypatch.setattr(rdagent_llm_config, "get_llm_config_client", lambda: SpyClient())
+    monkeypatch.setattr(rdagent_llm_config, "get_conn", lambda: contextlib.nullcontext(StaleRowConn()))
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(
+            rdagent_llm_config.update_config(
+                rdagent_llm_config.ConfigUpdate(
+                    stage_mappings=[
+                        rdagent_llm_config.StageMappingUpdate(stage_name="coding", model_id=1)
+                    ],
+                    change_reason="stale stage block",
+                )
+            )
+        )
+    assert exc_info.value.status_code == 400
+    assert published_calls == []
+    assert commits == []
+
+    # Case 3: Clean controlled models pass and publish verified routes
+    res, published_ok, commits_ok = _run_update_config(
+        models_by_id={
+            1: (1, "deepseek/deepseek-v4-flash", 10, 1, "chat"),
+            2: (2, "siliconflow/Qwen/Qwen3-Embedding-8B", 11, 2, "embedding"),
+        },
+        active_stage_rows=[("coding", "deepseek/deepseek-v4-flash", 0.2, 4096, 1, "chat", 10)],
+        stage_mappings=[("coding", 1)],
+        embedding_model_id=2,
+    )
+    assert res["success"] is True
+    assert commits_ok == [True]
+    assert len(published_ok) == 1
+    assert {m["stage_name"]: m["model_id"] for m in published_ok[0]["stage_mappings"]} == {
+        "coding": "deepseek/deepseek-v4-flash",
+        "embedding": "siliconflow/Qwen/Qwen3-Embedding-8B",
+    }

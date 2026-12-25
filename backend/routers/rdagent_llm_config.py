@@ -27,6 +27,10 @@ from ..services.rdagent_llm_config_client import get_llm_config_client
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/rdagent/llm-config", tags=["rdagent-llm-config"])
 
+_STRICT_BARE_PREFIX_PROVIDERS: frozenset[str] = frozenset(
+    {"deepseek", "openai", "anthropic", "gemini", "qwen"}
+)
+
 
 def _find_provider_api_config(
     cursor: Any,
@@ -1190,6 +1194,23 @@ async def create_model(model: ModelCreate) -> dict[str, Any]:
                 prefix_row = cursor.fetchone()
                 if prefix_row and prefix_row[0]:
                     db_prefix = prefix_row[0].rstrip("/")
+                    if db_prefix.lower() in _STRICT_BARE_PREFIX_PROVIDERS:
+                        verified_bare_id, bare_policy_error, _ = _validate_verification_model_id(
+                            full_model_id
+                        )
+                        if bare_policy_error or not verified_bare_id:
+                            raise HTTPException(
+                                status_code=400, detail=f"模型策略校验失败: {bare_policy_error}"
+                            )
+                        bare_provider = effective_provider(verified_bare_id)
+                        if bare_provider != db_prefix.lower():
+                            raise HTTPException(
+                                status_code=400,
+                                detail=(
+                                    "模型策略校验失败: bare model provider "
+                                    f"'{bare_provider or 'unknown'}' does not match provider prefix '{db_prefix}'"
+                                ),
+                            )
                     full_model_id = f"{db_prefix}/{full_model_id}"
             verified_full_model_id, policy_error, _ = _validate_verification_model_id(full_model_id)
             if policy_error or not verified_full_model_id:
@@ -1298,7 +1319,13 @@ def update_model(model_id: int, model_update: ModelUpdate) -> dict[str, Any]:
         # 验证描述长度
         if model_update.description and len(model_update.description) > 100:
             raise HTTPException(status_code=400, detail="模型说明不能超过100字")
-        
+
+        verified_full_model_id, policy_error, _ = _validate_verification_model_id(
+            model_update.full_model_id
+        )
+        if policy_error or not verified_full_model_id:
+            raise HTTPException(status_code=400, detail=f"模型策略校验失败: {policy_error}")
+
         with get_conn() as conn:
             cursor = conn.cursor()
             
@@ -1324,7 +1351,7 @@ def update_model(model_id: int, model_update: ModelUpdate) -> dict[str, Any]:
             """, (
                 model_update.model_name,
                 model_update.display_name,
-                model_update.full_model_id,
+                verified_full_model_id,
                 model_update.model_type,
                 model_update.model_category,
                 model_update.description,
@@ -1419,6 +1446,13 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
                 if not row:
                     raise HTTPException(status_code=400, detail=f"模型ID {model_id} 不存在")
 
+                verified_model_id, policy_error, _ = _validate_verification_model_id(row[1])
+                if policy_error or not verified_model_id:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"模型ID {model_id} 策略校验失败: {policy_error}",
+                    )
+
                 api_config_id = row[2]
                 if not api_config_id:
                     provider_api = _find_provider_api_config(
@@ -1501,8 +1535,16 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
                 provider_id, model_type, model_api_config_id = row[4], row[5], row[6]
                 
                 if full_model_id:
+                    verified_stage_model_id, policy_error, _ = _validate_verification_model_id(
+                        full_model_id
+                    )
+                    if policy_error or not verified_stage_model_id:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"阶段 '{stage_name}' 模型策略校验失败: {policy_error}",
+                        )
                     stage_map[stage_name] = {
-                        "model": full_model_id,
+                        "model": verified_stage_model_id,
                         "temperature": str(temperature) if temperature is not None else None,
                         "max_tokens": str(max_tokens) if max_tokens is not None else None
                     }
@@ -1553,8 +1595,16 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
                 if row:
                     full_model_id, provider_id, model_type, model_api_config_id = row
                     if full_model_id:
+                        verified_emb_model_id, policy_error, _ = _validate_verification_model_id(
+                            full_model_id
+                        )
+                        if policy_error or not verified_emb_model_id:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"阶段 'embedding' 模型策略校验失败: {policy_error}",
+                            )
                         stage_map["embedding"] = {
-                            "model": full_model_id,
+                            "model": verified_emb_model_id,
                         }
                         
                         # 更新数据库中的 embedding 阶段映射
@@ -1598,9 +1648,18 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
             # 6. 构建API请求
             api_stage_mappings = []
             for stage_name, stage_config in stage_map.items():
+                raw_stage_model_id = stage_config.get("full_model_id") or stage_config["model"]
+                verified_publish_model_id, policy_error, _ = _validate_verification_model_id(
+                    raw_stage_model_id
+                )
+                if policy_error or not verified_publish_model_id:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"阶段 '{stage_name}' 发布模型策略校验失败: {policy_error}",
+                    )
                 mapping = {
                     "stage_name": stage_name,
-                    "model_id": stage_config.get("full_model_id") or stage_config["model"],
+                    "model_id": verified_publish_model_id,
                 }
                 if stage_config.get("temperature"):
                     mapping["temperature"] = float(stage_config["temperature"])
