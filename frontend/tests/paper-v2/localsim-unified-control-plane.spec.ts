@@ -102,6 +102,7 @@ type MockState = {
   savedSelectionProfile?: typeof profileVersion;
   readinessStatus?: number;
   readinessGate?: () => Promise<void>;
+  replaysGate?: () => Promise<void>;
   packagesStatus?: number;
   accountsStatus?: number;
   replayStatus?: number;
@@ -203,6 +204,7 @@ async function mockLocalSimApi(page: Page, requests: Array<{ method: string; pat
       return json(route, { ok: true, schema_version: "localsim_control_response_v1", account });
     }
     if (method === "GET" && path === "/simulation-runtime/localsim/replays") {
+      await state.replaysGate?.();
       if (state.replayStatus) return json(route, { detail: { code: "REPLAYS_UNAVAILABLE", message: "回放记录暂不可用" } }, state.replayStatus);
       if (state.replayCursorLoop) {
         return json(route, { ok: true, schema_version: "localsim_list_response_v1", items: state.replays || [replay], next_cursor: "cursor_loop", limit: 100 });
@@ -894,4 +896,62 @@ test("configure page surfaces account directory read failures, recovers on refre
   await page.clock.runFor(5_100);
   await expect(overview).toContainText("各账户回放与接续状态 · 2 个账户回放受阻");
   await expect(overview).toContainText("动量成长账户乙");
+});
+
+test("cutover card stays unverified while initial replays response is in-flight before resolving blocked task", async ({ page }) => {
+  let releaseReplays!: () => void;
+  const firstReplaysGate = new Promise<void>((resolve) => {
+    releaseReplays = resolve;
+  });
+  let replayRequestCount = 0;
+  const blockedAccount: LocalSimAccount = {
+    ...account,
+    account_id: "simacct_delayed_a",
+    account_name: "延迟回放账户甲",
+    created_at: "2026-08-01T00:00:00Z",
+  };
+  const state: MockState = {
+    readiness: { ...readiness, ready: true },
+    accounts: [blockedAccount],
+    replays: [
+      {
+        ...replay,
+        replay_job_id: "lsreplay_delayed_term",
+        simulation_account_id: "simacct_delayed_a",
+        status: "FAILED_TERMINAL",
+        completed_trade_date: "2026-07-09",
+        next_trade_date: "2026-07-10",
+        failure_code: "BrokerConnectivityError",
+        failure_context: { message: "LocalSim could not load minute market data", trade_date: "2026-07-10" },
+      },
+    ],
+    replaysGate: async () => {
+      replayRequestCount += 1;
+      if (replayRequestCount === 1) await firstReplaysGate;
+    },
+  };
+  await mockLocalSimApi(page, [], state);
+  await page.goto("/simulation/localsim/configure");
+
+  const cutoverCard = page.getByRole("alert").filter({ hasText: "切流条件 · 切流前置检查通过" });
+  await expect(cutoverCard).toBeVisible();
+  await expect(cutoverCard).toContainText("全局前置条件已满足，但各账户回放状态尚未取得最新核验；请刷新运行状态并确认下方各账户无阻塞。");
+  await expect(cutoverCard).toHaveClass(/statusWaiting/);
+  await expect(cutoverCard).not.toHaveClass(/statusSuccess/);
+
+  const overview = page.getByRole("alert", { name: "各账户回放与接续状态" });
+  await expect(overview).toContainText("各账户回放与接续状态 · 正在读取各账户回放进度");
+
+  await cutoverCard.getByText("查看切流结构化诊断", { exact: true }).click();
+  await expect(cutoverCard).toContainText("全局前置条件已满足，但各账户回放状态待核验");
+  await expect(cutoverCard).not.toContainText("全局切流前置条件已全部满足");
+
+  releaseReplays();
+
+  await expect(cutoverCard).toContainText("全局前置条件已满足，但当前有 1 个账户回放受阻");
+  await expect(cutoverCard).toContainText("全局前置条件已满足，但仍有 1 个账户回放受阻");
+  await expect(cutoverCard).toHaveClass(/statusWaiting/);
+  await expect(cutoverCard).not.toHaveClass(/statusSuccess/);
+  await expect(overview).toContainText("各账户回放与接续状态 · 1 个账户回放受阻");
+  await expect(overview).toContainText("延迟回放账户甲");
 });

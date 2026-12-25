@@ -69,7 +69,7 @@ export function LocalSimReadbackStatus({
   const waiting = fresh && onlyInFlightBlocker(readiness.data!);
   const ready = fresh && readiness.data!.ready;
   const replaysFresh = Boolean(replays?.data && !replays.error && !replays.stale);
-  const replaysUnverified = Boolean(replays && (replays.error || (replays.stale && replays.data)));
+  const replaysUnverified = Boolean(replays && !replaysFresh);
   const replaySummary = replaysFresh ? summarizeAccountReplays(replays!.data!.items, accounts) : null;
   const blockedAccountCount = replaySummary?.blockedAccountCount ?? 0;
   const blockedTaskCount = replaySummary?.blockedCount ?? 0;
