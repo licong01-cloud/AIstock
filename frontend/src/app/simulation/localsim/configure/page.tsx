@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { localSimApi, readLocalSimAccounts, readLocalSimReplays } from "@/lib/simulation/localsim/api";
 import {
   configRequest, createSuccessorRelease, packageLabel, profileLabel, successorBase, useControlCatalog,
@@ -26,6 +26,10 @@ export default function ConfigurePage(){
   const [selectionDraft, setSelectionDraft] = useState<{ scope: string; value: SelectionControlsInput }>();
   const [accounts, setAccounts] = useState<LocalSimAccount[]>([]);
   const [overviewAccounts, setOverviewAccounts] = useState<LocalSimAccount[]>([]);
+  const [overviewAccountsLoaded, setOverviewAccountsLoaded] = useState(false);
+  const [overviewAccountsError, setOverviewAccountsError] = useState(false);
+  const [overviewAccountsRevision, setOverviewAccountsRevision] = useState(0);
+  const lastMissingSignature = useRef("");
   const [accountId, setAccountId] = useState("");
   const [base, setBase] = useState<LocalSimBinding>();
   const [successorDate, setSuccessorDate] = useState("");
@@ -73,11 +77,32 @@ export default function ConfigurePage(){
     const controller = new AbortController();
     void readLocalSimAccounts(controller.signal)
       .then((items) => {
-        if (!controller.signal.aborted) setOverviewAccounts(items);
+        if (!controller.signal.aborted) {
+          setOverviewAccounts(items);
+          setOverviewAccountsLoaded(true);
+          setOverviewAccountsError(false);
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setOverviewAccountsLoaded(true);
+          setOverviewAccountsError(true);
+        }
+      });
     return () => controller.abort();
-  }, [accountRevision]);
+  }, [accountRevision, overviewAccountsRevision]);
+  useEffect(() => {
+    if (!overviewAccountsLoaded || !replays.data?.items.length || overviewAccountsError) return;
+    const known = new Set(overviewAccounts.map((item) => item.account_id));
+    const missing = Array.from(new Set(
+      replays.data.items.map((item) => item.simulation_account_id).filter((id) => !known.has(id)),
+    )).sort();
+    const signature = missing.join(",");
+    if (signature && signature !== lastMissingSignature.current) {
+      lastMissingSignature.current = signature;
+      setOverviewAccountsRevision((value) => value + 1);
+    }
+  }, [replays.data, overviewAccounts, overviewAccountsLoaded, overviewAccountsError]);
   useEffect(() => {
     let active = true;
     setBase(undefined);
@@ -106,7 +131,12 @@ export default function ConfigurePage(){
       scheduler={scheduler}
       replays={replays}
       accounts={overviewAccounts}
-      onRefresh={()=>{void Promise.all([readiness.refresh(),scheduler.refresh(),replays.refresh()]);}}
+      accountsError={overviewAccountsError}
+      onRefresh={()=>{
+        lastMissingSignature.current = "";
+        setOverviewAccountsRevision((value) => value + 1);
+        void Promise.all([readiness.refresh(),scheduler.refresh(),replays.refresh()]);
+      }}
     />
     <div className={styles.grid}><section className={`${styles.card} ${styles.half}`}><h2>选择策略与配置档案</h2><div className={styles.form}>
       <label className={`${styles.field} ${styles.wide}`}>策略<select value={catalog.packageId} onChange={e=>catalog.setPackageId(e.target.value)}><option value="">请选择策略</option>{catalog.packages.map((p,i)=><option key={p.package_id} value={p.package_id}>{packageLabel(p,i)}</option>)}</select></label>

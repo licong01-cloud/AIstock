@@ -51,6 +51,9 @@ export type AccountReplayOverviewItem = {
 
 export type AccountReplaySummary = {
   total: number;
+  accountCount: number;
+  blockedAccountCount: number;
+  liveAccountCount: number;
   blockedCount: number;
   terminalBlockedCount: number;
   retryableBlockedCount: number;
@@ -113,22 +116,37 @@ function relationSummary(relationPresence: Record<string, boolean> | undefined):
 
 export function cutoverDiagnosticItems(
   readiness: LocalSimCutoverReadiness,
-  blockedReplayCount = 0,
+  blockedAccountCount = 0,
+  options?: { blockedTaskCount?: number; replayState?: "verified" | "unverified" },
 ): DiagnosticItem[] {
   const waiting = onlyInFlightBlocker(readiness);
+  const replayUnverified = options?.replayState === "unverified";
+  const blockedTaskCount = options?.blockedTaskCount ?? blockedAccountCount;
+  const blockedSuffix = blockedTaskCount > blockedAccountCount
+    ? `（共 ${blockedTaskCount} 项受阻任务）`
+    : "";
+
   const conclusion = waiting
     ? `存在 ${readiness.in_flight_economic_run_count} 项在途经济交易日，切流暂缓等待`
     : readiness.ready
-      ? blockedReplayCount > 0
-        ? `全局前置条件已满足，但仍有 ${blockedReplayCount} 个账户回放受阻`
-        : "全局切流前置条件已全部满足"
+      ? replayUnverified
+        ? "全局前置条件已满足，但各账户回放状态待核验"
+        : blockedAccountCount > 0
+          ? `全局前置条件已满足，但仍有 ${blockedAccountCount} 个账户回放受阻${blockedSuffix}`
+          : "全局切流前置条件已全部满足"
       : `存在 ${readiness.blockers.length} 项前置阻塞，已保持后端保护`;
+
+  const conclusionTone: DiagnosticTone = waiting
+    ? "warning"
+    : readiness.ready
+      ? (replayUnverified || blockedAccountCount > 0 ? "warning" : "ok")
+      : "error";
 
   const items: DiagnosticItem[] = [
     {
       label: "全局前置结论",
       value: conclusion,
-      tone: waiting ? "warning" : readiness.ready ? (blockedReplayCount > 0 ? "warning" : "ok") : "error",
+      tone: conclusionTone,
     },
     {
       label: "在途经济交易日",
@@ -191,9 +209,11 @@ export function cutoverDiagnosticItems(
     value: waiting
       ? "等待在途交易日自动结束，页面将重新核验并恢复切流操作。"
       : readiness.ready
-        ? blockedReplayCount > 0
-          ? "全局结构与旧版清理已达标；请先排查下方受阻账户的回放原因，再评估实时模拟盘接续。"
-          : "全局前置条件已通过；实际接续实时模拟盘仍以各账户回放追赶完成与安全切换时点为准。"
+        ? replayUnverified
+          ? "全局前置已通过，但各账户回放状态尚未取得最新核验；请刷新运行状态并确认各账户无阻塞。"
+          : blockedAccountCount > 0
+            ? "全局结构与旧版清理已达标；请先排查下方受阻账户的回放原因，再评估实时模拟盘接续。"
+            : "全局前置条件已通过；实际接续实时模拟盘仍以各账户回放追赶完成与安全切换时点为准。"
         : "请先逐项解除上方列出的前置阻塞，待后端重新核验通过后再执行切流。",
   });
 
@@ -479,43 +499,87 @@ export function summarizeAccountReplays(
   accounts: LocalSimAccount[] = [],
 ): AccountReplaySummary {
   const accountMap = new Map(accounts.map((account) => [account.account_id, account]));
-  const baseNameCounts = new Map<string, number>();
-  const resolved = replays.map((replay) => {
-    const account = accountMap.get(replay.simulation_account_id);
+
+  // Assign deterministic per-account display labels based on immutable account identity
+  // (created_at asc, then account_id asc), never mutable replay status or updated_at.
+  const distinctAccountIds = Array.from(new Set(replays.map((replay) => replay.simulation_account_id)));
+  const accountBaseNames = new Map<string, string>();
+  const accountsByBaseName = new Map<string, string[]>();
+  for (const accountId of distinctAccountIds) {
+    const account = accountMap.get(accountId);
     const baseName = human(account?.account_name, "历史模拟账户");
-    baseNameCounts.set(baseName, (baseNameCounts.get(baseName) ?? 0) + 1);
-    return { replay, baseName, view: replayPresentation(replay) };
+    accountBaseNames.set(accountId, baseName);
+    const group = accountsByBaseName.get(baseName) ?? [];
+    group.push(accountId);
+    accountsByBaseName.set(baseName, group);
+  }
+  const stableAccountLabels = new Map<string, string>();
+  for (const [baseName, ids] of accountsByBaseName.entries()) {
+    if (ids.length === 1) {
+      stableAccountLabels.set(ids[0], baseName);
+      continue;
+    }
+    const ordered = [...ids].sort((leftId, rightId) => {
+      const leftCreated = accountMap.get(leftId)?.created_at ?? "";
+      const rightCreated = accountMap.get(rightId)?.created_at ?? "";
+      if (leftCreated !== rightCreated) return leftCreated.localeCompare(rightCreated);
+      return leftId.localeCompare(rightId);
+    });
+    ordered.forEach((accountId, index) => {
+      stableAccountLabels.set(accountId, `${baseName}（账户 ${index + 1}）`);
+    });
+  }
+
+  // Assign deterministic task sequence numbers when one account owns multiple replay jobs.
+  const jobsByAccount = new Map<string, LocalSimReplay[]>();
+  for (const replay of replays) {
+    const list = jobsByAccount.get(replay.simulation_account_id) ?? [];
+    list.push(replay);
+    jobsByAccount.set(replay.simulation_account_id, list);
+  }
+  const stableTaskNumber = new Map<string, number>();
+  for (const jobs of jobsByAccount.values()) {
+    if (jobs.length <= 1) continue;
+    const orderedJobs = [...jobs].sort((left, right) => {
+      if (left.created_at !== right.created_at) return left.created_at.localeCompare(right.created_at);
+      return left.replay_job_id.localeCompare(right.replay_job_id);
+    });
+    orderedJobs.forEach((job, index) => {
+      stableTaskNumber.set(job.replay_job_id, index + 1);
+    });
+  }
+
+  const resolved = replays.map((replay) => {
+    const accountLabelBase = stableAccountLabels.get(replay.simulation_account_id) ?? "历史模拟账户";
+    const taskNo = stableTaskNumber.get(replay.replay_job_id);
+    const accountLabel = taskNo ? `${accountLabelBase} · 任务 ${taskNo}` : accountLabelBase;
+    return { replay, accountLabel, view: replayPresentation(replay) };
   });
 
   const sorted = [...resolved].sort((left, right) => {
     const priorityDiff = categoryPriority[left.view.category] - categoryPriority[right.view.category];
     if (priorityDiff !== 0) return priorityDiff;
-    return right.replay.updated_at.localeCompare(left.replay.updated_at);
+    const updatedDiff = right.replay.updated_at.localeCompare(left.replay.updated_at);
+    if (updatedDiff !== 0) return updatedDiff;
+    return left.replay.replay_job_id.localeCompare(right.replay.replay_job_id);
   });
 
-  const seenPerName = new Map<string, number>();
-  const items: AccountReplayOverviewItem[] = sorted.map(({ replay, baseName, view }) => {
-    const totalForName = baseNameCounts.get(baseName) ?? 1;
-    const sequence = (seenPerName.get(baseName) ?? 0) + 1;
-    seenPerName.set(baseName, sequence);
-    const accountLabel = totalForName > 1 ? `${baseName}（任务 ${sequence}）` : baseName;
-    return {
-      replayJobId: replay.replay_job_id,
-      accountId: replay.simulation_account_id,
-      accountLabel,
-      status: replay.status,
-      view,
-      startDate: safeDate(replay.start_trade_date),
-      endDate: safeDate(replay.end_trade_date),
-      completedDate: safeDate(replay.completed_trade_date),
-      nextDate: safeDate(replay.next_trade_date),
-      activationDate: replay.activation_trade_date && /^\d{4}-\d{2}-\d{2}$/.test(replay.activation_trade_date)
-        ? replay.activation_trade_date
-        : null,
-      blockedTradeDate: view.blocked ? replayBlockedTradeDate(replay) : null,
-      updatedAt: chinaTime(replay.updated_at),
-    };
-  });
+  const items: AccountReplayOverviewItem[] = sorted.map(({ replay, accountLabel, view }) => ({
+    replayJobId: replay.replay_job_id,
+    accountId: replay.simulation_account_id,
+    accountLabel,
+    status: replay.status,
+    view,
+    startDate: safeDate(replay.start_trade_date),
+    endDate: safeDate(replay.end_trade_date),
+    completedDate: safeDate(replay.completed_trade_date),
+    nextDate: safeDate(replay.next_trade_date),
+    activationDate: replay.activation_trade_date && /^\d{4}-\d{2}-\d{2}$/.test(replay.activation_trade_date)
+      ? replay.activation_trade_date
+      : null,
+    blockedTradeDate: view.blocked ? replayBlockedTradeDate(replay) : null,
+    updatedAt: chinaTime(replay.updated_at),
+  }));
 
   let terminalBlockedCount = 0;
   let retryableBlockedCount = 0;
@@ -525,7 +589,15 @@ export function summarizeAccountReplays(
   let liveActiveCount = 0;
   let cancelledCount = 0;
 
+  const blockedAccounts = new Set<string>();
+  const accountCategories = new Map<string, ReplayCategory[]>();
+
   for (const item of items) {
+    const cats = accountCategories.get(item.accountId) ?? [];
+    cats.push(item.view.category);
+    accountCategories.set(item.accountId, cats);
+    if (item.view.blocked) blockedAccounts.add(item.accountId);
+
     switch (item.view.category) {
       case "blocked_terminal":
         terminalBlockedCount += 1;
@@ -551,8 +623,19 @@ export function summarizeAccountReplays(
     }
   }
 
+  let liveAccountCount = 0;
+  for (const cats of accountCategories.values()) {
+    const activeCats = cats.filter((category) => category !== "cancelled");
+    if (activeCats.length > 0 && activeCats.every((category) => category === "live_active")) {
+      liveAccountCount += 1;
+    }
+  }
+
   return {
     total: items.length,
+    accountCount: distinctAccountIds.length,
+    blockedAccountCount: blockedAccounts.size,
+    liveAccountCount,
     blockedCount: terminalBlockedCount + retryableBlockedCount,
     terminalBlockedCount,
     retryableBlockedCount,

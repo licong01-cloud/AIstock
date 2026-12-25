@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { LocalSimApiError, localSimApi, readLocalSimAccounts, readLocalSimReplays } from "@/lib/simulation/localsim/api";
 import type { LocalSimAccount } from "@/lib/simulation/localsim/types";
 import { packageLabel, useControlCatalog } from "@/lib/simulation/localsim/control-catalog";
@@ -15,14 +15,31 @@ import styles from "../localsim.module.css";
 const dateIso=(d:Date)=>d.toLocaleDateString("en-CA",{timeZone:"Asia/Shanghai"});
 export default function ReplaysPage(){
   const router=useRouter(),catalog=useControlCatalog({loadConfiguration:false}),readiness=useLocalSimReadback(localSimApi.readiness),scheduler=useLocalSimReadback(localSimApi.schedulerVerification),replays=useLocalSimReadback(readLocalSimReplays);
-  const [accounts,setAccounts]=useState<LocalSimAccount[]>([]),[preparedId,setPreparedId]=useState("");
+  const [accounts,setAccounts]=useState<LocalSimAccount[]>([]),[accountsLoaded,setAccountsLoaded]=useState(false),[accountsError,setAccountsError]=useState(false),[accountsRevision,setAccountsRevision]=useState(0),[preparedId,setPreparedId]=useState("");
+  const lastMissingAccountSignature=useRef("");
   const [name,setName]=useState("历史回放模拟账户"),[capital,setCapital]=useState("5000000"),[start,setStart]=useState(""),[end,setEnd]=useState("");
   const [error,setError]=useState(""),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
-  useEffect(()=>{let valid=true;const controller=new AbortController(),last=new Date();last.setDate(last.getDate()-1);const first=new Date();first.setMonth(first.getMonth()-6);
+  useEffect(()=>{let valid=true;const controller=new AbortController();
     void readLocalSimAccounts(controller.signal).then(a=>{
-      if(valid)setAccounts(current=>[...current,...a.filter(row=>!current.some(item=>item.account_id===row.account_id))]);
-    }).catch(()=>{if(valid)setError(READ_ERROR);});
-    Promise.all([localSimApi.tradingCalendarStatus(dateIso(first)),localSimApi.tradingCalendarStatus(dateIso(last))]).then(([s,e])=>{if(valid){setStart(s.latest_completed_trading_day||"");setEnd(e.latest_completed_trading_day||"");}}).catch(()=>{if(valid)setError(READ_ERROR);});return()=>{valid=false;controller.abort();};},[]);
+      if(valid){
+        setAccountsLoaded(true);
+        setAccountsError(false);
+        setAccounts(current=>[...a,...current.filter(row=>!a.some(item=>item.account_id===row.account_id))]);
+      }
+    }).catch(()=>{if(valid){setAccountsLoaded(true);setAccountsError(true);}});
+    return()=>{valid=false;controller.abort();};},[accountsRevision]);
+  useEffect(()=>{
+    if(!accountsLoaded||!replays.data?.items.length||accountsError)return;
+    const known=new Set(accounts.map(item=>item.account_id));
+    const missing=Array.from(new Set(replays.data.items.map(item=>item.simulation_account_id).filter(id=>!known.has(id)))).sort();
+    const signature=missing.join(",");
+    if(signature&&signature!==lastMissingAccountSignature.current){
+      lastMissingAccountSignature.current=signature;
+      setAccountsRevision(value=>value+1);
+    }
+  },[replays.data,accounts,accountsLoaded,accountsError]);
+  useEffect(()=>{let valid=true;const last=new Date();last.setDate(last.getDate()-1);const first=new Date();first.setMonth(first.getMonth()-6);
+    Promise.all([localSimApi.tradingCalendarStatus(dateIso(first)),localSimApi.tradingCalendarStatus(dateIso(last))]).then(([s,e])=>{if(valid){setStart(s.latest_completed_trading_day||"");setEnd(e.latest_completed_trading_day||"");}}).catch(()=>{if(valid)setError(READ_ERROR);});return()=>{valid=false;};},[]);
   const ready=readiness.data&&(readiness.data.ready||onlyInFlightBlocker(readiness.data))
     &&!readiness.stale&&!readiness.error&&!catalog.loading&&!catalog.error;
   async function prepare(){
@@ -55,7 +72,12 @@ export default function ReplaysPage(){
       scheduler={scheduler}
       replays={replays}
       accounts={accounts}
-      onRefresh={()=>{void Promise.all([readiness.refresh(),scheduler.refresh(),replays.refresh()]);}}
+      accountsError={accountsError}
+      onRefresh={()=>{
+        lastMissingAccountSignature.current="";
+        setAccountsRevision(value=>value+1);
+        void Promise.all([readiness.refresh(),scheduler.refresh(),replays.refresh()]);
+      }}
     />
     <section className={styles.card}><h2>准备历史回放</h2><p className={styles.muted}>自动绑定策略配置和 TWAP。按冻结数据截止日切换到数据库，准备完成后可在任务详情启动。</p><div className={styles.form}>
       <label className={styles.field}>策略<select value={catalog.packageId} onChange={e=>catalog.setPackageId(e.target.value)}><option value="">请选择策略</option>{catalog.packages.map((p,i)=><option key={p.package_id} value={p.package_id}>{packageLabel(p,i)}</option>)}</select></label>

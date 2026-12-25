@@ -9,16 +9,23 @@ import styles from "../localsim.module.css";
 type Props = {
   replays: LocalSimReadback<LocalSimListResponse<LocalSimReplay>>;
   accounts?: LocalSimAccount[];
+  accountsError?: boolean;
   globalReady: boolean;
 };
 
-export function LocalSimReplayOverview({ replays, accounts = [], globalReady }: Props) {
+export function LocalSimReplayOverview({ replays, accounts = [], accountsError = false, globalReady }: Props) {
   const items = replays.data?.items ?? [];
   const summary = summarizeAccountReplays(items, accounts);
   const hasData = replays.data !== null;
   const fresh = hasData && !replays.error && !replays.stale;
-  const hasBlocked = hasData && summary.blockedCount > 0;
-  const allLive = fresh && summary.total > 0 && summary.liveActiveCount === summary.total;
+  const hasBlocked = fresh && summary.blockedAccountCount > 0;
+  const allLive = fresh && summary.accountCount > 0
+    && summary.liveAccountCount === summary.accountCount
+    && summary.blockedCount === 0;
+
+  const blockedHeadline = summary.blockedCount > summary.blockedAccountCount
+    ? `${summary.blockedAccountCount} 个账户回放受阻（共 ${summary.blockedCount} 项受阻任务）`
+    : `${summary.blockedAccountCount} 个账户回放受阻`;
 
   const title = replays.error
     ? "各账户回放与接续状态 · 回放进度读取失败"
@@ -27,20 +34,22 @@ export function LocalSimReplayOverview({ replays, accounts = [], globalReady }: 
       : replays.stale
         ? "各账户回放与接续状态 · 回放状态已过期，等待重新核验"
         : hasBlocked
-          ? `各账户回放与接续状态 · ${summary.blockedCount} 个账户回放受阻`
+          ? `各账户回放与接续状态 · ${blockedHeadline}`
           : summary.total === 0
             ? "各账户回放与接续状态 · 暂无历史回放任务"
             : allLive
-              ? `各账户回放与接续状态 · 全部 ${summary.total} 个账户已接续实时模拟盘`
-              : `各账户回放与接续状态 · 共 ${summary.total} 个任务（进行中 ${summary.inProgressCount + summary.waitingInferenceCount} / 待接续 ${summary.readyForLiveCount} / 实时运行 ${summary.liveActiveCount}）`;
+              ? `各账户回放与接续状态 · 全部 ${summary.accountCount} 个账户已接续实时模拟盘`
+              : `各账户回放与接续状态 · 共 ${summary.accountCount} 个账户 / ${summary.total} 项任务（进行中 ${summary.inProgressCount + summary.waitingInferenceCount} / 待接续 ${summary.readyForLiveCount} / 实时运行 ${summary.liveActiveCount}）`;
 
   const cardTone = replays.error || hasBlocked
     ? styles.statusError
-    : allLive
-      ? styles.statusSuccess
-      : summary.waitingInferenceCount > 0 || summary.inProgressCount > 0 || summary.readyForLiveCount > 0
-        ? styles.statusWaiting
-        : "";
+    : !fresh
+      ? (hasData ? styles.statusWaiting : "")
+      : allLive
+        ? styles.statusSuccess
+        : summary.waitingInferenceCount > 0 || summary.inProgressCount > 0 || summary.readyForLiveCount > 0
+          ? styles.statusWaiting
+          : "";
 
   return (
     <Alert
@@ -50,26 +59,32 @@ export function LocalSimReplayOverview({ replays, accounts = [], globalReady }: 
     >
       <AlertTitle className={styles.statusTitle}>{title}</AlertTitle>
       <AlertDescription className={styles.statusContent}>
-        {replays.error && (
-          <p>回放进度读取失败，无法确认各账户是否完成历史追赶；请刷新重试，切流前置通过不代表各账户无阻塞。</p>
-        )}
-        {!hasData && !replays.error && (
+        {replays.error ? (
+          <p>回放进度读取失败，各账户回放结论待核验；切流前置通过不代表各账户无阻塞，请刷新重试。</p>
+        ) : !hasData ? (
           <p>正在核验各账户历史回放进度与实时模拟盘接续状态。</p>
-        )}
-        {hasData && hasBlocked && (
+        ) : replays.stale ? (
+          <p>回放进度已过期，各账户回放结论待重新核验；请等待自动刷新或点击刷新运行状态。</p>
+        ) : hasBlocked ? (
           <p>
             {globalReady
-              ? `全局切流前置检查已通过，但仍有 ${summary.blockedCount} 个账户回放受阻（已终止 ${summary.terminalBlockedCount} 项、受阻重试 ${summary.retryableBlockedCount} 项）；切流前置与逐账户回放进度相互独立，不可将受阻账户视为可接续实时模拟盘。`
-              : `当前有 ${summary.blockedCount} 个账户回放受阻（已终止 ${summary.terminalBlockedCount} 项、受阻重试 ${summary.retryableBlockedCount} 项），请逐账户排查阻塞原因与受阻交易日。`}
+              ? `全局切流前置检查已通过，但仍有 ${blockedHeadline}（已终止 ${summary.terminalBlockedCount} 项、受阻重试 ${summary.retryableBlockedCount} 项）；切流前置与逐账户回放进度相互独立，不可将受阻账户视为可接续实时模拟盘。`
+              : `当前有 ${blockedHeadline}（已终止 ${summary.terminalBlockedCount} 项、受阻重试 ${summary.retryableBlockedCount} 项），请逐账户排查阻塞原因与受阻交易日。`}
+          </p>
+        ) : summary.total === 0 ? (
+          <p>当前尚未登记历史回放任务；如需先验证历史表现再接续实时模拟盘，可前往历史回放页准备任务。</p>
+        ) : (
+          <p className={styles.replayOverviewSummary}>
+            当前无账户回放阻塞（共 {summary.accountCount} 个账户 / {summary.total} 项任务）：进行中 {summary.inProgressCount} 项、等待选股推理 {summary.waitingInferenceCount} 项、待接续实时模拟盘 {summary.readyForLiveCount} 项、已接续实时运行 {summary.liveActiveCount} 项
+            {summary.cancelledCount > 0 ? `、已取消 ${summary.cancelledCount} 项` : ""}。
           </p>
         )}
-        {hasData && !hasBlocked && summary.total === 0 && (
-          <p>当前尚未登记历史回放任务；如需先验证历史表现再接续实时模拟盘，可前往历史回放页准备任务。</p>
+        {accountsError && (
+          <p className={styles.diagnosticWarn}>账户名称目录读取失败，暂以默认名称展示；点击刷新运行状态将重试读取。</p>
         )}
-        {hasData && !hasBlocked && summary.total > 0 && (
-          <p className={styles.replayOverviewSummary}>
-            当前无账户回放阻塞：进行中 {summary.inProgressCount} 项、等待选股推理 {summary.waitingInferenceCount} 项、待接续实时模拟盘 {summary.readyForLiveCount} 项、已接续实时运行 {summary.liveActiveCount} 项
-            {summary.cancelledCount > 0 ? `、已取消 ${summary.cancelledCount} 项` : ""}。
+        {!fresh && summary.items.length > 0 && (
+          <p className={styles.statusMeta}>
+            以下为上次成功读取（{chinaTime(replays.updatedAt)}）的账户回放记录，当前状态待核验：
           </p>
         )}
         {summary.items.length > 0 && (
