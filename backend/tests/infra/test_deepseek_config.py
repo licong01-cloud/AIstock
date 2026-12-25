@@ -850,6 +850,7 @@ def test_update_config_blocks_disallowed_requested_and_existing_stage_models(mon
         published_calls=None,
         commits=None,
         writes=None,
+        cred_queries=None,
     ):
         if published_calls is None:
             published_calls = []
@@ -857,6 +858,8 @@ def test_update_config_blocks_disallowed_requested_and_existing_stage_models(mon
             commits = []
         if writes is None:
             writes = []
+        if cred_queries is None:
+            cred_queries = []
 
         class FakeClient:
             async def update_config(self, **kwargs):
@@ -870,6 +873,8 @@ def test_update_config_blocks_disallowed_requested_and_existing_stage_models(mon
                 normalized = sql.strip().upper()
                 if normalized.startswith(("INSERT", "UPDATE")):
                     writes.append((sql, params))
+                if "FROM AISTOCK_LLM_API_CONFIGS" in normalized:
+                    cred_queries.append(params)
 
             def fetchone(self):
                 if "SELECT id, full_model_id, api_config_id, provider_id, model_type FROM aistock_llm_models" in self._last_sql:
@@ -923,7 +928,7 @@ def test_update_config_blocks_disallowed_requested_and_existing_stage_models(mon
         with pytest.raises(HTTPException) as exc_info:
             _run_update_config(
                 models_by_id={1: (1, bad_model, 10, 1, "chat")},
-                active_stage_rows=[("coding", bad_model, 0.2, 4096, 1, "chat", 10)],
+                active_stage_rows=[("coding", 1, bad_model, 0.2, 4096, 1, "chat", 10)],
                 stage_mappings=[("coding", 1)],
                 published_calls=published,
                 commits=commits,
@@ -949,69 +954,62 @@ def test_update_config_blocks_disallowed_requested_and_existing_stage_models(mon
         assert commits == []
         assert writes == []
 
-    # Case 2: Requested model is valid, but a pre-existing active stage mapping in DB has a disallowed route
-    published_calls = []
-    commits = []
-
-    class SpyClient:
-        async def update_config(self, **kwargs):
-            published_calls.append(kwargs)
-            return {"ok": True, "backup_path": "/tmp/backup", "updated_keys": []}
-
-    class StaleRowCursor:
-        def execute(self, sql, params=None):
-            self._last_sql = sql
-            self._last_params = params or ()
-
-        def fetchone(self):
-            if "SELECT id, full_model_id, api_config_id, provider_id, model_type FROM aistock_llm_models" in self._last_sql:
-                return (1, "deepseek/deepseek-v4-flash", 10, 1, "chat")
-            if "FROM aistock_llm_api_configs" in self._last_sql:
-                return (10, "https://api.deepseek.com", "sk-dummy", "DEEPSEEK_API_BASE", "DEEPSEEK_API_KEY")
-            return None
-
-        def fetchall(self):
-            if "FROM aistock_llm_stage_mappings sm" in self._last_sql:
-                return [
-                    ("coding", "deepseek/deepseek-v4-flash", 0.2, 4096, 1, "chat", 10),
-                    ("legacy_stage", "openrouter/deepseek/chat", 0.2, 4096, 1, "chat", 10),
-                ]
-            return []
-
-        def close(self):
-            pass
-
-    class StaleRowConn:
-        def cursor(self):
-            return StaleRowCursor()
-
-        def commit(self):
-            commits.append(True)
-
-    monkeypatch.setattr(rdagent_llm_config, "get_llm_config_client", lambda: SpyClient())
-    monkeypatch.setattr(rdagent_llm_config, "get_conn", lambda: contextlib.nullcontext(StaleRowConn()))
-    with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(
-            rdagent_llm_config.update_config(
-                rdagent_llm_config.ConfigUpdate(
-                    stage_mappings=[
-                        rdagent_llm_config.StageMappingUpdate(stage_name="coding", model_id=1)
-                    ],
-                    change_reason="stale stage block",
-                )
+    # Case 2: Requested model is valid, but a pre-existing active stage mapping in DB has a disallowed
+    # route or a malformed empty/None full_model_id on a bound row (must fail before collecting credentials)
+    bad_existing_rows = [
+        ("legacy_stage", 2, "openrouter/deepseek/chat", 0.2, 4096, 1, "chat", 10),
+        ("legacy_blank", 2, "", 0.2, 4096, 1, "chat", 10),
+        ("legacy_null_full_id", 2, None, 0.2, 4096, 1, "chat", 10),
+        ("legacy_dangling_model_id", 99, None, 0.2, 4096, None, None, None),
+        ("legacy_orphan_cred", None, "", 0.2, 4096, 1, "chat", 10),
+    ]
+    for bad_row in bad_existing_rows:
+        published_calls = []
+        commits = []
+        cred_queries = []
+        with pytest.raises(HTTPException) as exc_info:
+            _run_update_config(
+                models_by_id={1: (1, "deepseek/deepseek-v4-flash", 10, 1, "chat")},
+                active_stage_rows=[
+                    bad_row,
+                    ("coding", 1, "deepseek/deepseek-v4-flash", 0.2, 4096, 1, "chat", 10),
+                ],
+                stage_mappings=[("coding", 1)],
+                published_calls=published_calls,
+                commits=commits,
+                cred_queries=cred_queries,
             )
-        )
-    assert exc_info.value.status_code == 400
-    assert published_calls == []
-    assert commits == []
+        assert exc_info.value.status_code == 400
+        assert published_calls == []
+        assert commits == []
+        assert cred_queries == []
 
-    # Case 3: Clean controlled models pass and publish verified routes
+    # Case 3: Clean controlled models pass, truly unbound stage rows are skipped without collecting
+    # credentials, and only verified routes are published
+    unbound_only_cred_queries = []
+    res_unbound, published_unbound, commits_unbound = _run_update_config(
+        models_by_id={},
+        active_stage_rows=[
+            ("optional_unbound", None, None, 0.2, 4096, None, None, None),
+        ],
+        stage_mappings=[],
+        cred_queries=unbound_only_cred_queries,
+    )
+    assert res_unbound["success"] is True
+    assert commits_unbound == [True]
+    assert unbound_only_cred_queries == []
+    assert published_unbound[0]["stage_mappings"] == []
+    assert published_unbound[0]["api_credentials"] is None
+
     res, published_ok, commits_ok = _run_update_config(
         models_by_id={
             1: (1, "deepseek/deepseek-v4-flash", 10, 1, "chat"),
             2: (2, "siliconflow/Qwen/Qwen3-Embedding-8B", 11, 2, "embedding"),
         },
-        active_stage_rows=[("coding", "deepseek/deepseek-v4-flash", 0.2, 4096, 1, "chat", 10)],
+        active_stage_rows=[
+            ("optional_unbound", None, None, 0.2, 4096, None, None, None),
+            ("coding", 1, "deepseek/deepseek-v4-flash", 0.2, 4096, 1, "chat", 10),
+        ],
         stage_mappings=[("coding", 1)],
         embedding_model_id=2,
     )

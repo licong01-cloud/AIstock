@@ -1520,7 +1520,7 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
             
             # 4. 获取所有模型信息，用于构建API更新
             cursor.execute("""
-                SELECT sm.stage_name, m.full_model_id, sm.temperature, sm.max_tokens,
+                SELECT sm.stage_name, sm.model_id, m.full_model_id, sm.temperature, sm.max_tokens,
                        m.provider_id, m.model_type, m.api_config_id
                 FROM aistock_llm_stage_mappings sm
                 LEFT JOIN aistock_llm_models m ON sm.model_id = m.id
@@ -1531,23 +1531,36 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
             api_credentials = {}
             
             for row in cursor.fetchall():
-                stage_name, full_model_id, temperature, max_tokens = row[0], row[1], row[2], row[3]
-                provider_id, model_type, model_api_config_id = row[4], row[5], row[6]
-                
-                if full_model_id:
-                    verified_stage_model_id, policy_error, _ = _validate_verification_model_id(
-                        full_model_id
+                stage_name, stage_model_id, full_model_id, temperature, max_tokens = (
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                )
+                provider_id, model_type, model_api_config_id = row[5], row[6], row[7]
+
+                if (
+                    stage_model_id is None
+                    and provider_id is None
+                    and model_api_config_id is None
+                    and full_model_id is None
+                ):
+                    continue
+
+                verified_stage_model_id, policy_error, _ = _validate_verification_model_id(
+                    full_model_id
+                )
+                if policy_error or not verified_stage_model_id:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"阶段 '{stage_name}' 模型策略校验失败: {policy_error}",
                     )
-                    if policy_error or not verified_stage_model_id:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"阶段 '{stage_name}' 模型策略校验失败: {policy_error}",
-                        )
-                    stage_map[stage_name] = {
-                        "model": verified_stage_model_id,
-                        "temperature": str(temperature) if temperature is not None else None,
-                        "max_tokens": str(max_tokens) if max_tokens is not None else None
-                    }
+                stage_map[stage_name] = {
+                    "model": verified_stage_model_id,
+                    "temperature": str(temperature) if temperature is not None else None,
+                    "max_tokens": str(max_tokens) if max_tokens is not None else None
+                }
                 
                 # 收集API凭证（优先模型级，回退服务商级）
                 selected_api_config = None
@@ -1594,25 +1607,24 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
                 row = cursor.fetchone()
                 if row:
                     full_model_id, provider_id, model_type, model_api_config_id = row
-                    if full_model_id:
-                        verified_emb_model_id, policy_error, _ = _validate_verification_model_id(
-                            full_model_id
+                    verified_emb_model_id, policy_error, _ = _validate_verification_model_id(
+                        full_model_id
+                    )
+                    if policy_error or not verified_emb_model_id:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"阶段 'embedding' 模型策略校验失败: {policy_error}",
                         )
-                        if policy_error or not verified_emb_model_id:
-                            raise HTTPException(
-                                status_code=400,
-                                detail=f"阶段 'embedding' 模型策略校验失败: {policy_error}",
-                            )
-                        stage_map["embedding"] = {
-                            "model": verified_emb_model_id,
-                        }
-                        
-                        # 更新数据库中的 embedding 阶段映射
-                        cursor.execute("SELECT id FROM aistock_llm_stage_mappings WHERE stage_name = 'embedding'")
-                        if cursor.fetchone():
-                            cursor.execute("UPDATE aistock_llm_stage_mappings SET model_id = %s, updated_at = CURRENT_TIMESTAMP WHERE stage_name = 'embedding'", (config.embedding_model_id,))
-                        else:
-                            cursor.execute("INSERT INTO aistock_llm_stage_mappings (stage_name, model_id, is_active) VALUES ('embedding', %s, true)", (config.embedding_model_id,))
+                    stage_map["embedding"] = {
+                        "model": verified_emb_model_id,
+                    }
+
+                    # 更新数据库中的 embedding 阶段映射
+                    cursor.execute("SELECT id FROM aistock_llm_stage_mappings WHERE stage_name = 'embedding'")
+                    if cursor.fetchone():
+                        cursor.execute("UPDATE aistock_llm_stage_mappings SET model_id = %s, updated_at = CURRENT_TIMESTAMP WHERE stage_name = 'embedding'", (config.embedding_model_id,))
+                    else:
+                        cursor.execute("INSERT INTO aistock_llm_stage_mappings (stage_name, model_id, is_active) VALUES ('embedding', %s, true)", (config.embedding_model_id,))
                     selected_api_config = None
                     if model_api_config_id:
                         cursor.execute(
