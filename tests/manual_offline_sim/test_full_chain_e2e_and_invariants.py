@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 from decimal import Decimal
 import json
 from pathlib import Path
+from typing import Any
 import pytest
 
 from backend.services.manual_offline_sim import (
@@ -30,11 +31,11 @@ from backend.services.manual_offline_sim import (
 )
 from backend.services.manual_offline_sim.checkpoint_store import CheckpointError, ClaimAuthorityError
 from backend.services.manual_offline_sim.operator_scheduler import OperatorActionType, OperatorEvent
-from backend.services.qe_archive.semantic_identity import MANUAL_SIM_IDENTITY_SCHEMA, decide_duplicate, parse_identity
+from backend.services.qe_archive.semantic_identity import decide_duplicate, parse_identity
 from backend.services.trading_core.corporate_actions import DistributionTerms
 from backend.services.trading_core.models import OrderSide
 from scripts.manual_offline_sim_cli import main as cli_main
-from ._fixtures import CST, InMemoryQEArchiveRepo, make_bar, make_base_contract, make_order, make_registry
+from ._fixtures import CST, InMemoryQEArchiveRepo, make_bar, make_base_contract, make_order
 
 
 def _extended_registry() -> TradeDateSecurityRegistry:
