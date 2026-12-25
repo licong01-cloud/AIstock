@@ -924,6 +924,15 @@ class ManualOfflineSimulator:
         daily_navs: list[dict[str, Any]] = []
         total_fills = 0
         total_fees = Decimal("0.00")
+        total_commission = Decimal("0.00")
+        total_stamp_tax = Decimal("0.00")
+        total_transfer_fee = Decimal("0.00")
+        max_conservation_residual = Decimal("0.00")
+        operator_click_count = 0
+        operator_active_seconds = 0
+        operator_missed_busy_count = 0
+        operator_missed_cutoff_count = 0
+        daily_operator_workload: list[dict[str, Any]] = []
         last_marked_nav: Decimal | None = None
         operator_busy_until: datetime | None = None
         has_partial_unknown = False
@@ -942,6 +951,15 @@ class ManualOfflineSimulator:
             daily_navs = list(restored["daily_navs"])
             total_fills = int(restored["total_fills"])
             total_fees = Decimal(restored["total_fees_cny"])
+            total_commission = Decimal(restored.get("total_commission_cny", "0.00"))
+            total_stamp_tax = Decimal(restored.get("total_stamp_tax_cny", "0.00"))
+            total_transfer_fee = Decimal(restored.get("total_transfer_fee_cny", "0.00"))
+            max_conservation_residual = Decimal(restored.get("max_conservation_residual_cny", "0.00"))
+            operator_click_count = int(restored.get("operator_click_count", 0))
+            operator_active_seconds = int(restored.get("operator_active_seconds", 0))
+            operator_missed_busy_count = int(restored.get("operator_missed_busy_count", 0))
+            operator_missed_cutoff_count = int(restored.get("operator_missed_cutoff_count", 0))
+            daily_operator_workload = list(restored.get("daily_operator_workload", []))
             last_marked_nav = restored["last_marked_nav_cny"]
             operator_busy_until = restored["operator_busy_until"]
             has_partial_unknown = bool(restored["has_partial_unknown"])
@@ -984,7 +1002,7 @@ class ManualOfflineSimulator:
                         last_verified_close_date=last_close_date,
                     )
 
-            # Single-operator serial scheduling for manual events (P1-1: capture completion times!)
+            # Single-operator serial scheduling for manual events (P1-1: capture completion times & workload!)
             scheduled_op_records: list[OperatorActionRecord] = []
             day_op_events = (operator_events_by_date or {}).get(trade_date, ())
             if day_op_events:
@@ -993,6 +1011,29 @@ class ManualOfflineSimulator:
                     sched.enqueue_event(ev)
                 scheduled_op_records = sched.drain_all()
                 operator_busy_until = sched.busy_until
+                day_clicks = sum(1 for r in scheduled_op_records if r.status == "EXECUTED")
+                day_active_sec = sum(
+                    int((r.operator_click_at - r.operator_review_start_at).total_seconds())
+                    for r in scheduled_op_records
+                    if r.status == "EXECUTED"
+                    and r.operator_click_at is not None
+                    and r.operator_review_start_at is not None
+                )
+                day_missed_busy = sum(1 for r in scheduled_op_records if r.status == "MISSED_OPERATOR_BUSY")
+                day_missed_cutoff = sum(1 for r in scheduled_op_records if r.status == "MISSED_CUTOFF")
+                operator_click_count += day_clicks
+                operator_active_seconds += day_active_sec
+                operator_missed_busy_count += day_missed_busy
+                operator_missed_cutoff_count += day_missed_cutoff
+                daily_operator_workload.append(
+                    {
+                        "trade_date": trade_date.isoformat(),
+                        "clicks": day_clicks,
+                        "active_seconds": day_active_sec,
+                        "missed_busy": day_missed_busy,
+                        "missed_cutoff": day_missed_cutoff,
+                    }
+                )
 
             # Early-board late report reconciliation (P1-1: collect reconciled trackers!)
             reconciled_trackers: list[EarlyBoardIntentTracker] = []
@@ -1053,12 +1094,14 @@ class ManualOfflineSimulator:
                 if reconciled_trackers:
                     self._apply_early_board_reconciliations_to_orders(day_orders, reconciled_trackers)
 
-            # P1-1 & P1-2: Enforce compiled scenario rules and declared lot-size admission checks!
+            # P1-1 & P1-2: Enforce compiled scenario rules (incl. cancel-replace) and board-lot admission!
+            orders_by_id = {o.order_id: o for o in day_orders}
             for order in day_orders:
                 self._validate_order_against_scenario(
                     plan=plan,
                     order=order,
                     verified_twap_slice_ids=verified_twap_slice_ids,
+                    orders_by_id=orders_by_id,
                 )
                 held_qty = ledger.positions[order.symbol].quantity if order.symbol in ledger.positions else 0
                 matcher.admit_new_order(order, held_qty=held_qty)
@@ -1068,65 +1111,138 @@ class ManualOfflineSimulator:
                 if order.remaining_qty > 0:
                     orders_by_sym.setdefault(order.symbol, []).append(order)
 
+            # Cross-symbol chronological minute-by-minute matching with receipt_confirmed_at settlement clock!
+            sym_bars_by_sym: dict[str, list[ObservedMinuteBar]] = {}
+            pools: dict[tuple[str, int], AccountMinuteCapacityPool] = {}
+            chronological_bars: list[tuple[datetime, str, ObservedMinuteBar]] = []
             for symbol, sym_orders in sorted(orders_by_sym.items()):
                 sym_bars = sorted(day_bars_map.get(symbol, ()), key=lambda b: b.bar_start)
                 if not sym_bars:
                     has_partial_unknown = True
                     unknown_evidence_reasons.append(f"missing_symbol_bars:{trade_date.isoformat()}:{symbol}")
                     continue
-
-                # Reserve buy cash/seat before matching
-                reserved_parents: list[tuple[str, str, datetime]] = []
-                for o in sym_orders:
-                    if o.side == OrderSide.BUY and o.remaining_qty > 0:
-                        ledger.reserve_buy(
-                            parent_order_id=o.parent_order_id,
-                            symbol=o.symbol,
-                            qty=o.remaining_qty,
-                            limit_price=o.limit_price,
-                            timestamp=o.order_effective_at,
-                        )
-                        reserved_parents.append((o.parent_order_id, o.symbol, o.order_effective_at))
-
-                pools = {
-                    b.minute_end_sec: AccountMinuteCapacityPool.from_bar(
-                        account_id=sym_orders[0].account_id,
+                sym_bars_by_sym[symbol] = sym_bars
+                acct_id = sym_orders[0].account_id
+                for b in sym_bars:
+                    pools[(symbol, b.minute_end_sec)] = AccountMinuteCapacityPool.from_bar(
+                        account_id=acct_id,
                         bar=b,
                         vol_cap_ratio=plan.base_contract.vol_cap_ratio,
                         amount_cap_ratio=plan.base_contract.amount_cap_ratio,
                     )
-                    for b in sym_bars
-                }
-                last_confirm_at: datetime | None = None
-                for b in sym_bars:
-                    held_map = {sym_k: lot.quantity for sym_k, lot in ledger.positions.items()}
-                    outcomes = matcher.match_minute(
-                        minute_bar=b,
-                        active_orders=sym_orders,
-                        capacity_pool=pools[b.minute_end_sec],
-                        entry_point="full_pool",
-                        provided_day_bars=sym_bars,
-                        min_feedback_delay_sec=plan.base_contract.account_feedback_delay_sec,
-                        held_qty_by_symbol=held_map,
+                    chronological_bars.append((b.bar_start, symbol, b))
+
+            chronological_bars.sort(key=lambda item: (item[0], item[1]))
+            reserved_order_ids: set[str] = set()
+            reserved_parents: dict[str, tuple[str, datetime]] = {}
+            pending_sell_fills: list[tuple[datetime, datetime, str, str, int, Decimal]] = []
+            pending_sold_by_sym: dict[str, int] = {}
+            last_confirm_at: datetime | None = None
+
+            def _flush_pending_sells(cutoff_ts: datetime | None) -> None:
+                nonlocal total_fills, total_fees, total_commission, total_stamp_tax, total_transfer_fee, last_confirm_at
+                if not pending_sell_fills:
+                    return
+                pending_sell_fills.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+                remaining_pending: list[tuple[datetime, datetime, str, str, int, Decimal]] = []
+                for item in pending_sell_fills:
+                    confirm_ts, bar_end, parent_id, sym_k, fill_q, exec_px = item
+                    if cutoff_ts is None or confirm_ts <= cutoff_ts:
+                        breakdown = ledger.apply_fill(
+                            parent_order_id=parent_id,
+                            symbol=sym_k,
+                            side=OrderSide.SELL,
+                            qty=fill_q,
+                            price=exec_px,
+                            trade_time=bar_end,
+                            receipt_confirmed_at=confirm_ts,
+                        )
+                        pending_sold_by_sym[sym_k] = max(0, pending_sold_by_sym.get(sym_k, 0) - fill_q)
+                        total_fills += 1
+                        total_fees += breakdown.total_fee
+                        total_commission += breakdown.delta_commission
+                        total_stamp_tax += breakdown.stamp_tax
+                        total_transfer_fee += breakdown.transfer_fee
+                        last_confirm_at = confirm_ts if last_confirm_at is None else max(last_confirm_at, confirm_ts)
+                    else:
+                        remaining_pending.append(item)
+                pending_sell_fills[:] = remaining_pending
+
+            for _, symbol, b in chronological_bars:
+                sym_orders = orders_by_sym[symbol]
+                # Reserve eligible BUY orders JUST IN TIME, settling only confirmed sells (receipt_confirmed_at <= order_effective_at)
+                eligible_buys = sorted(
+                    (
+                        o
+                        for o in sym_orders
+                        if o.side == OrderSide.BUY
+                        and o.remaining_qty > 0
+                        and o.order_id not in reserved_order_ids
+                        and b.bar_start > o.order_effective_at
+                        and b.bar_start.time() < o.terminal_cutoff_time
+                    ),
+                    key=lambda o: (o.order_effective_at, o.frozen_plan_order, o.order_id),
+                )
+                for buy_o in eligible_buys:
+                    _flush_pending_sells(buy_o.order_effective_at)
+                    ledger.reserve_buy(
+                        parent_order_id=buy_o.parent_order_id,
+                        symbol=buy_o.symbol,
+                        qty=buy_o.remaining_qty,
+                        limit_price=buy_o.limit_price,
+                        timestamp=buy_o.order_effective_at,
                     )
-                    for outcome in outcomes:
-                        if outcome.evidence_level == "UNKNOWN":
-                            has_partial_unknown = True
-                            unknown_evidence_reasons.append(
-                                f"match_unknown:{trade_date.isoformat()}:{outcome.order_id}:{outcome.reason_code}"
+                    reserved_order_ids.add(buy_o.order_id)
+                    reserved_parents.setdefault(buy_o.parent_order_id, (buy_o.symbol, buy_o.order_effective_at))
+
+                held_map = {
+                    sym_k: max(0, lot.quantity - pending_sold_by_sym.get(sym_k, 0))
+                    for sym_k, lot in ledger.positions.items()
+                }
+                outcomes = matcher.match_minute(
+                    minute_bar=b,
+                    active_orders=sym_orders,
+                    capacity_pool=pools[(symbol, b.minute_end_sec)],
+                    entry_point="full_pool",
+                    provided_day_bars=sym_bars_by_sym[symbol],
+                    min_feedback_delay_sec=plan.base_contract.account_feedback_delay_sec,
+                    held_qty_by_symbol=held_map,
+                )
+                for outcome in outcomes:
+                    if outcome.evidence_level == "UNKNOWN":
+                        has_partial_unknown = True
+                        unknown_evidence_reasons.append(
+                            f"match_unknown:{trade_date.isoformat()}:{outcome.order_id}:{outcome.reason_code}"
+                        )
+                    if outcome.filled_qty > 0 and outcome.exec_price is not None and outcome.bar_end is not None:
+                        # P1-2: Enforce max(matcher_delay, plan.account_feedback_delay_sec) floor on EVERY fill!
+                        plan_floor_ts = plan.base_contract.min_receipt_confirmed_at(
+                            bar_start=b.bar_start,
+                            visible_at=b.visible_at,
+                        )
+                        confirm_ts = (
+                            max(outcome.receipt_confirmed_at, plan_floor_ts)
+                            if outcome.receipt_confirmed_at is not None
+                            else plan_floor_ts
+                        )
+                        if outcome.side == OrderSide.SELL:
+                            pending_sell_fills.append(
+                                (
+                                    confirm_ts,
+                                    outcome.bar_end,
+                                    outcome.parent_order_id,
+                                    outcome.symbol,
+                                    outcome.filled_qty,
+                                    outcome.exec_price,
+                                )
                             )
-                        if outcome.filled_qty > 0 and outcome.exec_price is not None and outcome.bar_end is not None:
-                            # P1-2: Enforce max(matcher_delay, plan.account_feedback_delay_sec) floor on EVERY fill!
-                            plan_floor_ts = plan.base_contract.min_receipt_confirmed_at(
-                                bar_start=b.bar_start,
-                                visible_at=b.visible_at,
+                            pending_sold_by_sym[outcome.symbol] = (
+                                pending_sold_by_sym.get(outcome.symbol, 0) + outcome.filled_qty
                             )
-                            confirm_ts = (
-                                max(outcome.receipt_confirmed_at, plan_floor_ts)
-                                if outcome.receipt_confirmed_at is not None
-                                else plan_floor_ts
+                        else:
+                            last_confirm_at = (
+                                confirm_ts if last_confirm_at is None else max(last_confirm_at, confirm_ts)
                             )
-                            last_confirm_at = confirm_ts if last_confirm_at is None else max(last_confirm_at, confirm_ts)
                             breakdown = ledger.apply_fill(
                                 parent_order_id=outcome.parent_order_id,
                                 symbol=outcome.symbol,
@@ -1138,12 +1254,18 @@ class ManualOfflineSimulator:
                             )
                             total_fills += 1
                             total_fees += breakdown.total_fee
+                            total_commission += breakdown.delta_commission
+                            total_stamp_tax += breakdown.stamp_tax
+                            total_transfer_fee += breakdown.transfer_fee
 
-                # Release any unused buy cash reservations at confirmation clock
+            # Flush all end-of-day confirmed sell fills before releasing unused buy reservations
+            _flush_pending_sells(None)
+            if reserved_parents:
+                latest_visible_bar = max((item[2] for item in chronological_bars), key=lambda bar: bar.visible_at)
                 release_ts = last_confirm_at or (
-                    sym_bars[-1].visible_at + timedelta(seconds=plan.base_contract.account_feedback_delay_sec)
+                    latest_visible_bar.visible_at + timedelta(seconds=plan.base_contract.account_feedback_delay_sec)
                 )
-                for pid, sym, _ in reserved_parents:
+                for pid, (sym, _) in sorted(reserved_parents.items()):
                     ledger.release_buy_reservation(
                         parent_order_id=pid,
                         symbol=sym,
@@ -1166,6 +1288,8 @@ class ManualOfflineSimulator:
                 trade_date=trade_date,
                 raw_marks=raw_marks_by_date.get(trade_date, {}),
             )
+            if cons.residual_cny > max_conservation_residual:
+                max_conservation_residual = cons.residual_cny
             if cons.has_unknown_recovery or ledger.unverified_corp_action_evidence:
                 has_partial_unknown = True
                 unknown_evidence_reasons.append(f"ledger_unknown:{trade_date.isoformat()}")
@@ -1179,7 +1303,7 @@ class ManualOfflineSimulator:
             )
             if cp_writer is not None:
                 # P1-4: A-share day orders expire at day close identically across continuous & checkpoint paths;
-                # persist cumulative has_partial_unknown & unknown_evidence_reasons!
+                # persist cumulative has_partial_unknown, itemized fees, residual, & operator workload!
                 cp_writer.save(
                     trade_date=trade_date,
                     manual_sim_claim_id=valid_claim_id,
@@ -1192,6 +1316,15 @@ class ManualOfflineSimulator:
                     daily_navs=daily_navs,
                     total_fills=total_fills,
                     total_fees_cny=total_fees,
+                    total_commission_cny=total_commission,
+                    total_stamp_tax_cny=total_stamp_tax,
+                    total_transfer_fee_cny=total_transfer_fee,
+                    max_conservation_residual_cny=max_conservation_residual,
+                    operator_click_count=operator_click_count,
+                    operator_active_seconds=operator_active_seconds,
+                    operator_missed_busy_count=operator_missed_busy_count,
+                    operator_missed_cutoff_count=operator_missed_cutoff_count,
+                    daily_operator_workload=daily_operator_workload,
                     last_marked_nav_cny=last_marked_nav,
                     has_partial_unknown=has_partial_unknown,
                     unknown_evidence_reasons=unknown_evidence_reasons,
@@ -1207,12 +1340,27 @@ class ManualOfflineSimulator:
             final_nav = ledger.cash_avail
 
         total_return = (final_nav - plan.base_contract.initial_cash_cny) / plan.base_contract.initial_cash_cny
+        max_drawdown, mdd_peak_date, mdd_trough_date = self._compute_max_drawdown(
+            plan.base_contract.initial_cash_cny,
+            daily_navs,
+        )
         metrics = {
             "initial_cash_cny": str(plan.base_contract.initial_cash_cny),
             "final_nav_cny": str(final_nav),
             "total_return": float(total_return),
+            "max_drawdown": max_drawdown,
+            "mdd_peak_date": mdd_peak_date,
+            "mdd_trough_date": mdd_trough_date,
             "total_fills": total_fills,
             "total_fees_cny": str(total_fees),
+            "total_commission_cny": str(total_commission),
+            "total_stamp_tax_cny": str(total_stamp_tax),
+            "total_transfer_fee_cny": str(total_transfer_fee),
+            "max_conservation_residual_cny": str(max_conservation_residual),
+            "operator_click_count": operator_click_count,
+            "operator_active_seconds": operator_active_seconds,
+            "operator_missed_busy_count": operator_missed_busy_count,
+            "operator_missed_cutoff_count": operator_missed_cutoff_count,
             "trading_days": len(daily_navs),
         }
 
@@ -1353,11 +1501,36 @@ class ManualOfflineSimulator:
                     order.order_effective_at = max(order.order_effective_at, tracker.normal_window_earliest_at)
 
     @staticmethod
+    def _compute_max_drawdown(
+        initial_cash: Decimal,
+        daily_navs: Sequence[Mapping[str, Any]],
+    ) -> tuple[float, str | None, str | None]:
+        peak = initial_cash
+        peak_date: str | None = "INITIAL"
+        max_dd = Decimal("0")
+        mdd_peak_date: str | None = None
+        mdd_trough_date: str | None = None
+        for row in daily_navs:
+            nav = Decimal(str(row["nav_verified"]))
+            d_str = str(row["trade_date"])
+            if nav > peak:
+                peak = nav
+                peak_date = d_str
+            if peak > 0:
+                dd = (nav - peak) / peak
+                if dd < max_dd:
+                    max_dd = dd
+                    mdd_peak_date = peak_date
+                    mdd_trough_date = d_str
+        return float(max_dd), mdd_peak_date, mdd_trough_date
+
+    @staticmethod
     def _validate_order_against_scenario(
         *,
         plan: CompiledManualPlan,
         order: MatcherOrder,
         verified_twap_slice_ids: set[int] | None = None,
+        orders_by_id: Mapping[str, MatcherOrder] | None = None,
     ) -> None:
         if plan.scenario.mode == "twap_matched":
             if not order.is_twap_slice:
@@ -1366,6 +1539,8 @@ class ManualOfflineSimulator:
                 raise ValueError("TWAP_MATCHED_FORGED_SLICE_PROVENANCE")
             if order.is_early_board_order:
                 raise ValueError("TWAP_MATCHED_FORBIDS_EARLY_BOARD_ORDERS")
+            if order.replacement_attempt > 0 or order.replaces_order_id is not None:
+                raise ValueError("TWAP_MATCHED_FORBIDS_CANCEL_REPLACE")
             return
 
         # manual_offline mode
@@ -1381,3 +1556,25 @@ class ManualOfflineSimulator:
                 raise ValueError("SCENARIO_FORBIDS_EARLY_BUY_BOARD_ORDER")
             if order.order_effective_at.time() >= eb.must_be_effective_before:
                 raise ValueError("EARLY_BOARD_ORDER_EFFECTIVE_AT_OR_AFTER_CUTOFF")
+            if order.replacement_attempt > 0 or order.replaces_order_id is not None:
+                raise ValueError("EARLY_BOARD_CANCEL_REPLACE_FORBIDDEN")
+
+        if order.replacement_attempt > 0 or order.replaces_order_id is not None:
+            repl_cfg = plan.scenario.normal_window_replacement
+            attempt_no = max(1, order.replacement_attempt)
+            if attempt_no > repl_cfg.max_cancel_replace_per_normal_order:
+                raise ValueError("SCENARIO_FORBIDS_NORMAL_CANCEL_REPLACE")
+            replaced = orders_by_id.get(order.replaces_order_id) if (orders_by_id and order.replaces_order_id) else None
+            if replaced is not None:
+                if order.order_effective_at <= replaced.order_effective_at:
+                    raise ValueError("CANCEL_REPLACE_CHRONOLOGY_VIOLATION")
+                if order.parent_order_id == replaced.parent_order_id:
+                    raise ValueError("CANCEL_REPLACE_REQUIRES_FRESH_PARENT_ORDER_ID")
+            ref_limit = order.original_limit_price
+            if ref_limit is None and replaced is not None:
+                ref_limit = replaced.limit_price
+            if repl_cfg.forbid_chase_price and ref_limit is not None:
+                if order.side == OrderSide.BUY and order.limit_price > ref_limit:
+                    raise ValueError("CANCEL_REPLACE_CHASE_PRICE_FORBIDDEN")
+                if order.side == OrderSide.SELL and order.limit_price < ref_limit:
+                    raise ValueError("CANCEL_REPLACE_CHASE_PRICE_FORBIDDEN")

@@ -44,6 +44,10 @@ from .ledger_accounting import (
     ManualAccountLedger,
 )
 from .operator_scheduler import OperatorActionRecord, OperatorEvent, SingleOperatorScheduler
+from .report_generator import (
+    render_account_report_markdown,
+    render_ten_account_summary_markdown,
+)
 from .security_identity import (
     SecurityIdentityError,
     SecurityRegistryEntry,
@@ -111,6 +115,8 @@ __all__ = [
     "build_ten_account_scenarios",
     "compile_ten_accounts",
     "generate_twap_pure_slices",
+    "render_account_report_markdown",
+    "render_ten_account_summary_markdown",
     "validate_canonical_security_id",
     "validate_manual_sim_claim_id",
 ]

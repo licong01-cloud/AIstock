@@ -13,9 +13,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend.services.manual_offline_sim.archive_bridge import validate_manual_sim_claim_id  # noqa: E402
+from backend.services.manual_offline_sim.archive_bridge import (  # noqa: E402
+    ManualSimArchiveBridge,
+    _bundle_from_dict,
+    validate_manual_sim_claim_id,
+)
 from backend.services.manual_offline_sim.compiler import ManualPlanCompiler  # noqa: E402
 from backend.services.manual_offline_sim.contracts import BaseRuleContractV1  # noqa: E402
+from backend.services.manual_offline_sim.report_generator import render_account_report_markdown  # noqa: E402
 from backend.services.manual_offline_sim.ten_accounts_catalog import compile_ten_accounts  # noqa: E402
 
 
@@ -65,6 +70,39 @@ def _cmd_validate_claim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verify_bundle(args: argparse.Namespace) -> int:
+    saved = ManualSimArchiveBridge.verify_sealed_bundle_file(Path(args.bundle))
+    bundle = saved["bundle"]
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "manual_sim_claim_id": bundle["manual_sim_claim_id"],
+                "account_slot": bundle["account_slot"],
+                "manual_semantic_identity_sha256": bundle["manual_semantic_identity_sha256"],
+                "bundle_sha256": bundle["bundle_sha256"],
+                "economic_validity_state": bundle["three_state"]["economic_validity_state"],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def _cmd_render_report(args: argparse.Namespace) -> int:
+    saved = ManualSimArchiveBridge.verify_sealed_bundle_file(Path(args.bundle))
+    bundle = _bundle_from_dict(saved["bundle"])
+    md = render_account_report_markdown(bundle, evidence_label=args.evidence_label)
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(md, encoding="utf-8")
+        print(json.dumps({"ok": True, "output": str(out_path), "bytes": len(md.encode("utf-8"))}, ensure_ascii=False))
+    else:
+        print(md)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Offline pure-manual trading simulation CLI (zero live/QMT access)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -76,6 +114,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_claim = sub.add_parser("validate-claim", help="Validate mandatory Hub manual_sim_claim_id")
     p_claim.add_argument("--claim-id", type=str, required=True)
     p_claim.set_defaults(func=_cmd_validate_claim)
+
+    p_verify = sub.add_parser("verify-bundle", help="Verify cryptographic seal & binding of a sealed simulation bundle")
+    p_verify.add_argument("--bundle", type=str, required=True)
+    p_verify.set_defaults(func=_cmd_verify_bundle)
+
+    p_report = sub.add_parser("render-report", help="Render human-readable Markdown report from a verified sealed bundle")
+    p_report.add_argument("--bundle", type=str, required=True)
+    p_report.add_argument("--output", type=str, default=None)
+    p_report.add_argument("--evidence-label", type=str, default="ENGINEERING_FIXTURE_NON_ECONOMIC")
+    p_report.set_defaults(func=_cmd_render_report)
     return parser
 
 

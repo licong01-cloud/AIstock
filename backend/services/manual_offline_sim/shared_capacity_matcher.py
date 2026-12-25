@@ -126,6 +126,9 @@ class MatcherOrder:
     unreconciled_competing_blocks_order: bool = False
     competing_reconciled_deduction_qty: int = 0
     terminal_cutoff_time: time = time(14, 57, 0)
+    replaces_order_id: str | None = None
+    replacement_attempt: int = 0
+    original_limit_price: Decimal | None = None
     _exemption_proof: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -135,7 +138,13 @@ class MatcherOrder:
             raise ValueError("filled_qty and remaining_qty must be non-negative")
         if self.filled_qty + self.remaining_qty + self.competing_reconciled_deduction_qty > self.original_qty:
             raise ValueError("filled + remaining + competing_deduction exceeds original_qty")
+        if self.replacement_attempt < 0:
+            raise ValueError("replacement_attempt must be non-negative")
+        if self.replaces_order_id is not None and self.replacement_attempt == 0:
+            self.replacement_attempt = 1
         self.limit_price = self.limit_price.quantize(_CENT, rounding=ROUND_HALF_UP)
+        if self.original_limit_price is not None:
+            self.original_limit_price = self.original_limit_price.quantize(_CENT, rounding=ROUND_HALF_UP)
 
     @property
     def is_complete(self) -> bool:
