@@ -944,8 +944,130 @@ def test_legacy_six_rule_parity_covers_chinese_fallback_and_case_insensitive_pat
     src.write_text(
         'UNC = r"\\\\WSL$\\Ubuntu\\data"\n'
         'LOCAL = r"c:\\users\\demo\\file.txt"\n'
-        'NOTE = "分钟行情缺失时降级为日频计算"\n',
+        'NOTE = "分钟行情缺失时降级为日频计算"\n'
+        "def run():\n    try:\n        work()\n    except Exception:\n        return [];\n",
         encoding="utf-8",
     )
-    rule_ids = {f.rule_id for f in scanner.scan_files([src], rules=rules, root=tmp_path)}
-    assert {"ARCH-WSL-001", "CONFIG-HARDCODE-001", "TRADING-FALLBACK-001"} <= rule_ids
+    cfg = tmp_path / "config" / "service.yml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        'token: "abcdefgh"\n'
+        'path: "\\\\wsl$\\Ubuntu\\data"\n'
+        'mode: "# 降级到日频"\n',
+        encoding="utf-8",
+    )
+    py_ids = {f.rule_id for f in scanner.scan_files([src], rules=rules, root=tmp_path)}
+    cfg_ids = {f.rule_id for f in scanner.scan_files([cfg], rules=rules, root=tmp_path)}
+    assert {"ARCH-WSL-001", "CONFIG-HARDCODE-001", "TRADING-FALLBACK-001", "ERR-FALLBACK-001"} <= py_ids
+    assert {"ARCH-WSL-001", "CONFIG-HARDCODE-001", "TRADING-FALLBACK-001"} <= cfg_ids
+
+
+def test_diff_base_legacy_and_content_baselines_block_replacement_and_duplicates(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+
+    scanner = _load_module()
+    rules = scanner.compile_rules(scanner.load_catalog(CATALOG_PATH))
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True, encoding="utf-8")
+
+    git("init")
+    git("config", "user.email", "ci@example.com")
+    git("config", "user.name", "CI")
+    src = tmp_path / "backend" / "services" / "guarded.py"
+    src.parent.mkdir(parents=True)
+    base_code = 'TOKEN = "abcdefgh"\ndef run():\n    try:\n        work()\n    except Exception:\n        return []\n'
+    src.write_text(base_code, encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "base")
+    base_sha = git("rev-parse", "HEAD").strip()
+
+    # Build BOTH a legacy baseline (no content_fingerprint) and a content-aware baseline.
+    base_findings = scanner.scan_files([src], rules=rules, root=tmp_path)
+    modern_bl = tmp_path / "modern_baseline.json"
+    scanner.write_json(modern_bl, findings=base_findings, files_scanned=1, mode="baseline")
+    legacy_bl = tmp_path / "legacy_baseline.json"
+    legacy_payload = json.loads(modern_bl.read_text(encoding="utf-8"))
+    for item in legacy_payload["findings"]:
+        item.pop("content_fingerprint", None)
+    legacy_bl.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    def run_cli(bl_path: Path) -> int:
+        monkeypatch.setattr(
+            sys, "argv",
+            ["aistock_guardrail_scan.py", "backend/services/guarded.py", "--catalog", str(CATALOG_PATH),
+             "--diff-base", base_sha, "--baseline-json", str(bl_path), "--fail-new-only", "--fail-on-severity", "P1"],
+        )
+        return scanner.main()
+
+    # 1) Legacy baseline: in-place replacement (return [] -> return True) MUST block.
+    src.write_text(base_code.replace("return []", "return True"), encoding="utf-8")
+    assert run_cli(legacy_bl) == 1
+
+    # 2) Duplicate appended below original -> MUST block for BOTH modern and legacy baselines.
+    src.write_text(base_code + 'TOKEN = "abcdefgh"\n', encoding="utf-8")
+    assert run_cli(modern_bl) == 1
+    assert run_cli(legacy_bl) == 1
+
+    # 3) Duplicate prepended above original (shifting original down) -> MUST block for BOTH baselines.
+    src.write_text('TOKEN = "abcdefgh"\n' + base_code, encoding="utf-8")
+    assert run_cli(modern_bl) == 1
+    assert run_cli(legacy_bl) == 1
+
+    # 4) Pure comment shift above untouched original -> MUST pass for BOTH baselines.
+    src.write_text("# comment\n" * 5 + base_code, encoding="utf-8")
+    assert run_cli(modern_bl) == 0
+    assert run_cli(legacy_bl) == 0
+
+
+def test_diff_base_handles_unicode_quoted_paths_empty_additions_and_pure_renames(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+
+    scanner = _load_module()
+    # Direct parser check: quoted UTF-8 path following an ASCII file must not drop or bleed hunks.
+    diff_text = (
+        "diff --git a/backend/a.py b/backend/a.py\n--- a/backend/a.py\n+++ b/backend/a.py\n@@ -1,0 +2,1 @@\n+x = 1\n"
+        'diff --git "a/backend/\\347\\255\\226\\347\\225\\245.py" "b/backend/\\347\\255\\226\\347\\225\\245.py"\n'
+        '--- /dev/null\n+++ "b/backend/\\347\\255\\226\\347\\225\\245.py"\n@@ -0,0 +1,1 @@\n+token = "abcdefgh"\n'
+    )
+    changed, new_files = scanner._parse_diff_changed_lines(diff_text)
+    assert changed == {"backend/a.py": {2}, "backend/策略.py": {1}}
+    assert new_files == {"backend/策略.py"}
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True, encoding="utf-8")
+
+    git("init")
+    git("config", "user.email", "ci@example.com")
+    git("config", "user.name", "CI")
+    clean = tmp_path / "backend" / "services" / "clean.py"
+    clean.parent.mkdir(parents=True)
+    clean.write_text("VALUE = 1\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "base")
+    base_sha = git("rev-parse", "HEAD").strip()
+    monkeypatch.chdir(tmp_path)
+
+    def run_for(*rel_paths: str) -> int:
+        monkeypatch.setattr(
+            sys, "argv",
+            ["aistock_guardrail_scan.py", *rel_paths, "--catalog", str(CATALOG_PATH),
+             "--diff-base", base_sha, "--fail-on-severity", "P1"],
+        )
+        return scanner.main()
+
+    # Tracked Unicode file + empty root file + pure rename to root + untracked Unicode file.
+    tracked_uni = tmp_path / "backend" / "策略.py"
+    tracked_uni.write_text('token = "abcdefgh"\n', encoding="utf-8")
+    empty_root = tmp_path / "scratch.py"
+    empty_root.write_text("", encoding="utf-8")
+    git("add", "backend/策略.py", "scratch.py")
+    git("mv", "backend/services/clean.py", "renamed_root.py")
+    git("commit", "-m", "edge cases")
+    untracked_uni = tmp_path / "backend" / "未跟踪.py"
+    untracked_uni.write_text('token = "abcdefgh"\n', encoding="utf-8")
+
+    assert run_for("backend/策略.py") == 1
+    assert run_for("backend/未跟踪.py") == 1
+    assert run_for("scratch.py") == 1
+    assert run_for("renamed_root.py") == 1

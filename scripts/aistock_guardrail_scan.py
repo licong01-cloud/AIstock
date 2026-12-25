@@ -23,6 +23,27 @@ if str(REPO_ROOT) not in sys.path:
 
 DEFAULT_CATALOG = Path("docs/standards/aistock_development_standard_v1.5_20260523.yaml")
 SEVERITY_RANK = {"P3": 1, "P2": 2, "P1": 3, "P0": 4, "NONE": 99}
+LEGACY_HIGH_SUFFIX_GLOBS = (
+    "**/*.py",
+    "**/*.ts",
+    "**/*.tsx",
+    "**/*.js",
+    "**/*.jsx",
+    "**/*.yaml",
+    "**/*.yml",
+    "**/*.json",
+    "**/*.sql",
+    "**/*.ps1",
+    "**/*.sh",
+)
+LEGACY_HIGH_PARITY_EXCLUDES = (
+    "backend/tests/**",
+    "backend/**/tests/**",
+    "tests/**",
+    "docs/**",
+    ".codex/**",
+    "scripts/aistock_guardrail_scan.py",
+)
 
 
 @dataclass(frozen=True)
@@ -67,6 +88,7 @@ class Finding:
             "effect": self.effect,
             "file": self.file,
             "line": self.line,
+            "end_line": self.end_line if self.end_line >= self.line else self.line,
             "message": self.message,
             "remediation": self.remediation,
             "baseline_policy": self.baseline_policy,
@@ -81,6 +103,7 @@ class BaselineIndex:
     exact_counts: dict[str, int]
     content_counts: dict[str, int]
     exact_to_content: dict[str, tuple[str, ...]]
+    legacy_exact_counts: dict[str, int]
 
 
 def load_catalog(path: Path) -> dict[str, Any]:
@@ -119,14 +142,46 @@ def compile_rules(catalog: dict[str, Any]) -> list[CompiledRule]:
         regex_flags = re.MULTILINE | (
             re.IGNORECASE if rule_id in {"ARCH-WSL-001", "CONFIG-HARDCODE-001"} else 0
         )
-        if rule_id == "TRADING-FALLBACK-001":
-            # Keep full parity with legacy verify-aistock-feature Chinese trading-fallback check.
+        # Preserve legacy verify-aistock-feature HIGH blocking coverage across non-test code/config suffixes.
+        if rule_id == "ARCH-WSL-001":
+            checker_options["parity_patterns"] = (
+                re.compile(r"(?i)\\{2}w[s]l(?:\$|\.localhost)", re.MULTILINE),
+            )
+            checker_options["parity_include_globs"] = LEGACY_HIGH_SUFFIX_GLOBS
+            checker_options["parity_exclude_globs"] = LEGACY_HIGH_PARITY_EXCLUDES
+        elif rule_id == "CONFIG-HARDCODE-001":
             checker_options["parity_patterns"] = (
                 re.compile(
-                    r"(?i)(?:[降]级.{0,100}(?:d[a]ily|[日]频|tw[a]p|def[a]ult|[默]认)|(?:f[a]llback|downgr[a]de).{0,100}(?:[日]频|[默]认))",
+                    r"(?i)(p[a]ssword|p[a]sswd|s[e]cret|a[p]i[_-]?key|t[o]ken)\s*[:=]\s*['\"][^'\"]{8,}",
                     re.MULTILINE,
                 ),
             )
+            checker_options["parity_include_globs"] = LEGACY_HIGH_SUFFIX_GLOBS
+            checker_options["parity_exclude_globs"] = LEGACY_HIGH_PARITY_EXCLUDES
+        elif rule_id in {"ERR-FALLBACK-001", "DEBUG-FAILFAST-001"}:
+            checker_options["parity_patterns"] = (
+                re.compile(
+                    r"ex[c]ept\s+Exception[^\n]*:\s*(?:\n\s*){0,4}re[t]urn\s+(?:\[\]|\{\}|None|True|False|0)(?=\s|;|#|$)",
+                    re.MULTILINE,
+                ),
+            )
+            if rule_id == "ERR-FALLBACK-001":
+                checker_options["parity_include_globs"] = ("**/*.py",)
+                checker_options["parity_exclude_globs"] = (
+                    *LEGACY_HIGH_PARITY_EXCLUDES,
+                    "debug_tools/**",
+                    "scripts/**/*debug*.py",
+                    "scripts/**/*diagnos*.py",
+                )
+        elif rule_id == "TRADING-FALLBACK-001":
+            checker_options["parity_patterns"] = (
+                re.compile(
+                    r"(?i)(?:[降]级.{0,100}(?:d[a]ily|[日]频|tw[a]p|def[a]ult|[默]认)|(?:f[a]llback|downgr[a]de).{0,100}(?:d[a]ily|[日]频|tw[a]p|def[a]ult|[默]认))",
+                    re.MULTILINE,
+                ),
+            )
+            checker_options["parity_include_globs"] = LEGACY_HIGH_SUFFIX_GLOBS
+            checker_options["parity_exclude_globs"] = LEGACY_HIGH_PARITY_EXCLUDES
         if checker_type == "regex_and_python_loop_contains":
             checker_options["loop_patterns"] = tuple(
                 re.compile(pattern, re.MULTILINE) for pattern in _as_tuple(checker.get("loop_patterns"))
@@ -192,6 +247,38 @@ def _git_output(args: list[str], root: Path) -> str:
         errors="replace",
         stderr=subprocess.DEVNULL,
     )
+
+
+def _git_output_bytes(args: list[str], root: Path) -> bytes:
+    return subprocess.check_output(
+        args,
+        cwd=root,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _unquote_git_path(raw: str) -> str:
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        inner = raw[1:-1]
+        buf = bytearray()
+        i = 0
+        escapes = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if nxt in escapes:
+                    buf.append(escapes[nxt])
+                    i += 2
+                    continue
+                if i + 3 < len(inner) and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                    buf.append(int(inner[i + 1 : i + 4], 8))
+                    i += 4
+                    continue
+            buf.extend(ch.encode("utf-8"))
+            i += 1
+        return buf.decode("utf-8", errors="replace")
+    return raw
 
 
 def git_tracked_files(root: Path, roots: Iterable[str]) -> list[Path]:
@@ -345,40 +432,48 @@ def _resource_timeout_lines(text: str) -> set[int] | None:
     return lines
 
 
-def scan_files(files: Iterable[Path], rules: Iterable[CompiledRule], root: Path) -> list[Finding]:
+def _scan_text_with_rules(
+    path_key: str,
+    suffix: str,
+    text: str,
+    rules: Iterable[CompiledRule],
+) -> list[Finding]:
     findings: list[Finding] = []
-    for file_path in files:
-        path_key = _path_key(file_path, root)
-        text: str | None = None
-        lines: list[str] | None = None
-        for rule in rules:
-            if not _matches(path_key, rule.include_globs) or _matches(path_key, rule.exclude_globs):
-                continue
-            if rule.checker_type == "path_regex":
+    lines = text.splitlines()
+    for rule in rules:
+        in_primary = _matches(path_key, rule.include_globs) and not _matches(path_key, rule.exclude_globs)
+        parity_patterns = rule.checker_options.get("parity_patterns") or ()
+        parity_includes = rule.checker_options.get("parity_include_globs") or ()
+        parity_excludes = rule.checker_options.get("parity_exclude_globs") or ()
+        in_parity = bool(parity_patterns) and (
+            in_primary
+            or (bool(parity_includes) and _matches(path_key, parity_includes) and not _matches(path_key, parity_excludes))
+        )
+        if not in_primary and not in_parity:
+            continue
+        if rule.checker_type == "path_regex":
+            if in_primary:
                 for pattern in rule.patterns:
                     if pattern.search(path_key):
                         findings.append(_rule_finding(rule, path_key, 1, snippet="", end_line=1))
-                continue
-            if text is None:
-                text = file_path.read_text(encoding="utf-8", errors="ignore")
-                lines = text.splitlines()
-            assert lines is not None
-            if rule.rule_id == "RESOURCE-TIMEOUT-001" and rule.checker_type == "regex" and file_path.suffix == ".py":
-                resource_lines = _resource_timeout_lines(text)
-                if resource_lines is not None:
-                    findings.extend(
-                        _rule_finding(
-                            rule,
-                            path_key,
-                            line,
-                            snippet=lines[line - 1] if 1 <= line <= len(lines) else "",
-                            end_line=line,
-                        )
-                        for line in sorted(resource_lines)
+            continue
+        if in_primary and rule.rule_id == "RESOURCE-TIMEOUT-001" and rule.checker_type == "regex" and suffix == ".py":
+            resource_lines = _resource_timeout_lines(text)
+            if resource_lines is not None:
+                findings.extend(
+                    _rule_finding(
+                        rule,
+                        path_key,
+                        line,
+                        snippet=lines[line - 1] if 1 <= line <= len(lines) else "",
+                        end_line=line,
                     )
-                    continue
-            if rule.checker_type in {"regex", "regex_and_python_loop_contains"}:
-                matched_lines: set[int] = set()
+                    for line in sorted(resource_lines)
+                )
+                continue
+        if rule.checker_type in {"regex", "regex_and_python_loop_contains"}:
+            matched_lines: set[int] = set()
+            if in_primary:
                 for pattern in rule.patterns:
                     for match in pattern.finditer(text):
                         line = text.count("\n", 0, match.start()) + 1
@@ -387,7 +482,8 @@ def scan_files(files: Iterable[Path], rules: Iterable[CompiledRule], root: Path)
                         snippet = "\n".join(lines[line - 1 : end_line]) if 1 <= line <= len(lines) else trimmed
                         matched_lines.add(line)
                         findings.append(_rule_finding(rule, path_key, line, snippet=snippet, end_line=end_line))
-                for parity_pattern in rule.checker_options.get("parity_patterns") or ():
+            if in_parity:
+                for parity_pattern in parity_patterns:
                     for match in parity_pattern.finditer(text):
                         line = text.count("\n", 0, match.start()) + 1
                         if line in matched_lines:
@@ -397,72 +493,111 @@ def scan_files(files: Iterable[Path], rules: Iterable[CompiledRule], root: Path)
                         snippet = "\n".join(lines[line - 1 : end_line]) if 1 <= line <= len(lines) else trimmed
                         matched_lines.add(line)
                         findings.append(_rule_finding(rule, path_key, line, snippet=snippet, end_line=end_line))
-            if rule.checker_type == "regex_and_python_loop_contains":
-                max_following_lines = int(rule.checker_options.get("max_following_lines") or 8)
-                loop_patterns = rule.checker_options.get("loop_patterns") or ()
-                for index, line_text in enumerate(lines):
-                    stripped = line_text.lstrip(" \t")
-                    if not stripped.startswith("for "):
+        if in_primary and rule.checker_type == "regex_and_python_loop_contains":
+            max_following_lines = int(rule.checker_options.get("max_following_lines") or 8)
+            loop_patterns = rule.checker_options.get("loop_patterns") or ()
+            for index, line_text in enumerate(lines):
+                stripped = line_text.lstrip(" \t")
+                if not stripped.startswith("for "):
+                    continue
+                loop_indent = _indent_width(line_text)
+                end = min(len(lines), index + max_following_lines + 2)
+                for inner_index in range(index + 1, end):
+                    inner_line = lines[inner_index]
+                    if not inner_line.strip():
                         continue
-                    loop_indent = _indent_width(line_text)
-                    end = min(len(lines), index + max_following_lines + 2)
-                    for inner_index in range(index + 1, end):
-                        inner_line = lines[inner_index]
-                        if not inner_line.strip():
-                            continue
-                        if _indent_width(inner_line) <= loop_indent:
-                            break
-                        if any(pattern.search(inner_line) for pattern in loop_patterns):
-                            line = inner_index + 1
-                            findings.append(_rule_finding(rule, path_key, line, snippet=inner_line, end_line=line))
-                            break
+                    if _indent_width(inner_line) <= loop_indent:
+                        break
+                    if any(pattern.search(inner_line) for pattern in loop_patterns):
+                        line = inner_index + 1
+                        findings.append(_rule_finding(rule, path_key, line, snippet=inner_line, end_line=line))
+                        break
+    return findings
+
+
+def scan_files(files: Iterable[Path], rules: Iterable[CompiledRule], root: Path) -> list[Finding]:
+    compiled_rules = list(rules)
+    findings: list[Finding] = []
+    for file_path in files:
+        path_key = _path_key(file_path, root)
+        needs_text = False
+        for rule in compiled_rules:
+            in_primary = _matches(path_key, rule.include_globs) and not _matches(path_key, rule.exclude_globs)
+            parity_patterns = rule.checker_options.get("parity_patterns") or ()
+            parity_includes = rule.checker_options.get("parity_include_globs") or ()
+            parity_excludes = rule.checker_options.get("parity_exclude_globs") or ()
+            in_parity = bool(parity_patterns) and (
+                in_primary
+                or (bool(parity_includes) and _matches(path_key, parity_includes) and not _matches(path_key, parity_excludes))
+            )
+            if not in_primary and not in_parity:
+                continue
+            if rule.checker_type == "path_regex":
+                if in_primary:
+                    for pattern in rule.patterns:
+                        if pattern.search(path_key):
+                            findings.append(_rule_finding(rule, path_key, 1, snippet="", end_line=1))
+                continue
+            needs_text = True
+        if needs_text:
+            text = file_path.read_text(encoding="utf-8", errors="ignore")
+            text_rules = [rule for rule in compiled_rules if rule.checker_type != "path_regex"]
+            findings.extend(_scan_text_with_rules(path_key, file_path.suffix.lower(), text, text_rules))
+    return findings
+
+
+def _scan_ci_workflow_text_findings(path_key: str, text: str) -> list[Finding]:
+    from scripts.ci_workflow_policy_scan import scan_workflow_text
+
+    if not path_key.startswith(".github/workflows/"):
+        return []
+    findings: list[Finding] = []
+    for item in scan_workflow_text(text, path_key):
+        database_violation = any(
+            token in item["reason"]
+            for token in ("database", "postgres", "timescale", "services", "container")
+        )
+        rule_id = "CI-DATABASE-SAFETY-001" if database_violation else "CI-ENVIRONMENT-PARITY-001"
+        title = (
+            "CI workflow must not create an independent database service"
+            if database_violation
+            else "CI workflow must use prebuilt Windows tooling without installation"
+        )
+        remediation = (
+            "Route database validation to the existing DEV database; do not declare services or start a database container."
+            if database_violation
+            else "Use the prebuilt Windows AIstock-CI runner and remove setup or dependency installation commands."
+        )
+        fingerprint = hashlib.sha256(
+            f"{rule_id}:{path_key}:{item['line']}".encode("utf-8")
+        ).hexdigest()[:16]
+        findings.append(
+            Finding(
+                rule_id=rule_id,
+                title=title,
+                severity="P0",
+                category="ci_workflow",
+                file=path_key,
+                line=int(item["line"]),
+                message=item["reason"],
+                remediation=remediation,
+                baseline_policy="block_new_only",
+                fingerprint=fingerprint,
+                content_fingerprint=_content_fingerprint(rule_id, path_key, item["text"]),
+                end_line=int(item["line"]),
+            )
+        )
     return findings
 
 
 def scan_ci_workflow_policy(files: Iterable[Path], root: Path) -> list[Finding]:
     """Adapt the stdlib workflow denylist into normal guardrail findings."""
-    from scripts.ci_workflow_policy_scan import scan_workflow_text
-
     findings: list[Finding] = []
     for file_path in files:
         path_key = _path_key(file_path, root)
         if not path_key.startswith(".github/workflows/"):
             continue
-        for item in scan_workflow_text(file_path.read_text(encoding="utf-8", errors="ignore"), path_key):
-            database_violation = any(
-                token in item["reason"]
-                for token in ("database", "postgres", "timescale", "services", "container")
-            )
-            rule_id = "CI-DATABASE-SAFETY-001" if database_violation else "CI-ENVIRONMENT-PARITY-001"
-            title = (
-                "CI workflow must not create an independent database service"
-                if database_violation
-                else "CI workflow must use prebuilt Windows tooling without installation"
-            )
-            remediation = (
-                "Route database validation to the existing DEV database; do not declare services or start a database container."
-                if database_violation
-                else "Use the prebuilt Windows AIstock-CI runner and remove setup or dependency installation commands."
-            )
-            fingerprint = hashlib.sha256(
-                f"{rule_id}:{path_key}:{item['line']}".encode("utf-8")
-            ).hexdigest()[:16]
-            findings.append(
-                Finding(
-                    rule_id=rule_id,
-                    title=title,
-                    severity="P0",
-                    category="ci_workflow",
-                    file=path_key,
-                    line=int(item["line"]),
-                    message=item["reason"],
-                    remediation=remediation,
-                    baseline_policy="block_new_only",
-                    fingerprint=fingerprint,
-                    content_fingerprint=_content_fingerprint(rule_id, path_key, item["text"]),
-                    end_line=int(item["line"]),
-                )
-            )
+        findings.extend(_scan_ci_workflow_text_findings(path_key, file_path.read_text(encoding="utf-8", errors="ignore")))
     return findings
 
 
@@ -534,8 +669,46 @@ def _untracked_file_keys(root: Path, paths: Iterable[Path]) -> set[str]:
     keys = [_path_key(path, root) for path in paths]
     if not keys:
         return set()
-    output = _git_output(["git", "ls-files", "--others", "--exclude-standard", "--", *keys], root)
-    return {line.strip().replace("\\", "/") for line in output.splitlines() if line.strip()}
+    raw = _git_output_bytes(["git", "ls-files", "-z", "--others", "--exclude-standard", "--", *keys], root)
+    return {
+        chunk.decode("utf-8", errors="replace").replace("\\", "/")
+        for chunk in raw.split(b"\0")
+        if chunk
+    }
+
+
+def _git_added_or_renamed_files(
+    root: Path,
+    paths: Iterable[Path],
+    *,
+    staged: bool,
+    diff_base: str | None = None,
+) -> set[str]:
+    keys = [_path_key(path, root) for path in paths]
+    if not keys:
+        return set()
+    args = ["git", "diff", "--name-status", "-z", "--diff-filter=ARC"]
+    if staged:
+        args.append("--cached")
+    elif diff_base:
+        args.append(diff_base)
+    args.append("--")
+    args.extend(keys)
+    raw = _git_output_bytes(args, root)
+    tokens = [chunk.decode("utf-8", errors="replace").replace("\\", "/") for chunk in raw.split(b"\0") if chunk]
+    result: set[str] = set()
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx]
+        if status.startswith(("R", "C")) and idx + 2 < len(tokens):
+            result.add(tokens[idx + 2])
+            idx += 3
+        elif status.startswith("A") and idx + 1 < len(tokens):
+            result.add(tokens[idx + 1])
+            idx += 2
+        else:
+            idx += 2
+    return result
 
 
 def _parse_diff_changed_lines(output: str) -> tuple[dict[str, set[int]], set[str]]:
@@ -545,11 +718,22 @@ def _parse_diff_changed_lines(output: str) -> tuple[dict[str, set[int]], set[str
     pending_new_file = False
     new_line = 0
     for raw_line in output.splitlines():
+        if raw_line.startswith("diff --git "):
+            current_file = None
+            pending_new_file = False
+            continue
         if raw_line.startswith("--- "):
             pending_new_file = raw_line == "--- /dev/null"
             continue
-        if raw_line.startswith("+++ b/"):
-            current_file = raw_line[6:]
+        if raw_line.startswith("+++ "):
+            target = _unquote_git_path(raw_line[4:])
+            if target == "/dev/null":
+                current_file = None
+                pending_new_file = False
+                continue
+            if target.startswith("b/"):
+                target = target[2:]
+            current_file = target.replace("\\", "/")
             changed.setdefault(current_file, set())
             if pending_new_file:
                 new_files.add(current_file)
@@ -605,7 +789,7 @@ def _diff_scope(
     path_list = list(paths)
     if not path_list:
         return {}, set()
-    args = ["git", "diff", "--unified=0"]
+    args = ["git", "-c", "core.quotepath=false", "diff", "--unified=0"]
     if staged:
         args.append("--cached")
     elif diff_base:
@@ -614,9 +798,28 @@ def _diff_scope(
     args.extend(_path_key(path, root) for path in path_list)
     changed, new_files = _parse_diff_changed_lines(_git_output(args, root))
     full_files = set(new_files)
+    full_files.update(_git_added_or_renamed_files(root, path_list, staged=staged, diff_base=diff_base))
     if not staged:
         full_files.update(_untracked_file_keys(root, path_list))
     return changed, full_files
+
+
+def _finding_matches_diff_scope(
+    finding: Finding,
+    changed_lines_by_file: dict[str, set[int]],
+    full_files: set[str],
+    *,
+    strict_empty: bool,
+) -> bool:
+    if finding.file in full_files:
+        return True
+    changed_lines = changed_lines_by_file.get(finding.file)
+    if changed_lines is None:
+        return False
+    if not changed_lines:
+        return not strict_empty
+    end_line = finding.end_line if finding.end_line >= finding.line else finding.line
+    return any(ln in changed_lines for ln in range(finding.line, end_line + 1))
 
 
 def filter_findings_to_changed_lines(
@@ -629,27 +832,38 @@ def filter_findings_to_changed_lines(
     full = full_files or set()
     if not strict_empty and not changed_lines_by_file and not full:
         return findings
-    filtered: list[Finding] = []
-    for finding in findings:
-        if finding.file in full:
-            filtered.append(finding)
+    return [
+        finding
+        for finding in findings
+        if _finding_matches_diff_scope(finding, changed_lines_by_file, full, strict_empty=strict_empty)
+    ]
+
+
+def _verified_base_content_counts(
+    root: Path,
+    compare_ref: str,
+    file_keys: Iterable[str],
+    rules: Iterable[CompiledRule],
+) -> dict[str, int]:
+    """Scan base revision content for files with legacy line-only baseline entries."""
+    compiled_rules = list(rules)
+    counts: dict[str, int] = {}
+    for path_key in sorted(set(file_keys)):
+        try:
+            base_text = _git_output(["git", "show", f"{compare_ref}:{path_key}"], root)
+        except subprocess.CalledProcessError:
             continue
-        changed_lines = changed_lines_by_file.get(finding.file)
-        if changed_lines is None:
-            continue
-        if not changed_lines:
-            if not strict_empty:
-                filtered.append(finding)
-            continue
-        end_line = finding.end_line if finding.end_line >= finding.line else finding.line
-        if any(ln in changed_lines for ln in range(finding.line, end_line + 1)):
-            filtered.append(finding)
-    return filtered
+        base_findings = _scan_text_with_rules(path_key, Path(path_key).suffix.lower(), base_text, compiled_rules)
+        base_findings.extend(_scan_ci_workflow_text_findings(path_key, base_text))
+        for item in base_findings:
+            if item.content_fingerprint:
+                counts[item.content_fingerprint] = counts.get(item.content_fingerprint, 0) + 1
+    return counts
 
 
 def load_baseline_index(path: Path | None) -> BaselineIndex:
     if path is None or not path.exists():
-        return BaselineIndex(exact_counts={}, content_counts={}, exact_to_content={})
+        return BaselineIndex(exact_counts={}, content_counts={}, exact_to_content={}, legacy_exact_counts={})
     payload = json.loads(path.read_text(encoding="utf-8"))
     findings = payload.get("findings") if isinstance(payload, dict) else None
     if not isinstance(findings, list):
@@ -657,6 +871,7 @@ def load_baseline_index(path: Path | None) -> BaselineIndex:
     exact_counts: dict[str, int] = {}
     content_counts: dict[str, int] = {}
     exact_to_content_lists: dict[str, list[str]] = {}
+    legacy_exact_counts: dict[str, int] = {}
     for finding in findings:
         if not isinstance(finding, dict):
             continue
@@ -666,12 +881,15 @@ def load_baseline_index(path: Path | None) -> BaselineIndex:
             exact_counts[fp] = exact_counts.get(fp, 0) + 1
             if cf:
                 exact_to_content_lists.setdefault(fp, []).append(cf)
+            else:
+                legacy_exact_counts[fp] = legacy_exact_counts.get(fp, 0) + 1
         if cf:
             content_counts[cf] = content_counts.get(cf, 0) + 1
     return BaselineIndex(
         exact_counts=exact_counts,
         content_counts=content_counts,
         exact_to_content={k: tuple(v) for k, v in exact_to_content_lists.items()},
+        legacy_exact_counts=legacy_exact_counts,
     )
 
 
@@ -701,6 +919,9 @@ def _with_baseline_status(finding: Finding, status: str) -> Finding:
 def apply_baseline_status(
     findings: list[Finding],
     baseline_fingerprints: set[str] | frozenset[str] | BaselineIndex,
+    *,
+    changed_indices: set[int] | None = None,
+    verified_legacy_content_counts: dict[str, int] | None = None,
 ) -> list[Finding]:
     if isinstance(baseline_fingerprints, (set, frozenset)):
         if not baseline_fingerprints:
@@ -719,33 +940,62 @@ def apply_baseline_status(
     rem_exact = dict(baseline_fingerprints.exact_counts)
     rem_content = dict(baseline_fingerprints.content_counts)
     rem_exact_to_content = {k: list(v) for k, v in baseline_fingerprints.exact_to_content.items()}
+    rem_legacy_exact = dict(baseline_fingerprints.legacy_exact_counts)
+    rem_verified_legacy = (
+        dict(verified_legacy_content_counts) if verified_legacy_content_counts is not None else None
+    )
     statuses = ["new"] * len(findings)
 
-    # Pass 1: exact line fingerprint matches consume baseline budget first.
-    for index, finding in enumerate(findings):
-        fp = finding.fingerprint
-        if rem_exact.get(fp, 0) <= 0:
-            continue
-        known_cfs = rem_exact_to_content.get(fp)
-        if known_cfs:
-            if finding.content_fingerprint and finding.content_fingerprint in known_cfs:
-                known_cfs.remove(finding.content_fingerprint)
-                rem_exact[fp] -= 1
-                if rem_content.get(finding.content_fingerprint, 0) > 0:
-                    rem_content[finding.content_fingerprint] -= 1
-                statuses[index] = "baseline"
-            continue
-        rem_exact[fp] -= 1
-        statuses[index] = "baseline"
-
-    # Pass 2: content-anchored multiset match tolerates pure line-number drift.
-    for index, finding in enumerate(findings):
-        if statuses[index] == "baseline":
-            continue
-        cf = finding.content_fingerprint
-        if cf and rem_content.get(cf, 0) > 0:
-            rem_content[cf] -= 1
+    def _classify_group(indices: list[int], *, is_changed_group: bool) -> None:
+        # Pass 1: exact line fingerprint matches consume baseline budget first.
+        for index in indices:
+            finding = findings[index]
+            fp = finding.fingerprint
+            cf = finding.content_fingerprint
+            if rem_exact.get(fp, 0) <= 0:
+                continue
+            known_cfs = rem_exact_to_content.get(fp)
+            if known_cfs:
+                if cf and cf in known_cfs:
+                    known_cfs.remove(cf)
+                    rem_exact[fp] -= 1
+                    if rem_content.get(cf, 0) > 0:
+                        rem_content[cf] -= 1
+                    statuses[index] = "baseline"
+                    continue
+            if rem_legacy_exact.get(fp, 0) <= 0:
+                continue
+            if is_changed_group and rem_verified_legacy is not None:
+                # Never exempt a changed finding via a legacy line-only entry without verified base content.
+                if not cf or rem_verified_legacy.get(cf, 0) <= 0:
+                    continue
+                rem_verified_legacy[cf] -= 1
+            elif not is_changed_group and rem_verified_legacy is not None and cf and rem_verified_legacy.get(cf, 0) > 0:
+                rem_verified_legacy[cf] -= 1
+            rem_legacy_exact[fp] -= 1
+            rem_exact[fp] -= 1
             statuses[index] = "baseline"
+
+        # Pass 2: content-anchored multiset match tolerates pure line-number drift.
+        for index in indices:
+            if statuses[index] == "baseline":
+                continue
+            cf = findings[index].content_fingerprint
+            if cf and rem_content.get(cf, 0) > 0:
+                rem_content[cf] -= 1
+                statuses[index] = "baseline"
+            elif not is_changed_group and rem_verified_legacy is not None and cf and rem_verified_legacy.get(cf, 0) > 0:
+                # Reserve verified base content slots for untouched shifted legacy occurrences before changed lines run.
+                rem_verified_legacy[cf] -= 1
+                statuses[index] = "baseline"
+
+    if changed_indices is not None:
+        unchanged_group = [i for i in range(len(findings)) if i not in changed_indices]
+        changed_group = [i for i in range(len(findings)) if i in changed_indices]
+        _classify_group(unchanged_group, is_changed_group=False)
+        _classify_group(changed_group, is_changed_group=True)
+    else:
+        _classify_group(list(range(len(findings))), is_changed_group=False)
 
     return [_with_baseline_status(finding, statuses[index]) for index, finding in enumerate(findings)]
 
@@ -1061,29 +1311,56 @@ def main() -> int:
     files = iter_files(candidate_paths, root=root, suffixes=suffixes, skip_parts=skip_parts)
     findings = scan_files(files, rules=rules, root=root)
     findings.extend(scan_ci_workflow_policy(files, root))
-    if args.changed_only or args.staged_only:
-        changed_lines, full_files = _diff_scope(root, files, staged=args.staged_only)
-        findings = filter_findings_to_changed_lines(findings, changed_lines, full_files=full_files)
-    elif args.diff_base:
-        compare_ref = _resolve_diff_base(root, args.diff_base)
-        changed_lines, full_files = _diff_scope(root, files, staged=False, diff_base=compare_ref)
-        findings = filter_findings_to_changed_lines(
-            findings,
-            changed_lines,
-            full_files=full_files,
-            strict_empty=True,
-        )
-    findings.extend(
-        scan_standard_digest_consistency(
-            files,
-            root=root,
-            catalog=catalog,
-            catalog_path=root / args.catalog,
-        )
-    )
+
     baseline_path = root / args.baseline_json if args.baseline_json else None
     baseline_index = load_baseline_index(baseline_path)
-    findings = apply_baseline_status(findings, baseline_index)
+
+    diff_mode = bool(args.changed_only or args.staged_only or args.diff_base)
+    if diff_mode:
+        if args.diff_base:
+            compare_ref = _resolve_diff_base(root, args.diff_base)
+            changed_lines, full_files = _diff_scope(root, files, staged=False, diff_base=compare_ref)
+            strict_empty = True
+        else:
+            compare_ref = "HEAD"
+            changed_lines, full_files = _diff_scope(root, files, staged=args.staged_only)
+            strict_empty = False
+        if not strict_empty and not changed_lines and not full_files:
+            changed_indices = set(range(len(findings)))
+        else:
+            changed_indices = {
+                idx
+                for idx, finding in enumerate(findings)
+                if _finding_matches_diff_scope(finding, changed_lines, full_files, strict_empty=strict_empty)
+            }
+        legacy_files = {
+            findings[idx].file
+            for idx in changed_indices
+            if baseline_index.legacy_exact_counts.get(findings[idx].fingerprint, 0) > 0
+        }
+        verified_legacy = (
+            _verified_base_content_counts(root, compare_ref, legacy_files, rules)
+            if legacy_files
+            else ({} if baseline_index.legacy_exact_counts else None)
+        )
+        findings = apply_baseline_status(
+            findings,
+            baseline_index,
+            changed_indices=changed_indices,
+            verified_legacy_content_counts=verified_legacy,
+        )
+        findings = [finding for idx, finding in enumerate(findings) if idx in changed_indices]
+    else:
+        findings = apply_baseline_status(findings, baseline_index)
+
+    digest_findings = scan_standard_digest_consistency(
+        files,
+        root=root,
+        catalog=catalog,
+        catalog_path=root / args.catalog,
+    )
+    if digest_findings:
+        findings.extend(apply_baseline_status(digest_findings, baseline_index))
     blocked = blocking_findings(findings, args.fail_on_severity, fail_new_only=args.fail_new_only)
 
     if args.output_json:
