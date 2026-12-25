@@ -851,6 +851,7 @@ def test_update_config_blocks_disallowed_requested_and_existing_stage_models(mon
         commits=None,
         writes=None,
         cred_queries=None,
+        embedding_step5_row=None,
     ):
         if published_calls is None:
             published_calls = []
@@ -880,6 +881,8 @@ def test_update_config_blocks_disallowed_requested_and_existing_stage_models(mon
                 if "SELECT id, full_model_id, api_config_id, provider_id, model_type FROM aistock_llm_models" in self._last_sql:
                     return models_by_id.get(self._last_params[0])
                 if "SELECT m.full_model_id, m.provider_id, m.model_type, m.api_config_id" in self._last_sql:
+                    if embedding_step5_row is not None:
+                        return embedding_step5_row
                     row = models_by_id.get(self._last_params[0])
                     if not row:
                         return None
@@ -921,41 +924,56 @@ def test_update_config_blocks_disallowed_requested_and_existing_stage_models(mon
         return asyncio.run(rdagent_llm_config.update_config(req)), published_calls, commits
 
     # Case 1: Requested stage mapping or embedding model points to a disallowed stored full_model_id
+    # (including when an earlier requested model relies on provider-level API config fallback)
     for bad_model in ("openrouter/deepseek/chat", "unknown/foo", "gpt-unknown-zz", "deepseek/deepseek-v4-pro"):
         published = []
         commits = []
         writes = []
+        cred_queries = []
         with pytest.raises(HTTPException) as exc_info:
             _run_update_config(
-                models_by_id={1: (1, bad_model, 10, 1, "chat")},
-                active_stage_rows=[("coding", 1, bad_model, 0.2, 4096, 1, "chat", 10)],
-                stage_mappings=[("coding", 1)],
+                models_by_id={
+                    1: (1, "deepseek/deepseek-v4-flash", None, 1, "chat"),
+                    2: (2, bad_model, 10, 1, "chat"),
+                },
+                active_stage_rows=[("coding", 1, "deepseek/deepseek-v4-flash", 0.2, 4096, 1, "chat", None)],
+                stage_mappings=[("coding", 1), ("feedback", 2)],
                 published_calls=published,
                 commits=commits,
                 writes=writes,
+                cred_queries=cred_queries,
             )
         assert exc_info.value.status_code == 400
         assert published == []
         assert commits == []
         assert writes == []
+        assert cred_queries == []
 
         with pytest.raises(HTTPException) as exc_info:
             _run_update_config(
-                models_by_id={2: (2, bad_model, 10, 1, "embedding")},
+                models_by_id={
+                    1: (1, "deepseek/deepseek-v4-flash", None, 1, "chat"),
+                    2: (2, bad_model, 10, 1, "embedding"),
+                },
                 active_stage_rows=[],
-                stage_mappings=[],
+                stage_mappings=[("coding", 1)],
                 embedding_model_id=2,
                 published_calls=published,
                 commits=commits,
                 writes=writes,
+                cred_queries=cred_queries,
             )
         assert exc_info.value.status_code == 400
         assert published == []
         assert commits == []
         assert writes == []
+        assert cred_queries == []
 
     # Case 2: Requested model is valid, but a pre-existing active stage mapping in DB has a disallowed
-    # route or a malformed empty/None full_model_id on a bound row (must fail before collecting credentials)
+    # route or a malformed empty/None full_model_id on a bound row — MUST fail before ANY credential
+    # query regardless of row order ([bad_row, valid_row] AND [valid_row, bad_row])
+    valid_model_cfg_row = ("coding", 1, "deepseek/deepseek-v4-flash", 0.2, 4096, 1, "chat", 10)
+    valid_provider_fallback_row = ("feedback", 3, "deepseek/deepseek-v4-flash", 0.2, 4096, 1, "chat", None)
     bad_existing_rows = [
         ("legacy_stage", 2, "openrouter/deepseek/chat", 0.2, 4096, 1, "chat", 10),
         ("legacy_blank", 2, "", 0.2, 4096, 1, "chat", 10),
@@ -964,17 +982,48 @@ def test_update_config_blocks_disallowed_requested_and_existing_stage_models(mon
         ("legacy_orphan_cred", None, "", 0.2, 4096, 1, "chat", 10),
     ]
     for bad_row in bad_existing_rows:
+        for ordered_rows in (
+            [bad_row, valid_model_cfg_row],
+            [valid_model_cfg_row, bad_row],
+            [valid_provider_fallback_row, valid_model_cfg_row, bad_row],
+        ):
+            published_calls = []
+            commits = []
+            cred_queries = []
+            with pytest.raises(HTTPException) as exc_info:
+                _run_update_config(
+                    models_by_id={1: (1, "deepseek/deepseek-v4-flash", 10, 1, "chat")},
+                    active_stage_rows=ordered_rows,
+                    stage_mappings=[("coding", 1)],
+                    published_calls=published_calls,
+                    commits=commits,
+                    cred_queries=cred_queries,
+                )
+            assert exc_info.value.status_code == 400
+            assert published_calls == []
+            assert commits == []
+            assert cred_queries == []
+
+    # Case 2b: All active stage rows are valid, but Step 5 embedding row fails validation —
+    # must fail with 0 aistock_llm_api_configs queries, 0 publishes, and 0 commits
+    for bad_emb_row in (
+        ("openrouter/deepseek/chat", 2, "embedding", 11),
+        ("", 2, "embedding", 11),
+        (None, 2, "embedding", 11),
+    ):
         published_calls = []
         commits = []
         cred_queries = []
         with pytest.raises(HTTPException) as exc_info:
             _run_update_config(
-                models_by_id={1: (1, "deepseek/deepseek-v4-flash", 10, 1, "chat")},
-                active_stage_rows=[
-                    bad_row,
-                    ("coding", 1, "deepseek/deepseek-v4-flash", 0.2, 4096, 1, "chat", 10),
-                ],
+                models_by_id={
+                    1: (1, "deepseek/deepseek-v4-flash", 10, 1, "chat"),
+                    2: (2, "siliconflow/Qwen/Qwen3-Embedding-8B", 11, 2, "embedding"),
+                },
+                active_stage_rows=[valid_model_cfg_row, valid_provider_fallback_row],
                 stage_mappings=[("coding", 1)],
+                embedding_model_id=2,
+                embedding_step5_row=bad_emb_row,
                 published_calls=published_calls,
                 commits=commits,
                 cred_queries=cred_queries,
@@ -985,7 +1034,7 @@ def test_update_config_blocks_disallowed_requested_and_existing_stage_models(mon
         assert cred_queries == []
 
     # Case 3: Clean controlled models pass, truly unbound stage rows are skipped without collecting
-    # credentials, and only verified routes are published
+    # credentials, and only verified routes are published (and credentials ARE queried on the valid path)
     unbound_only_cred_queries = []
     res_unbound, published_unbound, commits_unbound = _run_update_config(
         models_by_id={},
@@ -1001,6 +1050,7 @@ def test_update_config_blocks_disallowed_requested_and_existing_stage_models(mon
     assert published_unbound[0]["stage_mappings"] == []
     assert published_unbound[0]["api_credentials"] is None
 
+    ok_cred_queries = []
     res, published_ok, commits_ok = _run_update_config(
         models_by_id={
             1: (1, "deepseek/deepseek-v4-flash", 10, 1, "chat"),
@@ -1012,10 +1062,16 @@ def test_update_config_blocks_disallowed_requested_and_existing_stage_models(mon
         ],
         stage_mappings=[("coding", 1)],
         embedding_model_id=2,
+        cred_queries=ok_cred_queries,
     )
     assert res["success"] is True
     assert commits_ok == [True]
+    assert ok_cred_queries == [(10,), (11,)]
     assert len(published_ok) == 1
+    assert published_ok[0]["api_credentials"] == {
+        "TEST_API_BASE": "https://api.example.invalid",
+        "TEST_API_KEY": "sk-dummy",
+    }
     assert {m["stage_name"]: m["model_id"] for m in published_ok[0]["stage_mappings"]} == {
         "coding": "deepseek/deepseek-v4-flash",
         "embedding": "siliconflow/Qwen/Qwen3-Embedding-8B",

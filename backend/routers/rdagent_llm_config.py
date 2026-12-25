@@ -1437,6 +1437,7 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
             if config.embedding_model_id:
                 models_to_verify.append(config.embedding_model_id)
 
+            verified_requested_models = []
             for model_id in models_to_verify:
                 cursor.execute(
                     "SELECT id, full_model_id, api_config_id, provider_id, model_type FROM aistock_llm_models WHERE id = %s",
@@ -1452,7 +1453,9 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
                         status_code=400,
                         detail=f"模型ID {model_id} 策略校验失败: {policy_error}",
                     )
+                verified_requested_models.append(row)
 
+            for row in verified_requested_models:
                 api_config_id = row[2]
                 if not api_config_id:
                     provider_api = _find_provider_api_config(
@@ -1529,7 +1532,9 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
             
             stage_map = {}
             api_credentials = {}
-            
+            pending_credential_targets: list[tuple[Any, Any, Any]] = []
+
+            # Pass 1: 先校验所有已绑定的活跃阶段映射，任一阶段失败即刻拒绝（零 API 凭证查询）
             for row in cursor.fetchall():
                 stage_name, stage_model_id, full_model_id, temperature, max_tokens = (
                     row[0],
@@ -1561,8 +1566,45 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
                     "temperature": str(temperature) if temperature is not None else None,
                     "max_tokens": str(max_tokens) if max_tokens is not None else None
                 }
+                pending_credential_targets.append(
+                    (model_api_config_id, provider_id, model_type)
+                )
+
+            # 5. 处理embedding模型配置（同样在任何 API 凭证查询前完成策略校验）
+            if config.embedding_model_id:
+                cursor.execute("""
+                    SELECT m.full_model_id, m.provider_id, m.model_type, m.api_config_id
+                    FROM aistock_llm_models m
+                    WHERE m.id = %s
+                """, (config.embedding_model_id,))
                 
-                # 收集API凭证（优先模型级，回退服务商级）
+                row = cursor.fetchone()
+                if row:
+                    full_model_id, provider_id, model_type, model_api_config_id = row
+                    verified_emb_model_id, policy_error, _ = _validate_verification_model_id(
+                        full_model_id
+                    )
+                    if policy_error or not verified_emb_model_id:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"阶段 'embedding' 模型策略校验失败: {policy_error}",
+                        )
+                    stage_map["embedding"] = {
+                        "model": verified_emb_model_id,
+                    }
+
+                    # 更新数据库中的 embedding 阶段映射
+                    cursor.execute("SELECT id FROM aistock_llm_stage_mappings WHERE stage_name = 'embedding'")
+                    if cursor.fetchone():
+                        cursor.execute("UPDATE aistock_llm_stage_mappings SET model_id = %s, updated_at = CURRENT_TIMESTAMP WHERE stage_name = 'embedding'", (config.embedding_model_id,))
+                    else:
+                        cursor.execute("INSERT INTO aistock_llm_stage_mappings (stage_name, model_id, is_active) VALUES ('embedding', %s, true)", (config.embedding_model_id,))
+                    pending_credential_targets.append(
+                        (model_api_config_id, provider_id, model_type)
+                    )
+
+            # Pass 2: 所有活跃阶段与 embedding 模型均通过校验后，再收集 API 凭证（优先模型级，回退服务商级）
+            for model_api_config_id, provider_id, model_type in pending_credential_targets:
                 selected_api_config = None
                 if model_api_config_id:
                     cursor.execute(
@@ -1595,67 +1637,6 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
                         api_credentials[selected_api_config["env_api_base_name"]] = selected_api_config["api_base"]
                     if selected_api_config.get("api_key") and selected_api_config.get("env_api_key_name"):
                         api_credentials[selected_api_config["env_api_key_name"]] = selected_api_config["api_key"]
-            
-            # 5. 处理embedding模型配置
-            if config.embedding_model_id:
-                cursor.execute("""
-                    SELECT m.full_model_id, m.provider_id, m.model_type, m.api_config_id
-                    FROM aistock_llm_models m
-                    WHERE m.id = %s
-                """, (config.embedding_model_id,))
-                
-                row = cursor.fetchone()
-                if row:
-                    full_model_id, provider_id, model_type, model_api_config_id = row
-                    verified_emb_model_id, policy_error, _ = _validate_verification_model_id(
-                        full_model_id
-                    )
-                    if policy_error or not verified_emb_model_id:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"阶段 'embedding' 模型策略校验失败: {policy_error}",
-                        )
-                    stage_map["embedding"] = {
-                        "model": verified_emb_model_id,
-                    }
-
-                    # 更新数据库中的 embedding 阶段映射
-                    cursor.execute("SELECT id FROM aistock_llm_stage_mappings WHERE stage_name = 'embedding'")
-                    if cursor.fetchone():
-                        cursor.execute("UPDATE aistock_llm_stage_mappings SET model_id = %s, updated_at = CURRENT_TIMESTAMP WHERE stage_name = 'embedding'", (config.embedding_model_id,))
-                    else:
-                        cursor.execute("INSERT INTO aistock_llm_stage_mappings (stage_name, model_id, is_active) VALUES ('embedding', %s, true)", (config.embedding_model_id,))
-                    selected_api_config = None
-                    if model_api_config_id:
-                        cursor.execute(
-                            """
-                            SELECT id, api_base, api_key, env_api_base_name, env_api_key_name
-                            FROM aistock_llm_api_configs
-                            WHERE id = %s AND is_active = true
-                            LIMIT 1
-                            """,
-                            (model_api_config_id,),
-                        )
-                        cfg = cursor.fetchone()
-                        if cfg:
-                            selected_api_config = {
-                                "id": cfg[0],
-                                "api_base": cfg[1],
-                                "api_key": cfg[2],
-                                "env_api_base_name": cfg[3],
-                                "env_api_key_name": cfg[4],
-                            }
-                    if not selected_api_config and provider_id:
-                        selected_api_config = _find_provider_api_config(
-                            cursor=cursor,
-                            provider_id=provider_id,
-                            model_type=model_type,
-                        )
-                    if selected_api_config:
-                        if selected_api_config.get("api_base") and selected_api_config.get("env_api_base_name"):
-                            api_credentials[selected_api_config["env_api_base_name"]] = selected_api_config["api_base"]
-                        if selected_api_config.get("api_key") and selected_api_config.get("env_api_key_name"):
-                            api_credentials[selected_api_config["env_api_key_name"]] = selected_api_config["api_key"]
             
             # 6. 构建API请求
             api_stage_mappings = []
