@@ -25,7 +25,8 @@ URL = 'https://my.feishu.cn/sheets/doc1'
 def isolated(monkeypatch):
     import requests
     monkeypatch.setattr(requests.sessions.Session, 'request', lambda *a, **k: pytest.fail('real HTTP forbidden'))
-    for key in ('ENABLED', 'DETAILS_ENABLED', 'APP_ID', 'APP_SECRET', 'CHAT_ID', 'WEBHOOK_URL'):
+    for key in ('ENABLED', 'DETAILS_ENABLED', 'APP_ID', 'APP_SECRET', 'CHAT_ID', 'WEBHOOK_URL',
+                'PACKAGE_IDS', 'FIRST_SEND_AT'):
         monkeypatch.delenv('AISTOCK_ADVISORY_FEISHU_' + key, raising=False)
 
 

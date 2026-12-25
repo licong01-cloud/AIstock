@@ -34,6 +34,8 @@ HMM_TEST_NUMERIC_ENV = dict.fromkeys((
 ), "1")
 VALIDATION_ENV_FILE_DENYLIST = {
     "MINIQMT_EXECUTION_RUNTIME",
+    "AISTOCK_ADVISORY_FEISHU_PACKAGE_IDS",
+    "AISTOCK_ADVISORY_FEISHU_FIRST_SEND_AT",
 }
 VALIDATION_RUNTIME_DEFAULTS = {
     "MINIQMT_EXECUTION_RUNTIME": "event_loop",
@@ -211,8 +213,14 @@ def _pytest_file_shards(
     cost_overrides: dict[str, int] | None = None,
 ) -> list[list[str]]:
     """Assign every pytest file once, keeping module fixtures in one process."""
-    files = {path for root in roots for pattern in ("test_*.py", "*_test.py")
-             for path in (ROOT / root).rglob(pattern) if path.is_file()}
+    files: set[Path] = set()
+    for root in roots:
+        target = ROOT / root
+        if target.is_file():
+            files.add(target)
+        elif target.is_dir():
+            for pattern in ("test_*.py", "*_test.py"):
+                files.update(path for path in target.rglob(pattern) if path.is_file())
     if not files:
         raise RuntimeError("offline regression has no test files")
     if workers < 1:
@@ -246,42 +254,63 @@ def _run_nightly_pytest_shards(
     if os.environ.get(NIGHTLY_SESSION_RUNNER_ENV) != "1":
         return False
     plan = env["AISTOCK_TEST_PLAN"]
-    # 2026-11-06 complete JUnit timing: these six files cost 105/46/27/25/22/20s.
-    # Byte-only placement co-located the first two and exceeded 180s. Calibrate
-    # their byte costs against the remaining roster, preserving all six workers,
-    # every test file and module fixture scope. JUnit receipts expose future drift.
-    multipliers = {
-        f"backend/tests/advisory_model_first/{name}.py": multiplier
-        for name, multiplier in (
-            ("test_strategy_package_batch_prediction", 21),
-            ("test_qe_alpha_mve_pipeline", 46),
-            ("test_independent_package_alpha_audit_pipeline", 8),
-            ("test_economic_moneyflow_price_pipeline_v1", 5),
-            ("test_risk_tail_calibrated_price_5td_study_v1", 13),
-            ("test_generic_population_price_5td_pipeline_v1", 8),
-        )
-    } if plan == "advisory_modeling_backend" else {}
+    multipliers = {}
     if plan == "research_assistant_backend":
         # The first two-worker replay timed out in test_service.py after its
         # peer finished in 178s. Keep the long service module on its own worker.
         multipliers = {"backend/tests/research_assistant/test_service.py": 3}
-    # 2026-11-20 Nightly JUnit timings show large files with fast tests and
-    # small files with expensive LocalSIM replays. Use measured costs in the
-    # same approximate units as byte-based estimates for unmeasured files.
-    overrides = {
-        f"backend/tests/{path}.py": seconds * 8_000
-        for path, seconds in (
-            ("simulation_runtime/test_lifecycle_scheduler", 7),
-            ("simulation_execution/test_localsim_replay_performance", 62),
-            ("simulation_execution/test_localsim_period_research", 141),
-            ("simulation_execution/test_localsim_dual_mode_comparison", 64),
-            ("simulation_execution/test_localsim_adverse_wait_research", 16),
-            ("simulation_execution/test_localsim_wait_budget_research", 85),
-            # Isolated fixture timings and the replay watermark show that the
-            # continuation module dominates the remaining shard wall time.
-            ("simulation_execution/test_localsim_period_continuation", 440),
-        )
-    } if plan == "simulation_core_l2" else {}
+    # 2026-12-25 Nightly JUnit timings after PIT vectorization and module-scoped
+    # continuation fixtures. Use measured costs in the same approximate units as
+    # byte-based estimates for unmeasured files.
+    if plan == "advisory_modeling_backend":
+        overrides = {
+            f"backend/tests/advisory_model_first/{name}.py": seconds * 8_000
+            for name, seconds in (
+                ("test_forward_scheduler", 49),
+                ("test_qe_alpha_mve_pipeline", 37),
+                ("test_strategy_package_batch_prediction", 24),
+                ("test_independent_package_alpha_audit_pipeline", 22),
+                ("test_risk_tail_calibrated_price_5td_study_v1", 21),
+                ("test_economic_moneyflow_price_pipeline_v1", 19),
+                ("test_generic_population_price_5td_pipeline_v1", 17),
+                ("test_lstm_overnight_increment_v1", 16),
+                ("test_risk_tail_calibrated_price_5td_model_v1", 12),
+                ("test_quality_tournament", 11),
+                ("test_cross_package_consensus_price_5td_model_study_v1", 11),
+            )
+        }
+    elif plan == "simulation_core_l2":
+        overrides = {
+            f"backend/tests/{path}.py": seconds * 8_000
+            for path, seconds in (
+                ("simulation_runtime/test_lifecycle_scheduler", 11),
+                ("simulation_architecture/test_layer_import_boundaries", 20),
+                ("simulation_execution/test_localsim_timing_campaign", 167),
+                ("simulation_execution/test_localsim_period_research", 150),
+                ("simulation_execution/test_localsim_dual_mode_comparison", 94),
+                ("simulation_execution/test_localsim_replay_performance", 93),
+                ("simulation_execution/test_localsim_wait_budget_research", 93),
+                ("simulation_execution/test_localsim_period_continuation", 40),
+                ("simulation_execution/test_localsim_natural_period_research", 38),
+                ("simulation_execution/test_localsim_adverse_wait_research", 22),
+                ("simulation_execution/test_localsim_dispatch_capacity", 19),
+                ("simulation_execution/test_localsim_human_operation", 15),
+            )
+        }
+    elif plan == "qlib_data_backend":
+        overrides = {
+            f"backend/tests/{path}.py": seconds * 8_000
+            for path, seconds in (
+                ("dataset_release/test_monthly_build_resume", 47),
+                ("dataset_release/test_monthly_unified_v2", 18),
+                ("dataset_release/test_monthly_minute_adoption", 14),
+                ("dataset_release/test_monthly_sector_mapping", 14),
+                ("dataset_release/test_monthly_legacy_build_stage", 12),
+                ("dataset_release/test_monthly_legacy_factor", 9),
+            )
+        }
+    else:
+        overrides = {}
     groups = _pytest_file_shards(
         roots, workers=workers, cost_multipliers=multipliers, cost_overrides=overrides,
     )
@@ -1104,6 +1133,7 @@ def qlib_data_backend(session: nox.Session) -> None:
         "backend/tests/dataset_release/test_monthly_postgres_source.py",
         "backend/tests/dataset_release/test_shared_consumer_coverage.py",
         "backend/tests/dataset_release/test_canonical_pit_w6_contracts.py",
+        "backend/tests/dataset_release/test_pit.py",
         "backend/tests/test_canonical_equity_pit.py",
         "backend/tests/test_canonical_pit_release.py",
         "backend/tests/scripts/test_activate_canonical_pit_default.py",
@@ -1186,6 +1216,14 @@ def qlib_data_backend(session: nox.Session) -> None:
     selected_targets = list(full_targets)
     if pr_targets is not None:
         selected_targets = pr_targets
+    elif _run_nightly_pytest_shards(
+        session,
+        tuple(full_targets),
+        ("-q", "-p", "no:cacheprovider"),
+        _env({"AISTOCK_TEST_PLAN": "qlib_data_backend"}),
+        workers=4,
+    ):
+        return
     _run_pytest(
         session,
         *selected_targets,

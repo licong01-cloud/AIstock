@@ -206,3 +206,46 @@ def test_frozen_pit_filters_multiple_spans_and_writes_new_artifacts(tmp_path) ->
 
     with pytest.raises(FileExistsError):
         write_frozen_pit_snapshot(frozen_path, snapshot)
+
+
+def test_filter_frame_to_pit_spans_preserves_unmatched_and_missing_instrument_edge_cases() -> None:
+    snapshot = _freeze(_rows())
+    index = pd.MultiIndex.from_tuples(
+        [
+            ("2026-07-02", "000001.SZ"),
+            ("bad-date", "999999.SZ"),
+            ("bad-date", None),
+        ],
+        names=["datetime", "instrument"],
+    )
+    frame = pd.DataFrame({"value": [1, 2, 3]}, index=index)
+
+    masked, receipt = filter_frame_to_pit_spans(frame, snapshot)
+
+    assert len(masked) == 1
+    assert receipt["rows_before"] == 3
+    assert receipt["rows_after"] == 1
+    assert receipt["rows_removed"] == 2
+    assert receipt["removed_by_reason"] == {"no_span": 1, "outside_span": 0}
+
+
+def test_filter_frame_to_pit_spans_handles_mixed_string_date_formats_across_instruments() -> None:
+    snapshot = _freeze(_rows())
+    index = pd.MultiIndex.from_tuples(
+        [
+            ("2026-07-02", "000001.SZ"),
+            ("2026-07-05", "000001.SZ"),
+            ("2026-07-03 09:30:00", "600000.SH"),
+            ("bad-date", "999999.SZ"),
+        ],
+        names=["datetime", "instrument"],
+    )
+    frame = pd.DataFrame({"value": [10, 20, 30, 40]}, index=index)
+
+    masked, receipt = filter_frame_to_pit_spans(frame, snapshot)
+
+    assert list(masked["value"]) == [10, 30]
+    assert receipt["rows_before"] == 4
+    assert receipt["rows_after"] == 2
+    assert receipt["rows_removed"] == 2
+    assert receipt["removed_by_reason"] == {"no_span": 1, "outside_span": 1}

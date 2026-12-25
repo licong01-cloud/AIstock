@@ -2325,10 +2325,11 @@ def test_blocked_release_worker_does_not_block_repeated_watchdog_health_or_peer_
         environ={"MINIQMT_ADAPTIVE_IS_QUOTE_INGRESS_ENABLED": "false"},
         schema_gate_reader=lambda: "applied_and_verified",
     )
-    activation._kernel_watchdog_peer_wait_seconds = 0.01
+    activation._kernel_watchdog_peer_wait_seconds = 0.001
     activation._kernel_retry_clock_utc = lambda: datetime(2026, 8, 12, 1, 30, tzinfo=UTC)
     release_entered = Event()
     allow_release = Event()
+    release_exited = Event()
 
     class _Runtime:
         trade_date = date(2026, 8, 12)
@@ -2355,7 +2356,10 @@ def test_blocked_release_worker_does_not_block_repeated_watchdog_health_or_peer_
         def release_consumer(self, *, consumer_id: str) -> bool:
             with self._health_lock:
                 release_entered.set()
-                assert allow_release.wait(timeout=5)
+                try:
+                    assert allow_release.wait(timeout=5)
+                finally:
+                    release_exited.set()
                 return super().release_consumer(consumer_id=consumer_id)
 
         def health(self) -> dict[str, object]:
@@ -2374,10 +2378,19 @@ def test_blocked_release_worker_does_not_block_repeated_watchdog_health_or_peer_
 
     receipts: list[dict[str, object]] = []
     failures: list[Exception] = []
+    release_blocked_on_return: list[bool] = []
+    tick_elapsed_seconds: list[float] = []
+    second_entered = Event()
 
-    def run_watchdog() -> None:
+    def run_watchdog(entered: Event | None = None) -> None:
+        if entered is not None:
+            entered.set()
+        started = monotonic_time.monotonic()
         try:
-            receipts.append(activation.watchdog_tick())
+            receipt = activation.watchdog_tick()
+            tick_elapsed_seconds.append(monotonic_time.monotonic() - started)
+            release_blocked_on_return.append(not allow_release.is_set() and not release_exited.is_set())
+            receipts.append(receipt)
         except Exception as exc:  # noqa: BLE001 - thread carries the exact cadence failure.
             failures.append(exc)
 
@@ -2388,8 +2401,9 @@ def test_blocked_release_worker_does_not_block_repeated_watchdog_health_or_peer_
     first.join(timeout=0.2)
     first_returned_while_release_blocked = not first.is_alive()
     if first_returned_while_release_blocked:
-        second = Thread(target=run_watchdog)
+        second = Thread(target=run_watchdog, args=(second_entered,))
         second.start()
+        assert second_entered.wait(timeout=1)
         second.join(timeout=0.2)
     second_returned_while_release_blocked = second is not None and not second.is_alive()
 
@@ -2400,6 +2414,8 @@ def test_blocked_release_worker_does_not_block_repeated_watchdog_health_or_peer_
 
     assert first_returned_while_release_blocked is True
     assert second_returned_while_release_blocked is True
+    assert release_blocked_on_return == [True, True]
+    assert len(tick_elapsed_seconds) == 2 and all(elapsed < 0.2 for elapsed in tick_elapsed_seconds)
     assert failures == []
     assert peer.clock_attempts == 2
     assert len(receipts) == 2

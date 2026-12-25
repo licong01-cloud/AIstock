@@ -10,7 +10,7 @@ import pytest
 from scripts import nightly_session_runner as runner
 
 
-@pytest.mark.parametrize("session,budget", [("hmm", 1800), ("simulation_core_l2", 600), ("position_timing_backend", 600)])
+@pytest.mark.parametrize("session,budget", [("hmm", 1800), ("simulation_core_l2", 600), ("position_timing_backend", 600), ("advisory_modeling_backend", 300)])
 def test_catalog_budget_is_honored_but_never_exceeds_total_deadline(tmp_path, session, budget):
     if session != "hmm":
         import yaml

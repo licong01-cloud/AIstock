@@ -17,7 +17,6 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-import numpy as np
 import pandas as pd
 
 from backend.services.canonical_equity_pit import (
@@ -555,30 +554,72 @@ def filter_frame_to_pit_spans(
     if frame.index.has_duplicates:
         raise PitSpanInvalid("PIT input frame contains duplicate index rows")
 
-    spans = (
-        snapshot_or_spans.to_frame()
-        if isinstance(snapshot_or_spans, FrozenPitSnapshot)
-        else canonicalize_pit_spans(snapshot_or_spans)
-    )
-    span_map = {
-        str(code): tuple((row.eligible_start, row.eligible_end) for row in group.itertuples(index=False))
-        for code, group in spans.groupby("ts_code", sort=False)
-    }
-    pieces: list[pd.DataFrame] = []
-    removed = {"no_span": 0, "outside_span": 0}
-    for instrument, group in frame.groupby(level="instrument", sort=False):
+    span_map: dict[str, list[tuple[date, date]]] = {}
+    if isinstance(snapshot_or_spans, FrozenPitSnapshot):
+        for span in snapshot_or_spans.spans:
+            span_map.setdefault(str(span.ts_code).upper(), []).append((span.eligible_start, span.eligible_end))
+        spans_digest = snapshot_or_spans.spans_sha256
+    else:
+        spans = canonicalize_pit_spans(snapshot_or_spans)
+        for code, eligible_start, eligible_end in zip(
+            spans["ts_code"], spans["eligible_start"], spans["eligible_end"], strict=True
+        ):
+            span_map.setdefault(str(code).upper(), []).append((eligible_start, eligible_end))
+        spans_digest = pit_spans_sha256(spans)
+
+    instruments = frame.index.get_level_values("instrument")
+    matched_positions: list[int] = []
+    matched_ranges: list[list[tuple[date, date]]] = []
+    no_span = 0
+    for idx, instrument in enumerate(instruments):
+        # Preserve pandas groupby(level="instrument", dropna=True) semantics:
+        # missing instrument labels are excluded from both output and no_span,
+        # and unmatched instruments never trigger datetime parsing.
+        if pd.isna(instrument):
+            continue
         ranges = span_map.get(str(instrument).upper())
         if not ranges:
-            removed["no_span"] += len(group)
+            no_span += 1
             continue
-        dates = pd.to_datetime(group.index.get_level_values("datetime"), errors="raise").date
-        keep = np.zeros(len(group), dtype=bool)
-        for eligible_start, eligible_end in ranges:
-            keep |= (dates >= eligible_start) & (dates <= eligible_end)
-        removed["outside_span"] += int((~keep).sum())
-        if keep.any():
-            pieces.append(group.iloc[np.flatnonzero(keep)])
-    output = pd.concat(pieces).sort_index() if pieces else frame.iloc[0:0].copy()
+        matched_positions.append(idx)
+        matched_ranges.append(ranges)
+
+    dt_level = frame.index.get_level_values("datetime")
+    keep_positions: list[int] = []
+    outside_span = 0
+    if matched_positions:
+        if isinstance(dt_level, pd.DatetimeIndex):
+            matched_dates = (
+                dt_level.date
+                if len(matched_positions) == len(frame)
+                else dt_level.take(matched_positions).date
+            )
+            for idx, ranges, day in zip(matched_positions, matched_ranges, matched_dates, strict=True):
+                if any(eligible_start <= day <= eligible_end for eligible_start, eligible_end in ranges):
+                    keep_positions.append(idx)
+                else:
+                    outside_span += 1
+        else:
+            # Slow fallback for non-DatetimeIndex levels (e.g., object/string dates):
+            # parse per raw instrument group so differing string date formats across
+            # instruments match pandas groupby(level="instrument", sort=False) semantics.
+            grouped_positions: dict[Any, tuple[list[int], list[tuple[date, date]]]] = {}
+            for idx, ranges in zip(matched_positions, matched_ranges, strict=True):
+                inst_key = instruments[idx]
+                entry = grouped_positions.get(inst_key)
+                if entry is None:
+                    grouped_positions[inst_key] = ([idx], ranges)
+                else:
+                    entry[0].append(idx)
+            for positions, ranges in grouped_positions.values():
+                group_dates = pd.to_datetime(dt_level.take(positions), errors="raise").date
+                for idx, day in zip(positions, group_dates, strict=True):
+                    if any(eligible_start <= day <= eligible_end for eligible_start, eligible_end in ranges):
+                        keep_positions.append(idx)
+                    else:
+                        outside_span += 1
+    removed = {"no_span": no_span, "outside_span": outside_span}
+    output = frame.iloc[keep_positions].sort_index() if keep_positions else frame.iloc[0:0].copy()
     if output.index.has_duplicates:
         raise PitSpanInvalid("PIT-masked frame contains duplicate index rows")
     return output, {
@@ -586,7 +627,7 @@ def filter_frame_to_pit_spans(
         "rows_after": int(len(output)),
         "rows_removed": int(len(frame) - len(output)),
         "removed_by_reason": removed,
-        "pit_spans_sha256": pit_spans_sha256(snapshot_or_spans),
+        "pit_spans_sha256": spans_digest,
     }
 
 
