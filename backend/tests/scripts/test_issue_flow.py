@@ -884,26 +884,12 @@ def test_pr_check_merges_feature_pr_body_scope_with_changed_bug_scopes(
     assert summary["p0p1_evidence_gate"]["workflow_gate"] == "passed"
 
 
-def test_pr_check_does_not_use_stale_history_when_diff_log_is_empty(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_pr_check_does_not_use_stale_history_when_diff_log_is_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(flow, "REPO_ROOT", tmp_path)
-
-    def fake_git(args: list[str], cwd: Path = flow.REPO_ROOT, check: bool = True) -> str:
-        if args[:2] == ["branch", "--show-current"]:
-            return "feature/pr-quality-gate"
-        return ""
-
-    monkeypatch.setattr(flow, "_git_output", fake_git)
-
+    monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "feature/pr-quality-gate" if args[:2] == ["branch", "--show-current"] else "")
     assert flow.main(["pr-check", "--changed-file", "scripts/issue_flow.py"]) == 0
     summary = json.loads(capsys.readouterr().out)
-
-    assert summary["linked_issues"] == []
-    assert summary["task_tier"] == "T0"
-    assert summary["linkage_inference"]["status"] == "missing"
+    assert summary["linked_issues"] == [] and summary["task_tier"] == "T0" and summary["linkage_inference"]["status"] == "missing"
 
 
 @pytest.fixture
@@ -929,308 +915,111 @@ def _pr_quality_check(*, enforce=True, source_changed=True):
     return flow.main(args)
 
 
-def test_pr_check_p1_evidence_gate_warns_by_default(
-    make_pr_quality_bug,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_pr_check_p1_evidence_gate_warns_by_default(make_pr_quality_bug, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     make_pr_quality_bug()
     monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "bug/BUG-198-pr-quality-gate")
-
     assert _pr_quality_check(enforce=False, source_changed=True) == 0
-    summary = json.loads(capsys.readouterr().out)
-
-    gate = summary["p0p1_evidence_gate"]
-    assert gate["workflow_gate"] == "warning"
-    assert gate["enforced"] is False
-    assert "validation_evidence" in gate["warnings"]
+    gate = json.loads(capsys.readouterr().out)["p0p1_evidence_gate"]
+    assert gate["workflow_gate"] == "warning" and gate["enforced"] is False and "validation_evidence" in gate["warnings"]
 
 
-def test_pr_check_p1_evidence_gate_blocks_when_enforced(
-    make_pr_quality_bug,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_pr_check_p1_evidence_gate_blocks_when_enforced(make_pr_quality_bug, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     make_pr_quality_bug()
     monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "fix BUG-198 P1")
-
-    assert _pr_quality_check(enforce=True, source_changed=True) == 2
-    summary = json.loads(capsys.readouterr().out)
-
-    gate = summary["p0p1_evidence_gate"]
-    assert gate["workflow_gate"] == "blocked"
-    assert gate["enforced"] is True
-    assert gate["severity"] == "P1"
-    assert gate["checks"]["linked_issue"] is True
-    assert gate["checks"]["scope_passed"] is True
-    assert "validation_evidence" in gate["blocking"]
-    assert "production_gates" in gate["blocking"]
-
-
-def test_pr_check_p1_evidence_gate_passes_with_evidence(
-    make_pr_quality_bug,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    make_pr_quality_bug(gates=True)
-    monkeypatch.setenv(
-        "AISTOCK_PR_BODY",
-        "validation-receipt: id=0123456789abcdef commit=abcdef1 kind=nox plan=l0 status=passed "
-        "command=`python -m nox -s l0` result=`passed`\n"
-        "production_ddl_gate=noop\n"
-        "production_frontend_dependency_gate=noop\n"
-        "production_backend_dependency_gate=noop",
-    )
-    monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "fix BUG-198 P1")
-
-    assert _pr_quality_check(enforce=True, source_changed=True) == 0
-    summary = json.loads(capsys.readouterr().out)
-
-    gate = summary["p0p1_evidence_gate"]
-    assert gate["workflow_gate"] == "passed"
-    assert gate["blocking"] == []
-    assert gate["checks"] == {
-        "linked_issue": True,
-        "scope_passed": True,
-        "validation_evidence": True,
-        "production_gates": True,
-        "production_gate_consistency": True,
-    }
-
-
-def test_pr_check_p1_evidence_gate_accepts_bug_record_validation_evidence(
-    make_pr_quality_bug,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    make_pr_quality_bug(
-        gates=True,
-        status="fixed",
-        allowed_write_scope=["tests/aistock_validation/bugs/**"],
-        validation_receipts=[{
-            "schema_version": "aistock_validation_receipt_v1",
-            "receipt_id": "0123456789abcdef",
-            "commit": "abcdef1",
-            "command": "python -m nox -s l0",
-            "result": "passed",
-            "status": "passed",
-            "evidence_kind": "nox",
-            "plan": "l0",
-        }],
-    )
-    monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "chore(issue): close-sync BUG-198")
-
-    assert _pr_quality_check(enforce=True, source_changed=False) == 0
-    summary = json.loads(capsys.readouterr().out)
-
-    gate = summary["p0p1_evidence_gate"]
-    assert gate["workflow_gate"] == "passed"
-    assert gate["checks"] == {
-        "linked_issue": True,
-        "scope_passed": True,
-        "validation_evidence": True,
-        "production_gates": True,
-        "production_gate_consistency": True,
-    }
-
-
-def test_pr_check_rejects_legacy_validation_pass_text(
-    make_pr_quality_bug,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    make_pr_quality_bug(gates=True)
-    monkeypatch.setenv(
-        "AISTOCK_PR_BODY",
-        "Validation Evidence: python -m nox -s l0 -> passed\n"
-        "production_ddl_gate=noop\n"
-        "production_frontend_dependency_gate=noop\n"
-        "production_backend_dependency_gate=noop",
-    )
-    monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "fix BUG-198 P1")
-
     assert _pr_quality_check(enforce=True, source_changed=True) == 2
     gate = json.loads(capsys.readouterr().out)["p0p1_evidence_gate"]
-    assert gate["workflow_gate"] == "blocked"
-    assert "validation_evidence" in gate["blocking"]
+    assert gate["workflow_gate"] == "blocked" and gate["enforced"] is True and gate["severity"] == "P1"
+    assert gate["checks"]["linked_issue"] is True and gate["checks"]["scope_passed"] is True
+    assert {"validation_evidence", "production_gates"} <= set(gate["blocking"])
 
 
-def test_pr_check_does_not_treat_workflow_gate_design_pr_as_high_risk(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_pr_check_p1_evidence_gate_passes_with_evidence(make_pr_quality_bug, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    make_pr_quality_bug(gates=True)
+    monkeypatch.setenv("AISTOCK_PR_BODY", "validation-receipt: id=0123456789abcdef commit=abcdef1 kind=nox plan=l0 status=passed command=`python -m nox -s l0` result=`passed`\nproduction_ddl_gate=noop\nproduction_frontend_dependency_gate=noop\nproduction_backend_dependency_gate=noop")
+    monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "fix BUG-198 P1")
+    assert _pr_quality_check(enforce=True, source_changed=True) == 0
+    gate = json.loads(capsys.readouterr().out)["p0p1_evidence_gate"]
+    assert gate["workflow_gate"] == "passed" and gate["blocking"] == []
+    assert gate["checks"] == {"linked_issue": True, "scope_passed": True, "validation_evidence": True, "production_gates": True, "production_gate_consistency": True}
+
+
+def test_pr_check_p1_evidence_gate_accepts_bug_record_validation_evidence(make_pr_quality_bug, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    make_pr_quality_bug(gates=True, status="fixed", allowed_write_scope=["tests/aistock_validation/bugs/**"], validation_receipts=[{"schema_version": "aistock_validation_receipt_v1", "receipt_id": "0123456789abcdef", "commit": "abcdef1", "command": "python -m nox -s l0", "result": "passed", "status": "passed", "evidence_kind": "nox", "plan": "l0"}])
+    monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "chore(issue): close-sync BUG-198")
+    assert _pr_quality_check(enforce=True, source_changed=False) == 0
+    gate = json.loads(capsys.readouterr().out)["p0p1_evidence_gate"]
+    assert gate["workflow_gate"] == "passed"
+    assert gate["checks"] == {"linked_issue": True, "scope_passed": True, "validation_evidence": True, "production_gates": True, "production_gate_consistency": True}
+
+
+def test_pr_check_rejects_legacy_validation_pass_text(make_pr_quality_bug, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    make_pr_quality_bug(gates=True)
+    monkeypatch.setenv("AISTOCK_PR_BODY", "Validation Evidence: python -m nox -s l0 -> passed\nproduction_ddl_gate=noop\nproduction_frontend_dependency_gate=noop\nproduction_backend_dependency_gate=noop")
+    monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "fix BUG-198 P1")
+    assert _pr_quality_check(enforce=True, source_changed=True) == 2
+    gate = json.loads(capsys.readouterr().out)["p0p1_evidence_gate"]
+    assert gate["workflow_gate"] == "blocked" and "validation_evidence" in gate["blocking"]
+
+
+def test_pr_check_does_not_treat_workflow_gate_design_pr_as_high_risk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(flow, "REPO_ROOT", tmp_path)
     monkeypatch.setenv("AISTOCK_PR_TITLE", "fix(validation): enforce P0/P1 PR evidence gate by default")
-    monkeypatch.setenv(
-        "AISTOCK_PR_BODY",
-        "## What\n"
-        "- enable GitHub PR Quality P0/P1 evidence gate by default\n"
-        "## Scope notes\n"
-        "- GitHub Issue #257 remains an infra blocker and is not fixed by this PR",
-    )
-    monkeypatch.setattr(
-        flow,
-        "_git_output",
-        lambda args, cwd=flow.REPO_ROOT, check=True: (
-            "codex/workflow-pr-quality-evidence-20260603"
-            if args[:2] == ["branch", "--show-current"]
-            else "fix(validation): enforce p0 p1 pr evidence gate by default"
-        ),
-    )
-
-    assert flow.main(
-        [
-            "pr-check",
-            "--changed-file",
-            ".github/workflows/pr-quality.yml",
-            "--changed-file",
-            "scripts/issue_flow.py",
-            "--enforce-p0-p1-evidence",
-        ]
-    ) == 0
-    summary = json.loads(capsys.readouterr().out)
-
-    gate = summary["p0p1_evidence_gate"]
-    assert gate["workflow_gate"] == "not_applicable"
-    assert gate["blocking"] == []
+    monkeypatch.setenv("AISTOCK_PR_BODY", "## What\n- enable GitHub PR Quality P0/P1 evidence gate by default\n## Scope notes\n- GitHub Issue #257 remains an infra blocker and is not fixed by this PR")
+    monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "codex/workflow-pr-quality-evidence-20260603" if args[:2] == ["branch", "--show-current"] else "fix(validation): enforce p0 p1 pr evidence gate by default")
+    assert flow.main(["pr-check", "--changed-file", ".github/workflows/test.yml", "--changed-file", "scripts/issue_flow.py", "--enforce-p0-p1-evidence"]) == 0
+    gate = json.loads(capsys.readouterr().out)["p0p1_evidence_gate"]
+    assert gate["workflow_gate"] == "not_applicable" and gate["blocking"] == []
 
 
-def test_pr_check_t3_feature_warns_without_design_acceptance(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_pr_check_t3_feature_warns_without_design_acceptance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(flow, "REPO_ROOT", tmp_path)
     monkeypatch.setenv("AISTOCK_PR_TITLE", "feat: T3 Research Assistant workflow pack")
     monkeypatch.setenv("AISTOCK_PR_BODY", "Feature implementation for a T3 architecture change.")
     monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "feature/t3-ra-workflow-pack")
-
     assert flow.main(["pr-check", "--changed-file", "docs/architecture/example.md"]) == 0
     summary = json.loads(capsys.readouterr().out)
-
     gate = summary["design_compliance_gate"]
-    assert summary["task_tier"] == "T3"
-    assert gate["workflow_gate"] == "warning"
-    assert gate["blocking"] == []
-    assert gate["warnings"] == ["design_acceptance_matrix"]
+    assert summary["task_tier"] == "T3" and gate["workflow_gate"] == "warning" and gate["blocking"] == [] and gate["warnings"] == ["design_acceptance_matrix"]
 
 
-def test_pr_check_t3_feature_passes_with_design_acceptance(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_pr_check_t3_feature_passes_with_design_acceptance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(flow, "REPO_ROOT", tmp_path)
     monkeypatch.setenv("AISTOCK_PR_TITLE", "Feature: T3 validation workflow")
-    monkeypatch.setenv(
-        "AISTOCK_PR_BODY",
-        "## Design Acceptance Matrix\n- API contract: pass\n- Validation evidence: pass",
-    )
+    monkeypatch.setenv("AISTOCK_PR_BODY", "## Design Acceptance Matrix\n- API contract: pass\n- Validation evidence: pass")
     monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "feature/t3-validation-workflow")
-
     assert flow.main(["pr-check", "--changed-file", "docs/architecture/example.md"]) == 0
-    summary = json.loads(capsys.readouterr().out)
-
-    gate = summary["design_compliance_gate"]
-    assert gate["workflow_gate"] == "passed"
-    assert gate["warnings"] == []
+    gate = json.loads(capsys.readouterr().out)["design_compliance_gate"]
+    assert gate["workflow_gate"] == "passed" and gate["warnings"] == []
 
 
-def test_pr_check_design_compliance_ignores_non_t3_bug(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_pr_check_design_compliance_ignores_non_t3_bug(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(flow, "REPO_ROOT", tmp_path)
     monkeypatch.setenv("AISTOCK_PR_TITLE", "fix: BUG-515 P1 workflow issue")
     monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "bug/BUG-515-workflow")
-
     assert flow.main(["pr-check", "--changed-file", "scripts/issue_flow.py"]) == 0
-    summary = json.loads(capsys.readouterr().out)
-
-    gate = summary["design_compliance_gate"]
-    assert gate["workflow_gate"] == "not_applicable"
-    assert gate["warnings"] == []
+    gate = json.loads(capsys.readouterr().out)["design_compliance_gate"]
+    assert gate["workflow_gate"] == "not_applicable" and gate["warnings"] == []
 
 
-def test_pr_check_includes_compact_llm_summary_without_prompt(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_pr_check_includes_compact_llm_summary_without_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(flow, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "")
-
     assert flow.main(["pr-check", "--changed-file", "scripts/issue_flow.py"]) == 0
-    summary = json.loads(capsys.readouterr().out)
-
-    llm_summary = summary["llm_triage_summary"]
-    assert llm_summary["schema_version"] == "aistock_pr_quality_llm_summary_v1"
-    assert llm_summary["invoked"] is False
-    assert llm_summary["prompt_persisted"] is False
-    assert llm_summary["input_policy"] == "pr_metadata_changed_files_catalog_summary_only"
-    assert llm_summary["estimated_prompt_tokens"] > 0
-    assert llm_summary["token_usage_status"] == "estimated"
-    assert llm_summary["compact_summary_chars"] > 0
-    assert llm_summary["full_json_included"] is False
-    assert llm_summary["status_check_rollup_included"] is False
-    assert "prompt" not in llm_summary
+    llm_summary = json.loads(capsys.readouterr().out)["llm_triage_summary"]
+    assert llm_summary["schema_version"] == "aistock_pr_quality_llm_summary_v1" and llm_summary["invoked"] is False and llm_summary["prompt_persisted"] is False
+    assert llm_summary["input_policy"] == "pr_metadata_changed_files_catalog_summary_only" and llm_summary["estimated_prompt_tokens"] > 0
+    assert llm_summary["token_usage_status"] == "estimated" and llm_summary["compact_summary_chars"] > 0
+    assert llm_summary["full_json_included"] is False and llm_summary["status_check_rollup_included"] is False and "prompt" not in llm_summary
 
 
-def test_pr_quality_markdown_is_compact_and_comment_budget_is_checked(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_pr_quality_markdown_is_compact_and_comment_budget_is_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(flow, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(flow, "_git_output", lambda args, cwd=flow.REPO_ROOT, check=True: "")
-    summary = flow.build_pr_quality(
-        base="origin/main",
-        head="HEAD",
-        changed_files=["scripts/issue_flow.py"],
-    )
+    summary = flow.build_pr_quality(base="origin/main", head="HEAD", changed_files=["scripts/issue_flow.py"])
     markdown = flow.render_pr_quality_markdown(summary)
     budget = flow.evaluate_pr_comment_budget(markdown, "x" * 60000)
-
-    assert "### Compact LLM Summary" in markdown
-    assert "prompt_persisted" in markdown
-    assert "full_json_included" in markdown
-    assert "status_check_rollup_included" in markdown
-    assert budget["workflow_gate"] == "warning"
-    assert budget["truncated"] is True
-
-
-def test_semgrep_runs_only_in_dedicated_changed_file_workflow() -> None:
-    workflow = yaml.safe_load(Path(".github/workflows/pr-quality.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["pr-quality"]["steps"]
-    assert any(step.get("name") == "Verify prebuilt AIstock-CI tooling" for step in steps)
-    assert not any("setup-python" in str(step.get("uses") or "") for step in steps)
-    assert not any("pip install" in str(step.get("run") or "") for step in steps)
-
-    semgrep_steps = [
-        step
-        for step in steps
-        if isinstance(step, dict) and str(step.get("name") or "").startswith("Semgrep AIstock guardrails")
-    ]
-    assert semgrep_steps == []
-    # Dedicated-run selection and empty/deleted paths are asserted once in
-    # test_standalone_semgrep_scans_changed_files_only below.
-
-
-def test_pr_quality_ruff_ignores_deleted_python_files() -> None:
-    workflow = yaml.safe_load(Path(".github/workflows/pr-quality.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["pr-quality"]["steps"]
-    ruff_steps = [
-        step
-        for step in steps
-        if isinstance(step, dict) and str(step.get("name") or "") == "Ruff changed Python files"
-    ]
-
-    assert len(ruff_steps) == 1
-    run = str(ruff_steps[0]["run"])
-    assert "git diff --name-only --diff-filter=ACMRT" in run
-    assert "changed_python.txt" in run
-    assert "xargs -a tmp/validation/pr_quality/changed_python.txt ruff check --force-exclude" in run
+    assert all(tok in markdown for tok in ("### Compact LLM Summary", "prompt_persisted", "full_json_included", "status_check_rollup_included"))
+    assert budget["workflow_gate"] == "warning" and budget["truncated"] is True
 
 
 def test_ci_workflow_keeps_scratch_targets_outside_checkout_and_semgrep_ignores_deleted_paths() -> None:
@@ -1265,74 +1054,8 @@ def test_ci_frontend_quality_uses_verified_direct_entrypoints_without_bin_shims(
     assert "npm run" not in frontend_run
 
 
-def test_pr_quality_workflow_enforces_p0_p1_evidence_by_default() -> None:
-    workflow = yaml.safe_load(Path(".github/workflows/pr-quality.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["pr-quality"]["steps"]
-    build_steps = [
-        step
-        for step in steps
-        if isinstance(step, dict) and str(step.get("name") or "") == "Build AIstock PR quality summary"
-    ]
-    assert len(build_steps) == 1
-
-    env = build_steps[0]["env"]
-    assert env["AISTOCK_PR_QUALITY_ENFORCE_P0P1"] == "${{ vars.AISTOCK_PR_QUALITY_ENFORCE_P0P1 || 'true' }}"
-
-
-def test_pr_quality_workflow_emits_compact_receipt_without_comment_action() -> None:
-    workflow = yaml.safe_load(Path(".github/workflows/pr-quality.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["pr-quality"]["steps"]
-    comment_steps = [
-        step
-        for step in steps
-        if isinstance(step, dict) and str(step.get("name") or "") == "Comment PR summary"
-    ]
-    receipt_steps = [
-        step
-        for step in steps
-        if isinstance(step, dict) and str(step.get("name") or "") == "Emit compact PR quality receipt"
-    ]
-
-    assert comment_steps == []
-    assert len(receipt_steps) == 1
-    assert "gate=pr_quality_receipt" in receipt_steps[0]["run"]
-    assert "artifact_upload=disabled" in receipt_steps[0]["run"]
-
-
-def test_standalone_semgrep_scans_changed_files_only() -> None:
-    workflow = yaml.safe_load(Path(".github/workflows/semgrep.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["semgrep"]["steps"]
-    assert any(step.get("name") == "Verify prebuilt AIstock-CI and Semgrep tooling" for step in steps)
-    assert not any("setup-python" in str(step.get("uses") or "") for step in steps)
-    assert not any("pip install" in str(step.get("run") or "") for step in steps)
-
-    semgrep_steps = [
-        step
-        for step in steps
-        if isinstance(step, dict) and str(step.get("name") or "") == "Run Semgrep"
-    ]
-    assert len(semgrep_steps) == 1
-
-    run = str(semgrep_steps[0]["run"])
-    assert "python scripts/ci_changed_files.py" in run
-    assert '--base-ref "${BASE_REF}"' in run
-    assert '--base-sha "${BASE_SHA}"' in run
-    assert '--head-sha "${HEAD_SHA}"' in run
-    assert "--diff-filter ACMRT" in run
-    assert "semgrep_changed_files.txt" in run
-    assert "xargs -a tmp/validation/semgrep/semgrep_changed_files.txt semgrep" in run
-    assert "semgrep --config .semgrep.yml --json --output tmp/validation/semgrep/semgrep.json ." not in run
-    assert '"paths":{"scanned":[]}' in run
-
-
 def test_dependency_update_validation_is_folded_into_unified_ci() -> None:
-    workflow = yaml.safe_load(Path(".github/workflows/dependency-update-validate.yml").read_text(encoding="utf-8"))
-    triggers = workflow.get("on") or workflow.get(True)
-    assert set(triggers) == {"workflow_dispatch"}
-    inputs = triggers["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"base_ref", "base_sha"}
-    assert inputs["base_ref"]["default"] == "main"
-    assert all(item["type"] == "string" and item["required"] is False for item in inputs.values())
+    assert not Path(".github/workflows/dependency-update-validate.yml").exists()
 
     ci_workflow = yaml.safe_load(Path(".github/workflows/test.yml").read_text(encoding="utf-8"))
     ci_steps = ci_workflow["jobs"]["ci-verdict"]["steps"]
@@ -1345,24 +1068,3 @@ def test_dependency_update_validation_is_folded_into_unified_ci() -> None:
     assert "python scripts/validate_changed_requirements.py" in dependency_run
     assert "python -m pip check" in dependency_run
     assert "pip install" not in dependency_run
-
-    steps = workflow["jobs"]["dependency-update-validate"]["steps"]
-    runs = "\n".join(str(step.get("run") or "") for step in steps if isinstance(step, dict))
-
-    assert "python scripts/ci_changed_files.py" in runs
-    assert '--base-ref "${BASE_REF}"' in runs
-    assert '--base-sha "${BASE_SHA}"' in runs
-    assert '--head-sha "${HEAD_SHA}"' in runs
-    assert "--diff-filter ACMRT" in runs
-    assert 'selection_args+=(--changed-file "$file")' in runs
-    assert "--changed-file requirements.txt" not in runs
-    assert "python scripts/validate_changed_requirements.py" in runs
-    assert '--base-commit "${{ steps.changes.outputs.base_commit }}"' in runs
-    assert '--head-commit "${{ steps.changes.outputs.head_commit }}"' in runs
-    assert "python -m pip check" in runs
-    assert "pip install" not in runs
-    assert "python -m pip install --dry-run ." not in runs
-    assert "npm ci" not in runs
-    assert "node_modules/.bin/tsc --noEmit" in runs
-    assert "npm run lint" in runs
-    assert 'python -m nox -s l0 -- "${changed_files[@]}"' in runs

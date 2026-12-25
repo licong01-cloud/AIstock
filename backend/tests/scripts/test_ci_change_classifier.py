@@ -2106,67 +2106,6 @@ def test_workflow_sources_select_only_their_direct_test_targets(tmp_path: Path) 
     assert "backend/tests/scripts/test_nightly_adaptive_scheduler.py" not in payload["workflow_test_targets"]
 
 
-def test_pr_quality_has_single_lane_and_registry_sync_record() -> None:
-    import yaml
-
-    workflow = yaml.safe_load(Path(".github/workflows/pr-quality.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["pr-quality"]["steps"]
-    names = [str(step.get("name") or "") for step in steps if isinstance(step, dict)]
-
-    assert names.count("Detect PR quality lane") == 1
-    assert names.count("Build registry-sync quality record") == 1
-    assert names.count("Emit compact PR quality receipt") == 1
-    assert names.count("Comment PR summary") == 0
-    assert names.count("Upload PR quality artifacts") == 0
-    assert "Semgrep AIstock guardrails (report-only phase)" not in names
-    assert not any("Legacy" in name for name in names)
-
-    registry_step = next(
-        step for step in steps if isinstance(step, dict) and step.get("name") == "Build registry-sync quality record"
-    )
-    assert registry_step["if"] == "steps.quality_lane.outputs.registry_sync == '1'"
-    assert "scripts/bug_registry_metadata_check.py" in registry_step["run"]
-    assert "--close-sync-only" in registry_step["run"]
-
-    normal_lane_steps = [
-        step
-        for step in steps
-        if isinstance(step, dict)
-        and step.get("name")
-        in {
-            "Set up Python 3.12",
-            "Install quality tooling",
-            "Build AIstock PR quality summary",
-            "Build code intelligence PR artifact",
-            "Ruff changed Python files",
-        }
-    ]
-    assert normal_lane_steps
-    assert all("registry_sync != '1'" in str(step.get("if") or "") for step in normal_lane_steps)
-
-
-def test_manual_pr_quality_proves_merge_base_and_reuses_pinned_identities() -> None:
-    import yaml
-
-    workflow = yaml.safe_load(Path(".github/workflows/pr-quality.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["pr-quality"]["steps"]
-    detect = next(step for step in steps if step.get("name") == "Detect PR quality lane")
-    run = str(detect["run"])
-
-    assert detect["env"]["BASE_SHA"] == "${{ inputs.base_sha || '' }}"
-    assert detect["env"]["SOURCE_HEAD_SHA"] == "${{ github.sha }}"
-    assert detect["env"]["CHECKOUT_REF"] == "${{ github.ref || '' }}"
-    assert "python scripts/ci_changed_files.py" in run
-    assert "--prepare-manual-merge-base-only" in run
-    assert '--base-sha "${BASE_SHA}"' in run
-    assert '--checkout-ref "${CHECKOUT_REF}"' in run
-    assert '--source-head-sha "${SOURCE_HEAD_SHA}"' in run
-    assert run.index("--prepare-manual-merge-base-only") < run.index("--output tmp/validation/pr_quality/changed_files.txt")
-    summary = next(step for step in steps if step.get("name") == "Build AIstock PR quality summary")
-    assert '--head "${AISTOCK_MANUAL_HEAD_SHA}"' in summary["run"]
-    assert "git fetch" not in summary["run"]
-
-
 def test_codeql_runs_one_daily_nightly_full_scan() -> None:
     import yaml
 
@@ -2266,9 +2205,13 @@ def test_pr_quality_is_pr_only_and_codeql_is_nightly_only() -> None:
     assert "pull_request" in ci_triggers
     assert "push" not in ci_triggers
 
-    for relative_path in (".github/workflows/pr-quality.yml", ".github/workflows/semgrep.yml"):
-        triggers = yaml.safe_load(Path(relative_path).read_text(encoding="utf-8"))[True]
-        assert set(triggers) == {"workflow_dispatch"}
+    for retired in (
+        ".github/workflows/pr-quality.yml",
+        ".github/workflows/semgrep.yml",
+        ".github/workflows/dependency-update-validate.yml",
+        ".github/workflows/issue-on-guardrail-fail.yml",
+    ):
+        assert not Path(retired).exists()
 
     codeql = yaml.safe_load(Path(".github/workflows/codeql.yml").read_text(encoding="utf-8"))[True]
     assert set(codeql) == {"repository_dispatch", "workflow_dispatch"}
@@ -2296,42 +2239,16 @@ def test_pr_quality_and_semgrep_enforcement_share_ci_verdict_runner() -> None:
     assert '"semgrep:${SEMGREP_RESULT}"' in verdict["run"]
 
 
-def test_semgrep_uses_registry_sync_fast_lane() -> None:
-    import yaml
-
-    workflow = yaml.safe_load(Path(".github/workflows/semgrep.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["semgrep"]["steps"]
-
-    detect_step = next(step for step in steps if step.get("name") == "Detect Semgrep fast lane")
-    assert detect_step["id"] == "fast_lane"
-    assert "scripts/ci_change_classifier.py" in detect_step["run"]
-    assert "close_sync_metadata_only" in detect_step["run"]
-
-    semgrep_steps = [
-        step for step in steps if step.get("name") in {"Set up Python 3.12", "Install Semgrep", "Run Semgrep"}
-    ]
-    assert semgrep_steps
-    assert all("registry_sync != '1'" in str(step.get("if") or "") for step in semgrep_steps)
-    no_op = next(step for step in steps if step.get("name") == "Emit fast-lane semgrep no-op record")
-    assert "registry_sync == '1'" in str(no_op["if"])
-
-
 def test_classifier_uses_prebuilt_tooling_without_install_steps() -> None:
     import yaml
 
-    workflows = {
-        ".github/workflows/test.yml": ("ci-verdict", "Classify CI lane"),
-        ".github/workflows/pr-quality.yml": ("pr-quality", "Detect PR quality lane"),
-        ".github/workflows/semgrep.yml": ("semgrep", "Detect Semgrep fast lane"),
-    }
-    for path, (job_name, detect_name) in workflows.items():
-        workflow = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-        steps = workflow["jobs"][job_name]["steps"]
-        runs = "\n".join(str(step.get("run", "")) for step in steps)
-        uses = "\n".join(str(step.get("uses", "")) for step in steps)
-        assert "pip install" not in runs
-        assert "setup-python" not in uses
-        assert any(step.get("name") == detect_name for step in steps)
+    workflow = yaml.safe_load(Path(".github/workflows/test.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["ci-verdict"]["steps"]
+    runs = "\n".join(str(step.get("run", "")) for step in steps)
+    uses = "\n".join(str(step.get("uses", "")) for step in steps)
+    assert "pip install" not in runs
+    assert "setup-python" not in uses
+    assert any(step.get("name") == "Classify CI lane" for step in steps)
 
 
 def test_pr_ci_has_no_failure_issue_writer_and_nightly_owns_failure_intake() -> None:
@@ -2345,16 +2262,10 @@ def test_pr_ci_has_no_failure_issue_writer_and_nightly_owns_failure_intake() -> 
     assert "actions/upload-artifact@" not in registrar_text
 
     assert not Path(".github/workflows/issue-on-test-fail.yml").exists()
+    assert not Path(".github/workflows/issue-on-guardrail-fail.yml").exists()
     nightly_text = Path(".github/workflows/nightly.yml").read_text(encoding="utf-8")
     assert "Build Nightly failure issue context" in nightly_text
     assert "Auto-register failure as actionable GitHub Issue" in nightly_text
-
-    guardrail = yaml.safe_load(Path(".github/workflows/issue-on-guardrail-fail.yml").read_text(encoding="utf-8"))
-    guardrail_text = Path(".github/workflows/issue-on-guardrail-fail.yml").read_text(encoding="utf-8")
-    assert "issues" not in guardrail.get("permissions", {})
-    assert "workflow_run:" not in guardrail_text
-    assert "github.rest.issues" not in guardrail_text
-    assert "actions/upload-artifact@v7" in guardrail_text
 
 
 def test_javascript_actions_use_native_node24_major_versions() -> None:
@@ -2379,12 +2290,14 @@ def test_merge_quality_workflows_do_not_duplicate_close_sync_runner_work() -> No
     assert "repository_dispatch:" in codeql_text and "schedule:" not in codeql_text
     assert "workflow_dispatch:" in codeql_text
 
-    for relative_path in (".github/workflows/semgrep.yml", ".github/workflows/pr-quality.yml"):
-        text = Path(relative_path).read_text(encoding="utf-8")
-        assert "pull_request:" not in text
-        assert "workflow_dispatch:" in text
-
-    assert not Path(".github/workflows/issue-auto-link.yml").exists()
+    for retired in (
+        ".github/workflows/semgrep.yml",
+        ".github/workflows/pr-quality.yml",
+        ".github/workflows/dependency-update-validate.yml",
+        ".github/workflows/issue-on-guardrail-fail.yml",
+        ".github/workflows/issue-auto-link.yml",
+    ):
+        assert not Path(retired).exists()
 
 
 def test_allocator_change_skips_unrelated_backend_matrix(tmp_path: Path) -> None:

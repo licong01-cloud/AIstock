@@ -365,20 +365,18 @@ def test_failed_history_fetch_is_capped_without_weakening_ancestry(tmp_path: Pat
 
 
 def test_pull_request_workflows_use_shared_current_base_resolver() -> None:
-    workflow_paths = (
-        Path(".github/workflows/test.yml"),
-        Path(".github/workflows/semgrep.yml"),
-        Path(".github/workflows/dependency-update-validate.yml"),
-        Path(".github/workflows/pr-quality.yml"),
-    )
-    for path in workflow_paths:
-        source = path.read_text(encoding="utf-8")
-        from scripts.ci_workflow_policy_scan import has_event_bound_base_preparation
-        document = yaml.safe_load(source)
-        manual = path.name != "test.yml"
-        assert has_event_bound_base_preparation(source, manual=manual)
-        if manual:
-            assert "base_sha" in document.get("on", document.get(True))["workflow_dispatch"]["inputs"]
+    document = yaml.safe_load(Path(".github/workflows/test.yml").read_text(encoding="utf-8"))
+    steps = document["jobs"]["ci-verdict"]["steps"]
+    prep_steps = [step for step in steps if "--prepare-pr-merge-base-only" in str(step.get("run") or "")]
+    assert len(prep_steps) == 1
+    env = prep_steps[0].get("env") or {}
+    assert "github.event.pull_request.base.ref" in str(env.get("BASE_REF", ""))
+    assert "github.event.pull_request.base.sha" in str(env.get("BASE_SHA", ""))
+    assert "github.event.pull_request.head.sha" in str(env.get("SOURCE_HEAD_SHA", ""))
+    assert "github.ref" in str(env.get("CHECKOUT_REF", ""))
+    run = str(prep_steps[0]["run"])
+    for flag in ('--base-ref "${BASE_REF}"', '--base-sha "${BASE_SHA}"', '--checkout-ref "${CHECKOUT_REF}"', '--source-head-sha "${SOURCE_HEAD_SHA}"'):
+        assert flag in run
 
 
 @pytest.mark.parametrize("pinned", [False, True])
