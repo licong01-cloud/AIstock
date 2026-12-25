@@ -1158,8 +1158,8 @@ class ManualOfflineSimulator:
                         b.bar_start > o.order_effective_at and b.bar_start.time() < o.terminal_cutoff_time
                         for b in sym_bars
                     )
-                    if has_future_bar and (o.side == OrderSide.BUY or o.replaces_order_id is not None):
-                        events.append((o.order_effective_at, 0, o.frozen_plan_order, o.order_id, o))
+                    if o.replaces_order_id is not None or (has_future_bar and o.side == OrderSide.BUY):
+                        events.append((o.order_effective_at, 0, o.frozen_plan_order, o.order_id, (o, has_future_bar)))
 
             events.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
             reserved_order_ids: set[str] = set()
@@ -1199,10 +1199,11 @@ class ManualOfflineSimulator:
 
             for ev_ts, ev_kind, _, _, ev_payload in events:
                 if ev_kind == 0:
-                    ord_obj: MatcherOrder = ev_payload
+                    ord_obj, ord_has_future_bar = ev_payload
                     if ord_obj.remaining_qty <= 0 or ord_obj.order_id in reserved_order_ids:
                         continue
-                    # R1 P1-2: Cancel replaced original order at replacement effective time and cap replacement to remaining qty!
+                    # R1/R2 P1-2: Always cancel replaced original order & release its unused buy reservation
+                    # at replacement effective time (even if replacement has no future eligible bar!).
                     if ord_obj.replaces_order_id is not None:
                         orig_ord = orders_by_id[ord_obj.replaces_order_id]
                         orig_rem = orig_ord.remaining_qty
@@ -1215,7 +1216,7 @@ class ManualOfflineSimulator:
                                 timestamp=max(ev_ts, orig_lock_ts),
                                 reason="CANCELLED_FOR_NORMAL_REPLACEMENT",
                             )
-                        if orig_rem <= 0:
+                        if orig_rem <= 0 or not ord_has_future_bar:
                             ord_obj.remaining_qty = 0
                             continue
                         if ord_obj.remaining_qty > orig_rem:
@@ -1224,7 +1225,7 @@ class ManualOfflineSimulator:
                             ord_obj.remaining_qty = orig_rem
                             stamp_order_exemption_proof(ord_obj, source="early_board_reconciled")
 
-                    if ord_obj.side == OrderSide.BUY and ord_obj.remaining_qty > 0:
+                    if ord_has_future_bar and ord_obj.side == OrderSide.BUY and ord_obj.remaining_qty > 0:
                         _flush_pending_sells(ord_obj.order_effective_at)
                         ledger.reserve_buy(
                             parent_order_id=ord_obj.parent_order_id,

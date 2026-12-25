@@ -313,6 +313,47 @@ def test_cancel_replace_slot10_and_forbid_chase_price_and_fresh_min_commission(t
     assert Decimal(b_ok.metrics["total_commission_cny"]) == Decimal("10.00")
     assert Decimal(b_ok.metrics["max_conservation_residual_cny"]) == Decimal("0.00")
 
+    # 6. R2 P1-2 residual: Late replacement after symbol's last eligible bar STILL cancels original BUY & releases seat
+    # for another symbol's BUY on a later bar!
+    base_1seat = BaseRuleContractV1(
+        contract_id="BASE_LATE_REPL", dataset_release="fixture", dataset_manifest_sha256="f003224d" + "0" * 56,
+        upstream_selection_sha256="1" * 64, date_start=d1, date_end=d1, initial_cash_cny=Decimal("100000.00"),
+        seat_count=1, seat_target_weight=Decimal("0.90"), cash_buffer_ratio=Decimal("0.10"),
+        security_registry_sha256=reg.registry_sha256, corporate_action_asset_sha256="c" * 64,
+    )
+    plan10_1seat = compile_ten_accounts(base_1seat)["10"]
+    b_002_only = make_bar(d1, 14, 31, symbol="002840.SZ", low="10.20", high="10.40", close="10.30", volume=100_000, amount="1030000.00")
+    b_600_later = make_bar(d1, 14, 40, symbol="600519.SH", low="79.50", high="80.50", close="80.00", volume=100_000, amount="8000000.00", up_limit="88.00", down_limit="72.00")
+    orig_unfilled_002 = MatcherOrder(
+        order_id="o_002_orig", parent_order_id="p_002_orig", account_id="ACC_10", symbol="002840.SZ",
+        side=OrderSide.BUY, original_qty=100, remaining_qty=100, limit_price=Decimal("10.00"),
+        order_effective_at=datetime(2026, 5, 11, 14, 30, 10, tzinfo=CST), frozen_plan_order=1,
+    )
+    # Replacement at 14:35 has NO future bar for 002840.SZ, yet MUST cancel o_002_orig & free the sole seat for 600519.SH at 14:36!
+    late_repl_002 = MatcherOrder(
+        order_id="o_002_late_repl", parent_order_id="p_002_late_repl", account_id="ACC_10", symbol="002840.SZ",
+        side=OrderSide.BUY, original_qty=100, remaining_qty=100, limit_price=Decimal("10.00"),
+        order_effective_at=datetime(2026, 5, 11, 14, 35, 0, tzinfo=CST), frozen_plan_order=2,
+        replaces_order_id="o_002_orig", replacement_attempt=1, original_limit_price=Decimal("10.00"),
+    )
+    buy_600_after = MatcherOrder(
+        order_id="o_600_after", parent_order_id="p_600_after", account_id="ACC_10", symbol="600519.SH",
+        side=OrderSide.BUY, original_qty=100, remaining_qty=100, limit_price=Decimal("80.50"),
+        order_effective_at=datetime(2026, 5, 11, 14, 36, 0, tzinfo=CST), frozen_plan_order=3,
+    )
+    auth_lr = ManualSimClaimAuthority(tmp_path / "slot10_lr.sqlite")
+    cid_lr = auth_lr.claim_slot(auth_group_id="G_LR", account_slot="10", canonical_economic_identity_sha256=plan10_1seat.manual_semantic_identity_sha256, job_name="lr", enforce_sequential_gate=False).claim_id
+    b_lr = ManualOfflineSimulator(work_dir=tmp_path / "w_lr").run_account(
+        plan=plan10_1seat, claim_id=cid_lr, auth_group_id="G_LR", claim_authority=auth_lr,
+        matcher=SharedMinuteCapacityMatcher(registry=reg), custody_catalog=QuoteCustodyCatalog(reg),
+        orders_by_date={d1: [orig_unfilled_002, late_repl_002, buy_600_after]},
+        bars_by_date_symbol={d1: {"002840.SZ": [b_002_only], "600519.SH": [b_600_later]}},
+        raw_marks_by_date={d1: {"002840.SZ": Decimal("10.30"), "600519.SH": Decimal("80.00")}},
+        required_trade_dates=[d1],
+    )
+    assert orig_unfilled_002.remaining_qty == 0 and late_repl_002.remaining_qty == 0
+    assert buy_600_after.filled_qty == 100 and b_lr.metrics["total_fills"] == 1
+
 
 def test_full_ten_account_e2e_lifecycle_crash_resume_archive_reports_and_incremental_reuse(tmp_path: Path) -> None:
     """Full 01-10 E2E: manifest -> identity -> dedupe -> sequential claim -> crash/resume -> archive readback -> CLI reports -> delta reuse."""
