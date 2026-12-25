@@ -600,6 +600,15 @@ rules:
     layer: validation_history
     risk_level: medium
     ownership_reason: Validation evidence and module matrices are read by Validation Center.
+  - rule_id: validation_history_qlib_smoke_scripts
+    priority: 80
+    include:
+      - tests/aistock_validation/history/qlib_data/*.py
+    primary_module: qlib_data
+    impact_modules: [tests.validation_history]
+    layer: backend_test
+    risk_level: high
+    ownership_reason: Executable Qlib PIT bin smoke scripts archived under validation history belong to qlib_data.
   - rule_id: validation_bug_registry
     priority: 70
     include:
@@ -662,7 +671,6 @@ rules:
   - rule_id: validation_scripts
     priority: 100
     include:
-      - scripts/aistock_validate.py
       - scripts/aistock_guardrail_scan.py
       - scripts/aistock_module_ownership_scan.py
       - scripts/aistock_validation_budget.py
@@ -681,6 +689,15 @@ rules:
     layer: script
     risk_level: high
     ownership_reason: Validation and guardrail scripts are execution entry points for the local pipeline.
+  - rule_id: validation_coverage_scripts
+    priority: 110
+    include:
+      - scripts/aistock_validate.py
+    primary_module: validation.coverage
+    impact_modules: [validation.guardrails, validation.runner]
+    layer: script
+    risk_level: high
+    ownership_reason: scripts/aistock_validate.py implements validation coverage parsing, metadata checks, and evidence gates.
   - rule_id: validation_workflow_automation_scripts
     priority: 110
     include:
@@ -979,6 +996,7 @@ rules:
       - frontend/src/app/qe-archive/**
       - frontend/tests/qe/**
       - frontend/tests/qe-archive/**
+      - frontend/tests/qe-templates/**
       - frontend/tests/quantevolver/**
       - frontend/tests/multi-alpha*.spec.ts
       - frontend/e2e/qe-label-horizon.spec.ts
@@ -1181,11 +1199,11 @@ rules:
       - backend/tests/simulation_execution/**
       - backend/tests/simulation_signal/**
       - backend/tests/trading_core/sim_gateway/test_sim_gateway_unit.py
-    primary_module: simulation.layer_foundation
-    impact_modules: [simulation_runtime, paper_v2, miniqmt_execution_runtime, selection_center, strategy_package]
+    primary_module: simulation_runtime
+    impact_modules: [simulation.layer_foundation, paper_v2, miniqmt_execution_runtime, selection_center, strategy_package]
     layer: backend_test
     risk_level: critical
-    ownership_reason: SIM-LR-A cross-module tests must select and execute the direct simulation core L2 plan instead of remaining unmapped.
+    ownership_reason: SIM-LR-A cross-module tests own simulation_runtime contracts and select the direct simulation core L2 plan without a test-only bucket.
   - rule_id: simulation_daily_limit_authority
     priority: 97
     include:
@@ -1685,7 +1703,7 @@ rules:
       - backend/services/data_integrity/**
       - backend/db/migrations/add_daily_data_integrity_v1.sql
       - backend/tests/test_daily_data_integrity*.py
-      - frontend/tests/local-data/daily-integrity-calendar.spec.ts
+      - frontend/tests/local-data/**
       - frontend/tests/local-data-integrity.config.ts
       - scripts/import_minutes_gap.py
       - scripts/import_minutes_to_db.py
@@ -1871,7 +1889,6 @@ rules:
     priority: 100
     include:
       - backend/services/research_assistant/evidence_guard.py
-      - backend/tests/research_assistant/test_evidence_guard.py
     primary_module: research_assistant.evidence_guard
     impact_modules: [research_assistant.react_grounding, research_assistant.external_research]
     layer: backend_service
@@ -1989,7 +2006,6 @@ rules:
     priority: 100
     include:
       - backend/services/research_assistant/core_adapter/**
-      - backend/tests/research_assistant/test_core_no_adapter_import.py
     primary_module: research_assistant.core_adapter
     impact_modules: [research_assistant.product_core, research_assistant.generic_mcp_client]
     layer: backend_service
@@ -2434,11 +2450,11 @@ rules:
       - backend/tests/test_factor_cache_wsl_env.py
       - backend/tests/test_factor_metrics_authority_static.py
       - backend/tests/test_manual_factor_service_wsl_output.py
-    primary_module: factor_library
-    impact_modules: [qe.core]
+    primary_module: qe.core
+    impact_modules: [factor_library]
     layer: backend_test
     risk_level: high
-    ownership_reason: Factor cache, metric authority and service-output tests belong to the factor library.
+    ownership_reason: Factor cache, metric authority and service-output tests exercise QE core factor services.
   - rule_id: hmm_remaining_tests
     priority: 80
     include:
@@ -2478,20 +2494,20 @@ rules:
     priority: 100
     include:
       - backend/tests/platform_calendar/**
-    primary_module: platform.scheduler
-    impact_modules: [platform.config]
+    primary_module: local_data
+    impact_modules: [platform.scheduler, platform.config]
     layer: backend_test
     risk_level: high
-    ownership_reason: Calendar cache-refresh tests execute the scheduler calendar boundary.
+    ownership_reason: Calendar cache-refresh tests exercise the local_data ingestion router boundary.
   - rule_id: platform_monitoring_test_override
     priority: 100
     include:
       - backend/tests/test_prometheus_admin.py
-    primary_module: platform.monitoring
-    impact_modules: [platform.api]
+    primary_module: platform.api
+    impact_modules: [platform.monitoring]
     layer: backend_test
     risk_level: high
-    ownership_reason: Prometheus administration tests execute the monitoring subsystem.
+    ownership_reason: Prometheus administration tests exercise the platform.api prometheus_admin router and service.
   - rule_id: residual_business_backend_tests
     priority: 80
     include:
@@ -2550,11 +2566,11 @@ rules:
     priority: 80
     include:
       - backend/tests/test_rdagent_catalog_admin_loop_file.py
-    primary_module: rdagent
-    impact_modules: [qe.core]
+    primary_module: platform.api
+    impact_modules: [rdagent, qe.core]
     layer: backend_test
     risk_level: high
-    ownership_reason: RD-Agent catalog administration tests belong to RD-Agent integration.
+    ownership_reason: RD-Agent catalog administration tests exercise the platform.api rdagent_catalog_admin router.
   - rule_id: residual_watchlist_tests
     priority: 80
     include:
@@ -2686,6 +2702,15 @@ rules:
     layer: backend_test
     risk_level: high
     ownership_reason: Stage 7.3 deep data-quality assertions; failures here surface archive / source contract drift before any release.
+  - rule_id: validation_data_quality_scripts
+    priority: 95
+    include:
+      - scripts/aistock_data_quality_smoke.py
+    primary_module: validation.data_quality
+    impact_modules: [local_data]
+    layer: script
+    risk_level: high
+    ownership_reason: Data-quality smoke runner script is the executable entry point tested by validation.data_quality.
   - rule_id: validation_dr
     priority: 95
     include:

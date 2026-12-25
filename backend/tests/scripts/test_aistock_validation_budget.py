@@ -218,6 +218,121 @@ def test_repository_has_no_executable_tests_in_generic_backend_bucket(repository
     assert offenders == []
 
 
+def test_ratchet_allows_slimming_prod_sloc_and_blocks_net_test_bloat(tmp_path: Path, capsys) -> None:
+    paths = ["scripts/tool.py", "backend/tests/scripts/test_tool.py"]
+    _write(tmp_path, paths[0], "".join(f"x_{i} = {i}\n" for i in range(10)))
+    _write(tmp_path, paths[1], "".join(f"def test_{i}(): assert {i} == {i}\n" for i in range(5)))
+    catalog = _Catalog({paths[0]: "demo", paths[1]: "demo"})
+
+    # Ratio is 5/10 = 50% > 30%, yet ratchet baseline=5 protects slimming production code.
+    report = audit.build_audit(
+        repo_root=tmp_path,
+        catalog=catalog,  # type: ignore[arg-type]
+        tracked_paths=paths,
+        max_ratio=0.30,
+        ratchet_baselines={"demo": 5},
+    )
+    row = report["modules"][0]
+    assert row["ratio_allowed_test_sloc"] == 3
+    assert row["ratchet_baseline_sloc"] == 5
+    assert row["effective_allowed_test_sloc"] == 5
+    assert row["ratchet_active"] is True
+    assert row["over_budget"] is False
+    assert report["totals"]["over_budget_module_count"] == 0
+
+    # Adding net test SLOC beyond BOTH 30% ratio (3) and ratchet baseline (5) fails budget.
+    _write(tmp_path, paths[1], "".join(f"def test_{i}(): assert {i} == {i}\n" for i in range(6)))
+    bloated = audit.build_audit(
+        repo_root=tmp_path,
+        catalog=catalog,  # type: ignore[arg-type]
+        tracked_paths=paths,
+        max_ratio=0.30,
+        ratchet_baselines={"demo": 5},
+    )
+    assert bloated["modules"][0]["over_budget"] is True
+    assert bloated["modules"][0]["over_budget_sloc"] == 1
+    assert bloated["totals"]["over_budget_module_count"] == 1
+
+    # Single oversized test file (> threshold) emits structured warning without failing budget,
+    # whereas an unowned test-only bucket ALWAYS fails --fail-over-budget even with a baseline.
+    warn_report = audit.build_audit(
+        repo_root=tmp_path,
+        catalog=catalog,  # type: ignore[arg-type]
+        tracked_paths=paths,
+        max_ratio=0.30,
+        ratchet_baselines={"demo": 10},
+        max_test_file_sloc=4,
+    )
+    assert warn_report["totals"]["over_budget_module_count"] == 0
+    assert warn_report["totals"]["oversized_test_file_count"] == 1
+    assert warn_report["warnings"][0]["code"] == "OVERSIZED_TEST_FILE"
+    assert warn_report["warnings"][0]["excess_sloc"] == 2
+
+    test_only = audit.build_audit(
+        repo_root=tmp_path,
+        catalog=_Catalog({paths[1]: "orphan.tests"}),  # type: ignore[arg-type]
+        tracked_paths=[paths[1]],
+        max_ratio=0.30,
+        ratchet_baselines={"orphan.tests": 100},
+    )
+    assert test_only["modules"][0]["test_only_bucket"] is True
+    assert test_only["modules"][0]["over_budget"] is True
+    assert test_only["totals"]["test_only_bucket_count"] == 1
+
+
+def test_cli_fail_over_budget_uses_ratchet_and_emits_oversized_warning(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    paths = ["scripts/tool.py", "backend/tests/scripts/test_tool.py"]
+    _write(tmp_path, paths[0], "".join(f"v_{i} = {i}\n" for i in range(10)))
+    _write(tmp_path, paths[1], "".join(f"assert {i} == {i}\n" for i in range(5)))
+    baseline_json = tmp_path / "ratchet.json"
+    baseline_json.write_text('{"demo": 5}\n', encoding="utf-8")
+
+    class _Registry:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def load(self) -> None:
+            pass
+
+    class _LoadedCatalog(_Catalog):
+        def __init__(self, *_a, **_kw) -> None:
+            super().__init__({paths[0]: "demo", paths[1]: "demo"})
+
+        def load(self) -> None:
+            pass
+
+    monkeypatch.setattr(audit, "ModuleRegistry", _Registry)
+    monkeypatch.setattr(audit, "FileOwnershipCatalog", _LoadedCatalog)
+    monkeypatch.setattr(audit, "_git_tracked_paths", lambda _root: list(paths))
+
+    rc_ok = audit.main(
+        [
+            "--repo-root", str(tmp_path),
+            "--module", "demo",
+            "--ratchet-baseline-json", str(baseline_json),
+            "--max-test-file-sloc", "4",
+            "--fail-over-budget",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc_ok == 0
+    assert "oversized_files=1" in out
+    assert "WARNING[OVERSIZED_TEST_FILE] demo:" in out
+
+    _write(tmp_path, paths[1], "".join(f"assert {i} == {i}\n" for i in range(6)))
+    rc_fail = audit.main(
+        [
+            "--repo-root", str(tmp_path),
+            "--module", "demo",
+            "--ratchet-baseline-json", str(baseline_json),
+            "--fail-over-budget",
+        ]
+    )
+    assert rc_fail == 1
+
+
 def test_workflow_automation_has_an_honest_production_denominator(repository_catalog) -> None:
     root, catalog = repository_catalog
 
@@ -241,4 +356,19 @@ def test_workflow_automation_has_an_honest_production_denominator(repository_cat
 
     assert workflow["production_sloc"] > 0
     assert workflow["test_only_bucket"] is False
-    assert workflow["test_to_production_ratio"] <= 0.30
+    assert workflow["over_budget"] is False
+    assert workflow["test_sloc"] <= workflow["effective_allowed_test_sloc"]
+
+
+def test_repository_eliminates_test_only_buckets(repository_catalog) -> None:
+    root, catalog = repository_catalog
+    report = audit.build_audit(
+        repo_root=root,
+        catalog=catalog,
+        tracked_paths=audit._git_tracked_paths(root),
+        max_ratio=0.30,
+        top_files=1,
+    )
+    test_only = [row["module_id"] for row in report["modules"] if row["test_only_bucket"]]
+    assert test_only == []
+    assert report["totals"]["test_only_bucket_count"] == 0
