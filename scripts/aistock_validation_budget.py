@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -17,6 +18,12 @@ from backend.services.validation.module_registry import ModuleRegistry, ModuleRe
 
 
 SCHEMA_VERSION = "aistock_validation_budget_v1"
+DEFAULT_MAX_TEST_FILE_SLOC = 3000
+# Ratchet ceilings allow shrinking production SLOC without tripping a static ratio failure,
+# while still blocking genuine net test SLOC bloat beyond max(int(prod * max_ratio), baseline).
+DEFAULT_MODULE_RATCHET_BASELINES: dict[str, int] = {
+    "validation.workflow_automation": 14600,
+}
 CODE_SUFFIXES = {".bat", ".go", ".js", ".jsx", ".ps1", ".py", ".sh", ".sql", ".ts", ".tsx"}
 EXCLUDED_PREFIXES = (
     "frontend/.next/",
@@ -110,6 +117,26 @@ def _read_sloc(repo_root: Path, relative_path: str) -> int:
     return _effective_sloc(path.read_text(encoding="utf-8", errors="replace"), path.suffix)
 
 
+def _normalize_ratchet_baselines(raw: Mapping[str, Any] | None) -> dict[str, int]:
+    source = DEFAULT_MODULE_RATCHET_BASELINES if raw is None else raw
+    normalized: dict[str, int] = {}
+    for module_id, value in source.items():
+        key = str(module_id).strip()
+        if not key:
+            raise ValueError("ratchet baseline module_id must not be empty")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"ratchet baseline for {key!r} must be a non-negative integer")
+        normalized[key] = value
+    return normalized
+
+
+def _load_ratchet_baselines(path: Path) -> dict[str, int]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("ratchet baseline JSON must be a mapping of module_id to integer SLOC")
+    return _normalize_ratchet_baselines(payload)
+
+
 def build_audit(
     *,
     repo_root: Path,
@@ -118,9 +145,14 @@ def build_audit(
     max_ratio: float = 0.30,
     top_files: int = 20,
     module_ids: Iterable[str] | None = None,
+    ratchet_baselines: Mapping[str, int] | None = None,
+    max_test_file_sloc: int = DEFAULT_MAX_TEST_FILE_SLOC,
 ) -> dict[str, Any]:
     if not 0 < max_ratio <= 1:
         raise ValueError("max_ratio must be within (0, 1]")
+    if isinstance(max_test_file_sloc, bool) or not isinstance(max_test_file_sloc, int) or max_test_file_sloc <= 0:
+        raise ValueError("max_test_file_sloc must be a positive integer")
+    resolved_baselines = _normalize_ratchet_baselines(ratchet_baselines)
     selected_modules = frozenset(module_ids) if module_ids is not None else None
     if selected_modules is not None and not selected_modules:
         raise ValueError("module_ids must not be empty")
@@ -162,11 +194,40 @@ def build_audit(
     if selected_modules is not None and selected_modules - modules.keys():
         raise ValueError(f"requested modules have no executable tracked files: {sorted(selected_modules - modules.keys())}")
     rows: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
     for module_id, values in modules.items():
         production_sloc = int(values["production_sloc"])
         test_sloc = int(values["test_sloc"])
-        allowed_test_sloc = int(production_sloc * max_ratio)
+        test_only_bucket = production_sloc == 0 and test_sloc > 0
+        ratio_allowed_test_sloc = int(production_sloc * max_ratio)
+        ratchet_baseline_sloc = int(resolved_baselines.get(module_id, 0))
+        effective_allowed_test_sloc = (
+            0 if test_only_bucket else max(ratio_allowed_test_sloc, ratchet_baseline_sloc)
+        )
         ratio = None if production_sloc == 0 else test_sloc / production_sloc
+        sorted_test_files = sorted(
+            values["largest_test_files"],
+            key=lambda item: (-int(item["sloc"]), str(item["path"])),
+        )
+        oversized_test_files = [
+            {
+                "path": str(item["path"]),
+                "sloc": int(item["sloc"]),
+                "threshold_sloc": max_test_file_sloc,
+                "excess_sloc": int(item["sloc"]) - max_test_file_sloc,
+            }
+            for item in sorted_test_files
+            if int(item["sloc"]) > max_test_file_sloc
+        ]
+        for oversized in oversized_test_files:
+            warnings.append(
+                {
+                    "code": "OVERSIZED_TEST_FILE",
+                    "severity": "warning",
+                    "module_id": module_id,
+                    **oversized,
+                }
+            )
         row = {
             "module_id": module_id,
             "production_sloc": production_sloc,
@@ -175,23 +236,29 @@ def build_audit(
             "test_files": int(values["test_files"]),
             "test_to_production_ratio": ratio,
             "test_to_production_percent": None if ratio is None else round(ratio * 100, 2),
-            "allowed_test_sloc": allowed_test_sloc,
-            "over_budget_sloc": max(0, test_sloc - allowed_test_sloc),
-            "test_only_bucket": production_sloc == 0 and test_sloc > 0,
-            "largest_test_files": sorted(
-                values["largest_test_files"],
-                key=lambda item: (-int(item["sloc"]), str(item["path"])),
-            )[:top_files],
+            "ratio_allowed_test_sloc": ratio_allowed_test_sloc,
+            "ratchet_baseline_sloc": ratchet_baseline_sloc,
+            "effective_allowed_test_sloc": effective_allowed_test_sloc,
+            "allowed_test_sloc": effective_allowed_test_sloc,
+            "ratchet_active": bool(not test_only_bucket and ratchet_baseline_sloc > ratio_allowed_test_sloc),
+            "over_budget_sloc": max(0, test_sloc - effective_allowed_test_sloc),
+            "test_only_bucket": test_only_bucket,
+            "oversized_test_files": oversized_test_files,
+            "largest_test_files": sorted_test_files[:top_files],
         }
-        row["over_budget"] = bool(row["test_only_bucket"] or (ratio is not None and ratio > max_ratio))
+        row["over_budget"] = bool(test_only_bucket or test_sloc > effective_allowed_test_sloc)
         rows.append(row)
 
     rows.sort(key=lambda item: (-int(item["over_budget_sloc"]), str(item["module_id"])))
+    warnings.sort(key=lambda item: (-int(item["excess_sloc"]), str(item["path"])))
     global_ratio = None if totals["production_sloc"] == 0 else totals["test_sloc"] / totals["production_sloc"]
     return {
         "schema_version": SCHEMA_VERSION,
         "policy": {
+            "budget_mode": "incremental_ratchet",
             "max_ratio": max_ratio,
+            "max_test_file_sloc": max_test_file_sloc,
+            "ratchet_baselines": {k: resolved_baselines[k] for k in sorted(resolved_baselines)},
             "selected_modules": sorted(selected_modules) if selected_modules is not None else None,
             "tracked_files_only": True,
             "test_helpers_and_fixtures_count_as_test": True,
@@ -205,9 +272,11 @@ def build_audit(
             "module_count": len(rows),
             "over_budget_module_count": sum(1 for row in rows if row["over_budget"]),
             "test_only_bucket_count": sum(1 for row in rows if row["test_only_bucket"]),
+            "oversized_test_file_count": len(warnings),
             "skipped_non_code_files": skipped_non_code,
             "skipped_unselected_module_files": skipped_unselected_module,
         },
+        "warnings": warnings,
         "modules": rows,
     }
 
@@ -223,6 +292,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--module-registry", type=Path, default=None)
     parser.add_argument("--file-ownership", type=Path, default=None)
     parser.add_argument("--max-ratio", type=float, default=0.30)
+    parser.add_argument("--max-test-file-sloc", type=int, default=DEFAULT_MAX_TEST_FILE_SLOC)
+    parser.add_argument("--ratchet-baseline-json", type=Path, default=None)
     parser.add_argument("--module", action="append", default=[], help="Audit only these primary modules; omit for the full audit.")
     parser.add_argument("--top-files", type=int, default=20)
     parser.add_argument("--output-json", type=Path, default=None)
@@ -245,6 +316,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.module and set(args.fail_test_only_owner) - set(args.module):
             raise ValueError("module scope must include every --fail-test-only-owner target")
+        ratchet_baselines = (
+            _load_ratchet_baselines(args.ratchet_baseline_json)
+            if args.ratchet_baseline_json is not None
+            else None
+        )
         registry = ModuleRegistry(registry_path)
         catalog = FileOwnershipCatalog(ownership_path, module_registry=registry)
         registry.load()
@@ -255,8 +331,10 @@ def main(argv: list[str] | None = None) -> int:
             max_ratio=args.max_ratio,
             top_files=max(0, args.top_files),
             module_ids=(args.module or None),
+            ratchet_baselines=ratchet_baselines,
+            max_test_file_sloc=args.max_test_file_sloc,
         )
-    except (FileOwnershipError, ModuleRegistryError, OSError, RuntimeError, ValueError) as exc:
+    except (FileOwnershipError, ModuleRegistryError, OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
         print(f"test debt audit failed: {exc}", file=sys.stderr)
         return 2
     if args.output_json:
@@ -265,17 +343,24 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         totals = report["totals"]
+        oversized_count = int(totals.get("oversized_test_file_count") or 0)
         print(
             "test_debt_audit "
             f"production_sloc={totals['production_sloc']} test_sloc={totals['test_sloc']} "
             f"ratio={totals['test_to_production_percent']}% modules={totals['module_count']} "
-            f"over_budget={totals['over_budget_module_count']} test_only={totals['test_only_bucket_count']}"
+            f"over_budget={totals['over_budget_module_count']} test_only={totals['test_only_bucket_count']} "
+            f"oversized_files={oversized_count}"
         )
         for row in report["modules"][:10]:
             if not row["over_budget"]:
                 continue
             ratio = "test-only" if row["test_only_bucket"] else f"{row['test_to_production_percent']}%"
             print(f"  {row['module_id']}: ratio={ratio} excess_sloc={row['over_budget_sloc']}")
+        for warning in report.get("warnings") or []:
+            print(
+                f"  WARNING[{warning['code']}] {warning['module_id']}: "
+                f"{warning['path']} sloc={warning['sloc']} threshold={warning['threshold_sloc']}"
+            )
     forbidden_test_only = {
         str(owner)
         for owner in args.fail_test_only_owner
@@ -290,7 +375,18 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    return 1 if args.fail_over_budget and report["totals"]["over_budget_module_count"] else 0
+    if args.fail_over_budget:
+        test_only_modules = sorted(
+            str(row["module_id"]) for row in report["modules"] if row.get("test_only_bucket")
+        )
+        if test_only_modules:
+            print(
+                "unowned test-only modules: " + ", ".join(test_only_modules),
+                file=sys.stderr,
+            )
+        if report["totals"]["over_budget_module_count"] or report["totals"]["test_only_bucket_count"]:
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
