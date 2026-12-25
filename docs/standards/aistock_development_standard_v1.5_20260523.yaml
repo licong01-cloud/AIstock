@@ -1,9 +1,9 @@
 schema_version: aistock_development_guardrails_v1
 source_standard: docs/standards/aistock_development_standard_v1.5_20260523.md
-source_sha256: 62a81d2131144c679ba9d0f70639e68f17603066fb274777621fd43f54da4bf5
+source_sha256: 9a22aeaa7703416bbcabb094d1193c1d67f2a261a339b1a7d319e04dac35d3d5
 source_digest_normalization: utf8_lf
 source_version: "1.5"
-updated_at: "2026-12-14"
+updated_at: "2026-12-25"
 rule_sync_policy:
   authority: human_markdown_standard
   catalog_role: machine_enforcement_metadata_only

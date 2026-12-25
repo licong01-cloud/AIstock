@@ -28,6 +28,6 @@
 - File operations stay within the task scope. No recursive/wildcard deletion, destructive Git reset/clean, or overwrite while a target is changing.
 - Store only non-secret credential locations in memory, reports, logs, and handoffs; never store token, password, or private-key contents.
 
-## Completion report
+## Completion report (`<= 25` lines)
 
-Report branch/worktree, commit and PR when available, exact changed files, direct validation, BUG/Issue state, merge/close-sync/root-sync/cleanup separately, production gates, runtime/client activation, and whether runtime or DB state changed.
+Cap at `<= 25` lines: branch/PR, HEAD/Merge SHA, CI status, audit verdict (if Tier-S), changed files, and production-gate flag (reporting source merge, runtime activation, and DB/DDL state separately).
