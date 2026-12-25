@@ -455,6 +455,27 @@ def test_l0_skill_validation_stays_within_changed_path_scope() -> None:
     assert noxfile._path_scope_includes(paths, ".codex/skills/fix-aistock-issue") is False
 
 
+def test_l0_runs_unified_guardrail_scanner_only_and_forwards_diff_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    commands: list[tuple[object, ...]] = []
+
+    class DummySession:
+        posargs = ["scripts/aistock_guardrail_scan.py"]
+
+        def run(self, *args: object, **_kwargs: object) -> None:
+            commands.append(args)
+
+        def error(self, message: str) -> None:
+            raise AssertionError(message)
+
+    monkeypatch.setenv("AISTOCK_GUARDRAIL_DIFF_BASE", "deadbeef")
+    noxfile.l0(DummySession())  # type: ignore[arg-type]
+
+    assert len(commands) == 1
+    assert "scripts/aistock_guardrail_scan.py" in commands[0]
+    assert not any("scan_quality_guardrails.py" in str(arg) for arg in commands[0])
+    assert "--diff-base" in commands[0] and "deadbeef" in commands[0]
+
+
 def test_validation_registry_l0_keeps_business_dependencies_out(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest_args: list[str] = []
 

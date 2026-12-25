@@ -770,20 +770,15 @@ def l0(session: nox.Session) -> None:
     for skill_path in (".codex/skills/verify-aistock-feature", ".codex/skills/fix-aistock-issue"):
         if _path_scope_includes(scan_paths, skill_path):
             _validate_in_tree_codex_skill(session, skill_path)
-    session.run(
-        "python",
-        ".codex/skills/verify-aistock-feature/scripts/scan_quality_guardrails.py",
-        *scan_paths,
-        "--fail-on",
-        "HIGH",
-        "--output-json",
-        "tmp/validation/guardrails/verify_skill_l0_paths.json",
-        external=True,
-    )
+    diff_base = os.environ.get("AISTOCK_GUARDRAIL_DIFF_BASE", "").strip()
+    if not diff_base and not session.posargs and not os.environ.get(NIGHTLY_SESSION_ARGS_FILE_ENV):
+        diff_base = "origin/main"
+    diff_base_args = ["--diff-base", diff_base] if diff_base else []
     session.run(
         "python",
         "scripts/aistock_guardrail_scan.py",
         *scan_paths,
+        *diff_base_args,
         "--baseline-json",
         _guardrail_baseline_json(session),
         "--fail-new-only",

@@ -196,6 +196,8 @@ jobs:
       - name: nox -s l0 -- changed files
         id: l0_validation
         if: steps.classify.outputs.static_gate_required != 'false' && steps.classify.outputs.close_sync_metadata_only != 'true'
+        env:
+          AISTOCK_GUARDRAIL_DIFF_BASE: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           mapfile -t classified_files < tmp/validation/ci_change_classifier/changed_files.txt
           changed_files=()
