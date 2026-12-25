@@ -278,6 +278,7 @@ class ManualAccountLedger:
         dividend_clock: DividendClock = "PAY_DATE_BEFORE_ORDERS",
     ) -> None:
         self.portfolio_id = portfolio_id
+        self._opening_cash_total: Decimal = _money(initial_cash)
         self.cash_avail: Decimal = _money(initial_cash)
         self.cash_frozen: Decimal = _ZERO
         self.seat_count = seat_count
@@ -292,6 +293,10 @@ class ManualAccountLedger:
         self._seat_reservations: dict[str, str] = {}  # parent_order_id -> symbol
         self.events: list[CashSeatEvent] = []
         self.fee_breakdowns: list[ItemizedFeeBreakdown] = []
+        # Independent audit trails for P1-3 conservation & per-stock zero-overlap verification
+        self._cash_journal: list[tuple[str, Decimal]] = []
+        self._expected_physical_qty: dict[str, int] = {}
+        self._credited_share_terms: set[str] = set()
 
     @property
     def free_seats(self) -> int:
@@ -450,6 +455,8 @@ class ManualAccountLedger:
                 )
             self.cash_frozen = _money(self.cash_frozen - from_frozen)
             self.cash_avail = _money(self.cash_avail - from_avail)
+            self._cash_journal.append((f"BUY:{parent_order_id}:{symbol}", -total_cost))
+            self._expected_physical_qty[symbol] = self._expected_physical_qty.get(symbol, 0) + qty
             if parent_order_id in self._cash_reservations:
                 self._cash_reservations[parent_order_id] = _money(reserved - from_frozen)
 
@@ -498,6 +505,12 @@ class ManualAccountLedger:
 
         net_proceeds = _money(breakdown.notional - breakdown.total_fee)
         self.cash_avail = _money(self.cash_avail + net_proceeds)
+        self._cash_journal.append((f"SELL:{parent_order_id}:{symbol}", net_proceeds))
+        new_exp_qty = self._expected_physical_qty.get(symbol, current.quantity) - qty
+        if new_exp_qty <= 0:
+            self._expected_physical_qty.pop(symbol, None)
+        else:
+            self._expected_physical_qty[symbol] = new_exp_qty
         remaining_qty = current.quantity - qty
         remaining_avail = current.available_quantity - qty
 
@@ -615,6 +628,11 @@ class ManualAccountLedger:
         self.positions = dict(transition.positions)
         if transition.cash_delta:
             self.cash_avail = _money(self.cash_avail + transition.cash_delta)
+            self._cash_journal.append((f"CORP_ACTION_CASH:{trade_date.isoformat()}:{phase}", _money(transition.cash_delta)))
+        for fact in transition.state.facts:
+            if fact.operation == "SHARES" and fact.terms_sha256 not in self._credited_share_terms:
+                self._credited_share_terms.add(fact.terms_sha256)
+                self._expected_physical_qty[fact.symbol] = self._expected_physical_qty.get(fact.symbol, 0) + int(fact.shares)
         for sym, lot in self.positions.items():
             if lot.quantity > 0:
                 self.occupied_seats.add(sym)
@@ -672,6 +690,7 @@ class ManualAccountLedger:
         lot = self.positions.pop(symbol, None)
         if lot is None or lot.quantity <= 0:
             raise ValueError(f"no held position to freeze for delisted symbol={symbol}")
+        self._expected_physical_qty.pop(symbol, None)
         rec = DelistedPositionRecord(
             symbol=symbol,
             quantity=lot.quantity,
@@ -699,6 +718,7 @@ class ManualAccountLedger:
         if cash_val < _ZERO:
             raise ValueError("liquidation_cash_cny cannot be negative")
         self.cash_avail = _money(self.cash_avail + cash_val)
+        self._cash_journal.append((f"DELIST_LIQUIDATION:{symbol}", cash_val))
         settled = DelistedPositionRecord(
             symbol=rec.symbol,
             quantity=0,
@@ -744,9 +764,28 @@ class ManualAccountLedger:
         if self.distribution_state is not None:
             cash_receivable = _money(self.distribution_state.cash_receivable)
             shares_receivable = self.distribution_state.shares_receivable()
+            # P1-3: Detect duplicate share recognition (same entitlement both credited to physical AND pending receivable)
+            for claim in self.distribution_state.claims:
+                if claim.recognized and not claim.shares_posted and claim.shares:
+                    if claim.terms.terms_sha256 in self._credited_share_terms:
+                        raise LedgerConservationError(
+                            f"DUPLICATE_SHARE_ENTITLEMENT_OVERLAP: terms_sha256={claim.terms.terms_sha256} "
+                            f"for {claim.terms.symbol} is both credited physically and pending receivable"
+                        )
             marked_universe = self.distribution_state.mark_positions(self.positions)
         else:
             marked_universe = dict(self.positions)
+
+        # P1-3: Verify actual physical quantities match independently tracked fill+corp-action quantities
+        all_phys_symbols = set(self.positions.keys()) | set(self._expected_physical_qty.keys())
+        for sym in sorted(all_phys_symbols):
+            actual_qty = self.positions[sym].quantity if sym in self.positions else 0
+            expected_qty = self._expected_physical_qty.get(sym, 0)
+            if actual_qty != expected_qty:
+                raise LedgerConservationError(
+                    f"PHYSICAL_POSITION_RECONCILIATION_MISMATCH for {sym}: "
+                    f"actual_qty={actual_qty} != expected_qty={expected_qty}"
+                )
 
         inflight_shares_mv = _ZERO
         for symbol in sorted(marked_universe.keys()):
@@ -766,6 +805,7 @@ class ManualAccountLedger:
                 inflight_shares_mv = _money(inflight_shares_mv + rec_val)
                 per_stock[symbol] = {
                     "physical_qty": phys_qty,
+                    "expected_physical_qty": self._expected_physical_qty.get(symbol, 0),
                     "physical_mv": str(phys_val),
                     "in_flight_shares_receivable": str(rec_shares),
                     "in_flight_shares_receivable_mv": str(rec_val),
@@ -780,11 +820,24 @@ class ManualAccountLedger:
             + inflight_shares_mv
             - liabilities_d
         )
-        nav_ref = _money(expected_nav) if expected_nav is not None else lhs_nav
+        # P1-3: Reconstruct expected NAV independently from opening cash + cash journal + marks - liabilities
+        independent_cash_total = _money(
+            self._opening_cash_total + sum((delta for _, delta in self._cash_journal), _ZERO)
+        )
+        independent_expected_nav = _money(
+            independent_cash_total
+            + physical_mv
+            + cash_receivable
+            + inflight_shares_mv
+            - liabilities_d
+        )
+        nav_ref = _money(expected_nav) if expected_nav is not None else independent_expected_nav
         residual = abs(lhs_nav - nav_ref)
-        if residual > _CENT:
+        independent_residual = abs(lhs_nav - independent_expected_nav)
+        if residual > _CENT or independent_residual > _CENT:
             raise LedgerConservationError(
-                f"daily conservation violated on {trade_date}: lhs={lhs_nav}, nav={nav_ref}, residual={residual}"
+                f"daily conservation violated on {trade_date}: lhs={lhs_nav}, nav_ref={nav_ref}, "
+                f"independent_expected_nav={independent_expected_nav}, residual={max(residual, independent_residual)}"
             )
 
         delisted_sensitivity = [

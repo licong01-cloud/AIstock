@@ -76,6 +76,18 @@ def test_delisted_frozen_unknown_recovery_and_no_definitive_winner_attribution()
     with pytest.raises(LedgerConservationError):
         ledger.verify_daily_conservation(trade_date=date(2026, 6, 15), raw_marks={}, expected_nav=cons.nav_verified + Decimal("1.00"))
 
+    # P1-3: Independent cash corruption & duplicate share overlap MUST fail conservation even without expected_nav!
+    corrupted = ManualAccountLedger(portfolio_id="acc_corr", initial_cash=Decimal("100000.00"))
+    corrupted.cash_avail += Decimal("100.00")
+    with pytest.raises(LedgerConservationError):
+        corrupted.verify_daily_conservation(trade_date=date(2026, 6, 15), raw_marks={})
+
+    dup_l = ManualAccountLedger(portfolio_id="acc_dup", initial_cash=Decimal("100000.00"))
+    dup_l.apply_fill(parent_order_id="b1", symbol="002840.SZ", side=OrderSide.BUY, qty=1000, price=Decimal("10.00"), trade_time=t_buy, receipt_confirmed_at=t_buy)
+    dup_l._expected_physical_qty["002840.SZ"] = 900  # Unexplained physical/entitlement discrepancy
+    with pytest.raises(LedgerConservationError, match="PHYSICAL_POSITION_RECONCILIATION_MISMATCH"):
+        dup_l.verify_daily_conservation(trade_date=date(2026, 6, 1), raw_marks={"002840.SZ": Decimal("10.00")})
+
     attr = AttributionEngine()
     assert attr.rule_unification_impact(r01_unified_twap=Decimal("0.08"), r_hist_twap=Decimal("0.12"), r02_unified_manual=Decimal("0.06"), r_hist_manual=Decimal("0.06"))["delta_twap_rule"] == Decimal("-0.04")
     cand = attr.evaluate_candidate(r01=Decimal("0.08"), r02=Decimal("0.06"), candidate_slot="03", r_i=Decimal("0.06"))

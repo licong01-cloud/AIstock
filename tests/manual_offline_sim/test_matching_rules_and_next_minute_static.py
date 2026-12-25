@@ -33,6 +33,7 @@ def test_strict_next_complete_minute_rule_including_equality_recovery_and_cutoff
     assert r0[0].filled_qty == 0 and r0[0].reason_code == "BAR_NOT_STRICTLY_AFTER_EFFECTIVE_AT"
     r1 = matcher.match_minute(minute_bar=b1431, active_orders=[o_mid], capacity_pool=AccountMinuteCapacityPool.from_bar(account_id="ACC_02", bar=b1431))
     assert r1[0].filled_qty == 500 and r1[0].bar_start == b1431.bar_start
+    assert r1[0].receipt_confirmed_at is not None and r1[0].receipt_confirmed_at >= b1431.visible_at and r1[0].receipt_confirmed_at > b1431.bar_end
 
     o_eq = make_order("o_143100_eq", limit_price="10.20", effective_at=datetime(2026, 5, 11, 14, 31, 0, tzinfo=CST), is_recovered=True)
     req1 = matcher.match_minute(minute_bar=b1431, active_orders=[o_eq], capacity_pool=AccountMinuteCapacityPool.from_bar(account_id="ACC_02", bar=b1431), entry_point="checkpoint_recovery")

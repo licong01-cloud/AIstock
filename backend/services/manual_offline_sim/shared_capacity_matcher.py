@@ -125,6 +125,7 @@ class MatchOutcome:
     evidence_level: EvidenceLevel
     reason_code: str
     unfilled_rolled_back: bool = False
+    receipt_confirmed_at: datetime | None = None
 
 
 @dataclass
@@ -192,12 +193,28 @@ class SharedMinuteCapacityMatcher:
         ref_price_source: MatcherRefPriceSource = "FROZEN_1MIN_RAW_VWAP",
         vol_cap_ratio: Decimal = Decimal("0.01"),
         amount_cap_ratio: Decimal = Decimal("0.01"),
+        account_feedback_delay_sec: int = 65,
     ) -> None:
         self._registry = registry
         self._custody = custody_catalog
         self._ref_price_source: MatcherRefPriceSource = ref_price_source
         self._vol_cap_ratio = vol_cap_ratio
         self._amount_cap_ratio = amount_cap_ratio
+        self._account_feedback_delay_sec = account_feedback_delay_sec
+
+    def admit_new_order(self, order: MatcherOrder, *, held_qty: int = 0) -> None:
+        """Validate fresh declared order against canonical exchange & board-lot rules at admission.
+
+        Valid partial-fill remainders (filled_qty > 0 or recovered orders) are NEVER re-rounded.
+        """
+        if order.is_recovered_order or order.filled_qty > 0 or order.competing_reconciled_deduction_qty > 0:
+            return
+        validate_declared_order_qty(
+            symbol=order.symbol,
+            side=order.side,
+            qty=order.original_qty,
+            held_qty=held_qty,
+        )
 
     def match_minute(
         self,
@@ -252,6 +269,20 @@ class SharedMinuteCapacityMatcher:
                 raise ValueError(f"order symbol {order_symbol!r} mismatches bar symbol {canonical!r}")
             if order.account_id != capacity_pool.account_id:
                 raise ValueError("cross-account capacity pool contention is forbidden")
+
+            # Enforce board-lot validation on fresh BUY declarations at match admission too
+            if (
+                order.side == OrderSide.BUY
+                and not order.is_recovered_order
+                and order.filled_qty == 0
+                and order.competing_reconciled_deduction_qty == 0
+            ):
+                validate_declared_order_qty(
+                    symbol=canonical,
+                    side=order.side,
+                    qty=order.original_qty,
+                    held_qty=0,
+                )
 
             if order.remaining_qty == 0:
                 outcomes.append(
@@ -460,6 +491,13 @@ class SharedMinuteCapacityMatcher:
             order.filled_qty += fill_qty
             order.remaining_qty -= fill_qty
 
+            from datetime import timedelta
+
+            confirmed_at = max(
+                minute_bar.visible_at,
+                minute_bar.bar_start + timedelta(seconds=self._account_feedback_delay_sec),
+            )
+
             outcomes.append(
                 MatchOutcome(
                     order_id=order.order_id,
@@ -476,6 +514,7 @@ class SharedMinuteCapacityMatcher:
                     # Proxy simulation can NEVER claim RAW_TRADE_RECEIPT_FACT!
                     evidence_level="SIMULATED_FILL_UNDER_FROZEN_PROXY",
                     reason_code="MATCHED_UNDER_FROZEN_PROXY",
+                    receipt_confirmed_at=confirmed_at,
                 )
             )
 

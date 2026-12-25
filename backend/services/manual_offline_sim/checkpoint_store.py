@@ -12,6 +12,7 @@ import sqlite3
 from typing import Any, Literal, Mapping
 from uuid import uuid4
 
+from backend.services.trading_core.corporate_actions import DistributionState
 from backend.services.trading_core.models import OrderSide, PositionLot
 
 from .contracts import canonical_json, sha256_canonical
@@ -70,6 +71,10 @@ class CheckpointStore:
         custody_catalog: QuoteCustodyCatalog,
         active_orders: list[MatcherOrder],
         operator_busy_until: datetime | None,
+        daily_navs: list[dict[str, Any]] | None = None,
+        total_fills: int = 0,
+        total_fees_cny: Decimal = Decimal("0.00"),
+        last_marked_nav_cny: Decimal | None = None,
     ) -> Path:
         payload = {
             "schema_version": "manual_sim_checkpoint_v1",
@@ -77,8 +82,18 @@ class CheckpointStore:
             "manual_sim_claim_id": manual_sim_claim_id,
             "manual_semantic_identity_sha256": manual_semantic_identity_sha256,
             "event_seq": event_seq,
+            "opening_cash_total": str(ledger._opening_cash_total),
             "cash_avail": str(ledger.cash_avail),
             "cash_frozen": str(ledger.cash_frozen),
+            "cash_journal": [[reason, str(delta)] for reason, delta in ledger._cash_journal],
+            "expected_physical_qty": dict(sorted(ledger._expected_physical_qty.items())),
+            "credited_share_terms": sorted(ledger._credited_share_terms),
+            "distribution_state": (
+                ledger.distribution_state.model_dump(mode="json")
+                if ledger.distribution_state is not None
+                else None
+            ),
+            "unverified_corp_action_evidence": list(ledger.unverified_corp_action_evidence),
             "occupied_seats": sorted(ledger.occupied_seats),
             "positions": {
                 sym: {
@@ -125,6 +140,10 @@ class CheckpointStore:
                 for o in active_orders
             ],
             "operator_busy_until": operator_busy_until.isoformat() if operator_busy_until else None,
+            "daily_navs": list(daily_navs or []),
+            "total_fills": int(total_fills),
+            "total_fees_cny": str(total_fees_cny),
+            "last_marked_nav_cny": str(last_marked_nav_cny) if last_marked_nav_cny is not None else None,
         }
         payload["checkpoint_sha256"] = sha256_canonical(payload)
 
@@ -152,8 +171,18 @@ class CheckpointStore:
         if raw.get("manual_semantic_identity_sha256") != expected_identity_sha256:
             raise CheckpointError("checkpoint identity mismatch", reason_code="CHECKPOINT_IDENTITY_MISMATCH")
 
+        ledger._opening_cash_total = Decimal(raw["opening_cash_total"])
         ledger.cash_avail = Decimal(raw["cash_avail"])
         ledger.cash_frozen = Decimal(raw["cash_frozen"])
+        ledger._cash_journal = [(str(r), Decimal(d)) for r, d in raw.get("cash_journal", [])]
+        ledger._expected_physical_qty = {str(k): int(v) for k, v in raw.get("expected_physical_qty", {}).items()}
+        ledger._credited_share_terms = set(raw.get("credited_share_terms", []))
+        ledger.distribution_state = (
+            DistributionState.model_validate(raw["distribution_state"])
+            if raw.get("distribution_state") is not None
+            else None
+        )
+        ledger.unverified_corp_action_evidence = list(raw.get("unverified_corp_action_evidence", []))
         ledger.occupied_seats = set(raw["occupied_seats"])
         ledger.positions = {
             sym: PositionLot(
@@ -223,6 +252,12 @@ class CheckpointStore:
             "event_seq": int(raw["event_seq"]),
             "active_orders": restored_orders,
             "operator_busy_until": busy_until,
+            "daily_navs": list(raw.get("daily_navs", [])),
+            "total_fills": int(raw.get("total_fills", 0)),
+            "total_fees_cny": Decimal(raw.get("total_fees_cny", "0.00")),
+            "last_marked_nav_cny": (
+                Decimal(raw["last_marked_nav_cny"]) if raw.get("last_marked_nav_cny") is not None else None
+            ),
         }
 
 

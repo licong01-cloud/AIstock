@@ -2490,65 +2490,49 @@ class QEArchiveRepository:
             return decide_duplicate(identity, [])
 
         candidates: list[dict[str, Any]] = []
+        base_warehouse_sql = """
+            SELECT r.run_id, s.source_system, s.source_type, s.source_id, s.source_sub_id,
+                   done.result_fingerprint, c.factor_list AS legacy_factors,
+                   c.config_sha256,
+                   c.runtime_flags -> '_qe_archive_semantic_identity' AS identity
+            FROM qe_archive.run r
+            JOIN qe_archive.run_config c USING (run_id)
+            JOIN qe_archive.run_source s USING (run_id)
+            LEFT JOIN LATERAL (
+                SELECT h.result_fingerprint
+                FROM qe_archive.ingest_history h
+                WHERE h.run_id = r.run_id AND h.ingest_status = 'completed'
+                  AND h.stats #>> '{quality,archive_state}' = 'ARCHIVED_VERIFIED'
+                  AND h.result_fingerprint IS NOT NULL
+                ORDER BY h.created_at DESC, h.history_id DESC
+                LIMIT 1
+            ) done ON TRUE
+            WHERE r.status IN ('completed', 'succeeded', 'success', 'finished')
+              AND r.research_valid AND r.archived_at IS NOT NULL
+              AND s.source_system = 'manual_offline_sim'
+              AND c.config_capture_complete = TRUE
+              AND (c.runtime_flags #>> '{_qe_archive_semantic_identity,schema_version}') = %s
+        """
         with self._connection_provider() as conn, conn.cursor() as cur:
+            archived: list[dict[str, Any]] = []
             if config_sha256:
                 cur.execute(
-                    """
-                    SELECT r.run_id, s.source_system, s.source_type, s.source_id, s.source_sub_id,
-                           done.result_fingerprint, c.factor_list AS legacy_factors,
-                           c.config_sha256,
-                           c.runtime_flags -> '_qe_archive_semantic_identity' AS identity
-                    FROM qe_archive.run r
-                    JOIN qe_archive.run_config c USING (run_id)
-                    JOIN qe_archive.run_source s USING (run_id)
-                    LEFT JOIN LATERAL (
-                        SELECT h.result_fingerprint
-                        FROM qe_archive.ingest_history h
-                        WHERE h.run_id = r.run_id AND h.ingest_status = 'completed'
-                          AND h.stats #>> '{quality,archive_state}' = 'ARCHIVED_VERIFIED'
-                          AND h.result_fingerprint IS NOT NULL
-                        ORDER BY h.created_at DESC, h.history_id DESC
-                        LIMIT 1
-                    ) done ON TRUE
-                    WHERE r.status IN ('completed', 'succeeded', 'success', 'finished')
-                      AND r.research_valid AND r.archived_at IS NOT NULL
-                      AND s.source_system = 'manual_offline_sim'
-                      AND c.config_capture_complete = TRUE
-                      AND c.config_sha256 = %s
-                      AND (c.runtime_flags #>> '{_qe_archive_semantic_identity,schema_version}') = %s
-                    ORDER BY r.run_id
-                    """,
-                    (config_sha256, MANUAL_SIM_IDENTITY_SCHEMA),
+                    base_warehouse_sql + " AND c.config_sha256 = %s ORDER BY r.run_id",
+                    (MANUAL_SIM_IDENTITY_SCHEMA, config_sha256),
                 )
+                archived = self._fetch_dicts(cur)
+                has_exact = any(
+                    isinstance(r.get("identity"), Mapping)
+                    and parse_identity(r["identity"]).experiment_sha256 == identity.experiment_sha256
+                    for r in archived
+                )
+                # P1-5: Never let a mismatched/stale config_sha256 prefilter hide an exact economic owner!
+                if not has_exact:
+                    cur.execute(base_warehouse_sql + " ORDER BY r.run_id", (MANUAL_SIM_IDENTITY_SCHEMA,))
+                    archived = self._fetch_dicts(cur)
             else:
-                cur.execute(
-                    """
-                    SELECT r.run_id, s.source_system, s.source_type, s.source_id, s.source_sub_id,
-                           done.result_fingerprint, c.factor_list AS legacy_factors,
-                           c.config_sha256,
-                           c.runtime_flags -> '_qe_archive_semantic_identity' AS identity
-                    FROM qe_archive.run r
-                    JOIN qe_archive.run_config c USING (run_id)
-                    JOIN qe_archive.run_source s USING (run_id)
-                    LEFT JOIN LATERAL (
-                        SELECT h.result_fingerprint
-                        FROM qe_archive.ingest_history h
-                        WHERE h.run_id = r.run_id AND h.ingest_status = 'completed'
-                          AND h.stats #>> '{quality,archive_state}' = 'ARCHIVED_VERIFIED'
-                          AND h.result_fingerprint IS NOT NULL
-                        ORDER BY h.created_at DESC, h.history_id DESC
-                        LIMIT 1
-                    ) done ON TRUE
-                    WHERE r.status IN ('completed', 'succeeded', 'success', 'finished')
-                      AND r.research_valid AND r.archived_at IS NOT NULL
-                      AND s.source_system = 'manual_offline_sim'
-                      AND c.config_capture_complete = TRUE
-                      AND (c.runtime_flags #>> '{_qe_archive_semantic_identity,schema_version}') = %s
-                    ORDER BY r.run_id
-                    """,
-                    (MANUAL_SIM_IDENTITY_SCHEMA,),
-                )
-            archived = self._fetch_dicts(cur)
+                cur.execute(base_warehouse_sql + " ORDER BY r.run_id", (MANUAL_SIM_IDENTITY_SCHEMA,))
+                archived = self._fetch_dicts(cur)
 
             cur.execute(
                 """
