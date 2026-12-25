@@ -1131,6 +1131,17 @@ rules:
     layer: trading_runtime
     risk_level: critical
     ownership_reason: Unified simulation lifecycle and operator actions require the direct simulation runtime contract plan.
+  - rule_id: manual_offline_sim_core
+    priority: 125
+    include:
+      - backend/services/manual_offline_sim/**
+      - scripts/manual_offline_sim_cli.py
+      - tests/manual_offline_sim/**
+    primary_module: simulation.manual_offline_sim
+    impact_modules: [qe.archive, simulation_runtime]
+    layer: data_pipeline
+    risk_level: high
+    ownership_reason: Pure-manual offline trading simulation package, CLI, and static-fixture contract suite are isolated from live/QMT/formal TWAP paths and require direct L2 verification.
   - rule_id: simulation_localsim_successor_core
     priority: 120
     include:

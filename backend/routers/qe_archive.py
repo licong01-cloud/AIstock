@@ -139,7 +139,24 @@ def get_worker_service(*, worker_id: str, enabled: bool) -> QEArchiveWorkerServi
 
 @router.post("/dedup/check", summary="Compare an experiment identity with archived and in-flight runs")
 def check_qe_archive_duplicate(identity: dict[str, Any]):
-    return {"success": True, "data": get_repository().check_semantic_duplicate(identity)}
+    protocol = identity.get("identity_protocol")
+    schema_version = identity.get("schema_version")
+    if protocol is not None and schema_version is not None and protocol != schema_version:
+        raise HTTPException(
+            status_code=400,
+            detail="identity_protocol disagrees with schema_version",
+        )
+    repo = get_repository()
+    if schema_version == "manual_sim_semantic_identity_v1" or protocol == "manual_sim_semantic_identity_v1":
+        config_sha256 = identity.get("config_sha256")
+        return {
+            "success": True,
+            "data": repo.check_manual_sim_duplicate(
+                identity,
+                config_sha256=config_sha256 if isinstance(config_sha256, str) else None,
+            ),
+        }
+    return {"success": True, "data": repo.check_semantic_duplicate(identity)}
 
 
 @router.get("/health", summary="QE archive warehouse health")

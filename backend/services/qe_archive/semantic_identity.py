@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal, InvalidOperation
+import re
 from typing import Any
 
 from .models import normalize_json, sha256_json
@@ -12,6 +14,8 @@ from .models import normalize_json, sha256_json
 
 IDENTITY_PARAM = "_qe_archive_semantic_identity"
 IDENTITY_SCHEMA = "qe_archive_semantic_identity_v1"
+MANUAL_SIM_IDENTITY_SCHEMA = "manual_sim_semantic_identity_v1"
+_SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
 
 
 @dataclass(frozen=True)
@@ -96,8 +100,98 @@ def capture_identity(
     return spec
 
 
+def _is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value))
+
+
+def _is_positive_decimal(value: Any) -> bool:
+    if isinstance(value, bool) or value is None:
+        return False
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return False
+    return dec.is_finite() and dec > 0
+
+
+def _parse_manual_sim_identity(value: Mapping[str, Any]) -> SemanticIdentity:
+    """Parse factorless manual_sim_semantic_identity_v1 strictly (v1.3 Section 4.9)."""
+    missing: list[str] = []
+    if value.get("schema_version") != MANUAL_SIM_IDENTITY_SCHEMA:
+        missing.append("schema_version")
+    if value.get("config_capture_complete") is not True:
+        missing.append("config_capture_complete")
+
+    factors = value.get("factor_list")
+    if not isinstance(factors, list) or len(factors) != 0:
+        missing.append("factor_list")
+
+    for sha_field in (
+        "dataset_manifest_sha256",
+        "upstream_selection_sha256",
+        "base_rule_contract_sha256",
+        "matcher_version_sha256",
+        "corporate_action_asset_sha256",
+    ):
+        if not _is_sha256_hex(value.get(sha_field)):
+            missing.append(sha_field)
+
+    date_range = _mapping(value.get("date_range"))
+    if not _valid_date_range(date_range):
+        missing.append("date_range")
+
+    if not _is_positive_decimal(value.get("initial_cash")):
+        missing.append("initial_cash")
+
+    scenario_canonical = value.get("compiled_scenario_canonical_json")
+    if not (
+        (_is_text(scenario_canonical))
+        or (isinstance(scenario_canonical, Mapping) and bool(scenario_canonical))
+    ):
+        missing.append("compiled_scenario_canonical_json")
+
+    if not _is_text(value.get("fee_schedule_version")):
+        missing.append("fee_schedule_version")
+    if not _is_text(value.get("evidence_policy_version")):
+        missing.append("evidence_policy_version")
+    if type(value.get("random_seed")) is not int:
+        missing.append("random_seed")
+
+    recipe: dict[str, Any] = {}
+    if _is_sha256_hex(value.get("base_rule_contract_sha256")) and not missing:
+        recipe = normalize_json(
+            {
+                "schema_version": MANUAL_SIM_IDENTITY_SCHEMA,
+                "base_rule_contract_sha256": value["base_rule_contract_sha256"],
+            }
+        )
+
+    experiment = normalize_json(
+        {
+            "schema_version": MANUAL_SIM_IDENTITY_SCHEMA,
+            "config_capture_complete": value.get("config_capture_complete"),
+            "factor_list": factors if isinstance(factors, list) else [],
+            "dataset_manifest_sha256": value.get("dataset_manifest_sha256"),
+            "upstream_selection_sha256": value.get("upstream_selection_sha256"),
+            "date_range": date_range,
+            "initial_cash": value.get("initial_cash"),
+            "base_rule_contract_sha256": value.get("base_rule_contract_sha256"),
+            "compiled_scenario_canonical_json": scenario_canonical,
+            "matcher_version_sha256": value.get("matcher_version_sha256"),
+            "fee_schedule_version": value.get("fee_schedule_version"),
+            "corporate_action_asset_sha256": value.get("corporate_action_asset_sha256"),
+            "evidence_policy_version": value.get("evidence_policy_version"),
+            "random_seed": value.get("random_seed"),
+        }
+    )
+    return SemanticIdentity(recipe, experiment, tuple(dict.fromkeys(missing)))
+
+
 def parse_identity(value: Mapping[str, Any]) -> SemanticIdentity:
     """Require independently captured version information before exact comparison."""
+
+    if value.get("schema_version") == MANUAL_SIM_IDENTITY_SCHEMA:
+        return _parse_manual_sim_identity(value)
 
     missing = []
     if value.get("schema_version") != IDENTITY_SCHEMA:
@@ -191,11 +285,25 @@ def decide_duplicate(
     exact = []
     near = []
     needs_evidence = []
-    factor_names = [item["name"] for item in identity.recipe["ordered_factors"]]
+    identity_schema = identity.experiment.get("schema_version")
+    is_manual_sim = identity_schema == MANUAL_SIM_IDENTITY_SCHEMA
+    factor_names = (
+        []
+        if is_manual_sim
+        else [item["name"] for item in identity.recipe["ordered_factors"]]
+    )
     for row in candidates:
-        candidate = parse_identity(_mapping(row.get("identity")))
+        raw_cand = _mapping(row.get("identity"))
+        cand_schema = raw_cand.get("schema_version")
+        if is_manual_sim and cand_schema != MANUAL_SIM_IDENTITY_SCHEMA:
+            continue
+        if not is_manual_sim and cand_schema == MANUAL_SIM_IDENTITY_SCHEMA:
+            continue
+        candidate = parse_identity(raw_cand)
         if candidate.missing:
-            if row.get("legacy_factors") == factor_names:
+            if not is_manual_sim and row.get("legacy_factors") == factor_names:
+                needs_evidence.append(row)
+            elif is_manual_sim:
                 needs_evidence.append(row)
             continue
         if candidate.experiment_sha256 == identity.experiment_sha256:

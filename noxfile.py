@@ -2232,6 +2232,26 @@ def qe_archive_backend(session: nox.Session) -> None:
 
 
 @nox.session(venv_backend="none")
+def manual_offline_sim_backend(session: nox.Session) -> None:
+    """Run pure-manual offline trading simulation package tests (C01-C08, D-04/D-05/D-06)."""
+    session.run(
+        "python",
+        "-m",
+        "compileall",
+        "backend/services/manual_offline_sim",
+        "scripts/manual_offline_sim_cli.py",
+        external=True,
+    )
+    _run_pytest(
+        session,
+        "tests/manual_offline_sim",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+    )
+
+
+@nox.session(venv_backend="none")
 def qe_mcp_backend(session: nox.Session) -> None:
     """Run QE MCP/template/archive backend contract tests without services."""
     session.run(
