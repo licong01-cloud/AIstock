@@ -253,7 +253,57 @@ def test_ols_degenerate_fit_does_not_silently_turn_into_equal_weights(case):
         )
 
 
-@pytest.mark.parametrize("scale", [1e-6, 1.0, 1e6])
+def test_ols_rejects_large_offset_orthogonal_zero_signal():
+    """Orthogonal x/y shifted by +1e10 must not pass via float64 centering cancellation."""
+    idx = pd.bdate_range("2024-01-01", periods=32)
+    apply_idx = pd.bdate_range("2024-03-01", periods=4)
+    ends = pd.Series(idx + pd.Timedelta(days=1), index=idx)
+    application = {"a": pd.DataFrame({"score": np.linspace(1.0, 4.0, len(apply_idx))}, index=apply_idx)}
+
+    # Case 1: exact orthogonal discrete pattern + 1e10 bias (R2 catastrophic-cancellation repro)
+    x_exact = np.array(([0.1, 0.3, 0.1, 0.3] * 8), dtype=float) + 1e10
+    y_exact = np.array(([0.2, 0.2, 0.4, 0.4] * 8), dtype=float) + 1e10
+    with pytest.raises(ValueError, match="qe_meta_fit_degenerate_coefficients"):
+        MetaModelCombiner(method="ols").fit_and_combine(
+            application,
+            fit_group_predictions={"a": pd.DataFrame({"score": x_exact}, index=idx)},
+            fit_actual_returns=pd.Series(y_exact, index=idx),
+            fit_label_end=ends,
+        )
+
+    # Case 2: continuous Gram-Schmidt orthogonal vectors + 1e10 bias (float64 quantization residual)
+    rng = np.random.default_rng(7)
+    rx = rng.normal(size=len(idx))
+    rx -= rx.mean()
+    ry = rng.normal(size=len(idx))
+    ry -= ry.mean()
+    ry -= (np.dot(rx, ry) / np.dot(rx, rx)) * rx
+    with pytest.raises(ValueError, match="qe_meta_fit_degenerate_coefficients"):
+        MetaModelCombiner(method="ols").fit_and_combine(
+            application,
+            fit_group_predictions={"a": pd.DataFrame({"score": rx + 1e10}, index=idx)},
+            fit_actual_returns=pd.Series(ry + 1e10, index=idx),
+            fit_label_end=ends,
+        )
+
+
+def test_ols_constant_nonzero_target_with_varying_features_rejected():
+    """Nonzero constant target paired with genuinely varying features must trigger target guard."""
+    application, fit, labels, ends = panels()
+    assert fit["a"]["score"].nunique() > 1
+    assert fit["b"]["score"].nunique() > 1
+    const_target = pd.Series(0.1, index=labels.index)
+
+    with pytest.raises(ValueError, match="qe_meta_fit_degenerate_coefficients"):
+        MetaModelCombiner(method="ols").fit_and_combine(
+            application,
+            fit_group_predictions=fit,
+            fit_actual_returns=const_target,
+            fit_label_end=ends,
+        )
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1e-4, 1.0, 1e6])
 def test_ols_valid_signals_across_magnitudes_preserve_signs(scale):
     application, fit, labels, ends = panels()
     scaled_fit = {g: df * scale for g, df in fit.items()}
@@ -268,6 +318,24 @@ def test_ols_valid_signals_across_magnitudes_preserve_signs(scale):
     assert weights["a"] < 0 and weights["b"] > 0
     assert sum(abs(v) for v in weights.values()) == pytest.approx(1.0)
     assert len(combined) == len(scaled_apply["a"])
+
+
+def test_ols_small_daily_returns_with_nonzero_drift_preserve_sensitivity():
+    application, fit, labels, ends = panels()
+    drift = 5e-4
+    scale = 1e-4
+    drifted_fit = {g: df * scale + drift for g, df in fit.items()}
+    drifted_apply = {g: df * scale + drift for g, df in application.items()}
+    drifted_labels = labels * scale + drift
+    combined, weights = MetaModelCombiner(method="ols").fit_and_combine(
+        drifted_apply,
+        fit_group_predictions=drifted_fit,
+        fit_actual_returns=drifted_labels,
+        fit_label_end=ends,
+    )
+    assert weights["a"] < 0 and weights["b"] > 0
+    assert sum(abs(v) for v in weights.values()) == pytest.approx(1.0)
+    assert len(combined) == len(drifted_apply["a"])
 
 
 def test_canonical_timestamp_allows_distinct_instruments_at_same_instant():

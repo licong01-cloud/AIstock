@@ -17,6 +17,7 @@ Reference:
 from __future__ import annotations
 
 import logging
+import math
 import numbers
 from typing import Any
 
@@ -175,10 +176,23 @@ class MetaModelCombiner:
 
         from sklearn.linear_model import Ridge
 
-        model = Ridge(alpha=float(ridge_alpha))
-        model.fit(X.values, y.values)
+        X_vals = X.to_numpy(dtype=float)
+        y_vals = y.to_numpy(dtype=float)
+        X_centered = np.column_stack(
+            [self._center_two_pass(X_vals[:, idx]) for idx in range(X_vals.shape[1])]
+        )
+        y_centered = self._center_two_pass(y_vals)
 
-        if self._is_degenerate_ols_fit(X.to_numpy(dtype=float), y.to_numpy(dtype=float), model.coef_):
+        model = Ridge(alpha=float(ridge_alpha), fit_intercept=False)
+        model.fit(X_centered, y_centered)
+
+        if self._is_degenerate_ols_fit(
+            X_vals,
+            y_vals,
+            model.coef_,
+            X_centered=X_centered,
+            y_centered=y_centered,
+        ):
             raise ValueError("qe_meta_fit_degenerate_coefficients: no finite nonzero signal")
 
         coefs = dict(zip(X.columns, model.coef_))
@@ -379,43 +393,129 @@ class MetaModelCombiner:
         return dates
 
     @staticmethod
+    def _center_two_pass(vals: np.ndarray) -> np.ndarray:
+        """Two-pass exact-summation centering resilient to large constant offsets."""
+        arr = np.asarray(vals, dtype=np.float64)
+        n = len(arr)
+        if n == 0:
+            return arr.copy()
+        scale = float(np.max(np.abs(arr)))
+        if scale == 0.0:
+            return np.zeros_like(arr)
+        if not np.isfinite(scale):
+            return arr.copy()
+        if scale < 1e300 / max(n, 1):
+            mean1 = math.fsum(arr.tolist()) / n
+        else:
+            mean1 = scale * (math.fsum((arr / scale).tolist()) / n)
+        centered = arr - mean1
+        if not np.all(np.isfinite(centered)):
+            return centered
+        c_scale = float(np.max(np.abs(centered)))
+        if c_scale == 0.0:
+            return centered
+        if c_scale < 1e300 / max(n, 1):
+            mean2 = math.fsum(centered.tolist()) / n
+        else:
+            mean2 = c_scale * (math.fsum((centered / c_scale).tolist()) / n)
+        return centered - mean2
+
+    @staticmethod
+    def _scaled_l2_norm(vals: np.ndarray) -> float:
+        """Overflow/underflow-safe L2 norm using exact summation."""
+        arr = np.asarray(vals, dtype=np.float64)
+        if arr.size == 0:
+            return 0.0
+        scale = float(np.max(np.abs(arr)))
+        if scale == 0.0 or not np.isfinite(scale):
+            return scale
+        unit = arr / scale
+        return scale * math.sqrt(math.fsum((unit * unit).tolist()))
+
+    @classmethod
     def _is_degenerate_ols_fit(
+        cls,
         X_vals: np.ndarray,
         y_vals: np.ndarray,
         coefs: np.ndarray,
         *,
         tol: float = 1e-12,
+        X_centered: np.ndarray | None = None,
+        y_centered: np.ndarray | None = None,
     ) -> bool:
         """Detect constant target, all-constant features, or rounding-residual-only OLS fits."""
         if not np.all(np.isfinite(coefs)):
             return True
-        y_scale = float(np.max(np.abs(y_vals)))
-        if y_scale == 0.0 or float(np.ptp(y_vals)) <= tol * y_scale:
-            return True
-        y_centered = y_vals - float(np.mean(y_vals))
-        y_norm = float(np.linalg.norm(y_centered))
-        if not np.isfinite(y_norm) or y_norm <= tol * y_scale * np.sqrt(len(y_vals)):
+        if X_vals.ndim != 2 or X_vals.shape[0] == 0 or X_vals.shape[1] == 0:
             return True
 
-        max_abs_corr = 0.0
-        has_varying_feature = False
+        y_raw_norm = cls._scaled_l2_norm(y_vals)
+        y_scale = float(np.max(np.abs(y_vals)))
+        if (
+            not np.isfinite(y_raw_norm)
+            or y_scale == 0.0
+            or float(np.ptp(y_vals)) <= tol * y_scale
+        ):
+            return True
+
+        y_c = (
+            cls._center_two_pass(y_vals)
+            if y_centered is None
+            else np.asarray(y_centered, dtype=np.float64)
+        )
+        if not np.all(np.isfinite(y_c)):
+            return True
+        y_norm = cls._scaled_l2_norm(y_c)
+        if not np.isfinite(y_norm) or y_norm <= tol * y_raw_norm:
+            return True
+
+        y_c_scale = float(np.max(np.abs(y_c)))
+        if y_c_scale == 0.0 or not np.isfinite(y_c_scale):
+            return True
+        y_unit = y_c / y_c_scale
+        y_unit_norm = math.sqrt(math.fsum((y_unit * y_unit).tolist()))
+        if not np.isfinite(y_unit_norm) or y_unit_norm == 0.0:
+            return True
+        y_kappa = y_raw_norm / y_norm
+        eps = float(np.finfo(np.float64).eps)
+
+        has_informative_feature = False
         for col_idx in range(X_vals.shape[1]):
             col = X_vals[:, col_idx]
+            col_raw_norm = cls._scaled_l2_norm(col)
             col_scale = float(np.max(np.abs(col)))
-            if col_scale == 0.0 or float(np.ptp(col)) <= tol * col_scale:
+            if (
+                not np.isfinite(col_raw_norm)
+                or col_scale == 0.0
+                or float(np.ptp(col)) <= tol * col_scale
+            ):
                 continue
-            col_centered = col - float(np.mean(col))
-            col_norm = float(np.linalg.norm(col_centered))
-            if not np.isfinite(col_norm) or col_norm <= tol * col_scale * np.sqrt(len(col)):
+            col_c = (
+                cls._center_two_pass(col)
+                if X_centered is None
+                else np.asarray(X_centered[:, col_idx], dtype=np.float64)
+            )
+            if not np.all(np.isfinite(col_c)):
                 continue
-            has_varying_feature = True
-            corr = abs(float(np.dot(col_centered, y_centered)) / (col_norm * y_norm))
-            if corr > max_abs_corr:
-                max_abs_corr = corr
+            col_norm = cls._scaled_l2_norm(col_c)
+            if not np.isfinite(col_norm) or col_norm <= tol * col_raw_norm:
+                continue
+            col_c_scale = float(np.max(np.abs(col_c)))
+            if col_c_scale == 0.0 or not np.isfinite(col_c_scale):
+                continue
+            col_unit = col_c / col_c_scale
+            col_unit_norm = math.sqrt(math.fsum((col_unit * col_unit).tolist()))
+            if not np.isfinite(col_unit_norm) or col_unit_norm == 0.0:
+                continue
 
-        if not has_varying_feature or max_abs_corr <= tol:
-            return True
-        return False
+            corr = abs(math.fsum((col_unit * y_unit).tolist())) / (col_unit_norm * y_unit_norm)
+            col_kappa = col_raw_norm / col_norm
+            corr_floor = max(tol, 8.0 * eps * (col_kappa + y_kappa))
+            if np.isfinite(corr) and corr > corr_floor:
+                has_informative_feature = True
+                break
+
+        return not has_informative_feature
 
     def _align_predictions(
         self,
