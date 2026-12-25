@@ -1,5 +1,5 @@
 schema_version: research_assistant_phase7_crosscheck_v1
-plan_key: ra_phase7_full_accept
+plan_key: research_assistant_l3
 phase0_6_anchors:
   phase0:
     required_tokens:

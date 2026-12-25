@@ -81,18 +81,24 @@ def _table_segment(path: Path, start: str, end: str) -> str:
 
 
 def test_phase0_plan_is_runner_enabled_and_allowlisted() -> None:
-    plan = ValidationPlanCatalog().get_plan("ra_phase0_baseline")
-    assert plan is not None
-    assert plan["runner_enabled"] is True
-    assert plan["command_key"] == "nox_ra_phase0_baseline"
-    assert plan["nox_session"] == "ra_phase0_baseline"
-    assert plan["writes_database"] is False
-    assert plan["writes_business_state"] is False
-    assert plan["allowed_backend_ports"] == []
-    assert plan["allowed_frontend_ports"] == []
-    assert ALLOWED_COMMAND_KEYS["nox_ra_phase0_baseline"] == "ra_phase0_baseline"
+    catalog = ValidationPlanCatalog()
+    backend_plan = catalog.get_plan("research_assistant_backend")
+    l3_plan = catalog.get_plan("research_assistant_l3")
+    assert backend_plan is not None and l3_plan is not None
+    assert backend_plan["runner_enabled"] is True and l3_plan["runner_enabled"] is True
+    assert backend_plan["command_key"] == "nox_research_assistant_backend"
+    assert backend_plan["nox_session"] == "research_assistant_backend"
+    assert l3_plan["command_key"] == "nox_research_assistant_l3"
+    assert l3_plan["nox_session"] == "research_assistant_l3"
+    assert backend_plan["writes_database"] is False and l3_plan["writes_database"] is False
+    assert backend_plan["writes_business_state"] is False and l3_plan["writes_business_state"] is False
+    assert backend_plan["allowed_backend_ports"] == []
+    assert backend_plan["allowed_frontend_ports"] == []
+    assert ALLOWED_COMMAND_KEYS["nox_research_assistant_backend"] == "research_assistant_backend"
+    assert ALLOWED_COMMAND_KEYS["nox_research_assistant_l3"] == "research_assistant_l3"
     nox_text = (REPO_ROOT / "noxfile.py").read_text(encoding="utf-8")
-    assert "def ra_phase0_baseline" in nox_text
+    assert "def research_assistant_backend" in nox_text
+    assert "def research_assistant_l3" in nox_text
 
 
 def test_blueprint_baseline_defects_match_current_head_lines() -> None:

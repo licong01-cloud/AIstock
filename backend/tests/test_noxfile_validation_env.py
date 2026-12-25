@@ -710,6 +710,10 @@ def test_advisory_5td_explicit_consumer_mapping_preserves_safety(monkeypatch, tm
         "qlib_data_backend",
         "advisory_phase0b_backend",
         "advisory_modeling_backend",
+        "advisory_historical_range_backend",
+        "paper_v2_backend",
+        "simulation_core_l2",
+        "research_assistant_backend",
         "qe_read_backend",
         "position_timing_backend",
     ],
@@ -1247,7 +1251,7 @@ def test_local_data_ui_missing_prebuilt_dependencies_fails_before_execution(monk
         noxfile.local_data_integrity_ui(Session())
 
 
-def test_mcp_gateway_phase5_invokes_prebuilt_frontend_entrypoints_directly(
+def test_research_assistant_l3_invokes_prebuilt_frontend_entrypoints_directly(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     frontend = tmp_path / "frontend"
@@ -1266,66 +1270,25 @@ def test_mcp_gateway_phase5_invokes_prebuilt_frontend_entrypoints_directly(
         def chdir(self, path: str) -> None:
             calls.append(("chdir", path))
 
-    noxfile.mcp_gateway_phase5_assistant(DummySession())  # type: ignore[arg-type]
-
-    assert ("node", "node_modules/next/dist/bin/next", "lint") in calls
-    assert ("node", "node_modules/next/dist/bin/next", "build") in calls
-    assert (
-        "node",
-        "node_modules/@playwright/test/cli.js",
-        "test",
-        "tests/research-assistant/phase5-mcp-gateway-ui.spec.ts",
-        "--project",
-        "chromium",
-    ) in calls
-    assert not any(command[:2] in {("npm", "run"), ("npx", "playwright")} for command in calls)
-
-
-def test_ra_phase7_invokes_prebuilt_frontend_entrypoints_directly(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    frontend = tmp_path / "frontend"
-    frontend.mkdir()
-    for relative in noxfile.FRONTEND_DIRECT_ENTRYPOINTS:
-        entrypoint = frontend / "node_modules" / relative
-        entrypoint.parent.mkdir(parents=True, exist_ok=True)
-        entrypoint.write_text("// pinned CLI\n", encoding="utf-8")
-    monkeypatch.setattr(noxfile, "ROOT", tmp_path)
-    calls: list[tuple[str, ...]] = []
-
-    class DummySession:
-        def run(self, *args: str, **_kwargs: object) -> None:
-            calls.append(tuple(args))
-
-        def chdir(self, path: str) -> None:
-            calls.append(("chdir", path))
-
-    noxfile.ra_phase7_full_accept(DummySession())  # type: ignore[arg-type]
+    noxfile.research_assistant_l3(DummySession())  # type: ignore[arg-type]
 
     assert ("node", "node_modules/next/dist/bin/next", "lint") in calls
     assert ("node", "node_modules/next/dist/bin/next", "build") in calls
     assert sum(
-        command[:3]
-        == ("node", "node_modules/@playwright/test/cli.js", "test")
+        command[:3] == ("node", "node_modules/@playwright/test/cli.js", "test")
         for command in calls
-    ) == 2
+    ) == 3
     assert not any(command[:2] in {("npm", "run"), ("npx", "playwright")} for command in calls)
 
 
 def test_nightly_ra_sessions_reuse_only_successful_same_run_prerequisites(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    frontend = tmp_path / "frontend"
-    frontend.mkdir()
-    for relative in noxfile.FRONTEND_DIRECT_ENTRYPOINTS:
-        entrypoint = frontend / "node_modules" / relative
-        entrypoint.parent.mkdir(parents=True, exist_ok=True)
-        entrypoint.write_text("// pinned CLI\n", encoding="utf-8")
     monkeypatch.setattr(noxfile, "ROOT", tmp_path)
     monkeypatch.setenv(noxfile.NIGHTLY_SESSION_RUNNER_ENV, "1")
     monkeypatch.setenv(
         noxfile.NIGHTLY_COMPLETED_SESSIONS_ENV,
-        "mcp_gateway_phase5_assistant",
+        "research_assistant_l3",
     )
     calls: list[tuple[str, ...]] = []
     logs: list[str] = []
@@ -1334,36 +1297,14 @@ def test_nightly_ra_sessions_reuse_only_successful_same_run_prerequisites(
         def run(self, *args: str, **_kwargs: object) -> None:
             calls.append(tuple(args))
 
-        def chdir(self, path: str) -> None:
-            calls.append(("chdir", path))
-
         def log(self, message: str) -> None:
             logs.append(message)
 
-    noxfile.ra_phase7_full_accept(DummySession())  # type: ignore[arg-type]
-
-    assert any("backend/tests/research_assistant" in command for command in calls)
-    assert ("node", "node_modules/next/dist/bin/next", "lint") not in calls
-    assert ("node", "node_modules/next/dist/bin/next", "build") not in calls
-    assert any("mcp_gateway_phase5_assistant" in message for message in logs)
-
-    calls.clear()
-    noxfile.mcp_gateway_phase5_assistant(DummySession())  # type: ignore[arg-type]
-
-    assert any("tests/mcp" in command for command in calls)
-    assert ("node", "node_modules/next/dist/bin/next", "lint") in calls
-    assert ("node", "node_modules/next/dist/bin/next", "build") in calls
-
-    calls.clear()
-    monkeypatch.setenv(
-        noxfile.NIGHTLY_COMPLETED_SESSIONS_ENV,
-        "ra_phase7_full_accept",
-    )
     noxfile.research_assistant_backend(DummySession())  # type: ignore[arg-type]
 
     assert any("backend/services/research_assistant" in command for command in calls)
     assert not any("backend/tests/research_assistant" in command for command in calls)
-    assert any("ra_phase7_full_accept" in message for message in logs)
+    assert any("research_assistant_l3" in message for message in logs)
 
 
 def test_research_assistant_backend_runs_full_without_nightly_predecessor(
@@ -1371,6 +1312,7 @@ def test_research_assistant_backend_runs_full_without_nightly_predecessor(
 ) -> None:
     monkeypatch.delenv(noxfile.NIGHTLY_SESSION_RUNNER_ENV, raising=False)
     monkeypatch.delenv(noxfile.NIGHTLY_COMPLETED_SESSIONS_ENV, raising=False)
+    monkeypatch.delenv("AISTOCK_CI_CLASSIFIER_SUMMARY", raising=False)
     calls: list[tuple[str, ...]] = []
 
     class DummySession:
@@ -1387,7 +1329,7 @@ def test_nightly_session_reuse_is_disabled_without_runner_identity(
 ) -> None:
     monkeypatch.setenv(
         noxfile.NIGHTLY_COMPLETED_SESSIONS_ENV,
-        "research_assistant_backend,ra_phase7_full_accept",
+        "research_assistant_backend,research_assistant_l3",
     )
     monkeypatch.delenv(noxfile.NIGHTLY_SESSION_RUNNER_ENV, raising=False)
 
@@ -1397,6 +1339,66 @@ def test_nightly_session_reuse_is_disabled_without_runner_identity(
     monkeypatch.setenv(noxfile.NIGHTLY_COMPLETED_SESSIONS_ENV, "")
 
     assert noxfile._nightly_session_completed("research_assistant_backend") is False
+
+
+@pytest.mark.parametrize(
+    "session_name,changed_file,expected_target,full_marker",
+    [
+        (
+            "paper_v2_backend",
+            "backend/routers/selection_center.py",
+            "backend/tests/selection_center/test_selection_center_api.py",
+            "backend/tests/paper_trading_v2",
+        ),
+        (
+            "advisory_historical_range_backend",
+            "backend/routers/advisory_account_decision.py",
+            "backend/tests/advisory_account_decision/test_api.py",
+            "backend/tests/advisory_historical_range",
+        ),
+        (
+            "simulation_core_l2",
+            "backend/services/simulation_runtime/localsim_control.py",
+            "backend/tests/simulation_runtime/test_localsim_control_plane.py",
+            "backend/tests/simulation_runtime",
+        ),
+        (
+            "research_assistant_backend",
+            "backend/services/research_assistant/memory_tree.py",
+            "backend/tests/research_assistant/test_memory_tree_retrieval.py",
+            "backend/tests/research_assistant",
+        ),
+    ],
+)
+def test_heavy_sessions_slice_on_pr_and_run_full_on_nightly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    session_name: str,
+    changed_file: str,
+    expected_target: str,
+    full_marker: str,
+) -> None:
+    summary = tmp_path / "summary.json"
+    summary.write_text(json.dumps({"changed_files": [changed_file]}), encoding="utf-8")
+    monkeypatch.setenv("AISTOCK_CI_CLASSIFIER_SUMMARY", str(summary))
+    monkeypatch.delenv(noxfile.NIGHTLY_SESSION_RUNNER_ENV, raising=False)
+    monkeypatch.delenv(noxfile.NIGHTLY_COMPLETED_SESSIONS_ENV, raising=False)
+    calls: list[tuple[str, ...]] = []
+
+    class DummySession:
+        def run(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+    monkeypatch.setattr(noxfile, "_run_pytest", lambda _s, *args: calls.append(args))
+
+    getattr(noxfile, session_name)(DummySession())
+    assert calls and expected_target in calls[0]
+    assert full_marker not in calls[0]
+
+    calls.clear()
+    monkeypatch.setenv(noxfile.NIGHTLY_SESSION_RUNNER_ENV, "1")
+    getattr(noxfile, session_name)(DummySession())
+    assert calls and any(full_marker in call for call in calls)
 
 
 def test_terminate_process_tree_uses_taskkill_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
