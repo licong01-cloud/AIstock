@@ -10088,6 +10088,7 @@ def build_finish_plan(
     fresh_process_evidence: list[str] | None = None,
     code_intelligence_summary_override: dict[str, Any] | None = None,
     persist_pr_body: bool = False,
+    close_bug_in_pr: bool = False,
 ) -> dict[str, Any]:
     _assert_task_git_identity(REPO_ROOT)
     if _TASK_GIT_IDENTITY is not None and _git(["rev-parse", head], cwd=REPO_ROOT) != _TASK_GIT_IDENTITY[1]:
@@ -10180,6 +10181,38 @@ def build_finish_plan(
         (plan_only or (allow_missing_evidence and not evidence))
         and not validation_evidence_errors
     )
+    bug_closed_in_source_pr = False
+    in_pr_closure_warning: str | None = None
+    if close_bug_in_pr and closure_ready:
+        if runtime_contract.get("backend_restart_required"):
+            in_pr_closure_warning = (
+                "runtime restart is required; BUG JSON remains open for pending_restart_verify "
+                "and batch post-restart closure"
+            )
+        else:
+            now_ts = _utc_now()
+            gates = validation.get("production_gates") or {}
+            updated_record = {
+                **record,
+                "status": "fixed",
+                "closed_in_source_pr": True,
+                "fixed_at": record.get("fixed_at") or now_ts,
+                "closed_at": record.get("closed_at") or now_ts,
+                "validation_evidence": flow._unique_strings(
+                    [*flow._as_list(record.get("validation_evidence")), *evidence]
+                ),
+                "file_scope_contract": _actual_file_scope_contract(record, changed),
+                "production_ddl_gate": str(record.get("production_ddl_gate") or gates.get("ddl") or "noop"),
+                "production_frontend_dependency_gate": str(
+                    record.get("production_frontend_dependency_gate") or gates.get("frontend_dependency") or "noop"
+                ),
+                "production_backend_dependency_gate": str(
+                    record.get("production_backend_dependency_gate") or gates.get("backend_dependency") or "noop"
+                ),
+            }
+            record = updated_record
+            _write_json(source_path, record)
+            bug_closed_in_source_pr = True
     output_dir = REPO_ROOT / WORKFLOW_ROOT / canonical_bug_id
     pr_body_path = output_dir / "pr-body.md"
     pr_body = render_pr_body(
@@ -10325,6 +10358,8 @@ def build_finish_plan(
         ),
         "closure_ready": closure_ready,
         "draft_ready": draft_ready,
+        "bug_closed_in_source_pr": bug_closed_in_source_pr,
+        "in_pr_closure_warning": in_pr_closure_warning,
         "workflow_gate": "ready_for_pr"
         if closure_ready
         else (
@@ -14944,16 +14979,102 @@ def _remove_reparse_or_empty_tree(path: Path) -> dict[str, Any]:
         "profile": profile,
         "removed": removed,
     }
+def _is_protected_worktree_cleanup_path(worktree_path: Path, *, canonical_root: Path | None = None) -> str | None:
+    resolved = worktree_path.resolve(strict=False)
+    canonical = (canonical_root or _canonical_root()).resolve(strict=False)
+    wt_root = _default_worktree_root().resolve(strict=False)
+    if resolved == canonical or canonical.is_relative_to(resolved):
+        return f"refusing to clean canonical repository root or its parent: {worktree_path}"
+    if resolved == wt_root or wt_root.is_relative_to(resolved):
+        return f"refusing to clean worktree root directory itself: {worktree_path}"
+    if resolved.name == ".locks" or ".locks" in resolved.parts:
+        return f"refusing to clean protected lock directory: {worktree_path}"
+    ci_root_env = str(os.environ.get("AISTOCK_GITHUB_RUNNER_PREBUILT_ROOT") or "").strip()
+    pytest_tmp_env = str(os.environ.get("PYTEST_DEBUG_TEMPROOT") or "").strip()
+    pytest_tmp_root = Path(pytest_tmp_env).resolve(strict=False) if pytest_tmp_env else None
+    in_pytest_sandbox = bool(
+        pytest_tmp_root
+        and resolved.is_relative_to(pytest_tmp_root)
+        and canonical.is_relative_to(pytest_tmp_root)
+    )
+    protected_ci_roots = [Path("X:/AIstock-CI")]
+    if ci_root_env:
+        protected_ci_roots.append(Path(ci_root_env))
+    for ci_root in protected_ci_roots:
+        ci_resolved = ci_root.resolve(strict=False)
+        if resolved == ci_resolved or (resolved.is_relative_to(ci_resolved) and not in_pytest_sandbox):
+            return f"refusing to clean protected CI runner path: {worktree_path}"
+    return None
+
+
+def _unlink_worktree_reparse_points(
+    worktree_path: Path,
+    *,
+    canonical_root: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Non-recursively unlink NTFS junctions/symlinks (e.g. frontend/node_modules) before git worktree remove."""
+    if not worktree_path.exists() and not _is_reparse_or_symlink(worktree_path):
+        return {"ok": True, "dry_run": dry_run, "unlinked": [], "detected": [], "count": 0}
+    protected_error = _is_protected_worktree_cleanup_path(worktree_path, canonical_root=canonical_root)
+    if protected_error:
+        raise WorkflowError(protected_error)
+    if _is_reparse_or_symlink(worktree_path):
+        raise WorkflowError(f"refusing to traverse worktree root that is itself a reparse point: {worktree_path}")
+
+    detected: list[str] = []
+    unlinked: list[str] = []
+    stack: list[Path] = [worktree_path]
+    while stack:
+        current = stack.pop()
+        try:
+            children = sorted(current.iterdir(), key=lambda item: item.as_posix())
+        except OSError:
+            continue
+        for child in children:
+            if child.name == ".git":
+                continue
+            if _is_reparse_or_symlink(child):
+                rel = _repo_rel(child, worktree_path)
+                detected.append(rel)
+                if not dry_run:
+                    if os.name == "nt" and child.is_dir():
+                        os.rmdir(child)
+                    else:
+                        try:
+                            child.unlink()
+                        except (IsADirectoryError, PermissionError, OSError):
+                            os.rmdir(child)
+                    unlinked.append(rel)
+            elif child.is_dir():
+                stack.append(child)
+
+    detected.sort()
+    unlinked.sort()
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "detected": detected,
+        "unlinked": unlinked,
+        "count": len(detected) if dry_run else len(unlinked),
+    }
+
+
 def _looks_like_reparse_cleanup_failure(result: dict[str, Any]) -> bool:
     text = f"{result.get('stdout') or ''}\n{result.get('stderr') or ''}".lower()
-    return any(token in text for token in ("invalid argument", "junction", "reparse", "node_modules"))
+    return any(
+        token in text
+        for token in ("invalid argument", "junction", "reparse", "node_modules", "directory not empty")
+    )
 
 
 def _remove_worktree_with_reparse_fallback(*, root: Path, worktree_path: Path) -> dict[str, Any]:
+    pre_unlink = _unlink_worktree_reparse_points(worktree_path, canonical_root=root, dry_run=False)
     result = _run_command(["git", "worktree", "remove", str(worktree_path)], cwd=root, timeout=120)
     payload: dict[str, Any] = {
         "ok": bool(result.get("ok")),
         "primary": result,
+        "pre_unlinked_reparse_points": pre_unlink,
         "fallback_used": False,
     }
     if result.get("ok") or not worktree_path.exists():
@@ -14973,6 +15094,137 @@ def _remove_worktree_with_reparse_fallback(*, root: Path, worktree_path: Path) -
     )
     if not payload["ok"]:
         raise WorkflowError(f"worktree reparse fallback did not remove {worktree_path}")
+    return payload
+
+
+def safe_cleanup_merged_source_worktree(
+    *,
+    worktree_path: Path | str,
+    branch: str,
+    merge_commit: str | None = None,
+    source_pr_url: str | None = None,
+    canonical_root: Path | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Safely remove a merged source worktree after checking clean status, exact origin/main containment, and unlinking NTFS reparse points."""
+    root = (canonical_root or _canonical_root()).resolve(strict=False)
+    wt = Path(worktree_path)
+    blocking: list[str] = []
+    warnings: list[str] = []
+
+    protected_error = _is_protected_worktree_cleanup_path(wt, canonical_root=root)
+    if protected_error:
+        blocking.append(protected_error)
+
+    wt_exists = wt.exists()
+    wt_registered = _path_is_registered_worktree(wt, cwd=root) if wt_exists else False
+    if not wt_exists:
+        warnings.append(f"source worktree already absent: {wt}")
+
+    wt_status = _run_command(["git", "status", "--porcelain"], cwd=wt, timeout=60) if wt_exists and wt_registered else None
+    wt_clean = bool(wt_status and wt_status.get("ok") and not str(wt_status.get("stdout") or "").strip())
+    if wt_exists and wt_registered and not wt_clean:
+        blocking.append(f"source worktree is not clean: {wt}")
+
+    process_profile = _worktree_active_process_profile(wt) if wt_exists else {"scan_status": "skipped", "reference_count": 0}
+    if process_profile.get("scan_status") in {"failed", "unavailable", "unsupported"}:
+        blocking.append(f"active-process scan failed: {process_profile.get('error') or process_profile.get('scan_status')}")
+    elif process_profile.get("reference_count"):
+        blocking.append(f"source worktree is referenced by active processes: {process_profile.get('references') or []}")
+
+    wt_head = _git(["rev-parse", "HEAD"], cwd=wt, check=False).strip() if wt_exists and wt_registered else ""
+    expected_commit = str(merge_commit or "").strip()
+    merge_verified = False
+    merge_method = "unverified"
+    direct_ancestor = False
+    if wt_head and _git_commit_is_ancestor(wt_head, "origin/main", root=root):
+        merge_verified = True
+        direct_ancestor = True
+        merge_method = "worktree_head_ancestor_of_origin_main"
+    elif expected_commit and _git_commit_is_ancestor(expected_commit, "origin/main", root=root):
+        if not wt_head or wt_head == expected_commit:
+            merge_verified = True
+            direct_ancestor = wt_head == expected_commit
+            merge_method = "exact_merge_commit_in_origin_main"
+        elif _run_command(["git", "diff", "--quiet", wt_head, expected_commit], cwd=root, timeout=30).get("ok"):
+            merge_verified = True
+            merge_method = "worktree_tree_matches_merge_commit_in_origin_main"
+    elif source_pr_url:
+        verification = _cleanup_merge_verification(branch, source_pr_url, False, cwd=root)
+        if verification.get("verified"):
+            merge_verified = True
+            merge_method = str(verification.get("method") or "verified_merged_pr")
+    if not merge_verified:
+        blocking.append(
+            f"exact merged commit for {branch} is not verified in origin/main "
+            f"(worktree_head={wt_head or 'none'}, merge_commit={expected_commit or 'none'})"
+        )
+
+    reparse_scan = (
+        _unlink_worktree_reparse_points(wt, canonical_root=root, dry_run=True)
+        if wt_exists and not protected_error
+        else {"ok": True, "dry_run": True, "detected": [], "unlinked": [], "count": 0}
+    )
+
+    payload: dict[str, Any] = {
+        "schema_version": "aistock_safe_source_worktree_cleanup_v1",
+        "generated_at": _utc_now(),
+        "branch": branch,
+        "worktree": str(wt),
+        "canonical_root": str(root),
+        "worktree_exists": wt_exists,
+        "worktree_registered": wt_registered,
+        "worktree_clean": wt_clean,
+        "worktree_head": wt_head or None,
+        "merge_commit": expected_commit or None,
+        "merge_verified": merge_verified,
+        "merge_method": merge_method,
+        "reparse_points_detected": reparse_scan.get("detected") or [],
+        "blocking": blocking,
+        "warnings": warnings,
+        "dry_run": not apply,
+        "workflow_gate": "blocked" if blocking else "ready_for_cleanup",
+    }
+    if not apply:
+        return payload
+    if blocking:
+        raise CleanupBlockedError(payload)
+
+    if wt_exists and _cwd_is_inside(wt):
+        os.chdir(root)
+    removal: dict[str, Any] | None = None
+    if wt_exists and wt_registered:
+        removal = _remove_worktree_with_reparse_fallback(root=root, worktree_path=wt)
+        _run_command(["git", "worktree", "prune"], cwd=root, timeout=60)
+    elif wt_exists:
+        removal = _remove_reparse_or_empty_tree(wt)
+        _run_command(["git", "worktree", "prune"], cwd=root, timeout=60)
+
+    local_branches = set(
+        line.strip()
+        for line in _git(["for-each-ref", "--format=%(refname:short)", "refs/heads"], cwd=root, check=False).splitlines()
+        if line.strip()
+    )
+    branch_deleted = False
+    if branch and branch in local_branches:
+        merged_into_local_head = bool(
+            direct_ancestor and _git_commit_is_ancestor(branch, "HEAD", root=root)
+        )
+        delete_flag = "-d" if merged_into_local_head else "-D"
+        _execute_checked(["git", "branch", delete_flag, branch], cwd=root, timeout=60)
+        branch_deleted = True
+
+    unlinked = (removal or {}).get("pre_unlinked_reparse_points", {}).get("unlinked") or []
+    payload.update(
+        {
+            "dry_run": False,
+            "removal": removal,
+            "unlinked_reparse_points": unlinked,
+            "worktree_removed": not wt.exists(),
+            "branch_deleted": branch_deleted,
+            "workflow_gate": "cleanup_done" if not wt.exists() else "blocked",
+        }
+    )
     return payload
 
 
@@ -18677,6 +18929,7 @@ def _bug_record_matches_close_sync(
     *,
     source_pr_url: str,
     merge_commit: str | None,
+    allow_source_pr_direct_close: bool = False,
 ) -> bool:
     status = str(record.get("status") or "").strip().lower()
     record_pr_url = str(record.get("pr_url") or "").strip()
@@ -18684,9 +18937,17 @@ def _bug_record_matches_close_sync(
     expected_commit = str(merge_commit or "").strip()
     if status not in {"fixed", "verified", "closed"}:
         return False
-    if record_pr_url != source_pr_url:
+    if record_pr_url and record_pr_url != source_pr_url:
         return False
-    return not expected_commit or record_commit == expected_commit
+    if expected_commit and record_commit and record_commit != expected_commit:
+        return False
+    if record_pr_url == source_pr_url:
+        return not expected_commit or not record_commit or record_commit == expected_commit
+    return bool(
+        allow_source_pr_direct_close
+        and (record.get("closed_in_source_pr") or not record_pr_url)
+        and (not expected_commit or not record_commit or record_commit == expected_commit)
+    )
 
 
 def _find_bug_record_in_root(root: Path, bug_id: str) -> tuple[dict[str, Any], Path] | None:
@@ -18786,16 +19047,28 @@ def _close_sync_bug_snapshot(
             record, path = found
             add_candidate(record, _repo_rel(path, canonical), "canonical_root", canonical)
 
+    local_match: dict[str, Any] | None = None
     for candidate in candidates:
-        if _bug_record_matches_close_sync(candidate["record"], source_pr_url=source_pr_url, merge_commit=merge_commit):
-            return candidate
+        if _bug_record_matches_close_sync(
+            candidate["record"],
+            source_pr_url=source_pr_url,
+            merge_commit=merge_commit,
+            allow_source_pr_direct_close=bool(candidate["record"].get("closed_in_source_pr")),
+        ):
+            local_match = candidate
+            break
 
     ref_root = canonical if canonical.exists() else REPO_ROOT
     fetch = _fetch_origin_main_for_close_sync(ref_root)
     found_in_ref = _find_bug_record_in_git_ref(bug_id, ref="origin/main", cwd=ref_root)
     if found_in_ref:
         record, path_label = found_in_ref
-        if _bug_record_matches_close_sync(record, source_pr_url=source_pr_url, merge_commit=merge_commit):
+        if _bug_record_matches_close_sync(
+            record,
+            source_pr_url=source_pr_url,
+            merge_commit=merge_commit,
+            allow_source_pr_direct_close=True,
+        ):
             return {
                 "record": record,
                 "path": path_label,
@@ -18803,7 +19076,7 @@ def _close_sync_bug_snapshot(
                 "root": str(ref_root),
                 "fetch": fetch,
             }
-    return None
+    return local_match
 
 
 def _close_sync_is_complete(
@@ -19217,6 +19490,256 @@ def _build_close_sync_cleanup_after_merge_plan_with_root_sync_deferral(
     return retry, deferred
 
 
+def _pending_restart_ledger_path(root: Path | None = None) -> Path:
+    base = root if root is not None else (_canonical_root() if _canonical_root().exists() else REPO_ROOT)
+    return base / WORKFLOW_ROOT / "pending_restart_verify.json"
+
+
+def _load_pending_restart_ledger(root: Path | None = None) -> dict[str, Any]:
+    path = _pending_restart_ledger_path(root)
+    if not path.exists():
+        return {"schema_version": "aistock_pending_restart_verify_ledger_v1", "updated_at": None, "entries": {}}
+    try:
+        data = _load_json(path)
+    except WorkflowError:
+        return {"schema_version": "aistock_pending_restart_verify_ledger_v1", "updated_at": None, "entries": {}}
+    entries = data.get("entries") if isinstance(data.get("entries"), dict) else {}
+    return {
+        "schema_version": "aistock_pending_restart_verify_ledger_v1",
+        "updated_at": data.get("updated_at"),
+        "entries": dict(entries),
+    }
+
+
+def _record_pending_restart_verify_entry(
+    *,
+    bug_id: str,
+    source_pr_url: str | None,
+    merge_commit: str | None,
+    target_id: str | None,
+    operator_runbook_ref: str | None,
+    validation_evidence: list[str],
+    production_gates: dict[str, str],
+    root: Path | None = None,
+) -> dict[str, Any]:
+    canonical_bug_id = bug_id.strip().upper()
+    path = _pending_restart_ledger_path(root)
+    ledger = _load_pending_restart_ledger(root)
+    entry = {
+        "bug_id": canonical_bug_id,
+        "status": "pending_restart_verify",
+        "source_pr_url": source_pr_url,
+        "merge_commit": merge_commit,
+        "target_id": target_id,
+        "operator_runbook_ref": operator_runbook_ref,
+        "validation_evidence": list(validation_evidence),
+        "production_gates": dict(production_gates),
+        "recorded_at": _utc_now(),
+    }
+    ledger["entries"][canonical_bug_id] = entry
+    ledger["updated_at"] = _utc_now()
+    _write_json(path, ledger)
+    return {"path": str(path), "entry": entry, "pending_count": len(ledger["entries"])}
+
+
+def _remove_pending_restart_verify_entries(
+    bug_ids: list[str],
+    *,
+    root: Path | None = None,
+) -> dict[str, Any]:
+    path = _pending_restart_ledger_path(root)
+    ledger = _load_pending_restart_ledger(root)
+    removed: list[str] = []
+    for raw in bug_ids:
+        key = str(raw).strip().upper()
+        if key in ledger["entries"]:
+            ledger["entries"].pop(key, None)
+            removed.append(key)
+    ledger["updated_at"] = _utc_now()
+    _write_json(path, ledger)
+    return {"path": str(path), "removed": removed, "remaining_count": len(ledger["entries"])}
+
+
+def _parse_bug_receipt_mappings(values: list[str] | None) -> dict[str, str]:
+    mappings: dict[str, str] = {}
+    for raw in values or []:
+        bug_text, separator, receipt_text = str(raw).partition("=")
+        bug_id = bug_text.strip().upper()
+        receipt_path = receipt_text.strip()
+        if not separator or not re.fullmatch(r"BUG-\d+", bug_id) or not receipt_path:
+            raise WorkflowError(f"invalid --receipt mapping {raw!r}; expected BUG-NNN=<path-to-post-restart-verify.json>")
+        mappings[bug_id] = receipt_path
+    return mappings
+
+
+def _validate_post_restart_receipt(
+    post_restart_receipt: str | None,
+    *,
+    canonical_bug_id: str,
+    runtime_contract: dict[str, Any],
+    merge_commit: str | None,
+    root: Path | None = None,
+) -> tuple[dict[str, Any] | None, Path | None, list[str]]:
+    base_root = root or REPO_ROOT
+    if not post_restart_receipt:
+        return None, None, []
+    receipt_path = Path(post_restart_receipt)
+    if not receipt_path.is_absolute():
+        receipt_path = base_root / receipt_path
+    runtime_receipt_errors: list[str] = []
+    if not receipt_path.exists():
+        return None, receipt_path, [f"post-restart receipt not found: {receipt_path}"]
+    runtime_receipt = _load_json(receipt_path)
+    if runtime_receipt.get("schema_version") != RUNTIME_VERIFY_RECEIPT_SCHEMA:
+        runtime_receipt_errors.append("post-restart receipt schema mismatch")
+    if str(runtime_receipt.get("bug_id") or "").upper() != canonical_bug_id:
+        runtime_receipt_errors.append("post-restart receipt BUG id mismatch")
+    if runtime_receipt.get("target_id") != runtime_contract.get("target_id"):
+        runtime_receipt_errors.append("post-restart receipt target mismatch")
+    if runtime_receipt.get("post_restart_effective_gate") != "passed":
+        runtime_receipt_errors.append("post-restart receipt gate is not passed")
+    if runtime_receipt.get("runtime_identity_match") is not True:
+        runtime_receipt_errors.append("post-restart receipt runtime identity did not match")
+    if runtime_receipt.get("mode") != "read_only":
+        runtime_receipt_errors.append("post-restart receipt mode is not read_only")
+    if runtime_receipt.get("tracked_files_written") is not False:
+        runtime_receipt_errors.append("post-restart receipt must not include tracked writes")
+    if not str(runtime_receipt.get("expected_identity") or "").strip():
+        runtime_receipt_errors.append("post-restart receipt expected identity is missing")
+    if merge_commit and str(runtime_receipt.get("expected_identity") or "").strip() != str(merge_commit).strip():
+        runtime_receipt_errors.append("post-restart receipt expected identity does not match merge commit")
+    receipt_expected_identity = str(runtime_receipt.get("expected_identity") or "").strip()
+    if receipt_expected_identity:
+        runtime_receipt_errors.extend(
+            _runtime_identity_proof_errors(
+                runtime_receipt,
+                expected_identity=receipt_expected_identity,
+                root=base_root,
+            )
+        )
+    proof_observed_identity = (
+        str((runtime_receipt.get("runtime_identity_proof") or {}).get("observed_identity") or "").strip()
+        if isinstance(runtime_receipt.get("runtime_identity_proof"), dict)
+        else ""
+    )
+    if str(runtime_receipt.get("observed_identity") or "").strip() != proof_observed_identity:
+        runtime_receipt_errors.append("post-restart receipt observed identity does not match identity proof")
+    if runtime_receipt.get("process_control_performed") is not False:
+        runtime_receipt_errors.append("post-restart receipt must not include process control")
+    if runtime_receipt.get("blocking"):
+        runtime_receipt_errors.append("post-restart receipt contains blocking findings")
+    if runtime_receipt.get("contract_digest") != _runtime_contract_digest(runtime_contract):
+        runtime_receipt_errors.append("post-restart receipt runtime contract digest mismatch")
+    if runtime_receipt.get("catalog_sha256") != _runtime_catalog_sha256(root=base_root):
+        runtime_receipt_errors.append("post-restart receipt runtime catalog digest mismatch")
+    receipt_probes = runtime_receipt.get("probes") if isinstance(runtime_receipt.get("probes"), list) else []
+    required_probe_names = ["health_ref", "identity_ref", "business_smoke_ref"]
+    contract_database_ref = (((runtime_contract.get("target") or {}).get("probes") or {}).get("database_readback_ref"))
+    if contract_database_ref and str(contract_database_ref).lower() != "not_required":
+        required_probe_names.append("database_readback_ref")
+    observed_probe_names = [str(item.get("name")) for item in receipt_probes if isinstance(item, dict)]
+    if sorted(observed_probe_names) != sorted(required_probe_names):
+        runtime_receipt_errors.append(
+            "post-restart receipt probe set mismatch: "
+            f"expected={required_probe_names} observed={observed_probe_names}"
+        )
+    for probe in receipt_probes:
+        if not isinstance(probe, dict):
+            runtime_receipt_errors.append("post-restart receipt contains an invalid probe entry")
+            continue
+        if probe.get("status") != "passed" or not str(probe.get("response_sha256") or "").strip():
+            runtime_receipt_errors.append(f"post-restart receipt probe is incomplete or failed: {probe.get('name')}")
+        if "response_preview" in probe or "_response_body" in probe:
+            runtime_receipt_errors.append(f"post-restart receipt probe leaks response content: {probe.get('name')}")
+    smoke_probe = next(
+        (
+            probe
+            for probe in receipt_probes
+            if isinstance(probe, dict) and probe.get("name") == "business_smoke_ref"
+        ),
+        None,
+    )
+    if smoke_probe is not None:
+        semantic = smoke_probe.get("semantic")
+        if not isinstance(semantic, dict) or semantic.get("schema_version") != BUSINESS_SMOKE_SEMANTIC_SCHEMA:
+            runtime_receipt_errors.append(
+                "post-restart receipt business-smoke semantic verdict is missing or has an unknown schema"
+            )
+        else:
+            if semantic.get("verdict") != "passed":
+                runtime_receipt_errors.append(
+                    "post-restart receipt business-smoke semantic verdict is not passed: "
+                    f"{semantic.get('reason')}"
+                )
+            if str(semantic.get("response_sha256") or "") != str(smoke_probe.get("response_sha256") or ""):
+                runtime_receipt_errors.append(
+                    "post-restart receipt business-smoke semantic digest does not match probe evidence"
+                )
+    current_expectation = runtime_contract.get("expected_terminal_outcome")
+    receipt_expectation = runtime_receipt.get("expected_terminal_outcome")
+    if current_expectation is None:
+        if receipt_expectation is not None:
+            runtime_receipt_errors.append(
+                "post-restart receipt carries an expected terminal outcome but the current "
+                "runtime contract declares none"
+            )
+        if runtime_receipt.get("expected_terminal_outcome_digest"):
+            runtime_receipt_errors.append(
+                "post-restart receipt carries an expected terminal outcome digest but the "
+                "current runtime contract declares none"
+            )
+    else:
+        if receipt_expectation != current_expectation:
+            runtime_receipt_errors.append(
+                "post-restart receipt expected terminal outcome does not match the current "
+                "runtime contract declaration"
+            )
+        if str(runtime_receipt.get("expected_terminal_outcome_digest") or "") != str(
+            _expectation_outcome_digest(current_expectation) or ""
+        ):
+            runtime_receipt_errors.append(
+                "post-restart receipt expected terminal outcome digest mismatch"
+            )
+    smoke_semantic = smoke_probe.get("semantic") if isinstance(smoke_probe, dict) else None
+    top_level_semantic = runtime_receipt.get("business_smoke_semantic")
+    if top_level_semantic != smoke_semantic and (
+        top_level_semantic is not None
+        or runtime_receipt.get("post_restart_effective_gate") == "passed"
+    ):
+        runtime_receipt_errors.append(
+            "post-restart receipt top-level business-smoke semantic does not match probe evidence"
+        )
+    if isinstance(smoke_semantic, dict):
+        semantic_expectation = smoke_semantic.get("expectation")
+        if current_expectation is None:
+            if semantic_expectation is not None:
+                runtime_receipt_errors.append(
+                    "post-restart receipt semantic verdict carries an expectation the current "
+                    "runtime contract does not declare"
+                )
+            if smoke_semantic.get("expectation_digest"):
+                runtime_receipt_errors.append(
+                    "post-restart receipt semantic verdict carries an expectation digest the "
+                    "current runtime contract does not declare"
+                )
+        else:
+            if semantic_expectation != current_expectation:
+                runtime_receipt_errors.append(
+                    "post-restart receipt semantic verdict expectation does not match the current "
+                    "runtime contract declaration"
+                )
+            if str(smoke_semantic.get("expectation_digest") or "") != str(
+                _expectation_outcome_digest(current_expectation) or ""
+            ):
+                runtime_receipt_errors.append(
+                    "post-restart receipt semantic verdict expectation digest does not match the "
+                    "current runtime contract declaration"
+                )
+    if runtime_receipt.get("probe_evidence_digest") != _probe_evidence_digest(receipt_probes):
+        runtime_receipt_errors.append("post-restart receipt probe evidence digest mismatch")
+    return runtime_receipt, receipt_path, runtime_receipt_errors
+
+
 def build_merge_finalizer_plan(
     *,
     bug_id: str | list[str],
@@ -19229,6 +19752,7 @@ def build_merge_finalizer_plan(
     production_gates: dict[str, str] | None = None,
     sync_root: bool = True,
     merge_close_sync_pr: bool = False,
+    legacy_close_sync_pr: bool = False,
     cleanup: bool = False,
     apply: bool = False,
     source_pr_check: dict[str, Any] | None = None,
@@ -19267,6 +19791,7 @@ def build_merge_finalizer_plan(
         "source_branch": source_branch,
         "source_worktree": source_worktree,
         "merge_close_sync_pr": merge_close_sync_pr,
+        "legacy_close_sync_pr": legacy_close_sync_pr,
         "cleanup_requested": cleanup,
         "sync_root": sync_root,
         "dry_run": not apply,
@@ -19300,6 +19825,8 @@ def build_merge_finalizer_plan(
             command_parts.append("--sync-root")
         if merge_close_sync_pr:
             command_parts.append("--merge-close-sync-pr")
+        if legacy_close_sync_pr:
+            command_parts.append("--legacy-close-sync-pr")
         if cleanup:
             command_parts.append("--cleanup")
         for key, flag in (
@@ -19357,7 +19884,7 @@ def build_merge_finalizer_plan(
                     close_sync_commit=close_sync_commit,
                     auto_merge=merge_close_sync_pr,
                 )
-            else:
+            elif close_sync.get("close_sync_pr"):
                 close_sync_commit = _close_sync_commit_already_merged(close_sync)
                 close_sync_pr_merge = {
                     "workflow_gate": "already_merged",
@@ -19365,7 +19892,23 @@ def build_merge_finalizer_plan(
                     "pr_url": close_sync_commit.get("pr_url"),
                     "reason": "batch_close_sync_pr_or_bug_json_already_persisted",
                 }
-        else:
+            else:
+                close_sync_commit = {
+                    "workflow_gate": "noop",
+                    "reason": "bugs_already_closed_in_source_pr",
+                    "branch": None,
+                    "pr_url": None,
+                    "commit": close_sync.get("merge_commit"),
+                    "worktree_created": False,
+                    "pr_created": False,
+                }
+                close_sync_pr_merge = {
+                    "workflow_gate": "noop",
+                    "auto_merge": False,
+                    "pr_url": None,
+                    "reason": "bugs_already_closed_in_source_pr",
+                }
+        elif legacy_close_sync_pr:
             close_sync = build_close_sync_batch_plan(
                 bug_ids=canonical_bug_ids,
                 pr_url=source_pr_url,
@@ -19375,6 +19918,7 @@ def build_merge_finalizer_plan(
                 merge_commit=merge_commit,
                 production_gates=production_gates or _production_gates_payload(),
                 create_registry_worktree=True,
+                source_pr_check=source_pr_check,
             )
             close_sync = _persist_source_merge_receipt_for_close_sync(
                 close_sync,
@@ -19393,6 +19937,42 @@ def build_merge_finalizer_plan(
                 close_sync_commit=close_sync_commit,
                 auto_merge=merge_close_sync_pr,
             )
+        else:
+            close_sync = build_close_sync_batch_plan(
+                bug_ids=canonical_bug_ids,
+                pr_url=source_pr_url,
+                apply=True,
+                allow_missing_linkage=allow_missing_linkage,
+                validation_evidence=evidence,
+                merge_commit=merge_commit,
+                production_gates=production_gates or _production_gates_payload(),
+                create_registry_worktree=False,
+                persist_bug_json=False,
+                source_pr_check=source_pr_check,
+            )
+            close_sync = _persist_source_merge_receipt_for_close_sync(
+                close_sync,
+                source_pr_check=source_pr_check,
+                merge_commit=merge_commit,
+                validation_evidence=evidence,
+                production_gates=production_gates or _production_gates_payload(),
+            )
+            close_sync_commit = {
+                "workflow_gate": "direct_synced",
+                "mode": "no_close_sync_pr",
+                "branch": None,
+                "pr_url": None,
+                "commit": merge_commit,
+                "worktree_created": False,
+                "pr_created": False,
+                "reason": "standalone_close_sync_pr_retired",
+            }
+            close_sync_pr_merge = {
+                "workflow_gate": "noop",
+                "auto_merge": False,
+                "pr_url": None,
+                "reason": "standalone_close_sync_pr_retired_direct_sync",
+            }
     else:
         close_sync = _close_sync_is_complete(
             bug_id=canonical_bug_id,
@@ -19407,13 +19987,29 @@ def build_merge_finalizer_plan(
                 merge_commit=merge_commit,
             )
         if close_sync:
-            if close_sync.get("close_sync_pr") or close_sync.get("snapshot_source") == "origin_main_ref":
+            if close_sync.get("close_sync_pr"):
                 close_sync_commit = _close_sync_commit_already_merged(close_sync)
                 close_sync_pr_merge = {
                     "workflow_gate": "already_merged",
                     "auto_merge": merge_close_sync_pr,
                     "pr_url": close_sync_commit.get("pr_url"),
                     "reason": "close_sync_pr_or_bug_json_already_persisted",
+                }
+            elif close_sync.get("snapshot_source") == "origin_main_ref":
+                close_sync_commit = {
+                    "workflow_gate": "noop",
+                    "reason": "bug_already_closed_in_source_pr",
+                    "branch": None,
+                    "pr_url": None,
+                    "commit": close_sync.get("merge_commit"),
+                    "worktree_created": False,
+                    "pr_created": False,
+                }
+                close_sync_pr_merge = {
+                    "workflow_gate": "noop",
+                    "auto_merge": False,
+                    "pr_url": None,
+                    "reason": "bug_already_closed_in_source_pr",
                 }
             elif close_sync.get("open_close_sync_pr"):
                 close_sync_commit = _close_sync_commit_existing_open_pr(close_sync)
@@ -19430,7 +20026,7 @@ def build_merge_finalizer_plan(
                     "blocking": close_sync_commit.get("blocking") or [],
                     "reason": close_sync_commit.get("reason"),
                 }
-        else:
+        elif legacy_close_sync_pr:
             close_sync = build_close_sync_plan(
                 bug_id=canonical_bug_id,
                 issue_json=issue_json,
@@ -19441,6 +20037,7 @@ def build_merge_finalizer_plan(
                 merge_commit=merge_commit,
                 production_gates=production_gates or _production_gates_payload(),
                 create_registry_worktree=True,
+                source_pr_check=source_pr_check,
             )
             close_sync = _persist_source_merge_receipt_for_close_sync(
                 close_sync,
@@ -19472,6 +20069,61 @@ def build_merge_finalizer_plan(
                     close_sync_commit=close_sync_commit,
                     auto_merge=merge_close_sync_pr,
                 )
+        else:
+            close_sync = build_close_sync_plan(
+                bug_id=canonical_bug_id,
+                issue_json=issue_json,
+                pr_url=source_pr_url,
+                apply=True,
+                allow_missing_linkage=allow_missing_linkage,
+                validation_evidence=evidence,
+                merge_commit=merge_commit,
+                production_gates=production_gates or _production_gates_payload(),
+                create_registry_worktree=False,
+                persist_bug_json=False,
+                source_pr_check=source_pr_check,
+            )
+            close_sync = _persist_source_merge_receipt_for_close_sync(
+                close_sync,
+                source_pr_check=source_pr_check,
+                merge_commit=merge_commit,
+                validation_evidence=evidence,
+                production_gates=production_gates or _production_gates_payload(),
+            )
+            if close_sync.get("workflow_gate") == "fixed_source_pending_user_restart":
+                close_sync_commit = {
+                    "workflow_gate": "pending_restart_verify",
+                    "mode": "no_close_sync_pr",
+                    "branch": None,
+                    "pr_url": None,
+                    "commit": merge_commit,
+                    "worktree_created": False,
+                    "pr_created": False,
+                    "reason": "runtime_restart_pending_recorded_for_batch_post_restart_closure",
+                }
+                close_sync_pr_merge = {
+                    "workflow_gate": "skipped",
+                    "auto_merge": False,
+                    "pr_url": None,
+                    "reason": "runtime_restart_pending_no_standalone_close_sync_pr",
+                }
+            else:
+                close_sync_commit = {
+                    "workflow_gate": "direct_synced",
+                    "mode": "no_close_sync_pr",
+                    "branch": None,
+                    "pr_url": None,
+                    "commit": merge_commit,
+                    "worktree_created": False,
+                    "pr_created": False,
+                    "reason": "standalone_close_sync_pr_retired",
+                }
+                close_sync_pr_merge = {
+                    "workflow_gate": "noop",
+                    "auto_merge": False,
+                    "pr_url": None,
+                    "reason": "standalone_close_sync_pr_retired_direct_sync",
+                }
 
     if close_sync.get("close_sync_pr") or close_sync.get("snapshot_source") == "origin_main_ref":
         completed_record, _ = find_bug_record(bug_id=canonical_bug_id, issue_json=issue_json)
@@ -19600,10 +20252,17 @@ def build_merge_finalizer_plan(
         final_blocking.extend(close_sync_cleanup_plan.get("blocking") or [])
 
     cleanup_complete = bool(cleanup_plan and cleanup_plan.get("workflow_gate") == "cleanup_done")
-    close_sync_persisted = close_sync_pr_merge.get("workflow_gate") in {"merged", "already_merged"}
+    close_sync_persisted = close_sync_pr_merge.get("workflow_gate") in {"merged", "already_merged", "noop", "direct_synced"}
     runtime_pending = close_sync.get("workflow_gate") == "fixed_source_pending_user_restart"
     close_sync_cleanup_complete = (
         close_sync_cleanup_plan is None or close_sync_cleanup_plan.get("workflow_gate") == "cleanup_done"
+    )
+    close_sync_worktrees_created = int(
+        bool((close_sync.get("registry_worktree_plan") or {}).get("created"))
+        or bool(close_sync_commit.get("worktree_created"))
+    )
+    close_sync_prs_created = int(
+        bool(close_sync_commit.get("workflow_gate") == "pr_opened" and close_sync_commit.get("pr_url"))
     )
 
     payload.update(
@@ -19616,6 +20275,8 @@ def build_merge_finalizer_plan(
                 )
             ),
             "blocking": final_blocking,
+            "close_sync_worktrees_created": close_sync_worktrees_created,
+            "close_sync_prs_created": close_sync_prs_created,
             "source_pr_check": source_pr_check,
             "source_merge_commit": merge_commit,
             "source_merge_receipt": source_merge_receipt,
@@ -19650,7 +20311,11 @@ def build_merge_finalizer_plan(
         payload["next_actions"].append("merge_close_sync_pr_after_checks_are_green")
     if runtime_pending:
         payload["next_actions"].extend(
-            ["user_restart_catalog_target", "run_post_restart_verify", "rerun_close_sync_with_post_restart_receipt"]
+            [
+                "user_restart_catalog_target",
+                "run_post_restart_verify",
+                "rerun_close_sync_with_post_restart_receipt" if legacy_close_sync_pr else "run_close_post_restart_batch",
+            ]
         )
     if cleanup_plan is None and source_branch:
         payload["next_actions"].append("run_cleanup_after_merge")
@@ -19720,6 +20385,7 @@ def build_run_plan(
     merge: bool = False,
     sync_root: bool = False,
     merge_close_sync_pr: bool = False,
+    legacy_close_sync_pr: bool = False,
     cleanup: bool = False,
     branch: str | None = None,
     worktree: str | None = None,
@@ -19868,6 +20534,7 @@ def build_run_plan(
             production_gates=production_gates or _production_gates_payload(),
             sync_root=sync_root,
             merge_close_sync_pr=merge_close_sync_pr,
+            legacy_close_sync_pr=legacy_close_sync_pr,
             cleanup=cleanup,
             apply=True,
             source_pr_check=merge_result.get("verified") if isinstance(merge_result, dict) else None,
@@ -19877,7 +20544,7 @@ def build_run_plan(
         close_sync_merge_gate = str(
             (finalizer.get("close_sync_pr_merge") or {}).get("workflow_gate") or ""
         )
-        close_sync_is_merged = close_sync_merge_gate in {"merged", "already_merged"}
+        close_sync_is_merged = close_sync_merge_gate in {"merged", "already_merged", "noop", "direct_synced"}
         if finalizer_blocked:
             wrapper_gate = "merged_aftercare_blocked"
             wrapper_state = "merged"
@@ -19939,6 +20606,8 @@ def build_close_sync_plan(
     create_registry_worktree: bool = False,
     allow_current_worktree: bool = False,
     post_restart_receipt: str | None = None,
+    persist_bug_json: bool = True,
+    source_pr_check: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     record, source_path = find_bug_record(bug_id=bug_id, issue_json=issue_json)
     canonical_bug_id = str(record.get("bug_id") or bug_id or source_path.stem).upper()
@@ -19963,165 +20632,13 @@ def build_close_sync_plan(
     runtime_contract_errors = list(runtime_contract.get("blocking") or [])
     if apply and runtime_contract_errors:
         raise WorkflowError("runtime contract blocks close-sync: " + "; ".join(runtime_contract_errors))
-    runtime_receipt: dict[str, Any] | None = None
-    runtime_receipt_path: Path | None = None
-    runtime_receipt_errors: list[str] = []
-    if post_restart_receipt:
-        receipt_path = Path(post_restart_receipt)
-        if not receipt_path.is_absolute():
-            receipt_path = REPO_ROOT / receipt_path
-        runtime_receipt_path = receipt_path
-        if not receipt_path.exists():
-            runtime_receipt_errors.append(f"post-restart receipt not found: {receipt_path}")
-        else:
-            runtime_receipt = _load_json(receipt_path)
-            if runtime_receipt.get("schema_version") != RUNTIME_VERIFY_RECEIPT_SCHEMA:
-                runtime_receipt_errors.append("post-restart receipt schema mismatch")
-            if str(runtime_receipt.get("bug_id") or "").upper() != canonical_bug_id:
-                runtime_receipt_errors.append("post-restart receipt BUG id mismatch")
-            if runtime_receipt.get("target_id") != runtime_contract.get("target_id"):
-                runtime_receipt_errors.append("post-restart receipt target mismatch")
-            if runtime_receipt.get("post_restart_effective_gate") != "passed":
-                runtime_receipt_errors.append("post-restart receipt gate is not passed")
-            if runtime_receipt.get("runtime_identity_match") is not True:
-                runtime_receipt_errors.append("post-restart receipt runtime identity did not match")
-            if runtime_receipt.get("mode") != "read_only":
-                runtime_receipt_errors.append("post-restart receipt mode is not read_only")
-            if runtime_receipt.get("tracked_files_written") is not False:
-                runtime_receipt_errors.append("post-restart receipt must not include tracked writes")
-            if not str(runtime_receipt.get("expected_identity") or "").strip():
-                runtime_receipt_errors.append("post-restart receipt expected identity is missing")
-            if merge_commit and str(runtime_receipt.get("expected_identity") or "").strip() != str(merge_commit).strip():
-                runtime_receipt_errors.append("post-restart receipt expected identity does not match merge commit")
-            receipt_expected_identity = str(runtime_receipt.get("expected_identity") or "").strip()
-            if receipt_expected_identity:
-                runtime_receipt_errors.extend(
-                    _runtime_identity_proof_errors(
-                        runtime_receipt,
-                        expected_identity=receipt_expected_identity,
-                        root=REPO_ROOT,
-                    )
-                )
-            proof_observed_identity = (
-                str((runtime_receipt.get("runtime_identity_proof") or {}).get("observed_identity") or "").strip()
-                if isinstance(runtime_receipt.get("runtime_identity_proof"), dict)
-                else ""
-            )
-            if str(runtime_receipt.get("observed_identity") or "").strip() != proof_observed_identity:
-                runtime_receipt_errors.append("post-restart receipt observed identity does not match identity proof")
-            if runtime_receipt.get("process_control_performed") is not False:
-                runtime_receipt_errors.append("post-restart receipt must not include process control")
-            if runtime_receipt.get("blocking"):
-                runtime_receipt_errors.append("post-restart receipt contains blocking findings")
-            if runtime_receipt.get("contract_digest") != _runtime_contract_digest(runtime_contract):
-                runtime_receipt_errors.append("post-restart receipt runtime contract digest mismatch")
-            if runtime_receipt.get("catalog_sha256") != _runtime_catalog_sha256(root=REPO_ROOT):
-                runtime_receipt_errors.append("post-restart receipt runtime catalog digest mismatch")
-            receipt_probes = runtime_receipt.get("probes") if isinstance(runtime_receipt.get("probes"), list) else []
-            required_probe_names = ["health_ref", "identity_ref", "business_smoke_ref"]
-            contract_database_ref = (((runtime_contract.get("target") or {}).get("probes") or {}).get("database_readback_ref"))
-            if contract_database_ref and str(contract_database_ref).lower() != "not_required":
-                required_probe_names.append("database_readback_ref")
-            observed_probe_names = [str(item.get("name")) for item in receipt_probes if isinstance(item, dict)]
-            if sorted(observed_probe_names) != sorted(required_probe_names):
-                runtime_receipt_errors.append(
-                    "post-restart receipt probe set mismatch: "
-                    f"expected={required_probe_names} observed={observed_probe_names}"
-                )
-            for probe in receipt_probes:
-                if not isinstance(probe, dict):
-                    runtime_receipt_errors.append("post-restart receipt contains an invalid probe entry")
-                    continue
-                if probe.get("status") != "passed" or not str(probe.get("response_sha256") or "").strip():
-                    runtime_receipt_errors.append(f"post-restart receipt probe is incomplete or failed: {probe.get('name')}")
-                if "response_preview" in probe or "_response_body" in probe:
-                    runtime_receipt_errors.append(f"post-restart receipt probe leaks response content: {probe.get('name')}")
-            smoke_probe = next(
-                (
-                    probe
-                    for probe in receipt_probes
-                    if isinstance(probe, dict) and probe.get("name") == "business_smoke_ref"
-                ),
-                None,
-            )
-            if smoke_probe is not None:
-                semantic = smoke_probe.get("semantic")
-                if not isinstance(semantic, dict) or semantic.get("schema_version") != BUSINESS_SMOKE_SEMANTIC_SCHEMA:
-                    runtime_receipt_errors.append(
-                        "post-restart receipt business-smoke semantic verdict is missing or has an unknown schema"
-                    )
-                else:
-                    if semantic.get("verdict") != "passed":
-                        runtime_receipt_errors.append(
-                            "post-restart receipt business-smoke semantic verdict is not passed: "
-                            f"{semantic.get('reason')}"
-                        )
-                    if str(semantic.get("response_sha256") or "") != str(smoke_probe.get("response_sha256") or ""):
-                        runtime_receipt_errors.append(
-                            "post-restart receipt business-smoke semantic digest does not match probe evidence"
-                        )
-            current_expectation = runtime_contract.get("expected_terminal_outcome")
-            receipt_expectation = runtime_receipt.get("expected_terminal_outcome")
-            if current_expectation is None:
-                if receipt_expectation is not None:
-                    runtime_receipt_errors.append(
-                        "post-restart receipt carries an expected terminal outcome but the current "
-                        "runtime contract declares none"
-                    )
-                if runtime_receipt.get("expected_terminal_outcome_digest"):
-                    runtime_receipt_errors.append(
-                        "post-restart receipt carries an expected terminal outcome digest but the "
-                        "current runtime contract declares none"
-                    )
-            else:
-                if receipt_expectation != current_expectation:
-                    runtime_receipt_errors.append(
-                        "post-restart receipt expected terminal outcome does not match the current "
-                        "runtime contract declaration"
-                    )
-                if str(runtime_receipt.get("expected_terminal_outcome_digest") or "") != str(
-                    _expectation_outcome_digest(current_expectation) or ""
-                ):
-                    runtime_receipt_errors.append(
-                        "post-restart receipt expected terminal outcome digest mismatch"
-                    )
-            smoke_semantic = smoke_probe.get("semantic") if isinstance(smoke_probe, dict) else None
-            top_level_semantic = runtime_receipt.get("business_smoke_semantic")
-            if top_level_semantic != smoke_semantic and (
-                top_level_semantic is not None
-                or runtime_receipt.get("post_restart_effective_gate") == "passed"
-            ):
-                runtime_receipt_errors.append(
-                    "post-restart receipt top-level business-smoke semantic does not match probe evidence"
-                )
-            if isinstance(smoke_semantic, dict):
-                semantic_expectation = smoke_semantic.get("expectation")
-                if current_expectation is None:
-                    if semantic_expectation is not None:
-                        runtime_receipt_errors.append(
-                            "post-restart receipt semantic verdict carries an expectation the current "
-                            "runtime contract does not declare"
-                        )
-                    if smoke_semantic.get("expectation_digest"):
-                        runtime_receipt_errors.append(
-                            "post-restart receipt semantic verdict carries an expectation digest the "
-                            "current runtime contract does not declare"
-                        )
-                else:
-                    if semantic_expectation != current_expectation:
-                        runtime_receipt_errors.append(
-                            "post-restart receipt semantic verdict expectation does not match the current "
-                            "runtime contract declaration"
-                        )
-                    if str(smoke_semantic.get("expectation_digest") or "") != str(
-                        _expectation_outcome_digest(current_expectation) or ""
-                    ):
-                        runtime_receipt_errors.append(
-                            "post-restart receipt semantic verdict expectation digest does not match the "
-                            "current runtime contract declaration"
-                        )
-            if runtime_receipt.get("probe_evidence_digest") != _probe_evidence_digest(receipt_probes):
-                runtime_receipt_errors.append("post-restart receipt probe evidence digest mismatch")
+    runtime_receipt, runtime_receipt_path, runtime_receipt_errors = _validate_post_restart_receipt(
+        post_restart_receipt,
+        canonical_bug_id=canonical_bug_id,
+        runtime_contract=runtime_contract,
+        merge_commit=merge_commit,
+        root=REPO_ROOT,
+    )
     runtime_gate_passed = bool(
         not runtime_contract_errors
         and (
@@ -20150,12 +20667,16 @@ def build_close_sync_plan(
         else None
     )
     apply_guard = (
-        _validate_close_sync_apply_target(
-            close_sync_root,
-            recoverable_dirty_record=recoverable_dirty_record,
+        {"blocking": [], "warnings": [], "skipped": True, "reason": "direct_sync_without_registry_file_write"}
+        if apply and not persist_bug_json and not create_registry_worktree
+        else (
+            _validate_close_sync_apply_target(
+                close_sync_root,
+                recoverable_dirty_record=recoverable_dirty_record,
+            )
+            if apply
+            else None
         )
-        if apply
-        else None
     )
     if apply_guard and apply_guard["blocking"] and not allow_current_worktree:
         raise WorkflowError("; ".join(apply_guard["blocking"]))
@@ -20226,7 +20747,7 @@ def build_close_sync_plan(
         if not evidence:
             raise WorkflowError("close-sync --apply requires at least one --validation-evidence")
         started = time.monotonic()
-        pr_check = _verify_pr_merged(pr_url, skip_github_check=skip_github_check)
+        pr_check = source_pr_check or _verify_pr_merged(pr_url, skip_github_check=skip_github_check)
         verified_merge_commit = _merge_commit_from_pr_check(pr_check)
         if merge_commit and verified_merge_commit and merge_commit != verified_merge_commit:
             raise WorkflowError("close-sync merge commit differs from the verified source PR")
@@ -20304,14 +20825,29 @@ def build_close_sync_plan(
             updated["file_scope_contract"] = _actual_file_scope_contract(
                 record, _merged_commit_changed_files(merge_commit),
             )
-        _write_json(source_path, updated)
+        if persist_bug_json:
+            _write_json(source_path, updated)
+        pending_restart_ledger: dict[str, Any] | None = None
+        if runtime_pending:
+            pending_restart_ledger = _record_pending_restart_verify_entry(
+                bug_id=canonical_bug_id,
+                source_pr_url=pr_url,
+                merge_commit=merge_commit,
+                target_id=runtime_contract.get("target_id"),
+                operator_runbook_ref=runtime_contract.get("operator_runbook_ref"),
+                validation_evidence=durable_validation_evidence,
+                production_gates=gates,
+            )
         evidence_payload = {
             **payload,
             "workflow_gate": "fixed_source_pending_user_restart" if runtime_pending else "close_synced",
             "dry_run": False,
+            "persist_bug_json": persist_bug_json,
             "pr_check": pr_check,
             "merge_commit": merge_commit,
-            "updated_bug_json": _repo_rel(source_path, close_sync_root),
+            "updated_bug_json": _repo_rel(source_path, close_sync_root) if persist_bug_json else None,
+            "pending_restart_verify": runtime_pending,
+            "pending_restart_ledger": pending_restart_ledger,
         }
         github_sync = (
             _sync_github_issue_runtime_pending(updated, evidence_payload, root=close_sync_root)
@@ -20373,6 +20909,8 @@ def build_close_sync_batch_plan(
     skip_github_check: bool = False,
     create_registry_worktree: bool = False,
     allow_current_worktree: bool = False,
+    persist_bug_json: bool = True,
+    source_pr_check: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     canonical_bug_ids = flow._unique_strings([item.strip().upper() for item in bug_ids if item.strip()])
     if not canonical_bug_ids:
@@ -20447,7 +20985,11 @@ def build_close_sync_batch_plan(
             (row["bug_id"], row["record"], row["source_path"], row["missing_github_linkage"])
             for row in records
         ]
-    apply_guard = _validate_close_sync_apply_target(close_sync_root) if apply else None
+    apply_guard = (
+        {"blocking": [], "warnings": [], "skipped": True, "reason": "direct_sync_without_registry_file_write"}
+        if apply and not persist_bug_json and not create_registry_worktree
+        else (_validate_close_sync_apply_target(close_sync_root) if apply else None)
+    )
     if apply_guard and apply_guard["blocking"] and not allow_current_worktree:
         raise WorkflowError("; ".join(apply_guard["blocking"]))
     batch_id = "-".join(canonical_bug_ids)
@@ -20498,7 +21040,7 @@ def build_close_sync_batch_plan(
     if not evidence:
         raise WorkflowError("close-sync-batch --apply requires at least one --validation-evidence")
     started = time.monotonic()
-    pr_check = _verify_pr_merged(pr_url, skip_github_check=skip_github_check)
+    pr_check = source_pr_check or _verify_pr_merged(pr_url, skip_github_check=skip_github_check)
     merge_commit = merge_commit or _merge_commit_from_pr_check(pr_check)
     closed_at = _closed_at_from_pr_check(pr_check)
     updated_paths: list[str] = []
@@ -20529,8 +21071,9 @@ def build_close_sync_batch_plan(
                 **gates,
             }
         )
-        _write_json(source_path, updated)
-        updated_paths.append(_repo_rel(source_path, close_sync_root))
+        if persist_bug_json:
+            _write_json(source_path, updated)
+            updated_paths.append(_repo_rel(source_path, close_sync_root))
         issue_evidence = {
             **payload,
             "workflow_gate": "close_synced",
@@ -20910,6 +21453,251 @@ def build_close_sync_aggregate_plan(
     }
     _write_json(output_dir / "close-sync-aggregate-evidence.json", evidence_payload)
     return evidence_payload
+
+
+def build_post_restart_batch_closure_plan(
+    *,
+    bug_ids: list[str] | None = None,
+    receipt_paths: dict[str, str] | None = None,
+    apply: bool = False,
+    create_registry_worktree: bool = False,
+    allow_current_worktree: bool = False,
+) -> dict[str, Any]:
+    """Batch-close runtime-restart BUGs after user restart and verified post-restart receipts without per-bug close-sync PRs."""
+    ledger = _load_pending_restart_ledger()
+    ledger_entries = ledger.get("entries") or {}
+    requested_ids = flow._unique_strings([str(item).strip().upper() for item in (bug_ids or []) if str(item).strip()])
+    if not requested_ids:
+        requested_ids = sorted(
+            key
+            for key, entry in ledger_entries.items()
+            if isinstance(entry, dict) and entry.get("status") == "pending_restart_verify"
+        )
+    if not requested_ids:
+        return {
+            "schema_version": "aistock_post_restart_batch_closure_v1",
+            "generated_at": _utc_now(),
+            "bug_ids": [],
+            "dry_run": not apply,
+            "workflow_gate": "noop",
+            "closed_bug_ids": [],
+            "close_sync_worktrees_created": 0,
+            "close_sync_prs_created": 0,
+            "blocking": [],
+            "per_issue": [],
+            "ledger_path": str(_pending_restart_ledger_path()),
+            "ledger_remaining_count": len(ledger_entries),
+        }
+
+    normalized_receipts = {
+        str(key).strip().upper(): str(value).strip()
+        for key, value in (receipt_paths or {}).items()
+        if str(key).strip() and str(value).strip()
+    }
+    blocking: list[str] = []
+    per_issue: list[dict[str, Any]] = []
+    prepared_rows: list[dict[str, Any]] = []
+    for item in requested_ids:
+        entry = ledger_entries.get(item) if isinstance(ledger_entries.get(item), dict) else {}
+        record, source_path = find_bug_record(bug_id=item, issue_json=None)
+        source_pr_url = str(entry.get("source_pr_url") or record.get("pr_url") or "").strip() or None
+        merge_commit = str(entry.get("merge_commit") or record.get("fix_commit") or "").strip() or None
+        runtime_changed_files = (
+            _merged_commit_changed_files(merge_commit)
+            if merge_commit
+            else resolve_record_runtime_changed_files(record)
+        )
+        runtime_contract = build_runtime_contract(
+            record=record,
+            changed_files=runtime_changed_files,
+            root=REPO_ROOT,
+            fresh_process_evidence=flow._as_list((record.get("runtime_contract") or {}).get("fresh_process_evidence"))
+            if isinstance(record.get("runtime_contract"), dict)
+            else [],
+        )
+        default_receipt = REPO_ROOT / WORKFLOW_ROOT / item / "post-restart-verify.json"
+        receipt_ref = normalized_receipts.get(item) or (str(default_receipt) if default_receipt.exists() else None)
+        item_errors: list[str] = list(runtime_contract.get("blocking") or [])
+        if not source_pr_url:
+            item_errors.append(f"{item}: missing source_pr_url in pending_restart_verify ledger or BUG JSON")
+        if not merge_commit:
+            item_errors.append(f"{item}: missing merge_commit in pending_restart_verify ledger or BUG JSON")
+        if not receipt_ref:
+            item_errors.append(f"{item}: missing post-restart-verify receipt")
+            receipt_obj, receipt_path_obj, receipt_errors = None, None, []
+        else:
+            receipt_obj, receipt_path_obj, receipt_errors = _validate_post_restart_receipt(
+                receipt_ref,
+                canonical_bug_id=item,
+                runtime_contract=runtime_contract,
+                merge_commit=merge_commit,
+                root=REPO_ROOT,
+            )
+            item_errors.extend(f"{item}: {err}" for err in receipt_errors)
+        item_errors = flow._unique_strings(item_errors)
+        blocking.extend(item_errors)
+        row = {
+            "bug_id": item,
+            "record": record,
+            "source_path": source_path,
+            "entry": entry,
+            "source_pr_url": source_pr_url,
+            "merge_commit": merge_commit,
+            "runtime_contract": runtime_contract,
+            "receipt_ref": receipt_ref,
+            "receipt": receipt_obj,
+            "receipt_path": receipt_path_obj,
+            "errors": item_errors,
+            "ready": not item_errors,
+        }
+        prepared_rows.append(row)
+        per_issue.append(
+            {
+                "bug_id": item,
+                "source_bug_json": _repo_rel(source_path, REPO_ROOT),
+                "source_pr_url": source_pr_url,
+                "merge_commit": merge_commit,
+                "target_id": runtime_contract.get("target_id"),
+                "receipt_ref": receipt_ref,
+                "ready": not item_errors,
+                "errors": item_errors,
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "schema_version": "aistock_post_restart_batch_closure_v1",
+        "generated_at": _utc_now(),
+        "bug_ids": requested_ids,
+        "dry_run": not apply,
+        "create_registry_worktree": create_registry_worktree,
+        "per_issue": per_issue,
+        "blocking": flow._unique_strings(blocking),
+        "close_sync_worktrees_created": 0,
+        "close_sync_prs_created": 0,
+        "ledger_path": str(_pending_restart_ledger_path()),
+        "workflow_gate": "blocked" if blocking else "ready_for_apply",
+    }
+    if not apply or blocking:
+        return payload
+
+    registry_worktree_plan: dict[str, Any] | None = None
+    close_sync_root = REPO_ROOT
+    if create_registry_worktree:
+        registry_worktree_plan = _maybe_create_close_sync_aggregate_worktree(
+            bug_ids=requested_ids,
+            create=True,
+            dry_run=False,
+        )
+        close_sync_root = Path(registry_worktree_plan["worktree"])
+        apply_guard = _validate_close_sync_apply_target(close_sync_root)
+        if apply_guard["blocking"] and not allow_current_worktree:
+            raise WorkflowError(_delimited_text(apply_guard["blocking"], "; "))
+        payload["registry_root"] = str(close_sync_root)
+        payload["registry_worktree_plan"] = registry_worktree_plan
+        payload["close_sync_worktrees_created"] = int(bool(registry_worktree_plan.get("created")))
+
+    closed_ids: list[str] = []
+    updated_paths: list[str] = []
+    github_syncs: dict[str, Any] = {}
+    for row in prepared_rows:
+        item = row["bug_id"]
+        record = dict(row["record"])
+        entry = row["entry"]
+        gates = dict(entry.get("production_gates") or _production_gates_payload())
+        evidence = flow._unique_strings(
+            [*flow._as_list(record.get("validation_evidence")), *flow._as_list(entry.get("validation_evidence"))]
+        )
+        now_ts = _utc_now()
+        updated_runtime = dict(record.get("runtime_contract") or {})
+        updated_runtime.update(
+            {
+                "backend_restart_owner": "user",
+                "post_restart_effective_gate": "passed",
+                "runtime_identity_match": True,
+                "post_restart_receipt_ref": row["receipt_ref"],
+            }
+        )
+        if row["receipt"] and row["receipt_path"]:
+            updated_runtime["post_restart_receipt_summary"] = _post_restart_receipt_summary(
+                row["receipt_path"],
+                row["receipt"],
+            )
+        updated = {
+            **record,
+            "status": "verified",
+            "closed_at": now_ts,
+            "fixed_at": record.get("fixed_at") or now_ts,
+            "fix_commit": row["merge_commit"],
+            "pr_url": row["source_pr_url"],
+            "validation_evidence": evidence,
+            "runtime_contract": updated_runtime,
+            **gates,
+        }
+        updated_rel: str | None = None
+        if create_registry_worktree:
+            target_source = _issue_json_path_for_worktree(row["source_path"], close_sync_root)
+            if not target_source.exists():
+                raise WorkflowError(f"BUG JSON does not exist in post-restart batch worktree: {target_source}")
+            _write_json(target_source, updated)
+            updated_rel = _repo_rel(target_source, close_sync_root)
+            updated_paths.append(updated_rel)
+        issue_evidence = {
+            "schema_version": payload["schema_version"],
+            "workflow_gate": "close_synced",
+            "bug_id": item,
+            "merged_pr": row["source_pr_url"],
+            "merge_commit": row["merge_commit"],
+            "validation_evidence": evidence,
+            "production_gates": gates,
+            "updated_bug_json": updated_rel,
+        }
+        github_sync = _sync_github_issue_after_close(updated, issue_evidence, root=close_sync_root)
+        github_syncs[item] = github_sync
+        if github_sync.get("status") not in {"synced", "skipped_missing_issue_number"}:
+            raise WorkflowError(
+                f"close-post-restart-batch GitHub Issue sync incomplete for {item}: "
+                f"status={github_sync.get('status') or 'unknown'}"
+            )
+        _write_state(
+            item,
+            state="close_synced",
+            root=close_sync_root,
+            pr_url=row["source_pr_url"],
+            commit=row["merge_commit"],
+            validation_evidence=evidence,
+            production_gates=gates,
+            github_issue_sync=github_sync,
+            post_restart_effective_gate="passed",
+            runtime_identity_match=True,
+            next_actions=["batch_post_restart_closure_complete"],
+        )
+        _append_event(
+            item,
+            event="post_restart_batch_closed",
+            state="close_synced",
+            root=close_sync_root,
+            duration_seconds=0.0,
+            evidence={
+                "source_pr_url": row["source_pr_url"],
+                "merge_commit": row["merge_commit"],
+                "post_restart_receipt": row["receipt_ref"],
+            },
+        )
+        closed_ids.append(item)
+
+    ledger_update = _remove_pending_restart_verify_entries(closed_ids)
+    payload.update(
+        {
+            "dry_run": False,
+            "workflow_gate": "close_synced",
+            "closed_bug_ids": closed_ids,
+            "updated_bug_jsons": updated_paths,
+            "github_issue_sync": github_syncs,
+            "ledger_update": ledger_update,
+            "ledger_remaining_count": ledger_update.get("remaining_count", 0),
+        }
+    )
+    return payload
 
 
 def build_cleanup_after_merge_plan(
@@ -21869,6 +22657,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
         allow_missing_evidence=args.allow_missing_evidence,
         fresh_process_evidence=list(args.fresh_process_evidence or []),
         persist_pr_body=getattr(args, "write_pr_body", False),
+        close_bug_in_pr=getattr(args, "close_bug_in_pr", False),
     )
     _emit_args(payload, args)
     return 0 if payload.get("closure_ready") or payload.get("draft_ready") else 2
@@ -22161,6 +22950,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         merge=args.merge,
         sync_root=args.sync_root,
         merge_close_sync_pr=getattr(args, "merge_close_sync_pr", False),
+        legacy_close_sync_pr=getattr(args, "legacy_close_sync_pr", False),
         cleanup=getattr(args, "cleanup", False),
         branch=args.branch,
         worktree=args.worktree,
@@ -22383,6 +23173,29 @@ def cmd_cleanup_after_merge_batch(args: argparse.Namespace) -> int:
     return 0 if payload.get("workflow_gate") in {"ready_for_cleanup", "cleanup_done"} else 2
 
 
+def cmd_close_post_restart_batch(args: argparse.Namespace) -> int:
+    if args.create_pr and not (args.apply and args.create_registry_worktree):
+        raise WorkflowError("close-post-restart-batch --create-pr requires --apply --create-registry-worktree")
+    payload = build_post_restart_batch_closure_plan(
+        bug_ids=list(args.bug_id or []),
+        receipt_paths=_parse_bug_receipt_mappings(list(args.receipt or [])),
+        apply=args.apply,
+        create_registry_worktree=args.create_registry_worktree,
+        allow_current_worktree=args.allow_current_worktree,
+    )
+    if args.apply and args.create_pr and payload.get("workflow_gate") == "close_synced" and payload.get("closed_bug_ids"):
+        receipt_summary = [f"{item}: verified post-restart receipt" for item in payload["closed_bug_ids"]]
+        commit_result = _maybe_commit_and_pr_close_sync(
+            bug_id=payload["closed_bug_ids"][0],
+            close_sync=payload,
+            validation_evidence=receipt_summary,
+        )
+        payload["close_sync_commit"] = commit_result
+        payload["close_sync_prs_created"] = int(bool(commit_result.get("pr_url")))
+    _emit_args(payload, args)
+    return 0 if payload.get("workflow_gate") in {"noop", "ready_for_apply", "close_synced"} else 2
+
+
 def cmd_merge_finalizer(args: argparse.Namespace) -> int:
     payload = build_merge_finalizer_plan(
         bug_id=args.bug_id,
@@ -22395,6 +23208,7 @@ def cmd_merge_finalizer(args: argparse.Namespace) -> int:
         production_gates=_production_gates_payload(args),
         sync_root=args.sync_root,
         merge_close_sync_pr=args.merge_close_sync_pr,
+        legacy_close_sync_pr=getattr(args, "legacy_close_sync_pr", False),
         cleanup=args.cleanup,
         apply=args.apply,
     )
@@ -22595,6 +23409,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--worktree", help="Task worktree for post-merge cleanup planning.")
     run.add_argument("--sync-root", action="store_true", help="Plan canonical root fast-forward after merge.")
     run.add_argument("--merge-close-sync-pr", action="store_true", help="Complete the existing green-check close-sync merge in the same authorized invocation.")
+    run.add_argument("--legacy-close-sync-pr", action="store_true", help="Opt into legacy per-bug standalone close-sync worktree and PR creation.")
     run.add_argument("--cleanup", action="store_true", help="Explicitly authorize the existing exact task cleanup; default source merge does not delete.")
     run.add_argument("--production-ddl-gate", default="noop")
     run.add_argument("--production-frontend-dependency-gate", default="noop")
@@ -22657,6 +23472,11 @@ def build_parser() -> argparse.ArgumentParser:
     finish.add_argument("--plan-only", action="store_true")
     finish.add_argument("--allow-missing-evidence", action="store_true")
     finish.add_argument("--write-pr-body", action="store_true", help="Render a PR body for an explicit consumer; run --mode pr does this automatically.")
+    finish.add_argument(
+        "--close-bug-in-pr",
+        action="store_true",
+        help="Close non-restart BUG JSON directly inside the source PR so merge-finalizer creates 0 close-sync PRs.",
+    )
     add_output_options(finish)
     finish.set_defaults(func=cmd_finish)
 
@@ -22903,7 +23723,25 @@ def build_parser() -> argparse.ArgumentParser:
     add_output_options(cleanup_batch)
     cleanup_batch.set_defaults(func=cmd_cleanup_after_merge_batch)
 
-    finalizer = sub.add_parser("merge-finalizer", help="Finalize a merged issue PR through close-sync, optional close-sync PR merge, cleanup, and postmortem.")
+    close_post_restart_batch = sub.add_parser(
+        "close-post-restart-batch",
+        help="Batch-close verified runtime-restart BUGs from pending_restart_verify ledger without per-bug close-sync PRs.",
+    )
+    close_post_restart_batch.add_argument("--bug-id", action="append", help="BUG id to close; defaults to all pending_restart_verify ledger entries.")
+    close_post_restart_batch.add_argument(
+        "--receipt",
+        action="append",
+        metavar="BUG-ID=PATH",
+        help="Explicit post-restart-verify.json receipt path for a BUG.",
+    )
+    close_post_restart_batch.add_argument("--apply", action="store_true")
+    close_post_restart_batch.add_argument("--create-registry-worktree", action="store_true")
+    close_post_restart_batch.add_argument("--create-pr", action="store_true")
+    close_post_restart_batch.add_argument("--allow-current-worktree", action="store_true")
+    add_output_options(close_post_restart_batch)
+    close_post_restart_batch.set_defaults(func=cmd_close_post_restart_batch)
+
+    finalizer = sub.add_parser("merge-finalizer", help="Finalize a merged issue PR without creating standalone per-bug close-sync PRs by default.")
     finalizer.add_argument("--bug-id", action="append", required=True)
     finalizer.add_argument("--issue-json")
     finalizer.add_argument("--source-pr-url", required=True, help="Merged source/fix PR URL.")
@@ -22912,7 +23750,8 @@ def build_parser() -> argparse.ArgumentParser:
     finalizer.add_argument("--validation-evidence", action="append")
     finalizer.add_argument("--allow-missing-linkage", action="store_true")
     finalizer.add_argument("--sync-root", action="store_true", help="Fast-forward the canonical root during cleanup.")
-    finalizer.add_argument("--merge-close-sync-pr", action="store_true", help="Also merge the generated close-sync PR when checks are green.")
+    finalizer.add_argument("--merge-close-sync-pr", action="store_true", help="Merge an existing or --legacy-close-sync-pr close-sync PR when checks are green.")
+    finalizer.add_argument("--legacy-close-sync-pr", action="store_true", help="Opt into legacy per-bug standalone close-sync worktree and PR creation.")
     finalizer.add_argument("--cleanup", action="store_true", help="Run cleanup-after-merge after close-sync is persisted.")
     finalizer.add_argument("--apply", action="store_true")
     finalizer.add_argument("--production-ddl-gate", default="noop")
