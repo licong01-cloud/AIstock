@@ -285,3 +285,18 @@ export async function readLocalSimAccounts(signal: AbortSignal): Promise<LocalSi
   }
   return accounts;
 }
+
+export async function readLocalSimReplays(signal: AbortSignal): Promise<LocalSimListResponse<LocalSimReplay>> {
+  let page = await localSimApi.listReplays(undefined, signal);
+  const items = [...page.items];
+  const cursors = new Set<string>();
+  while (page.next_cursor) {
+    if (cursors.has(page.next_cursor) || items.length > 10000) {
+      throw new LocalSimApiError("回放列表分页异常，请重新读取", 200, "LOCALSIM_REPLAYS_INVALID");
+    }
+    cursors.add(page.next_cursor);
+    page = await localSimApi.listReplays(page.next_cursor, signal);
+    items.push(...page.items);
+  }
+  return { ...page, items, next_cursor: null };
+}

@@ -1,8 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
-import { localSimApi } from "@/lib/simulation/localsim/api";
+import { useEffect, useRef, useState } from "react";
+import { localSimApi, readLocalSimAccounts, readLocalSimReplays } from "@/lib/simulation/localsim/api";
 import {
   configRequest, createSuccessorRelease, packageLabel, profileLabel, successorBase, useControlCatalog,
 } from "@/lib/simulation/localsim/control-catalog";
@@ -19,12 +19,17 @@ import styles from "../localsim.module.css";
 import { PositionControlsFields, positionControlsDraft } from "../components/position-controls";
 
 export default function ConfigurePage(){
-  const catalog=useControlCatalog(),readiness=useLocalSimReadback(localSimApi.readiness),scheduler=useLocalSimReadback(localSimApi.schedulerVerification);
+  const catalog=useControlCatalog(),readiness=useLocalSimReadback(localSimApi.readiness),scheduler=useLocalSimReadback(localSimApi.schedulerVerification),replays=useLocalSimReadback(readLocalSimReplays);
   const [profileId,setProfileId]=useState(""),[versionId,setVersionId]=useState("");
   const [profileName,setProfileName]=useState("日常模拟配置"),[accountName,setAccountName]=useState("日常模拟账户"),[capital,setCapital]=useState("5000000");
   const [effective,setEffective]=useState(""),[config,setConfig]=useState(configRequest()),[topK,setTopK]=useState(20),[weight,setWeight]=useState("0.1");
   const [selectionDraft, setSelectionDraft] = useState<{ scope: string; value: SelectionControlsInput }>();
   const [accounts, setAccounts] = useState<LocalSimAccount[]>([]);
+  const [overviewAccounts, setOverviewAccounts] = useState<LocalSimAccount[]>([]);
+  const [overviewAccountsLoaded, setOverviewAccountsLoaded] = useState(false);
+  const [overviewAccountsError, setOverviewAccountsError] = useState(false);
+  const [overviewAccountsRevision, setOverviewAccountsRevision] = useState(0);
+  const lastMissingSignature = useRef("");
   const [accountId, setAccountId] = useState("");
   const [base, setBase] = useState<LocalSimBinding>();
   const [successorDate, setSuccessorDate] = useState("");
@@ -69,6 +74,36 @@ export default function ConfigurePage(){
     return () => controller.abort();
   }, [catalog.packageId, accountRevision, hasSelectionControls]);
   useEffect(() => {
+    const controller = new AbortController();
+    void readLocalSimAccounts(controller.signal)
+      .then((items) => {
+        if (!controller.signal.aborted) {
+          setOverviewAccounts(items);
+          setOverviewAccountsLoaded(true);
+          setOverviewAccountsError(false);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setOverviewAccountsLoaded(true);
+          setOverviewAccountsError(true);
+        }
+      });
+    return () => controller.abort();
+  }, [accountRevision, overviewAccountsRevision]);
+  useEffect(() => {
+    if (!overviewAccountsLoaded || !replays.data?.items.length || overviewAccountsError) return;
+    const known = new Set(overviewAccounts.map((item) => item.account_id));
+    const missing = Array.from(new Set(
+      replays.data.items.map((item) => item.simulation_account_id).filter((id) => !known.has(id)),
+    )).sort();
+    const signature = missing.join(",");
+    if (signature && signature !== lastMissingSignature.current) {
+      lastMissingSignature.current = signature;
+      setOverviewAccountsRevision((value) => value + 1);
+    }
+  }, [replays.data, overviewAccounts, overviewAccountsLoaded, overviewAccountsError]);
+  useEffect(() => {
     let active = true;
     setBase(undefined);
     if (accountId) {
@@ -91,7 +126,18 @@ export default function ConfigurePage(){
   return <main className={styles.shell}>
     <header className={styles.header}><div><h1>模拟账户创建与配置</h1><p>选择业务规则；原生服务验证冻结身份、不可变版本及生效日期。</p></div><nav className={styles.nav}><Link href="/simulation/localsim/workbench">交易工作台</Link><Link href="/simulation/localsim/replays">历史回放</Link></nav></header>
     {(error||catalog.error)&&<p role="alert" className={styles.error}>{error||catalog.error}</p>}{catalog.error&&<button className={styles.button} onClick={catalog.reload}>重新读取配置目录</button>}{notice&&<p role="status" className={styles.ready}>{notice}</p>}
-    <LocalSimReadbackStatus readiness={readiness} scheduler={scheduler} onRefresh={()=>{void Promise.all([readiness.refresh(),scheduler.refresh()]);}}/>
+    <LocalSimReadbackStatus
+      readiness={readiness}
+      scheduler={scheduler}
+      replays={replays}
+      accounts={overviewAccounts}
+      accountsError={overviewAccountsError}
+      onRefresh={()=>{
+        lastMissingSignature.current = "";
+        setOverviewAccountsRevision((value) => value + 1);
+        void Promise.all([readiness.refresh(),scheduler.refresh(),replays.refresh()]);
+      }}
+    />
     <div className={styles.grid}><section className={`${styles.card} ${styles.half}`}><h2>选择策略与配置档案</h2><div className={styles.form}>
       <label className={`${styles.field} ${styles.wide}`}>策略<select value={catalog.packageId} onChange={e=>catalog.setPackageId(e.target.value)}><option value="">请选择策略</option>{catalog.packages.map((p,i)=><option key={p.package_id} value={p.package_id}>{packageLabel(p,i)}</option>)}</select></label>
       <label className={styles.field}>配置档案<select value={profileId} onChange={e=>setProfileId(e.target.value)}><option value="">请选择配置档案</option>{catalog.profiles.map((p,i)=><option key={p.profile_id} value={p.profile_id}>{profileLabel(p,i)}</option>)}</select></label>

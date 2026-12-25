@@ -503,3 +503,119 @@ def test_recovery_routes_allow_independent_activity_and_preserve_other_cutover_g
     # Product cutover/live activation continues to require global quiescence.
     with pytest.raises(DataUnavailableError, match="cutover is not ready"):
         readiness.require_ready()
+
+
+@pytest.mark.parametrize(
+    ("blockers", "in_flight", "expected_ready"),
+    [
+        ((), 0, True),
+        (("in_flight_economic_run_count:2",), 2, False),
+        (
+            (
+                "required_relation_missing:paper_v2.run",
+                "orphan_ledger_scope_count:2",
+                "legacy_active_session_count:1",
+            ),
+            0,
+            False,
+        ),
+    ],
+)
+def test_cutover_readiness_http_contract_exposes_structured_diagnostic_fields(
+    monkeypatch, blockers, in_flight, expected_ready
+):
+    readiness = LocalSimCutoverReadiness()
+    snapshot = readiness._result(
+        blockers=blockers,
+        relation_presence={
+            "paper_v2.simulation_account_v1": True,
+            "paper_v2.run": "required_relation_missing:paper_v2.run" not in blockers,
+        },
+        runtime_fk_count=2 if expected_ready else 1,
+        orphan_ledger_scope_count=2 if "orphan_ledger_scope_count:2" in blockers else 0,
+        invalid_ledger_scope_count=0,
+        retained_legacy_account_ids=("legacy_acct_1",) if not expected_ready else (),
+        missing_lineage_account_ids=("legacy_acct_1",) if not expected_ready and in_flight == 0 else (),
+        legacy_active_session_count=1 if "legacy_active_session_count:1" in blockers else 0,
+        legacy_auto_run_count=0,
+        legacy_sentinel_count=0,
+        in_flight_economic_run_count=in_flight,
+    )
+    monkeypatch.setattr(readiness, "read", lambda: snapshot)
+    app = FastAPI()
+    app.include_router(simulation_runtime_router.router, prefix="/api/v1")
+    app.dependency_overrides[simulation_runtime_router.get_localsim_readiness] = lambda: readiness
+    client = TestClient(app)
+
+    response = client.get("/api/v1/simulation-runtime/localsim/cutover-readiness")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["ok"] is True
+    data = payload["readiness"]
+    assert data["schema_version"] == "localsim_cutover_readiness_v1"
+    assert data["ready"] is expected_ready
+    assert data["blockers"] == list(blockers)
+    assert data["in_flight_economic_run_count"] == in_flight
+    assert isinstance(data["relation_presence"], dict)
+    assert isinstance(data["runtime_fk_count"], int)
+    assert isinstance(data["orphan_ledger_scope_count"], int)
+    assert isinstance(data["invalid_ledger_scope_count"], int)
+    assert data["checked_at"]
+
+
+def test_list_replays_http_contract_preserves_multi_account_blocker_diagnostics():
+    from backend.services.simulation_runtime.successor_models import LocalSimReplayStatus
+
+    service, _, _ = _service()
+    first = service.create_replay(
+        _replay_request().model_copy(update={"account_name": "沪深增强账户甲"}),
+        created_by="test",
+    ).replay
+    second = service.create_replay(
+        _replay_request().model_copy(update={"account_name": "中证精选账户乙"}),
+        created_by="test",
+    ).replay
+    first_blocked = first.model_copy(
+        update={
+            "status": LocalSimReplayStatus.FAILED_TERMINAL,
+            "failure_code": "BrokerConnectivityError",
+            "failure_context": {
+                "message": "LocalSim could not load minute market data",
+                "trade_date": first.next_trade_date.isoformat(),
+            },
+        }
+    )
+    second_blocked = second.model_copy(
+        update={
+            "status": LocalSimReplayStatus.FAILED_RETRYABLE,
+            "failure_code": "DataUnavailableError",
+            "failure_context": {
+                "reason_code": "REFERENCE_CLOSE_MISSING",
+                "trade_date": second.next_trade_date.isoformat(),
+            },
+        }
+    )
+    query_service = SimpleNamespace(
+        replays=lambda **kwargs: SimpleNamespace(
+            ok=True,
+            schema_version="localsim_list_response_v1",
+            items=[first_blocked, second_blocked],
+            next_cursor=None,
+            limit=100,
+        )
+    )
+    app = FastAPI()
+    app.include_router(simulation_runtime_router.router, prefix="/api/v1")
+    app.dependency_overrides[simulation_runtime_router.get_localsim_query_service] = lambda: query_service
+    client = TestClient(app)
+
+    response = client.get("/api/v1/simulation-runtime/localsim/replays")
+    assert response.status_code == 200
+    items = response.json()["items"]
+    assert len(items) == 2
+    by_id = {item["replay_job_id"]: item for item in items}
+    assert by_id[first.replay_job_id]["status"] == "FAILED_TERMINAL"
+    assert by_id[first.replay_job_id]["failure_code"] == "BrokerConnectivityError"
+    assert by_id[first.replay_job_id]["failure_context"]["trade_date"] == first.next_trade_date.isoformat()
+    assert by_id[second.replay_job_id]["status"] == "FAILED_RETRYABLE"
+    assert by_id[second.replay_job_id]["failure_context"]["reason_code"] == "REFERENCE_CLOSE_MISSING"

@@ -140,6 +140,10 @@ export type LocalSimCutoverReadiness = {
   ready: boolean;
   checked_at: string;
   blockers: string[];
+  relation_presence?: Record<string, boolean>;
+  runtime_fk_count?: number;
+  orphan_ledger_scope_count?: number;
+  invalid_ledger_scope_count?: number;
   retained_legacy_account_ids: string[];
   missing_lineage_account_ids: string[];
   legacy_active_session_count: number;

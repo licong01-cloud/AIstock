@@ -3,12 +3,16 @@
   "allowed_write_scope": [
     "frontend/src/app/simulation/localsim/components/readback-status.tsx",
     "frontend/src/app/simulation/localsim/components/replay-status.tsx",
+    "frontend/src/app/simulation/localsim/configure/page.tsx",
     "frontend/src/app/simulation/localsim/localsim.module.css",
     "frontend/src/app/simulation/localsim/page.tsx",
+    "frontend/src/app/simulation/localsim/replays/page.tsx",
+    "frontend/src/lib/simulation/localsim/api.ts",
     "frontend/src/lib/simulation/localsim/presentation.ts",
     "frontend/src/lib/simulation/localsim/types.ts",
     "frontend/tests/paper-v2/localsim-unified-control-plane.spec.ts",
     "frontend/src/app/simulation/localsim/components/replay-overview.tsx",
+    "backend/tests/simulation_runtime/test_localsim_product_control_plane.py",
     "tests/aistock_validation/bugs/20261019_BUG-1989-localsim-cutover-ui-obscures-account-replay-blockers-behind-technical-di.json"
   ],
   "assigned_agent": null,
@@ -27,6 +31,12 @@
       "actor": "issue_flow",
       "note": "Promoted from IC-20261019-812b07d8159e",
       "timestamp": "2026-10-19T13:54:51.232138Z"
+    },
+    {
+      "action": "expand_write_scope",
+      "actor": "agy_cli_fix_bug1989",
+      "note": "Aligned write scope with post-#6375 LocalSIM route split (configure/page.tsx, replays/page.tsx), shared paginated replay readback helper (api.ts), and backend cutover-readiness/replays HTTP contract tests (test_localsim_product_control_plane.py).",
+      "timestamp": "2026-12-25T04:05:00Z"
     }
   ],
   "evidence_uris": [],
@@ -38,11 +48,15 @@
     "changed_files": [
       "frontend/src/app/simulation/localsim/components/readback-status.tsx",
       "frontend/src/app/simulation/localsim/components/replay-status.tsx",
+      "frontend/src/app/simulation/localsim/configure/page.tsx",
       "frontend/src/app/simulation/localsim/localsim.module.css",
       "frontend/src/app/simulation/localsim/page.tsx",
+      "frontend/src/app/simulation/localsim/replays/page.tsx",
+      "frontend/src/lib/simulation/localsim/api.ts",
       "frontend/src/lib/simulation/localsim/presentation.ts",
       "frontend/src/lib/simulation/localsim/types.ts",
-      "frontend/tests/paper-v2/localsim-unified-control-plane.spec.ts"
+      "frontend/tests/paper-v2/localsim-unified-control-plane.spec.ts",
+      "backend/tests/simulation_runtime/test_localsim_product_control_plane.py"
     ],
     "changed_files_source": "planned_intake",
     "ownership": {
@@ -179,23 +193,31 @@
     "planned_files": [
       "frontend/src/app/simulation/localsim/components/readback-status.tsx",
       "frontend/src/app/simulation/localsim/components/replay-status.tsx",
+      "frontend/src/app/simulation/localsim/configure/page.tsx",
       "frontend/src/app/simulation/localsim/localsim.module.css",
       "frontend/src/app/simulation/localsim/page.tsx",
+      "frontend/src/app/simulation/localsim/replays/page.tsx",
+      "frontend/src/lib/simulation/localsim/api.ts",
       "frontend/src/lib/simulation/localsim/presentation.ts",
       "frontend/src/lib/simulation/localsim/types.ts",
       "frontend/tests/paper-v2/localsim-unified-control-plane.spec.ts",
-      "frontend/src/app/simulation/localsim/components/replay-overview.tsx"
+      "frontend/src/app/simulation/localsim/components/replay-overview.tsx",
+      "backend/tests/simulation_runtime/test_localsim_product_control_plane.py"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
       "frontend/src/app/simulation/localsim/components/readback-status.tsx",
       "frontend/src/app/simulation/localsim/components/replay-status.tsx",
+      "frontend/src/app/simulation/localsim/configure/page.tsx",
       "frontend/src/app/simulation/localsim/localsim.module.css",
       "frontend/src/app/simulation/localsim/page.tsx",
+      "frontend/src/app/simulation/localsim/replays/page.tsx",
+      "frontend/src/lib/simulation/localsim/api.ts",
       "frontend/src/lib/simulation/localsim/presentation.ts",
       "frontend/src/lib/simulation/localsim/types.ts",
       "frontend/tests/paper-v2/localsim-unified-control-plane.spec.ts",
-      "frontend/src/app/simulation/localsim/components/replay-overview.tsx"
+      "frontend/src/app/simulation/localsim/components/replay-overview.tsx",
+      "backend/tests/simulation_runtime/test_localsim_product_control_plane.py"
     ]
   },
   "first_seen_at": "2026-10-19T13:54:51.232158Z",
