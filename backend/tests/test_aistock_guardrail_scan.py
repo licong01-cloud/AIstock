@@ -866,3 +866,86 @@ def test_failure_stdout_prints_only_blocking_findings(capsys) -> None:
     assert "ERR-FALLBACK-001 backend/services/example.py" in stdout
     assert "ARCH-WSL-001 docs/architecture/legacy.md" not in stdout
     assert "findings=2, blocking=1" in stdout
+
+
+def test_content_anchored_baseline_tolerates_line_drift_and_blocks_extra_or_changed(tmp_path: Path) -> None:
+    scanner = _load_module()
+    rules = scanner.compile_rules(scanner.load_catalog(CATALOG_PATH))
+    target = tmp_path / "backend" / "services" / "drift.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("def run():\n    try:\n        work()\n    except Exception:\n        return []\n", encoding="utf-8")
+    baseline_json = tmp_path / "baseline.json"
+    scanner.write_json(baseline_json, findings=scanner.scan_files([target], rules=rules, root=tmp_path), files_scanned=1, mode="baseline")
+    index = scanner.load_baseline_index(baseline_json)
+
+    # Shift existing baselined violation down by 10 comment lines -> no false positive.
+    target.write_text("# comment\n" * 10 + target.read_text(encoding="utf-8"), encoding="utf-8")
+    shifted = scanner.apply_baseline_status(scanner.scan_files([target], rules=rules, root=tmp_path), index)
+    assert len(shifted) == 1 and shifted[0].baseline_status == "baseline"
+    assert scanner.blocking_findings(shifted, "P1", fail_new_only=True) == []
+
+    # Add a second identical violation -> multiset count exceeds baseline -> fail-closed block.
+    target.write_text(
+        target.read_text(encoding="utf-8") + "def run2():\n    try:\n        work()\n    except Exception:\n        return []\n",
+        encoding="utf-8",
+    )
+    duplicated = scanner.apply_baseline_status(scanner.scan_files([target], rules=rules, root=tmp_path), index)
+    assert len(scanner.blocking_findings(duplicated, "P1", fail_new_only=True)) == 1
+
+    # Replace baselined line in-place with a different violation -> fail-closed block.
+    target.write_text("def run():\n    try:\n        work()\n    except Exception:\n        pass\n", encoding="utf-8")
+    replaced = scanner.apply_baseline_status(scanner.scan_files([target], rules=rules, root=tmp_path), index)
+    assert len(scanner.blocking_findings(replaced, "P1", fail_new_only=True)) == 1
+
+
+def test_diff_base_scopes_to_changed_hunks_and_catches_new_or_collapsed_violations(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+
+    scanner = _load_module()
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True, encoding="utf-8")
+
+    git("init")
+    git("config", "user.email", "ci@example.com")
+    git("config", "user.name", "CI")
+    src = tmp_path / "backend" / "services" / "sample.py"
+    src.parent.mkdir(parents=True)
+    src.write_text(
+        "def legacy():\n    try:\n        a()\n    except Exception:\n        pass\n"
+        "def safe():\n    try:\n        b()\n    except Exception:\n        log()\n        return []\n",
+        encoding="utf-8",
+    )
+    git("add", ".")
+    git("commit", "-m", "base")
+    base_sha = git("rev-parse", "HEAD").strip()
+
+    # Pure line-number drift above legacy violation: 0 blocking findings in --diff-base mode.
+    src.write_text("# shift\n" * 10 + src.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["aistock_guardrail_scan.py", "backend/services/sample.py", "--catalog", str(CATALOG_PATH), "--diff-base", base_sha, "--fail-on-severity", "P1"])
+    assert scanner.main() == 0
+
+    # Deleting log() collapses safe() into a new silent fallback -> fail-closed block.
+    src.write_text(src.read_text(encoding="utf-8").replace("        log()\n", ""), encoding="utf-8")
+    assert scanner.main() == 1
+
+    # Untracked new file with violation -> fail-closed block.
+    new_file = tmp_path / "backend" / "services" / "untracked_bad.py"
+    new_file.write_text("def bad():\n    try:\n        x()\n    except Exception:\n        pass\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["aistock_guardrail_scan.py", "backend/services/untracked_bad.py", "--catalog", str(CATALOG_PATH), "--diff-base", base_sha, "--fail-on-severity", "P1"])
+    assert scanner.main() == 1
+
+
+def test_legacy_six_rule_parity_covers_chinese_fallback_and_case_insensitive_paths(tmp_path: Path) -> None:
+    scanner = _load_module()
+    rules = scanner.compile_rules(scanner.load_catalog(CATALOG_PATH))
+    src = tmp_path / "backend" / "services" / "parity.py"
+    src.parent.mkdir(parents=True)
+    src.write_text(
+        'UNC = r"\\\\WSL$\\Ubuntu\\data"\n'
+        'LOCAL = r"c:\\users\\demo\\file.txt"\n'
+        'NOTE = "分钟行情缺失时降级为日频计算"\n',
+        encoding="utf-8",
+    )
+    rule_ids = {f.rule_id for f in scanner.scan_files([src], rules=rules, root=tmp_path)}
+    assert {"ARCH-WSL-001", "CONFIG-HARDCODE-001", "TRADING-FALLBACK-001"} <= rule_ids

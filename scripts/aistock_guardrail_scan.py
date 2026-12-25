@@ -55,6 +55,8 @@ class Finding:
     fingerprint: str
     effect: str = "block"
     baseline_status: str = "unclassified"
+    content_fingerprint: str = ""
+    end_line: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,8 +71,16 @@ class Finding:
             "remediation": self.remediation,
             "baseline_policy": self.baseline_policy,
             "fingerprint": self.fingerprint,
+            "content_fingerprint": self.content_fingerprint,
             "baseline_status": self.baseline_status,
         }
+
+
+@dataclass(frozen=True)
+class BaselineIndex:
+    exact_counts: dict[str, int]
+    content_counts: dict[str, int]
+    exact_to_content: dict[str, tuple[str, ...]]
 
 
 def load_catalog(path: Path) -> dict[str, Any]:
@@ -105,6 +115,18 @@ def compile_rules(catalog: dict[str, Any]) -> list[CompiledRule]:
         if effect not in {"block", "warn", "advisory"}:
             raise ValueError(f"Unsupported effect for {raw_rule.get('rule_id')}: {effect}")
         checker_options: dict[str, Any] = {}
+        rule_id = str(raw_rule["rule_id"])
+        regex_flags = re.MULTILINE | (
+            re.IGNORECASE if rule_id in {"ARCH-WSL-001", "CONFIG-HARDCODE-001"} else 0
+        )
+        if rule_id == "TRADING-FALLBACK-001":
+            # Keep full parity with legacy verify-aistock-feature Chinese trading-fallback check.
+            checker_options["parity_patterns"] = (
+                re.compile(
+                    r"(?i)(?:[降]级.{0,100}(?:d[a]ily|[日]频|tw[a]p|def[a]ult|[默]认)|(?:f[a]llback|downgr[a]de).{0,100}(?:[日]频|[默]认))",
+                    re.MULTILINE,
+                ),
+            )
         if checker_type == "regex_and_python_loop_contains":
             checker_options["loop_patterns"] = tuple(
                 re.compile(pattern, re.MULTILINE) for pattern in _as_tuple(checker.get("loop_patterns"))
@@ -113,13 +135,13 @@ def compile_rules(catalog: dict[str, Any]) -> list[CompiledRule]:
         applies_to = raw_rule.get("applies_to") or {}
         compiled.append(
             CompiledRule(
-                rule_id=str(raw_rule["rule_id"]),
+                rule_id=rule_id,
                 title=str(raw_rule.get("title") or raw_rule["rule_id"]),
                 severity=str(raw_rule.get("severity") or "P3"),
                 category=str(raw_rule.get("category") or "general"),
                 effect=effect,
                 checker_type=checker_type,
-                patterns=tuple(re.compile(pattern, re.MULTILINE) for pattern in _as_tuple(checker.get("patterns"))),
+                patterns=tuple(re.compile(pattern, regex_flags) for pattern in _as_tuple(checker.get("patterns"))),
                 checker_options=checker_options,
                 include_globs=_as_tuple(applies_to.get("include_globs") or ["**/*"]),
                 exclude_globs=_as_tuple(applies_to.get("exclude_globs")),
@@ -204,12 +226,31 @@ def iter_files(paths: Iterable[Path], root: Path, suffixes: set[str], skip_parts
     return sorted(set(files), key=lambda item: _path_key(item, root))
 
 
-def _rule_finding(rule: CompiledRule, path_key: str, line: int) -> Finding:
+def _normalize_source_snippet(snippet: str) -> str:
+    return " ".join(snippet.split())
+
+
+def _content_fingerprint(rule_id: str, path_key: str, snippet: str) -> str:
+    normalized = _normalize_source_snippet(snippet)
+    return hashlib.sha256(f"{rule_id}:{path_key}:{normalized}".encode("utf-8")).hexdigest()[:16]
+
+
+def _rule_finding(
+    rule: CompiledRule,
+    path_key: str,
+    line: int,
+    *,
+    snippet: str = "",
+    end_line: int | None = None,
+) -> Finding:
+    resolved_end = end_line if end_line is not None and end_line >= line else line
     return Finding(
         rule_id=rule.rule_id, title=rule.title, severity=rule.severity, category=rule.category,
         effect=rule.effect, file=path_key, line=line, message=rule.title, remediation=rule.remediation,
         baseline_policy=rule.baseline_policy,
         fingerprint=hashlib.sha256(f"{rule.rule_id}:{path_key}:{line}".encode("utf-8")).hexdigest()[:16],
+        content_fingerprint=_content_fingerprint(rule.rule_id, path_key, snippet),
+        end_line=resolved_end,
     )
 
 
@@ -309,30 +350,56 @@ def scan_files(files: Iterable[Path], rules: Iterable[CompiledRule], root: Path)
     for file_path in files:
         path_key = _path_key(file_path, root)
         text: str | None = None
+        lines: list[str] | None = None
         for rule in rules:
             if not _matches(path_key, rule.include_globs) or _matches(path_key, rule.exclude_globs):
                 continue
             if rule.checker_type == "path_regex":
                 for pattern in rule.patterns:
                     if pattern.search(path_key):
-                        findings.append(_rule_finding(rule, path_key, 1))
+                        findings.append(_rule_finding(rule, path_key, 1, snippet="", end_line=1))
                 continue
             if text is None:
                 text = file_path.read_text(encoding="utf-8", errors="ignore")
+                lines = text.splitlines()
+            assert lines is not None
             if rule.rule_id == "RESOURCE-TIMEOUT-001" and rule.checker_type == "regex" and file_path.suffix == ".py":
                 resource_lines = _resource_timeout_lines(text)
                 if resource_lines is not None:
-                    findings.extend(_rule_finding(rule, path_key, line) for line in sorted(resource_lines))
+                    findings.extend(
+                        _rule_finding(
+                            rule,
+                            path_key,
+                            line,
+                            snippet=lines[line - 1] if 1 <= line <= len(lines) else "",
+                            end_line=line,
+                        )
+                        for line in sorted(resource_lines)
+                    )
                     continue
             if rule.checker_type in {"regex", "regex_and_python_loop_contains"}:
+                matched_lines: set[int] = set()
                 for pattern in rule.patterns:
                     for match in pattern.finditer(text):
                         line = text.count("\n", 0, match.start()) + 1
-                        findings.append(_rule_finding(rule, path_key, line))
+                        trimmed = match.group(0).rstrip("\r\n")
+                        end_line = line + trimmed.count("\n")
+                        snippet = "\n".join(lines[line - 1 : end_line]) if 1 <= line <= len(lines) else trimmed
+                        matched_lines.add(line)
+                        findings.append(_rule_finding(rule, path_key, line, snippet=snippet, end_line=end_line))
+                for parity_pattern in rule.checker_options.get("parity_patterns") or ():
+                    for match in parity_pattern.finditer(text):
+                        line = text.count("\n", 0, match.start()) + 1
+                        if line in matched_lines:
+                            continue
+                        trimmed = match.group(0).rstrip("\r\n")
+                        end_line = line + trimmed.count("\n")
+                        snippet = "\n".join(lines[line - 1 : end_line]) if 1 <= line <= len(lines) else trimmed
+                        matched_lines.add(line)
+                        findings.append(_rule_finding(rule, path_key, line, snippet=snippet, end_line=end_line))
             if rule.checker_type == "regex_and_python_loop_contains":
                 max_following_lines = int(rule.checker_options.get("max_following_lines") or 8)
                 loop_patterns = rule.checker_options.get("loop_patterns") or ()
-                lines = text.splitlines()
                 for index, line_text in enumerate(lines):
                     stripped = line_text.lstrip(" \t")
                     if not stripped.startswith("for "):
@@ -347,7 +414,7 @@ def scan_files(files: Iterable[Path], rules: Iterable[CompiledRule], root: Path)
                             break
                         if any(pattern.search(inner_line) for pattern in loop_patterns):
                             line = inner_index + 1
-                            findings.append(_rule_finding(rule, path_key, line))
+                            findings.append(_rule_finding(rule, path_key, line, snippet=inner_line, end_line=line))
                             break
     return findings
 
@@ -392,6 +459,8 @@ def scan_ci_workflow_policy(files: Iterable[Path], root: Path) -> list[Finding]:
                     remediation=remediation,
                     baseline_policy="block_new_only",
                     fingerprint=fingerprint,
+                    content_fingerprint=_content_fingerprint(rule_id, path_key, item["text"]),
+                    end_line=int(item["line"]),
                 )
             )
     return findings
@@ -447,27 +516,54 @@ def scan_standard_digest_consistency(
     ]
 
 
-def _changed_line_numbers(root: Path, paths: Iterable[Path], *, staged: bool) -> dict[str, set[int]]:
-    args = ["git", "diff", "--unified=0"]
-    if staged:
-        args.append("--cached")
-    args.append("--")
-    args.extend(_path_key(path, root) for path in paths)
-    output = _git_output(args, root)
+def _resolve_diff_base(root: Path, diff_base: str) -> str:
+    try:
+        commit = _git_output(["git", "rev-parse", "--verify", f"{diff_base}^{{commit}}"], root).strip()
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"Invalid --diff-base ref: {diff_base}") from exc
+    try:
+        merge_base = _git_output(["git", "merge-base", commit, "HEAD"], root).strip()
+        if merge_base:
+            return merge_base
+    except subprocess.CalledProcessError:
+        pass
+    return commit
+
+
+def _untracked_file_keys(root: Path, paths: Iterable[Path]) -> set[str]:
+    keys = [_path_key(path, root) for path in paths]
+    if not keys:
+        return set()
+    output = _git_output(["git", "ls-files", "--others", "--exclude-standard", "--", *keys], root)
+    return {line.strip().replace("\\", "/") for line in output.splitlines() if line.strip()}
+
+
+def _parse_diff_changed_lines(output: str) -> tuple[dict[str, set[int]], set[str]]:
     changed: dict[str, set[int]] = {}
+    new_files: set[str] = set()
     current_file: str | None = None
+    pending_new_file = False
     new_line = 0
     for raw_line in output.splitlines():
+        if raw_line.startswith("--- "):
+            pending_new_file = raw_line == "--- /dev/null"
+            continue
         if raw_line.startswith("+++ b/"):
             current_file = raw_line[6:]
             changed.setdefault(current_file, set())
+            if pending_new_file:
+                new_files.add(current_file)
+            pending_new_file = False
             continue
         if raw_line.startswith("@@"):
             match = re.search(r"\+(\d+)(?:,(\d+))?", raw_line)
             if match:
-                span = int(match.group(2) or "1")
-                # Pure insert hunks use +N,0; the first added line is N+1.
-                new_line = int(match.group(1)) + (1 if span == 0 else 0)
+                start = int(match.group(1))
+                span = int(match.group(2)) if match.group(2) is not None else 1
+                if span == 0 and current_file is not None:
+                    # Pure deletion joins lines around start/start+1 (catches collapsed except blocks).
+                    changed.setdefault(current_file, set()).update({max(1, start), start + 1})
+                new_line = start + (1 if span == 0 else 0)
             continue
         if current_file is None:
             continue
@@ -478,77 +574,180 @@ def _changed_line_numbers(root: Path, paths: Iterable[Path], *, staged: bool) ->
             continue
         else:
             new_line += 1
+    return changed, new_files
+
+
+def _changed_line_numbers(
+    root: Path,
+    paths: Iterable[Path],
+    *,
+    staged: bool,
+    diff_base: str | None = None,
+) -> dict[str, set[int]]:
+    args = ["git", "diff", "--unified=0"]
+    if staged:
+        args.append("--cached")
+    elif diff_base:
+        args.append(diff_base)
+    args.append("--")
+    args.extend(_path_key(path, root) for path in paths)
+    changed, _ = _parse_diff_changed_lines(_git_output(args, root))
     return changed
+
+
+def _diff_scope(
+    root: Path,
+    paths: Iterable[Path],
+    *,
+    staged: bool,
+    diff_base: str | None = None,
+) -> tuple[dict[str, set[int]], set[str]]:
+    path_list = list(paths)
+    if not path_list:
+        return {}, set()
+    args = ["git", "diff", "--unified=0"]
+    if staged:
+        args.append("--cached")
+    elif diff_base:
+        args.append(diff_base)
+    args.append("--")
+    args.extend(_path_key(path, root) for path in path_list)
+    changed, new_files = _parse_diff_changed_lines(_git_output(args, root))
+    full_files = set(new_files)
+    if not staged:
+        full_files.update(_untracked_file_keys(root, path_list))
+    return changed, full_files
 
 
 def filter_findings_to_changed_lines(
     findings: list[Finding],
     changed_lines_by_file: dict[str, set[int]],
+    *,
+    full_files: set[str] | None = None,
+    strict_empty: bool = False,
 ) -> list[Finding]:
-    if not changed_lines_by_file:
+    full = full_files or set()
+    if not strict_empty and not changed_lines_by_file and not full:
         return findings
     filtered: list[Finding] = []
     for finding in findings:
+        if finding.file in full:
+            filtered.append(finding)
+            continue
         changed_lines = changed_lines_by_file.get(finding.file)
         if changed_lines is None:
             continue
-        if not changed_lines or finding.line in changed_lines:
+        if not changed_lines:
+            if not strict_empty:
+                filtered.append(finding)
+            continue
+        end_line = finding.end_line if finding.end_line >= finding.line else finding.line
+        if any(ln in changed_lines for ln in range(finding.line, end_line + 1)):
             filtered.append(finding)
     return filtered
 
 
-def load_baseline_fingerprints(path: Path | None) -> set[str]:
+def load_baseline_index(path: Path | None) -> BaselineIndex:
     if path is None or not path.exists():
-        return set()
+        return BaselineIndex(exact_counts={}, content_counts={}, exact_to_content={})
     payload = json.loads(path.read_text(encoding="utf-8"))
     findings = payload.get("findings") if isinstance(payload, dict) else None
     if not isinstance(findings, list):
         raise ValueError(f"Baseline JSON must contain a findings list: {path}")
-    fingerprints: set[str] = set()
+    exact_counts: dict[str, int] = {}
+    content_counts: dict[str, int] = {}
+    exact_to_content_lists: dict[str, list[str]] = {}
     for finding in findings:
-        if isinstance(finding, dict) and finding.get("fingerprint"):
-            fingerprints.add(str(finding["fingerprint"]))
-    return fingerprints
+        if not isinstance(finding, dict):
+            continue
+        fp = str(finding.get("fingerprint") or "")
+        cf = str(finding.get("content_fingerprint") or "")
+        if fp:
+            exact_counts[fp] = exact_counts.get(fp, 0) + 1
+            if cf:
+                exact_to_content_lists.setdefault(fp, []).append(cf)
+        if cf:
+            content_counts[cf] = content_counts.get(cf, 0) + 1
+    return BaselineIndex(
+        exact_counts=exact_counts,
+        content_counts=content_counts,
+        exact_to_content={k: tuple(v) for k, v in exact_to_content_lists.items()},
+    )
 
 
-def apply_baseline_status(findings: list[Finding], baseline_fingerprints: set[str]) -> list[Finding]:
-    if not baseline_fingerprints:
+def load_baseline_fingerprints(path: Path | None) -> set[str]:
+    return set(load_baseline_index(path).exact_counts)
+
+
+def _with_baseline_status(finding: Finding, status: str) -> Finding:
+    return Finding(
+        rule_id=finding.rule_id,
+        title=finding.title,
+        severity=finding.severity,
+        category=finding.category,
+        effect=finding.effect,
+        file=finding.file,
+        line=finding.line,
+        message=finding.message,
+        remediation=finding.remediation,
+        baseline_policy=finding.baseline_policy,
+        fingerprint=finding.fingerprint,
+        baseline_status=status,
+        content_fingerprint=finding.content_fingerprint,
+        end_line=finding.end_line,
+    )
+
+
+def apply_baseline_status(
+    findings: list[Finding],
+    baseline_fingerprints: set[str] | frozenset[str] | BaselineIndex,
+) -> list[Finding]:
+    if isinstance(baseline_fingerprints, (set, frozenset)):
+        if not baseline_fingerprints:
+            return [_with_baseline_status(finding, "new") for finding in findings]
         return [
-            Finding(
-                rule_id=finding.rule_id,
-                title=finding.title,
-                severity=finding.severity,
-                category=finding.category,
-                effect=finding.effect,
-                file=finding.file,
-                line=finding.line,
-                message=finding.message,
-                remediation=finding.remediation,
-                baseline_policy=finding.baseline_policy,
-                fingerprint=finding.fingerprint,
-                baseline_status="new",
+            _with_baseline_status(
+                finding,
+                "baseline" if finding.fingerprint in baseline_fingerprints else "new",
             )
             for finding in findings
         ]
-    classified: list[Finding] = []
-    for finding in findings:
-        classified.append(
-            Finding(
-                rule_id=finding.rule_id,
-                title=finding.title,
-                severity=finding.severity,
-                category=finding.category,
-                effect=finding.effect,
-                file=finding.file,
-                line=finding.line,
-                message=finding.message,
-                remediation=finding.remediation,
-                baseline_policy=finding.baseline_policy,
-                fingerprint=finding.fingerprint,
-                baseline_status="baseline" if finding.fingerprint in baseline_fingerprints else "new",
-            )
-        )
-    return classified
+
+    if not baseline_fingerprints.exact_counts and not baseline_fingerprints.content_counts:
+        return [_with_baseline_status(finding, "new") for finding in findings]
+
+    rem_exact = dict(baseline_fingerprints.exact_counts)
+    rem_content = dict(baseline_fingerprints.content_counts)
+    rem_exact_to_content = {k: list(v) for k, v in baseline_fingerprints.exact_to_content.items()}
+    statuses = ["new"] * len(findings)
+
+    # Pass 1: exact line fingerprint matches consume baseline budget first.
+    for index, finding in enumerate(findings):
+        fp = finding.fingerprint
+        if rem_exact.get(fp, 0) <= 0:
+            continue
+        known_cfs = rem_exact_to_content.get(fp)
+        if known_cfs:
+            if finding.content_fingerprint and finding.content_fingerprint in known_cfs:
+                known_cfs.remove(finding.content_fingerprint)
+                rem_exact[fp] -= 1
+                if rem_content.get(finding.content_fingerprint, 0) > 0:
+                    rem_content[finding.content_fingerprint] -= 1
+                statuses[index] = "baseline"
+            continue
+        rem_exact[fp] -= 1
+        statuses[index] = "baseline"
+
+    # Pass 2: content-anchored multiset match tolerates pure line-number drift.
+    for index, finding in enumerate(findings):
+        if statuses[index] == "baseline":
+            continue
+        cf = finding.content_fingerprint
+        if cf and rem_content.get(cf, 0) > 0:
+            rem_content[cf] -= 1
+            statuses[index] = "baseline"
+
+    return [_with_baseline_status(finding, statuses[index]) for index, finding in enumerate(findings)]
 
 
 def _finding_scope(file_path: str) -> str:
@@ -810,6 +1009,7 @@ def main() -> int:
     parser.add_argument("--changed-only", action="store_true", help="Scan changed and untracked files only.")
     parser.add_argument("--staged-only", action="store_true", help="Scan staged files only; useful before committing in a dirty workspace.")
     parser.add_argument("--baseline-json", help="Existing guardrail JSON whose fingerprints are treated as historical baseline.")
+    parser.add_argument("--diff-base", help="Git ref/SHA to diff against in paths mode; scopes findings to changed hunks and new files.")
     parser.add_argument("--fail-new-only", action="store_true", help="Do not fail on findings whose fingerprint exists in --baseline-json.")
     parser.add_argument("--output-json", help="Write machine-readable result JSON.")
     parser.add_argument("--summary-md", help="Write human-readable summary Markdown.")
@@ -839,6 +1039,8 @@ def main() -> int:
     selected_modes = sum(bool(value) for value in (args.changed_only, args.staged_only, args.baseline, bool(args.paths)))
     if selected_modes > 1:
         raise SystemExit("Choose only one scan mode: paths, --baseline, --changed-only, or --staged-only.")
+    if args.diff_base and not args.paths:
+        raise SystemExit("--diff-base requires explicit paths mode.")
 
     if args.changed_only:
         mode = "changed_only"
@@ -860,9 +1062,16 @@ def main() -> int:
     findings = scan_files(files, rules=rules, root=root)
     findings.extend(scan_ci_workflow_policy(files, root))
     if args.changed_only or args.staged_only:
+        changed_lines, full_files = _diff_scope(root, files, staged=args.staged_only)
+        findings = filter_findings_to_changed_lines(findings, changed_lines, full_files=full_files)
+    elif args.diff_base:
+        compare_ref = _resolve_diff_base(root, args.diff_base)
+        changed_lines, full_files = _diff_scope(root, files, staged=False, diff_base=compare_ref)
         findings = filter_findings_to_changed_lines(
             findings,
-            _changed_line_numbers(root, files, staged=args.staged_only),
+            changed_lines,
+            full_files=full_files,
+            strict_empty=True,
         )
     findings.extend(
         scan_standard_digest_consistency(
@@ -873,8 +1082,8 @@ def main() -> int:
         )
     )
     baseline_path = root / args.baseline_json if args.baseline_json else None
-    baseline_fingerprints = load_baseline_fingerprints(baseline_path)
-    findings = apply_baseline_status(findings, baseline_fingerprints)
+    baseline_index = load_baseline_index(baseline_path)
+    findings = apply_baseline_status(findings, baseline_index)
     blocked = blocking_findings(findings, args.fail_on_severity, fail_new_only=args.fail_new_only)
 
     if args.output_json:
