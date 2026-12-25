@@ -17,7 +17,6 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-import numpy as np
 import pandas as pd
 
 from backend.services.canonical_equity_pit import (
@@ -585,18 +584,40 @@ def filter_frame_to_pit_spans(
         matched_positions.append(idx)
         matched_ranges.append(ranges)
 
+    dt_level = frame.index.get_level_values("datetime")
     keep_positions: list[int] = []
     outside_span = 0
     if matched_positions:
-        matched_dates = pd.to_datetime(
-            frame.index.get_level_values("datetime").take(matched_positions),
-            errors="raise",
-        ).date
-        for idx, ranges, day in zip(matched_positions, matched_ranges, matched_dates, strict=True):
-            if any(eligible_start <= day <= eligible_end for eligible_start, eligible_end in ranges):
-                keep_positions.append(idx)
-            else:
-                outside_span += 1
+        if isinstance(dt_level, pd.DatetimeIndex):
+            matched_dates = (
+                dt_level.date
+                if len(matched_positions) == len(frame)
+                else dt_level.take(matched_positions).date
+            )
+            for idx, ranges, day in zip(matched_positions, matched_ranges, matched_dates, strict=True):
+                if any(eligible_start <= day <= eligible_end for eligible_start, eligible_end in ranges):
+                    keep_positions.append(idx)
+                else:
+                    outside_span += 1
+        else:
+            # Slow fallback for non-DatetimeIndex levels (e.g., object/string dates):
+            # parse per raw instrument group so differing string date formats across
+            # instruments match pandas groupby(level="instrument", sort=False) semantics.
+            grouped_positions: dict[Any, tuple[list[int], list[tuple[date, date]]]] = {}
+            for idx, ranges in zip(matched_positions, matched_ranges, strict=True):
+                inst_key = instruments[idx]
+                entry = grouped_positions.get(inst_key)
+                if entry is None:
+                    grouped_positions[inst_key] = ([idx], ranges)
+                else:
+                    entry[0].append(idx)
+            for positions, ranges in grouped_positions.values():
+                group_dates = pd.to_datetime(dt_level.take(positions), errors="raise").date
+                for idx, day in zip(positions, group_dates, strict=True):
+                    if any(eligible_start <= day <= eligible_end for eligible_start, eligible_end in ranges):
+                        keep_positions.append(idx)
+                    else:
+                        outside_span += 1
     removed = {"no_span": no_span, "outside_span": outside_span}
     output = frame.iloc[keep_positions].sort_index() if keep_positions else frame.iloc[0:0].copy()
     if output.index.has_duplicates:

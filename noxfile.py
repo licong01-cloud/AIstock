@@ -1133,6 +1133,7 @@ def qlib_data_backend(session: nox.Session) -> None:
         "backend/tests/dataset_release/test_monthly_postgres_source.py",
         "backend/tests/dataset_release/test_shared_consumer_coverage.py",
         "backend/tests/dataset_release/test_canonical_pit_w6_contracts.py",
+        "backend/tests/dataset_release/test_pit.py",
         "backend/tests/test_canonical_equity_pit.py",
         "backend/tests/test_canonical_pit_release.py",
         "backend/tests/scripts/test_activate_canonical_pit_default.py",
