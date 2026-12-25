@@ -42,6 +42,12 @@ def sessions(trade_date: date) -> tuple[tuple[datetime, datetime], ...]:
     )
 
 
+def _canonical_decimal(value: Decimal | None) -> str | None:
+    if value is None:
+        return None
+    return format(value.normalize(), "f") if value else "0"
+
+
 @dataclass(frozen=True)
 class TdxMinuteBar:
     start: datetime
@@ -56,14 +62,14 @@ class TdxMinuteBar:
 
     def content_identity(self) -> tuple[Any, ...]:
         return (
-            self.start,
-            self.end,
-            self.open,
-            self.high,
-            self.low,
-            self.close,
-            self.volume_shares,
-            self.amount_cny,
+            self.start.isoformat(),
+            self.end.isoformat(),
+            _canonical_decimal(self.open),
+            _canonical_decimal(self.high),
+            _canonical_decimal(self.low),
+            _canonical_decimal(self.close),
+            _canonical_decimal(self.volume_shares),
+            _canonical_decimal(self.amount_cny),
         )
 
 
@@ -79,7 +85,6 @@ def normalize_tdx_minute_bars(
     expressed in 100-share hands.
     """
 
-    received_utc = utc(received_at)
     trading_windows = sessions(trade_date)
     result: dict[str, TdxMinuteBar] = {}
     for row in rows:
@@ -90,27 +95,29 @@ def normalize_tdx_minute_bars(
         # Auction observations and the unfinished tail are explicitly excluded.
         if not any(left <= start < end <= right for left, right in trading_windows):
             continue
-        if end > received_utc - CLOSE_DELAY:
+        if end > received_at - CLOSE_DELAY:
             continue
-        if start.second or start.microsecond:
-            raise ValueError("minute-aligned one-minute bar required")
-        hands = decimal_value(str(row["volume"]))
-        shares = decimal_value(str(row["volume_shares"])) if "volume_shares" in row else hands * 100
+        hands = Decimal(str(row["volume"]))
+        shares = Decimal(str(row["volume_shares"])) if "volume_shares" in row else hands * 100
         if "volume_shares" in row and shares // 100 != hands:
             raise ValueError("TDX_VOLUME_UNITS_MISMATCH")
-        if shares < 0:
-            raise ValueError("non-negative volume_shares required")
+        received_utc = utc(received_at)
         open_price = decimal_value(str(row["open"]))
         high_price = decimal_value(str(row["high"]))
         low_price = decimal_value(str(row["low"]))
         close_price = decimal_value(str(row["close"]))
+        shares_dec = decimal_value(shares)
+        amount_cny = decimal_value(str(row["amount"])) if row.get("amount") is not None else None
         if any(price <= 0 for price in (open_price, high_price, low_price, close_price)):
             raise ValueError("positive OHLC price required")
-        if not low_price <= min(open_price, close_price) <= max(open_price, close_price) <= high_price:
-            raise ValueError("invalid OHLC order")
-        amount_cny = decimal_value(str(row["amount"])) if row.get("amount") is not None else None
+        if shares_dec < 0:
+            raise ValueError("non-negative volume_shares required")
         if amount_cny is not None and amount_cny < 0:
             raise ValueError("non-negative amount_cny required")
+        if start.second or start.microsecond:
+            raise ValueError("minute-aligned one-minute bar required")
+        if not low_price <= min(open_price, close_price) <= max(open_price, close_price) <= high_price:
+            raise ValueError("invalid OHLC order")
         bar = TdxMinuteBar(
             start=start,
             end=end,
@@ -118,7 +125,7 @@ def normalize_tdx_minute_bars(
             high=high_price,
             low=low_price,
             close=close_price,
-            volume_shares=shares,
+            volume_shares=shares_dec,
             amount_cny=amount_cny,
             received_at=received_utc,
         )

@@ -1,7 +1,7 @@
 """Business oracles for minute advice, independent of runtime services."""
 
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 import pytest
 from pydantic import ValidationError
@@ -129,3 +129,12 @@ def test_tdx_normalization_converts_once_and_excludes_unclosed_bar():
     with pytest.raises(ValueError, match="TDX_DUPLICATE_BAR_CONFLICT"):
         normalize_tdx_bars([row, {**row, "close": 9.9, "low": 9.9}], trade_date=at().date(), received_at=at())
     assert len(normalize_tdx_bars([row, {**row, "close": "10.00"}], trade_date=at().date(), received_at=at())) == 1
+    wide = {**row, "high": 11}
+    assert len(normalize_tdx_bars([wide, {**wide, "close": "10.0000000000000000000000000001"}], trade_date=at().date(), received_at=at())) == 1
+    assert normalize_tdx_bars([], trade_date=at().date(), received_at=None) == ()
+    with pytest.raises(TypeError):
+        normalize_tdx_bars([row], trade_date=at().date(), received_at=at().isoformat())
+    with pytest.raises(TypeError):
+        normalize_tdx_bars([row], trade_date=at().date(), received_at=at().replace(tzinfo=None))
+    with pytest.raises(InvalidOperation):
+        normalize_tdx_bars([{**row, "volume": True}], trade_date=at().date(), received_at=at())
