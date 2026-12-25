@@ -338,6 +338,79 @@ def test_ols_small_daily_returns_with_nonzero_drift_preserve_sensitivity():
     assert len(combined) == len(drifted_apply["a"])
 
 
+def test_ols_mixed_scale_orthogonal_noise_column_gets_zero_weight():
+    """Orthogonal +1e10-offset column must not steal weight from 1e-10-scaled signal."""
+    idx = pd.bdate_range("2024-01-01", periods=60)
+    apply_idx = pd.bdate_range("2024-05-01", periods=4)
+    ends = pd.Series(idx + pd.Timedelta(days=1), index=idx)
+
+    rng = np.random.default_rng(11)
+    u = rng.normal(size=len(idx))
+    u -= u.mean()
+    v = rng.normal(size=len(idx))
+    v -= v.mean()
+    v -= (np.dot(u, v) / np.dot(u, u)) * u
+
+    fit_x = {
+        "a": pd.DataFrame({"score": u + 1e10}, index=idx),
+        "b": pd.DataFrame({"score": v * 1e-10}, index=idx),
+        "const": pd.DataFrame({"score": np.full(len(idx), 42.0)}, index=idx),
+    }
+    application = {
+        "a": pd.DataFrame({"score": np.linspace(1.0, 4.0, len(apply_idx))}, index=apply_idx),
+        "b": pd.DataFrame({"score": np.linspace(2.0, 5.0, len(apply_idx))}, index=apply_idx),
+        "const": pd.DataFrame({"score": np.full(len(apply_idx), 1.0)}, index=apply_idx),
+    }
+    fit_y = pd.Series(v + 1e10, index=idx)
+
+    combined, weights = MetaModelCombiner(method="ols").fit_and_combine(
+        application,
+        fit_group_predictions=fit_x,
+        fit_actual_returns=fit_y,
+        fit_label_end=ends,
+    )
+    assert weights["a"] == 0.0
+    assert weights["const"] == 0.0
+    assert weights["b"] == pytest.approx(1.0)
+    pd.testing.assert_series_equal(
+        combined["score"], application["b"]["score"].rename("score")
+    )
+
+
+@pytest.mark.parametrize("scale", [1e155, 1e-170])
+@pytest.mark.parametrize("ridge_alpha", [1.0, 0.0])
+def test_ols_extreme_exponent_scales_preserve_exact_normalized_weights(scale, ridge_alpha):
+    """Extreme scales (1e155 / 1e-170) must neither overflow/NaN nor underflow-reject."""
+    idx = pd.bdate_range("2024-01-01", periods=240)
+    apply_idx = pd.bdate_range("2025-01-02", periods=4)
+    ends = pd.Series(idx + pd.Timedelta(days=1), index=idx)
+
+    x = np.tile([-1.0, 1.0, -1.0, 1.0], 60)
+    z = np.tile([-1.0, -1.0, 1.0, 1.0], 60)
+    fit_x = {
+        "a": pd.DataFrame({"score": scale * x}, index=idx),
+        "b": pd.DataFrame({"score": scale * z}, index=idx),
+    }
+    application = {
+        "a": pd.DataFrame({"score": scale * np.array([1.0, -1.0, 2.0, -2.0])}, index=apply_idx),
+        "b": pd.DataFrame({"score": scale * np.array([0.5, 1.0, -0.5, -1.0])}, index=apply_idx),
+    }
+    fit_y = pd.Series(scale * (-x + 0.7 * z), index=idx)
+
+    combined, weights = MetaModelCombiner(
+        method="ols", cv_params={"ridge_alpha": ridge_alpha}
+    ).fit_and_combine(
+        application,
+        fit_group_predictions=fit_x,
+        fit_actual_returns=fit_y,
+        fit_label_end=ends,
+    )
+    assert weights["a"] == pytest.approx(-10.0 / 17.0, rel=1e-12, abs=1e-12)
+    assert weights["b"] == pytest.approx(7.0 / 17.0, rel=1e-12, abs=1e-12)
+    assert sum(abs(v) for v in weights.values()) == pytest.approx(1.0)
+    assert np.all(np.isfinite(combined["score"].to_numpy()))
+
+
 def test_canonical_timestamp_allows_distinct_instruments_at_same_instant():
     application, fit, labels, ends = panels()
     # Replace first two observations (same timestamp, different instruments) with equivalent TZ strings

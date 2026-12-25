@@ -174,8 +174,6 @@ class MetaModelCombiner:
         ):
             raise ValueError("qe_meta_fit_hyperparam_invalid: ridge_alpha must be finite and >= 0")
 
-        from sklearn.linear_model import Ridge
-
         X_vals = X.to_numpy(dtype=float)
         y_vals = y.to_numpy(dtype=float)
         X_centered = np.column_stack(
@@ -183,20 +181,70 @@ class MetaModelCombiner:
         )
         y_centered = self._center_two_pass(y_vals)
 
-        model = Ridge(alpha=float(ridge_alpha), fit_intercept=False)
-        model.fit(X_centered, y_centered)
+        active_mask = self._informative_ols_feature_mask(
+            X_vals,
+            y_vals,
+            X_centered=X_centered,
+            y_centered=y_centered,
+        )
+        if active_mask is None or not bool(np.any(active_mask)):
+            raise ValueError("qe_meta_fit_degenerate_coefficients: no finite nonzero signal")
+
+        X_active = X_centered[:, active_mask]
+        s_x = float(np.max(np.abs(X_active)))
+        s_y = float(np.max(np.abs(y_centered)))
+        if (
+            not np.isfinite(s_x)
+            or s_x <= 0.0
+            or not np.isfinite(s_y)
+            or s_y <= 0.0
+        ):
+            raise ValueError("qe_meta_fit_degenerate_coefficients: no finite nonzero signal")
+
+        X_scaled = X_active / s_x
+        y_scaled = y_centered / s_y
+
+        ridge_alpha_f = float(ridge_alpha)
+        if ridge_alpha_f == 0.0:
+            alpha_eff = 0.0
+        else:
+            with np.errstate(over="ignore", under="ignore", divide="ignore"):
+                alpha_eff = (ridge_alpha_f / s_x) / s_x
+
+        if alpha_eff == 0.0 or alpha_eff < 1e-24:
+            # Unregularized / huge-scale limit (alpha / s_x^2 -> 0+): scaled SVD minimum-norm LS
+            active_coefs, *_ = np.linalg.lstsq(X_scaled, y_scaled, rcond=None)
+            active_coefs = np.asarray(active_coefs, dtype=np.float64)
+        elif not np.isfinite(alpha_eff) or alpha_eff > 1e150:
+            # Tiny-scale / huge-regularization limit: lim_{a->inf} a*(X^T X + aI)^-1 X^T y = X^T y
+            active_coefs = np.array(
+                [
+                    math.fsum((X_scaled[:, idx] * y_scaled).tolist())
+                    for idx in range(X_scaled.shape[1])
+                ],
+                dtype=np.float64,
+            )
+        else:
+            from sklearn.linear_model import Ridge
+
+            model = Ridge(alpha=float(alpha_eff), fit_intercept=False, solver="svd")
+            model.fit(X_scaled, y_scaled)
+            active_coefs = np.asarray(model.coef_, dtype=np.float64)
+
+        full_coefs = np.zeros(X_vals.shape[1], dtype=np.float64)
+        full_coefs[active_mask] = active_coefs
 
         if self._is_degenerate_ols_fit(
             X_vals,
             y_vals,
-            model.coef_,
+            full_coefs,
             X_centered=X_centered,
             y_centered=y_centered,
         ):
             raise ValueError("qe_meta_fit_degenerate_coefficients: no finite nonzero signal")
 
-        coefs = dict(zip(X.columns, model.coef_))
-        total = sum(abs(float(v)) for v in coefs.values())
+        coefs = dict(zip(X.columns, full_coefs))
+        total = math.fsum(abs(float(v)) for v in coefs.values())
         if not np.isfinite(total) or total <= 0:
             raise ValueError("qe_meta_fit_degenerate_coefficients: no finite nonzero signal")
         weights = {k: float(v) / total for k, v in coefs.items()}
@@ -433,30 +481,28 @@ class MetaModelCombiner:
         return scale * math.sqrt(math.fsum((unit * unit).tolist()))
 
     @classmethod
-    def _is_degenerate_ols_fit(
+    def _informative_ols_feature_mask(
         cls,
         X_vals: np.ndarray,
         y_vals: np.ndarray,
-        coefs: np.ndarray,
         *,
         tol: float = 1e-12,
         X_centered: np.ndarray | None = None,
         y_centered: np.ndarray | None = None,
-    ) -> bool:
-        """Detect constant target, all-constant features, or rounding-residual-only OLS fits."""
-        if not np.all(np.isfinite(coefs)):
-            return True
+    ) -> np.ndarray | None:
+        """Return per-column informative mask, or None when target/shape is degenerate."""
         if X_vals.ndim != 2 or X_vals.shape[0] == 0 or X_vals.shape[1] == 0:
-            return True
+            return None
 
         y_raw_norm = cls._scaled_l2_norm(y_vals)
         y_scale = float(np.max(np.abs(y_vals)))
         if (
             not np.isfinite(y_raw_norm)
             or y_scale == 0.0
-            or float(np.ptp(y_vals)) <= tol * y_scale
+            or not np.isfinite(y_scale)
+            or float(np.ptp(y_vals / y_scale)) <= tol
         ):
-            return True
+            return None
 
         y_c = (
             cls._center_two_pass(y_vals)
@@ -464,22 +510,22 @@ class MetaModelCombiner:
             else np.asarray(y_centered, dtype=np.float64)
         )
         if not np.all(np.isfinite(y_c)):
-            return True
+            return None
         y_norm = cls._scaled_l2_norm(y_c)
-        if not np.isfinite(y_norm) or y_norm <= tol * y_raw_norm:
-            return True
+        if not np.isfinite(y_norm) or y_norm == 0.0 or (y_norm / y_raw_norm) <= tol:
+            return None
 
         y_c_scale = float(np.max(np.abs(y_c)))
         if y_c_scale == 0.0 or not np.isfinite(y_c_scale):
-            return True
+            return None
         y_unit = y_c / y_c_scale
         y_unit_norm = math.sqrt(math.fsum((y_unit * y_unit).tolist()))
         if not np.isfinite(y_unit_norm) or y_unit_norm == 0.0:
-            return True
+            return None
         y_kappa = y_raw_norm / y_norm
         eps = float(np.finfo(np.float64).eps)
 
-        has_informative_feature = False
+        mask = np.zeros(X_vals.shape[1], dtype=bool)
         for col_idx in range(X_vals.shape[1]):
             col = X_vals[:, col_idx]
             col_raw_norm = cls._scaled_l2_norm(col)
@@ -487,7 +533,8 @@ class MetaModelCombiner:
             if (
                 not np.isfinite(col_raw_norm)
                 or col_scale == 0.0
-                or float(np.ptp(col)) <= tol * col_scale
+                or not np.isfinite(col_scale)
+                or float(np.ptp(col / col_scale)) <= tol
             ):
                 continue
             col_c = (
@@ -498,7 +545,7 @@ class MetaModelCombiner:
             if not np.all(np.isfinite(col_c)):
                 continue
             col_norm = cls._scaled_l2_norm(col_c)
-            if not np.isfinite(col_norm) or col_norm <= tol * col_raw_norm:
+            if not np.isfinite(col_norm) or col_norm == 0.0 or (col_norm / col_raw_norm) <= tol:
                 continue
             col_c_scale = float(np.max(np.abs(col_c)))
             if col_c_scale == 0.0 or not np.isfinite(col_c_scale):
@@ -512,10 +559,32 @@ class MetaModelCombiner:
             col_kappa = col_raw_norm / col_norm
             corr_floor = max(tol, 8.0 * eps * (col_kappa + y_kappa))
             if np.isfinite(corr) and corr > corr_floor:
-                has_informative_feature = True
-                break
+                mask[col_idx] = True
 
-        return not has_informative_feature
+        return mask
+
+    @classmethod
+    def _is_degenerate_ols_fit(
+        cls,
+        X_vals: np.ndarray,
+        y_vals: np.ndarray,
+        coefs: np.ndarray,
+        *,
+        tol: float = 1e-12,
+        X_centered: np.ndarray | None = None,
+        y_centered: np.ndarray | None = None,
+    ) -> bool:
+        """Detect constant target, all-constant features, or rounding-residual-only OLS fits."""
+        if not np.all(np.isfinite(coefs)):
+            return True
+        mask = cls._informative_ols_feature_mask(
+            X_vals,
+            y_vals,
+            tol=tol,
+            X_centered=X_centered,
+            y_centered=y_centered,
+        )
+        return mask is None or not bool(np.any(mask))
 
     def _align_predictions(
         self,
