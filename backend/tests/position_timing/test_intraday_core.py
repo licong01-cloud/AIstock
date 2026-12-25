@@ -124,3 +124,8 @@ def test_tdx_normalization_converts_once_and_excludes_unclosed_bar():
     assert normalize_tdx_bars([row], trade_date=at().date(), received_at=at("09:35:04")) == ()
     with pytest.raises(ValueError, match="VOLUME_UNITS"):
         normalize_tdx_bars([{**row, "volume_shares": 12400}], trade_date=at().date(), received_at=at())
+    with pytest.raises(ValueError, match="TDX_BAR_DATE_MISMATCH"):
+        normalize_tdx_bars([{**row, "time": utc("2026-10-21T09:35:00+08:00")}], trade_date=at().date(), received_at=at())
+    with pytest.raises(ValueError, match="TDX_DUPLICATE_BAR_CONFLICT"):
+        normalize_tdx_bars([row, {**row, "close": 9.9, "low": 9.9}], trade_date=at().date(), received_at=at())
+    assert len(normalize_tdx_bars([row, {**row, "close": "10.00"}], trade_date=at().date(), received_at=at())) == 1

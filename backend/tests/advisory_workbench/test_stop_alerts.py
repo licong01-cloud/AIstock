@@ -6,9 +6,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.data_service.tdx_minute_bars import CHINA
 from backend.routers.advisory_workbench import get_stop_alerts, router
 from backend.services.advisory_workbench.stop_alerts import CLOSE_DELAY, MinuteStopAlerts, minute_stop
-from backend.services.position_timing.intraday.contracts import CHINA
 
 
 DAY = date(2026, 11, 19)
@@ -243,3 +243,20 @@ def test_conflicting_minute_identity_is_unverified_in_real_route():
     report = request(make_service(Repository(), fetch)).json()
     assert report["evaluated_count"] == 0
     assert {row["reason_code"] for row in report["items"]} == {"MINUTE_DATA_INVALID"}
+
+
+def test_stop_alerts_invalid_minute_rows_fail_closed_without_position_timing_coupling():
+    def fetch_bad_date(symbol, day):
+        wrong_day = datetime.combine(PREVIOUS, time(9, 31), CHINA)
+        return [bar(wrong_day, 9)]
+
+    def fetch_bad_ohlc(symbol, day):
+        return [dict(time=at(9, 31), open=10, high=9.5, low=9, close=9.2, volume=1)]
+
+    def fetch_unaligned(symbol, day):
+        return [bar(at(9, 31, 30), 9)]
+
+    for fetcher in (fetch_bad_date, fetch_bad_ohlc, fetch_unaligned):
+        report = request(make_service(Repository(), fetcher)).json()
+        assert report["evaluated_count"] == 0
+        assert {row["reason_code"] for row in report["items"]} == {"MINUTE_DATA_INVALID"}

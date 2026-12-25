@@ -4,37 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, model_validator
 
-CHINA = timezone(timedelta(hours=8))
-UTC = timezone.utc
+from backend.data_service.tdx_minute_bars import CHINA, UTC as UTC, decimal_value, sessions, utc
+
 PolicyId = Literal["FIRST_OBSERVABLE_V1", "PRICE_TOUCH_V1", "BOUNDED_REVERSION_V1"]
 SafeId = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$")]
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Quantity = Annotated[int, Field(strict=True, ge=0)]
-
-
-def utc(value: Any) -> datetime:
-    result = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
-    if not isinstance(result, datetime) or result.tzinfo is None or result.utcoffset() is None:
-        raise ValueError("timezone-aware timestamp required")
-    return result.astimezone(UTC)
-
-
-def decimal_value(value: Any) -> Decimal:
-    if isinstance(value, (bool, float)):
-        raise ValueError("decimal string required")
-    try:
-        result = Decimal(value)
-    except (ValueError, TypeError, ArithmeticError) as exc:
-        raise ValueError("invalid decimal") from exc
-    if not result.is_finite():
-        raise ValueError("finite decimal required")
-    return result
 
 
 Timestamp = Annotated[datetime, BeforeValidator(utc)]
@@ -317,10 +298,6 @@ class ClaimRequest(Contract):
     expected_revision: int = Field(strict=True, ge=1)
     decision_id: Sha256
     idempotency_key: SafeId
-
-
-def sessions(trade_date: date) -> tuple[tuple[datetime, datetime], ...]:
-    return tuple((datetime.combine(trade_date, start, CHINA).astimezone(UTC), datetime.combine(trade_date, end, CHINA).astimezone(UTC)) for start, end in ((time(9, 30), time(11, 30)), (time(13), time(14, 57))))
 
 
 def trading_minutes(start: datetime, end: datetime, trade_date: date) -> int:
