@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { LocalSimApiError, localSimApi, readLocalSimAccounts } from "@/lib/simulation/localsim/api";
+import { LocalSimApiError, localSimApi, readLocalSimAccounts, readLocalSimReplays } from "@/lib/simulation/localsim/api";
 import type { LocalSimAccount } from "@/lib/simulation/localsim/types";
 import { packageLabel, useControlCatalog } from "@/lib/simulation/localsim/control-catalog";
 import { onlyInFlightBlocker } from "@/lib/simulation/localsim/presentation";
@@ -12,10 +12,9 @@ import { LocalSimReadbackStatus } from "../components/readback-status";
 import { LocalSimReplayStatus } from "../components/replay-status";
 import styles from "../localsim.module.css";
 
-const readReplays=async(signal:AbortSignal)=>{let page=await localSimApi.listReplays(undefined,signal);const items=[...page.items];while(page.next_cursor){if(items.length>10000)throw Error(READ_ERROR);page=await localSimApi.listReplays(page.next_cursor,signal);items.push(...page.items);}return {...page,items};};
 const dateIso=(d:Date)=>d.toLocaleDateString("en-CA",{timeZone:"Asia/Shanghai"});
 export default function ReplaysPage(){
-  const router=useRouter(),catalog=useControlCatalog({loadConfiguration:false}),readiness=useLocalSimReadback(localSimApi.readiness),scheduler=useLocalSimReadback(localSimApi.schedulerVerification),replays=useLocalSimReadback(readReplays);
+  const router=useRouter(),catalog=useControlCatalog({loadConfiguration:false}),readiness=useLocalSimReadback(localSimApi.readiness),scheduler=useLocalSimReadback(localSimApi.schedulerVerification),replays=useLocalSimReadback(readLocalSimReplays);
   const [accounts,setAccounts]=useState<LocalSimAccount[]>([]),[preparedId,setPreparedId]=useState("");
   const [name,setName]=useState("历史回放模拟账户"),[capital,setCapital]=useState("5000000"),[start,setStart]=useState(""),[end,setEnd]=useState("");
   const [error,setError]=useState(""),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
@@ -51,7 +50,13 @@ export default function ReplaysPage(){
   return <main className={styles.shell}><header className={styles.header}><div><h1>历史回放</h1><p>独立账户与账本；范围、行情来源和政策按原生合同冻结。</p></div><nav className={styles.nav}><Link href="/simulation/localsim/workbench">交易工作台</Link><Link href="/simulation/localsim/configure">创建与配置</Link></nav></header>
     {Array.from(new Set([error,catalog.error,replays.error?READ_ERROR:""])).filter(Boolean).map(message=><p key={message} role="alert" className={styles.error}>{message}</p>)}{catalog.error&&<button className={styles.button} onClick={catalog.reload}>重新读取策略目录</button>}{notice&&<p role="status" className={styles.ready}>{notice}</p>}
     {preparedId&&<button className={styles.button} onClick={()=>{rememberReplay(preparedId);router.push("/simulation/localsim/replays/details");}}>查看本次回放</button>}
-    <LocalSimReadbackStatus readiness={readiness} scheduler={scheduler} onRefresh={()=>{void Promise.all([readiness.refresh(),scheduler.refresh(),replays.refresh()]);}}/>
+    <LocalSimReadbackStatus
+      readiness={readiness}
+      scheduler={scheduler}
+      replays={replays}
+      accounts={accounts}
+      onRefresh={()=>{void Promise.all([readiness.refresh(),scheduler.refresh(),replays.refresh()]);}}
+    />
     <section className={styles.card}><h2>准备历史回放</h2><p className={styles.muted}>自动绑定策略配置和 TWAP。按冻结数据截止日切换到数据库，准备完成后可在任务详情启动。</p><div className={styles.form}>
       <label className={styles.field}>策略<select value={catalog.packageId} onChange={e=>catalog.setPackageId(e.target.value)}><option value="">请选择策略</option>{catalog.packages.map((p,i)=><option key={p.package_id} value={p.package_id}>{packageLabel(p,i)}</option>)}</select></label>
       <label className={styles.field}>账户名称<input value={name} onChange={e=>setName(e.target.value)} maxLength={100}/></label><label className={styles.field}>初始资金（元）<input type="number" min="1" step="0.01" value={capital} onChange={e=>setCapital(e.target.value)}/></label>
