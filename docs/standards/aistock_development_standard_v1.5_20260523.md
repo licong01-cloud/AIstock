@@ -1,7 +1,7 @@
 # AIstock 项目开发规范 v1.5
 
 > 版本：1.5
-> 更新日期：2026-08-28
+> 更新日期：2026-12-25
 > 状态：唯一人类可读开发规范
 > 权威文件：`docs/standards/aistock_development_standard_v1.5_20260523.md`
 > 机器派生目录：`docs/standards/aistock_development_standard_v1.5_20260523.yaml`
@@ -68,6 +68,7 @@
 8. 合入时 GitHub 尚未发布 required checks 或检查处于 queued/pending，workflow 使用短时、有上限的轮询；检查失败或轮询超时仍 fail-closed，但禁止把瞬时未发布状态转化为人工重复授权或无限 watch。
 9. merge finalizer 在 runtime/client 推断前先幂等同步 canonical `main` 到已验证 merge commit；相同输入可安全重试，旧 root snapshot 不得触发业务窗口重新执行或抢占客户端 owner。
 10. source PR 创建和 close-sync PR 创建遇到 GitHub GraphQL/TLS/EOF 等传输错误时，只允许对已推送且 SHA 已验证的 head 使用一次 REST 创建或读回；先查询同 head 的现有 open PR，创建后再次校验 head/base。权限、参数、冲突或策略错误不得降级，也不得重复创建 PR 或要求用户重新授权。
+11. **退场独立 `close-sync` 仪式方向**：离线、CI、UI 与脚本类 BUG 直接在源 PR 中通过 `Closes #<id>` 关单；需要生产重启生效的运行态 BUG 在用户完成 `8001` 重启后批量关单，不再为单个 BUG 派生独立 `close-sync` worktree 与 PR（上述精益化不弱化 `OWNER-FINAL-04` 全局 PIT、`OWNER-FINAL-05` 唯一 `TWAP`、账本/资金守恒与生产隔离四条核心红线）。
 
 <a id="rule-auto-review-delivery-001"></a>
 ### 2.4.1 [AUTO-REVIEW-DELIVERY-001] 自动审核、修复和源码交付
@@ -82,10 +83,13 @@
 <a id="rule-independent-code-audit-001"></a>
 ### 2.4.2 [INDEPENDENT-CODE-AUDIT-001] 无状态异构独立代码审核与两轮收敛
 
-1. **分级触发与无状态实例**：T0 与无跨模块/交易语义影响的低风险 T1 沿用 `2.4.1` R0 执行方自审与最小本地门禁直通交付；涉及交易清算、回测评分、跨时点数据语义、共享底层模块或并发状态的 T1 以及全部 T2/T3 变更，在 R0 自审绿灯后、源码合入前，必须经由无状态只读独立审核官 `CODE_AUDITOR` 穿透审核（Codex 侧固定拉起全新 `--ephemeral --sandbox read-only` 会话，默认 `gpt-6.3-astra` `high` + `aistock-validation` 最小只读 MCP，或由跨模型 Antigravity 执行独立只读审查；严禁跨任务复用长历史审核窗口）。
+1. **三分级工程 PR 审核分流与无状态实例（不弱化 `OWNER-FINAL-04` PIT、`OWNER-FINAL-05` TWAP、账本/资金守恒与生产隔离四条核心红线）**：
+   - **Tier-S（高风险核心路径）**：涉及 PIT、TWAP、交易账本/公司行为、Hub 核心状态机/租约或生产 DB 迁移的 PR（含高风险 T2/T3），在 R0 自审与本地快测通过并推送分支后，**与 GitHub CI 并行**触发 1 轮高严格度无状态只读跨模型审核 `CODE_AUDITOR`（Codex 侧固定拉起全新 `--ephemeral --sandbox read-only` 会话，默认 `gpt-6.3-astra` `high` + `aistock-validation` 最小只读 MCP，或由跨模型 Antigravity 执行独立只读审查；严禁跨任务复用长历史审核窗口）。
+   - **Tier-A（轻量工程路径）**：纯前端 UI 微调、CI/扫描/研发脚本、清理 `validation_retired` 死测试、文档/规范同步、运维清理，**免跨模型审核**（本地定向快测 + `l0` + GitHub CI 全绿即就绪合入）。
+   - **Tier-Deprecated（计划退场模块）**：如 `rdagent_llm_config`、`v24`、`v25`、`miniqmt_execution_runtime` 等计划退场模块，**冻结非 P0 维护**。
 2. **四必审（专抓 CI/CD 盲区）**：① 量化金融与跨时点可变状态语义（未来函数、事后删失分母、涨跌停/停牌/复权/席位/时区与单位边界）；② 状态机、并发竞态、幂等与错误可见性（先调外部副作用后落库、TOCTOU、异常静默吞错或假默认值）；③ 跨模块真实契约（核对 Mock 之外的真实上下游字段、`None/NaN/0/空集` 及共享消费方兼容性）；④ 测试真伪与 `DESIGN-COMPLIANCE-001` 四红线（删掉修复代码测试仍绿判为无效测试）。
 3. **四不审（明确禁区）**：① CI/Linter 已覆盖的格式/import/静态报错；② 主观代码审美、命名偏好与等价重构；③ 本次 Diff 未触及且未恶化的存量历史债（仅可单列为 `FOLLOW_UP_IDEA`）；④ 无具体触发路径反例的纯臆测担忧。
-4. **反例举证三要素与两轮硬收敛**：所有阻断项（`P0` 或确定性 `P1`）必须附带精确 `file:line`、具体触发输入或并发时序反例及明确验收标准；缺具体反例仅记 `NON_BLOCKING_NOTE`，禁止阻断合入。R1 一次性穷尽全部阻断项并冻结清单；R2 仅核验 R1 冻结清单闭合与 R1→R2 增量改动本身是否引入新 `P0/P1`，严禁移动球门翻旧账。若 R2 仍未通过，立即触发 `AUDIT_ESCALATED` 转交总控/用户仲裁——**既严禁自动进入 R3+ 多轮拉扯，也严禁放行带病代码合入 `main`**。
+4. **反例举证、`0 P0` 单轮收口与两轮硬收敛**：所有阻断项必须附带精确 `file:line`、具体触发输入或并发时序反例及明确验收标准；缺具体反例仅记 `NON_BLOCKING_NOTE`，不阻断合入。**Tier-S 首轮审核若为 `0 P0`，有效 P1/P2 原地修复即可具备合入资格（非回归备注记入 backlog），无需强开 R2/R3；任何轮次的 P0 违例一律阻断。** 存在 P0 时 R1 一次性穷尽全部阻断项并冻结清单；R2 仅核验 R1 冻结清单闭合与 R1→R2 增量改动本身是否引入新 `P0`，严禁移动球门翻旧账。若 R2 仍未通过，立即触发 `AUDIT_ESCALATED` 转交总控/用户仲裁——既严禁自动进入 R3+ 多轮拉扯，也严禁放行带病代码合入 `main`。
 
 <a id="rule-worktree-cleanup-evidence-001"></a>
 ### 2.5 [WORKTREE-CLEANUP-EVIDENCE-001] worktree 临时证据终结与清理
@@ -149,6 +153,7 @@
 6. 同一计划在一个交付周期只进入一个权威执行阶段：本地仅保留 `l0`、changed-file/scope 和直接 fix-point；可在预构建 runner 执行的模块计划由 PR CI 一次完成；DEV/人工计划作为外部 pre-merge receipt；完整覆盖率、UI/business-flow 与跨模块深度回归由 nightly 去重执行。禁止为了取得 PR 前本地 receipt 重跑 CI 将要执行的完整模块套件。
 7. 阶段计划不得嵌套全模块回归或全局 catalog gate；全模块回归和 catalog integrity 在各自权威计划中各执行一次。全局 warning 只影响其自身 catalog 结果，不得把已通过的无关业务 session 改判为失败。
 8. 测试债务的真实比例检查按 changed files 的 primary owner 触发，包含该 owner 的生产/测试删除；不因仅有 impact_modules 关联、普通文档或无关 catalog 修改而要求验证另一模块比例。预算引擎本身变更运行其直接合同，Nightly 在所属权威计划保留完整预算回归；catalog integrity 不嵌套真实模块比例断言。保留诚实的生产分母及既定 30% 上限，不通过重命名归属、虚增分母或跳过相关检查规避。
+9. **并行验证与进程内测试默认**：本地定向快测通过并推送分支后，Tier-S 跨模型审核与 GitHub CI 并行触发，不串行等待 CI 结束后再启动审核。集成验证默认采用快速进程内 `TestClient` / temp-SQLite；仅在测试进程生命周期或端口绑定时派生隔离 HTTP 子进程端口（`8766/8767/8011`），废止生产库 SHA 快照仪式。
 
 ### 4.3 测试价值标准
 
@@ -272,6 +277,7 @@ PR check watch、已完成 Actions run/job/log 诊断和 last-green 定位在 Gr
 3. 机器必需的 BUG、state/events、数据身份、manifest、冻结研究约束、验证/运行态回执与负面或 UNKNOWN 证据不属于可删除的说明副本；最小化重复字段和响应正文，但不能损害恢复、审计、科学复现或业务合同。完整日志按既有证据生命周期保留，默认不重复读入上下文。
 4. 任务卡是默认日常视图；Context Pack Markdown 按需生成，PR 正文只在实际消费时生成并更新同一文件，复盘 Markdown 默认不落盘。跨窗口先使用已有任务状态和恢复摘要，无法承载必要下一步时才保留一份持续更新的短交接，不创建 plan/findings/progress/review/summary/handoff 成套文件或叙述性版本快照。
 5. 最小范围按用途和语义确定，不用固定行数/token 上限截断必要内容。已有规范按摘要变化和任务相关性读取，成功命令使用紧凑输出；历史文件不因本规则生效自动删除。用户明确要求的文档按指定范围交付。
+6. **废止冗余索引与 `<= 25` 行回执上限**：废止独立 `DELIVERY__*.md` 索引文件以及针对小设计补丁的全文拷贝重写（`v1.1/v1.2/v1.3`），小补丁统一采用原地 diff 或 `<= 80` 行补丁附录；所有执行/完成回执（`REPORT__*.md` 与 `AGENTS.md` Completion Report）硬上限 `<= 25` 行（仅保留 branch/PR、HEAD/Merge SHA、CI 状态、Tier-S 审核结论（如适用）与生产门禁标记）。
 
 <a id="rule-memory-dataframe-001"></a>
 ### 6.15 [MEMORY-DATAFRAME-001] 数据规模边界
@@ -427,8 +433,8 @@ Nightly `full-summary` 在所属 Actions run 结束前，只消费 `needs.*.resu
 - 同步完成且 `restart_recommended=false` 时，旧窗口重新读取 router 与当前 lane 后继续；只有 CLI 明确建议重启或客户端 UI 仍加载旧入口时才重启客户端。客户端同步不授权任何后端进程控制。
 - 授权以动作和目标为边界，而不是以消息次数为边界。同一条用户指令可明确打包 merge、精确 cleanup targets 和具体 production target/migration；完整授权包在合入后连续执行，无需二次询问，并分别报告结果。裸 PR/branch merge 授权仍只覆盖源码合入和必要 BUG/metadata 同步；禁止据此推导 source cleanup、生产 DDL/DML、依赖安装、runtime/frontend/client 激活、程序控制或任何删除。
 
-## 9. 完成报告
+## 9. 完成报告（`<= 25` 行精简回执卡）
 
-完成报告包含：branch、commit、PR、changed files、直接测试、scope check、委托/nightly 计划、production DDL/dependency gate、merge/close-sync/root-sync/cleanup 状态，以及运行时和 DB 是否发生变化。
+完成报告硬上限 `<= 25` 行，仅包含紧凑结构化字段：branch/PR、HEAD/Merge SHA、CI 状态、审核结论（仅 Tier-S）、changed files 与生产门禁标记（明确区分源码合入、运行时激活与 DB/DDL 状态）。
 
-“代码已合入”“BUG 已 close-sync”“客户端已同步”“生产依赖已应用”“运行时已激活”分别报告，便于准确判断交付状态。
+“代码已合入”“客户端已同步”“生产依赖已应用”“运行时已激活”仍分开标识，离线/CI/UI/脚本 BUG 通过源 PR `Closes #<id>` 直接关单，运行态重启 BUG 在用户重启 `8001` 后批量关单。
