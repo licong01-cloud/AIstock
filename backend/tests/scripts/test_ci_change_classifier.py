@@ -680,9 +680,9 @@ def test_qmt_strategy_ledger_keeps_shared_contracts_when_retired_assets_change(t
     "backend/infra/realtime_quote_subscriber.py",
     "scripts/miniqmt_b0_quote_v2_pilot.py",
     "backend/execution_algos/vnpy_style/__init__.py",
-    "backend/tests/miniqmt_execution_runtime/test_miniqmt_quote_activation.py",
-    "backend/tests/miniqmt_execution_runtime/test_paper_v2_miniqmt_contracts.py",
-    "backend/tests/miniqmt_execution_runtime/test_realtime_quote_subscriber_leases.py",
+    "backend/tests/qmt_strategy_ledger/test_package_binding.py",
+    "backend/tests/qmt_strategy_ledger/test_router_managed_orders_guard.py",
+    "backend/tests/qmt_strategy_ledger/test_selection_order_builder.py",
 ])
 def test_retired_miniqmt_paths_are_mapped_outside_validation(path: str) -> None:
     result = classifier.classify_changed_files([path])
@@ -711,7 +711,7 @@ def test_advisory_and_localsim_pr_keeps_automatic_contract_coverage() -> None:
         "backend/tests/qmt_strategy_ledger/test_repository.py",
         "backend/tests/infra/test_qmt_client_contract.py",
         "backend/tests/test_data_quality_smoke_env.py",
-        "backend/tests/miniqmt_execution_runtime/test_miniqmt_scheduler.py",
+        "backend/tests/qmt_strategy_ledger/test_selection_order_builder.py",
     ]
 
     result = classifier.classify_changed_files(paths)

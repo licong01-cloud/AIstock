@@ -217,7 +217,6 @@ def test_validation_env_loader_ignores_live_advisory_feishu_preferences(tmp_path
 
 def test_retired_broker_has_no_nox_or_validation_catalog_entry():
     from backend.services.validation.catalog_integrity import CatalogIntegrityChecker
-    from backend.tests.conftest import collect_ignore
     from scripts import ci_change_classifier as classifier
     from scripts.nightly_adaptive_scheduler import RETIRED_SIMULATION_PLANS
 
@@ -226,7 +225,7 @@ def test_retired_broker_has_no_nox_or_validation_catalog_entry():
     retired = RETIRED_SIMULATION_PLANS - {"paper_v2_live"}
     assert set(plans).isdisjoint(retired)
     assert sessions.isdisjoint(retired)
-    assert "miniqmt_execution_runtime" in collect_ignore
+    assert not (classifier.ROOT / "backend/tests/miniqmt_execution_runtime").exists()
     targets, error = classifier._selected_nox_test_targets(
         repo_root=classifier.ROOT, sessions=sorted(sessions),
     )
