@@ -166,7 +166,7 @@ def compile_rules(catalog: dict[str, Any]) -> list[CompiledRule]:
                 ),
             )
             if rule_id == "ERR-FALLBACK-001":
-                checker_options["parity_include_globs"] = ("**/*.py",)
+                checker_options["parity_include_globs"] = LEGACY_HIGH_SUFFIX_GLOBS
                 checker_options["parity_exclude_globs"] = (
                     *LEGACY_HIGH_PARITY_EXCLUDES,
                     "debug_tools/**",
@@ -289,13 +289,13 @@ def git_tracked_files(root: Path, roots: Iterable[str]) -> list[Path]:
 def git_changed_files(root: Path) -> list[Path]:
     changed = _git_output(["git", "diff", "--name-only", "HEAD"], root)
     untracked = _git_output(["git", "ls-files", "--others", "--exclude-standard"], root)
-    names = [line.strip() for line in (changed + "\n" + untracked).splitlines() if line.strip()]
+    names = [_unquote_git_path(line.strip()) for line in (changed + "\n" + untracked).splitlines() if line.strip()]
     return [root / name for name in dict.fromkeys(names)]
 
 
 def git_staged_files(root: Path) -> list[Path]:
     output = _git_output(["git", "diff", "--cached", "--name-only", "--diff-filter=ACMRT"], root)
-    return [root / line.strip() for line in output.splitlines() if line.strip()]
+    return [root / _unquote_git_path(line.strip()) for line in output.splitlines() if line.strip()]
 
 
 def iter_files(paths: Iterable[Path], root: Path, suffixes: set[str], skip_parts: set[str]) -> list[Path]:
@@ -716,16 +716,18 @@ def _parse_diff_changed_lines(output: str) -> tuple[dict[str, set[int]], set[str
     new_files: set[str] = set()
     current_file: str | None = None
     pending_new_file = False
+    in_header = True
     new_line = 0
     for raw_line in output.splitlines():
         if raw_line.startswith("diff --git "):
             current_file = None
             pending_new_file = False
+            in_header = True
             continue
-        if raw_line.startswith("--- "):
+        if in_header and raw_line.startswith("--- "):
             pending_new_file = raw_line == "--- /dev/null"
             continue
-        if raw_line.startswith("+++ "):
+        if in_header and raw_line.startswith("+++ "):
             target = _unquote_git_path(raw_line[4:])
             if target == "/dev/null":
                 current_file = None
@@ -742,6 +744,7 @@ def _parse_diff_changed_lines(output: str) -> tuple[dict[str, set[int]], set[str
         if raw_line.startswith("@@"):
             match = re.search(r"\+(\d+)(?:,(\d+))?", raw_line)
             if match:
+                in_header = False
                 start = int(match.group(1))
                 span = int(match.group(2)) if match.group(2) is not None else 1
                 if span == 0 and current_file is not None:
@@ -749,12 +752,12 @@ def _parse_diff_changed_lines(output: str) -> tuple[dict[str, set[int]], set[str
                     changed.setdefault(current_file, set()).update({max(1, start), start + 1})
                 new_line = start + (1 if span == 0 else 0)
             continue
-        if current_file is None:
+        if current_file is None or in_header:
             continue
-        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+        if raw_line.startswith("+"):
             changed.setdefault(current_file, set()).add(new_line)
             new_line += 1
-        elif raw_line.startswith("-") and not raw_line.startswith("---"):
+        elif raw_line.startswith("-"):
             continue
         else:
             new_line += 1

@@ -953,13 +953,14 @@ def test_legacy_six_rule_parity_covers_chinese_fallback_and_case_insensitive_pat
     cfg.write_text(
         'token: "abcdefgh"\n'
         'path: "\\\\wsl$\\Ubuntu\\data"\n'
-        'mode: "# 降级到日频"\n',
+        'mode: "# 降级到日频"\n'
+        "except Exception:\n    return [];\n",
         encoding="utf-8",
     )
     py_ids = {f.rule_id for f in scanner.scan_files([src], rules=rules, root=tmp_path)}
     cfg_ids = {f.rule_id for f in scanner.scan_files([cfg], rules=rules, root=tmp_path)}
     assert {"ARCH-WSL-001", "CONFIG-HARDCODE-001", "TRADING-FALLBACK-001", "ERR-FALLBACK-001"} <= py_ids
-    assert {"ARCH-WSL-001", "CONFIG-HARDCODE-001", "TRADING-FALLBACK-001"} <= cfg_ids
+    assert {"ARCH-WSL-001", "CONFIG-HARDCODE-001", "TRADING-FALLBACK-001", "ERR-FALLBACK-001"} <= cfg_ids
 
 
 def test_diff_base_legacy_and_content_baselines_block_replacement_and_duplicates(tmp_path: Path, monkeypatch) -> None:
@@ -1024,15 +1025,17 @@ def test_diff_base_handles_unicode_quoted_paths_empty_additions_and_pure_renames
     import subprocess
 
     scanner = _load_module()
-    # Direct parser check: quoted UTF-8 path following an ASCII file must not drop or bleed hunks.
+    # Direct parser check: quoted UTF-8 path after ASCII file + added line starting with "++ " ("+++ x").
     diff_text = (
-        "diff --git a/backend/a.py b/backend/a.py\n--- a/backend/a.py\n+++ b/backend/a.py\n@@ -1,0 +2,1 @@\n+x = 1\n"
+        "diff --git a/backend/a.py b/backend/a.py\n--- a/backend/a.py\n+++ b/backend/a.py\n"
+        "@@ -1,0 +2,2 @@\n+++ x\n+y = 1\n"
         'diff --git "a/backend/\\347\\255\\226\\347\\225\\245.py" "b/backend/\\347\\255\\226\\347\\225\\245.py"\n'
         '--- /dev/null\n+++ "b/backend/\\347\\255\\226\\347\\225\\245.py"\n@@ -0,0 +1,1 @@\n+token = "abcdefgh"\n'
     )
     changed, new_files = scanner._parse_diff_changed_lines(diff_text)
-    assert changed == {"backend/a.py": {2}, "backend/策略.py": {1}}
+    assert changed == {"backend/a.py": {2, 3}, "backend/策略.py": {1}}
     assert new_files == {"backend/策略.py"}
+    assert scanner._unquote_git_path('"backend/\\347\\255\\226\\347\\225\\245.py"') == "backend/策略.py"
 
     def git(*args: str) -> str:
         return subprocess.check_output(["git", *args], cwd=tmp_path, text=True, encoding="utf-8")
