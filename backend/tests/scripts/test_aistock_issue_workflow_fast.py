@@ -2714,3 +2714,189 @@ def test_merge_finalizer_stops_before_close_sync_when_client_publish_blocks(monk
 
     assert payload["workflow_gate"] == "blocked"
     assert payload["blocking"] == ["client publish failed"]
+
+
+def test_merge_finalizer_in_source_pr_closed_bug_is_noop_with_zero_prs(monkeypatch: pytest.MonkeyPatch) -> None:
+    record = {"bug_id": "BUG-199", "status": "fixed", "closed_in_source_pr": True, "github_issue_number": 199}
+    assert workflow._bug_record_matches_close_sync(
+        record, source_pr_url="https://github.example/pull/199", merge_commit="a" * 40, allow_source_pr_direct_close=True,
+    )
+    assert not workflow._bug_record_matches_close_sync(
+        {**record, "pr_url": "https://github.example/pull/200"},
+        source_pr_url="https://github.example/pull/199", merge_commit="a" * 40, allow_source_pr_direct_close=True,
+    )
+    for name, value in {
+        "_publish_changed_clients_after_merge": lambda **kw: {"workflow_gate": "ready"},
+        "_close_sync_is_complete": lambda **kw: {
+            "workflow_gate": "already_close_synced", "bug_id": "BUG-199",
+            "snapshot_source": "origin_main_ref", "merge_commit": "a" * 40,
+        },
+        "find_bug_record": lambda **kw: (record, Path("BUG-199.json")),
+        "_sync_closed_issue_status_labels": lambda *a, **kw: {"ok": True, "verified": True},
+        "build_close_sync_plan": lambda **kw: pytest.fail("close-sync plan should not run"),
+        "_maybe_commit_and_pr_close_sync": lambda **kw: pytest.fail("close-sync PR should not be created"),
+        "_write_state": lambda *a, **kw: None,
+        "build_postmortem_plan": lambda **kw: {"workflow_gate": "skipped"},
+    }.items():
+        monkeypatch.setattr(workflow, name, value)
+    payload = workflow.build_merge_finalizer_plan(
+        bug_id="BUG-199", source_pr_url="https://github.example/pull/199",
+        source_branch=None, source_worktree=None, validation_evidence=["pytest -> passed"],
+        apply=True, source_pr_check={"pr": {"mergeCommit": {"oid": "a" * 40}}},
+    )
+    assert payload["workflow_gate"] == "close_sync_persisted"
+    assert payload["close_sync_commit"]["workflow_gate"] == "noop"
+    assert payload["close_sync_pr_merge"]["workflow_gate"] == "noop"
+    assert payload["close_sync_worktrees_created"] == 0 and payload["close_sync_prs_created"] == 0
+
+
+@pytest.mark.parametrize("legacy,runtime_pending", [(False, False), (False, True), (True, False)])
+def test_merge_finalizer_retires_standalone_close_sync_pr_by_default(
+    monkeypatch: pytest.MonkeyPatch, legacy: bool, runtime_pending: bool,
+) -> None:
+    calls: dict[str, Any] = {}
+    def fake_close_sync(**kwargs: Any) -> dict[str, Any]:
+        calls["close_sync_kwargs"] = kwargs
+        return {
+            "workflow_gate": "fixed_source_pending_user_restart" if runtime_pending else "close_synced",
+            "registry_worktree_plan": {"created": bool(kwargs.get("create_registry_worktree"))},
+        }
+    def fake_commit_pr(**kwargs: Any) -> dict[str, Any]:
+        if not legacy:
+            pytest.fail("default merge-finalizer must not create standalone close-sync PR")
+        return {"workflow_gate": "pr_opened", "pr_url": "https://github.example/pull/200", "worktree_created": True}
+    for name, value in {
+        "_publish_changed_clients_after_merge": lambda **kw: {"workflow_gate": "ready"},
+        "_close_sync_is_complete": lambda **kw: None,
+        "_close_sync_pr_in_progress_marker": lambda **kw: None,
+        "build_close_sync_plan": fake_close_sync,
+        "_persist_source_merge_receipt_for_close_sync": lambda plan, **kw: plan,
+        "_maybe_commit_and_pr_close_sync": fake_commit_pr,
+        "_merge_close_sync_pr_if_ready": lambda **kw: {"workflow_gate": "merged"},
+        "_write_state": lambda *a, **kw: None,
+        "build_postmortem_plan": lambda **kw: {"workflow_gate": "skipped"},
+    }.items():
+        monkeypatch.setattr(workflow, name, value)
+    payload = workflow.build_merge_finalizer_plan(
+        bug_id="BUG-199", source_pr_url="https://github.example/pull/199",
+        source_branch=None, source_worktree=None, validation_evidence=["pytest -> passed"],
+        legacy_close_sync_pr=legacy, apply=True,
+        source_pr_check={"pr": {"mergeCommit": {"oid": "a" * 40}}},
+    )
+    assert calls["close_sync_kwargs"]["create_registry_worktree"] is legacy
+    if not legacy:
+        assert calls["close_sync_kwargs"]["persist_bug_json"] is False
+        assert payload["close_sync_worktrees_created"] == 0 and payload["close_sync_prs_created"] == 0
+        expected_commit = "pending_restart_verify" if runtime_pending else "direct_synced"
+        assert payload["close_sync_commit"]["workflow_gate"] == expected_commit
+        if runtime_pending:
+            assert payload["workflow_gate"] == "fixed_source_pending_user_restart"
+            assert "run_close_post_restart_batch" in payload["next_actions"]
+    else:
+        assert payload["close_sync_worktrees_created"] == 1 and payload["close_sync_prs_created"] == 1
+
+
+def test_post_restart_batch_closure_validates_receipts_and_clears_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(workflow, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(workflow, "_canonical_root", lambda: tmp_path)
+    for bug_id, pr_num in (("BUG-201", 201), ("BUG-202", 202)):
+        workflow._record_pending_restart_verify_entry(
+            bug_id=bug_id, source_pr_url=f"https://github.example/pull/{pr_num}", merge_commit="a" * 40,
+            target_id="backend-main", operator_runbook_ref="docs/runbook.md",
+            validation_evidence=["pytest -> passed"], production_gates={"production_ddl_gate": "noop"},
+            root=tmp_path,
+        )
+    monkeypatch.setattr(
+        workflow, "find_bug_record",
+        lambda bug_id, issue_json=None: ({"bug_id": bug_id, "github_issue_number": int(bug_id.split("-")[1])}, tmp_path / f"{bug_id}.json"),
+    )
+    monkeypatch.setattr(workflow, "_merged_commit_changed_files", lambda commit: ["backend/main.py"])
+    monkeypatch.setattr(workflow, "build_runtime_contract", lambda **kw: {"target_id": "backend-main", "backend_restart_required": True, "blocking": []})
+    blocked = workflow.build_post_restart_batch_closure_plan(apply=True)
+    assert blocked["workflow_gate"] == "blocked"
+    assert len(workflow._load_pending_restart_ledger(tmp_path)["entries"]) == 2
+    receipts: dict[str, str] = {}
+    for bug_id in ("BUG-201", "BUG-202"):
+        rpath = tmp_path / f"{bug_id}-receipt.json"
+        rpath.write_text(json.dumps({"bug_id": bug_id, "post_restart_effective_gate": "passed"}), encoding="utf-8")
+        receipts[bug_id] = str(rpath)
+    monkeypatch.setattr(
+        workflow, "_validate_post_restart_receipt",
+        lambda ref, **kw: ({"bug_id": kw["canonical_bug_id"], "post_restart_effective_gate": "passed"}, Path(ref), []),
+    )
+    monkeypatch.setattr(workflow, "_post_restart_receipt_summary", lambda p, r: {"path": str(p), "gate": "passed"})
+    monkeypatch.setattr(workflow, "_sync_github_issue_after_close", lambda *a, **kw: {"status": "synced"})
+    monkeypatch.setattr(workflow, "_write_state", lambda *a, **kw: None)
+    monkeypatch.setattr(workflow, "_append_event", lambda *a, **kw: None)
+    closed = workflow.build_post_restart_batch_closure_plan(receipt_paths=receipts, apply=True)
+    assert closed["workflow_gate"] == "close_synced"
+    assert closed["closed_bug_ids"] == ["BUG-201", "BUG-202"]
+    assert closed["close_sync_worktrees_created"] == 0 and closed["close_sync_prs_created"] == 0
+    assert closed["ledger_remaining_count"] == 0
+
+
+def test_safe_cleanup_merged_source_worktree_unlinks_reparse_before_remove(
+    cli_task_worktree, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base, task, git = cli_task_worktree
+    monkeypatch.setattr(workflow, "_canonical_root", lambda: base)
+    monkeypatch.setattr(workflow, "_default_worktree_root", lambda: tmp_path / "worktrees")
+    monkeypatch.setattr(workflow, "_worktree_active_process_profile", lambda p: {"scan_status": "complete", "reference_count": 0, "references": []})
+    target_nm = tmp_path / "shared_node_modules"
+    target_nm.mkdir()
+    sentinel = target_nm / "keep.txt"
+    sentinel.write_text("preserve", encoding="utf-8")
+    fake_link = task / "frontend" / "node_modules"
+    fake_link.parent.mkdir(parents=True, exist_ok=True)
+    exclude = base / ".git" / "info" / "exclude"
+    exclude.write_text("frontend/node_modules\nfrontend/node_modules/\n", encoding="utf-8")
+    try:
+        fake_link.symlink_to(target_nm, target_is_directory=True)
+    except OSError:
+        fake_link.mkdir()
+        orig_reparse = workflow._is_reparse_or_symlink
+        monkeypatch.setattr(workflow, "_is_reparse_or_symlink", lambda p: p == fake_link or orig_reparse(p))
+    # Unmerged branch is blocked before any deletion.
+    unmerged = workflow.safe_cleanup_merged_source_worktree(
+        worktree_path=task, branch="bug/task-context", canonical_root=base, apply=False,
+    )
+    assert unmerged["workflow_gate"] == "blocked"
+    # Fast-forward origin/main to include task HEAD, then verify dirty blocks and clean succeeds.
+    task_head = git(task, "rev-parse", "HEAD")
+    git(base, "update-ref", "refs/remotes/origin/main", task_head)
+    dirty_file = task / "dirty.txt"
+    dirty_file.write_text("dirty", encoding="utf-8")
+    dirty_plan = workflow.safe_cleanup_merged_source_worktree(
+        worktree_path=task, branch="bug/task-context", merge_commit=task_head, canonical_root=base, apply=False,
+    )
+    assert dirty_plan["workflow_gate"] == "blocked"
+    dirty_file.unlink()
+    order: list[str] = []
+    orig_unlink = workflow._unlink_worktree_reparse_points
+    orig_run = workflow._run_command
+    def track_unlink(path: Path, **kw: Any) -> dict[str, Any]:
+        res = orig_unlink(path, **kw)
+        if not kw.get("dry_run"):
+            order.append("unlink_reparse")
+        return res
+    def track_run(args: list[str], **kw: Any) -> dict[str, Any]:
+        if args[:3] == ["git", "worktree", "remove"]:
+            order.append("git_worktree_remove")
+        return orig_run(args, **kw)
+    monkeypatch.setattr(workflow, "_unlink_worktree_reparse_points", track_unlink)
+    monkeypatch.setattr(workflow, "_run_command", track_run)
+    done = workflow.safe_cleanup_merged_source_worktree(
+        worktree_path=task, branch="bug/task-context", merge_commit=task_head, canonical_root=base, apply=True,
+    )
+    assert done["workflow_gate"] == "cleanup_done"
+    assert done["worktree_removed"] is True and done["branch_deleted"] is True
+    assert done["unlinked_reparse_points"] == ["frontend/node_modules"]
+    assert order == ["unlink_reparse", "git_worktree_remove"]
+    assert sentinel.read_text(encoding="utf-8") == "preserve"
+    # Protected canonical root is always refused.
+    refused = workflow.safe_cleanup_merged_source_worktree(
+        worktree_path=base, branch="main", canonical_root=base, apply=False,
+    )
+    assert refused["workflow_gate"] == "blocked"
