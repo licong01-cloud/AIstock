@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import hashlib
 import json
@@ -117,6 +117,10 @@ class BaseRuleContractV1(BaseModel):
                 "account_feedback_delay_sec": self.account_feedback_delay_sec,
             }
         )
+
+    def min_receipt_confirmed_at(self, *, bar_start: datetime, visible_at: datetime) -> datetime:
+        """Return the plan's immutable minimum receipt confirmation timestamp for a fill."""
+        return max(visible_at, bar_start + timedelta(seconds=self.account_feedback_delay_sec))
 
 
 class OperatorConfigV1(BaseModel):

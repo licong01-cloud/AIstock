@@ -19,8 +19,11 @@ Key invariants enforced strictly:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+import hashlib
+import hmac
+import secrets
 from typing import Mapping, Sequence
 
 from backend.execution_algos.base_algo import OrderState
@@ -34,6 +37,35 @@ from .security_identity import TradeDateSecurityRegistry, validate_canonical_sec
 
 
 _CENT = Decimal("0.01")
+_EXEMPTION_SECRET = secrets.token_bytes(32)
+
+
+def _compute_exemption_proof(order: MatcherOrder, *, source: str) -> str:
+    msg = (
+        f"{source}|{order.order_id}|{order.parent_order_id}|{order.symbol}|{order.side.value}|"
+        f"{order.original_qty}|{order.filled_qty}|{order.remaining_qty}|"
+        f"{order.competing_reconciled_deduction_qty}"
+    ).encode("utf-8")
+    return f"{source}:{hmac.new(_EXEMPTION_SECRET, msg, hashlib.sha256).hexdigest()}"
+
+
+def stamp_order_exemption_proof(order: MatcherOrder, *, source: str) -> None:
+    """Bind a board-lot partial/recovery/reconciliation exemption to verified internal state."""
+    if source not in {"partial_fill", "checkpoint_restore", "early_board_reconciled"}:
+        raise ValueError(f"invalid exemption proof source: {source!r}")
+    order._exemption_proof = _compute_exemption_proof(order, source=source)
+
+
+def verify_order_exemption_proof(order: MatcherOrder) -> bool:
+    """Return True iff the order carries an untampered internal exemption proof for its exact state."""
+    proof = order._exemption_proof
+    if not isinstance(proof, str) or ":" not in proof:
+        return False
+    source, _ = proof.split(":", 1)
+    if source not in {"partial_fill", "checkpoint_restore", "early_board_reconciled"}:
+        return False
+    expected = _compute_exemption_proof(order, source=source)
+    return hmac.compare_digest(proof, expected)
 
 
 def validate_declared_order_qty(
@@ -94,6 +126,7 @@ class MatcherOrder:
     unreconciled_competing_blocks_order: bool = False
     competing_reconciled_deduction_qty: int = 0
     terminal_cutoff_time: time = time(14, 57, 0)
+    _exemption_proof: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.original_qty <= 0:
@@ -202,19 +235,60 @@ class SharedMinuteCapacityMatcher:
         self._amount_cap_ratio = amount_cap_ratio
         self._account_feedback_delay_sec = account_feedback_delay_sec
 
-    def admit_new_order(self, order: MatcherOrder, *, held_qty: int = 0) -> None:
-        """Validate fresh declared order against canonical exchange & board-lot rules at admission.
+    @property
+    def account_feedback_delay_sec(self) -> int:
+        return self._account_feedback_delay_sec
 
-        Valid partial-fill remainders (filled_qty > 0 or recovered orders) are NEVER re-rounded.
-        """
-        if order.is_recovered_order or order.filled_qty > 0 or order.competing_reconciled_deduction_qty > 0:
+    @staticmethod
+    def _validate_order_lot_admission(order: MatcherOrder, *, held_qty: int = 0) -> None:
+        """Enforce board-lot rules strictly; exemptions require verified internal proof."""
+        if order.remaining_qty == 0:
+            return
+        has_verified_proof = verify_order_exemption_proof(order)
+
+        if order.side == OrderSide.BUY:
+            # A BUY declaration's original_qty MUST always satisfy board-lot rules;
+            # caller-supplied flags (is_recovered_order, filled_qty, competing_deduction)
+            # can NEVER exempt an invalid original BUY quantity.
+            validate_declared_order_qty(
+                symbol=order.symbol,
+                side=order.side,
+                qty=order.original_qty,
+                held_qty=0,
+            )
+            if order.remaining_qty != order.original_qty:
+                try:
+                    validate_declared_order_qty(
+                        symbol=order.symbol,
+                        side=order.side,
+                        qty=order.remaining_qty,
+                        held_qty=0,
+                    )
+                except ValueError as exc:
+                    if not has_verified_proof:
+                        raise ValueError(
+                            f"UNVERIFIED_LOT_EXEMPTION: order {order.order_id!r} remaining_qty="
+                            f"{order.remaining_qty} lacks verified prior-fill/recovery/reconciliation proof"
+                        ) from exc
+            return
+
+        # SELL orders: valid board lot, full residual of held_qty, or verified partial/recovery/reconciled proof.
+        if has_verified_proof:
             return
         validate_declared_order_qty(
             symbol=order.symbol,
             side=order.side,
-            qty=order.original_qty,
+            qty=order.remaining_qty,
             held_qty=held_qty,
         )
+
+    def admit_new_order(self, order: MatcherOrder, *, held_qty: int = 0) -> None:
+        """Validate declared order against canonical exchange & board-lot rules at admission.
+
+        Valid partial-fill remainders and restored orders carrying verified internal proofs
+        are NEVER re-rounded; caller-forged exemption flags on fresh orders are rejected.
+        """
+        self._validate_order_lot_admission(order, held_qty=held_qty)
 
     def match_minute(
         self,
@@ -224,6 +298,8 @@ class SharedMinuteCapacityMatcher:
         capacity_pool: AccountMinuteCapacityPool,
         entry_point: str = "full_pool",
         provided_day_bars: Sequence[ObservedMinuteBar] | None = None,
+        min_feedback_delay_sec: int | None = None,
+        held_qty_by_symbol: Mapping[str, int] | None = None,
     ) -> list[MatchOutcome]:
         """Match active orders for ONE account on ONE minute bar."""
         canonical = validate_canonical_security_id(
@@ -270,19 +346,10 @@ class SharedMinuteCapacityMatcher:
             if order.account_id != capacity_pool.account_id:
                 raise ValueError("cross-account capacity pool contention is forbidden")
 
-            # Enforce board-lot validation on fresh BUY declarations at match admission too
-            if (
-                order.side == OrderSide.BUY
-                and not order.is_recovered_order
-                and order.filled_qty == 0
-                and order.competing_reconciled_deduction_qty == 0
-            ):
-                validate_declared_order_qty(
-                    symbol=canonical,
-                    side=order.side,
-                    qty=order.original_qty,
-                    held_qty=0,
-                )
+            # Enforce board-lot admission on BOTH BUY and SELL orders in direct match_minute too;
+            # exemptions are granted ONLY for verified prior-fill/recovery/reconciliation state.
+            held_qty = int(held_qty_by_symbol.get(canonical, 0)) if held_qty_by_symbol is not None else 0
+            self._validate_order_lot_admission(order, held_qty=held_qty)
 
             if order.remaining_qty == 0:
                 outcomes.append(
@@ -490,12 +557,16 @@ class SharedMinuteCapacityMatcher:
             # Preserve exact integer filled_qty and exact remainder with ZERO re-rounding!
             order.filled_qty += fill_qty
             order.remaining_qty -= fill_qty
+            if order.remaining_qty > 0:
+                stamp_order_exemption_proof(order, source="partial_fill")
 
-            from datetime import timedelta
-
+            effective_delay_sec = max(
+                self._account_feedback_delay_sec,
+                int(min_feedback_delay_sec) if min_feedback_delay_sec is not None else 0,
+            )
             confirmed_at = max(
                 minute_bar.visible_at,
-                minute_bar.bar_start + timedelta(seconds=self._account_feedback_delay_sec),
+                minute_bar.bar_start + timedelta(seconds=effective_delay_sec),
             )
 
             outcomes.append(

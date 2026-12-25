@@ -109,3 +109,48 @@ def test_declared_lot_size_vs_partial_fill_remainder_and_same_fixture_twap_vs_ma
     m_outcomes = m02.match_order_across_bars(order=m_order, day_bars=bars)
     assert twap_filled == 600 and sum(o.filled_qty for o in m_outcomes) == 600
     assert len([o for o in m_outcomes if o.filled_qty > 0]) == 2
+
+
+def test_p1_2_matcher_rejects_forged_exemption_flags_and_enforces_min_feedback_delay_floor() -> None:
+    """P1-2: Caller-forged recovery/prior-fill/reconciled flags cannot bypass board-lot admission; partial fill remainder & delay floor honored."""
+    from datetime import timedelta
+
+    reg = make_registry()
+    matcher = SharedMinuteCapacityMatcher(registry=reg, account_feedback_delay_sec=65)
+    bar = make_bar(TRADE_DAY, 14, 31, low="10.00", high="10.40", close="10.20", volume=50_000, amount="510000.00", receipt_offset_sec=0)
+    bar2 = make_bar(TRADE_DAY, 14, 32, low="10.00", high="10.40", close="10.20", volume=100_000, amount="1020000.00", receipt_offset_sec=0)
+    t_eff = datetime(2026, 5, 11, 14, 30, 10, tzinfo=CST)
+
+    # Forged flags on odd-lot BUY / SELL rejected in BOTH admit_new_order and direct match_minute!
+    forged_cases = [
+        make_order("f_rec_buy", qty=150, limit_price="10.25", effective_at=t_eff, is_recovered=True),
+        make_order("f_ded_buy", qty=200, remaining_qty=150, limit_price="10.25", effective_at=t_eff, competing_deduction=50),
+        make_order("f_rec_sell", side=OrderSide.SELL, qty=150, limit_price="10.15", effective_at=t_eff, is_recovered=True),
+    ]
+    for bad in forged_cases:
+        with pytest.raises(ValueError, match="violates board-lot rule|UNVERIFIED_LOT_EXEMPTION"):
+            matcher.admit_new_order(bad, held_qty=0)
+        with pytest.raises(ValueError, match="violates board-lot rule|UNVERIFIED_LOT_EXEMPTION"):
+            matcher.match_minute(
+                minute_bar=bar, active_orders=[bad],
+                capacity_pool=AccountMinuteCapacityPool.from_bar(account_id="ACC_02", bar=bar),
+            )
+
+    # Legitimate partial fill (1000 -> 500 filled, 500 remaining, or 1000 -> 454 filled, 546 remaining) stamps verified proof & succeeds next minute
+    b_cap = make_bar(TRADE_DAY, 14, 31, low="10.00", high="10.40", close="10.20", volume=45_400, amount="463080.00", receipt_offset_sec=0)
+    legit = make_order("legit_1000", qty=1000, limit_price="10.25", effective_at=t_eff)
+    r1 = matcher.match_minute(
+        minute_bar=b_cap, active_orders=[legit],
+        capacity_pool=AccountMinuteCapacityPool.from_bar(account_id="ACC_02", bar=b_cap),
+        min_feedback_delay_sec=120,
+    )
+    assert r1[0].filled_qty == 454 and legit.remaining_qty == 546
+    assert r1[0].receipt_confirmed_at == b_cap.bar_start + timedelta(seconds=120)
+
+    r2 = matcher.match_minute(
+        minute_bar=bar2, active_orders=[legit],
+        capacity_pool=AccountMinuteCapacityPool.from_bar(account_id="ACC_02", bar=bar2),
+        min_feedback_delay_sec=120,
+    )
+    assert r2[0].filled_qty == 546 and legit.remaining_qty == 0
+    assert r2[0].receipt_confirmed_at == bar2.bar_start + timedelta(seconds=120)

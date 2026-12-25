@@ -85,6 +85,17 @@ class EarlyBoardIntentTracker:
         # REMAINDER_READY_FOR_NORMAL_WINDOW
         return max(0, self.original_qty - self.verified_filled_qty - self.active_inflight_qty)
 
+    def cap_replacement_qty(self, requested_qty: int) -> tuple[int, int]:
+        """Cap a replacement/normal-window order quantity to safely re-orderable remainder.
+
+        Returns ``(allowed_qty, deducted_qty)``. Strictly ``(0, requested_qty)`` whenever
+        the intent is active, reconciling, unreconciled, or fully filled.
+        """
+        if requested_qty <= 0:
+            return 0, 0
+        allowed = min(requested_qty, self.re_orderable_qty)
+        return allowed, requested_qty - allowed
+
     def observe_touch_and_recheck(
         self,
         *,
