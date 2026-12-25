@@ -5,40 +5,31 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from datetime import date, datetime, timedelta
-from decimal import Decimal
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from .contracts import CHINA, Calendar, DayFacts, MarketView, MinuteBar, Plan, digest, sessions, utc
+from backend.data_service.tdx_minute_bars import normalize_tdx_minute_bars
+
+from .contracts import Calendar, DayFacts, MarketView, MinuteBar, Plan, digest, utc
 
 
 def normalize_tdx_bars(rows: list[dict], *, trade_date: date, received_at: datetime) -> tuple[MinuteBar, ...]:
     """The shared TDX adapter already converts prices to CNY, but volume to hands."""
-    result = {}
-    for row in rows:
-        end = utc(row["time"])
-        start = end - timedelta(minutes=1)
-        if end.astimezone(CHINA).date() != trade_date:
-            raise ValueError("TDX_BAR_DATE_MISMATCH")
-        # Auction observations and the unfinished tail are explicitly outside v1.
-        if not any(left <= start < end <= right for left, right in sessions(trade_date)):
-            continue
-        if end > received_at - timedelta(seconds=5):
-            continue
-        hands = Decimal(str(row["volume"]))
-        shares = Decimal(str(row["volume_shares"])) if "volume_shares" in row else hands * 100
-        if "volume_shares" in row and shares // 100 != hands:
-            raise ValueError("TDX_VOLUME_UNITS_MISMATCH")
-        bar = MinuteBar(start=start, end=end, received_at=received_at,
-                        **{k: str(row[k]) for k in ("open", "high", "low", "close")},
-                        volume_shares=shares,
-                        amount_cny=str(row["amount"]) if row.get("amount") is not None else None)
-        key = end.isoformat()
-        if key in result and result[key].content_sha256() != bar.content_sha256():
-            raise ValueError("TDX_DUPLICATE_BAR_CONFLICT")
-        result[key] = bar
-    return tuple(result[k] for k in sorted(result))
+    return tuple(
+        MinuteBar(
+            start=bar.start,
+            end=bar.end,
+            open=bar.open,
+            high=bar.high,
+            low=bar.low,
+            close=bar.close,
+            volume_shares=bar.volume_shares,
+            amount_cny=bar.amount_cny,
+            received_at=bar.received_at,
+        )
+        for bar in normalize_tdx_minute_bars(rows, trade_date=trade_date, received_at=received_at)
+    )
 
 
 class LiveInputs:

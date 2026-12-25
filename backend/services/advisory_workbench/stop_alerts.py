@@ -8,8 +8,7 @@ from threading import Lock
 from requests import RequestException
 
 from backend.data_service.tdx_adapter import fetch_minute_kline_tdx
-from backend.services.position_timing.intraday.contracts import CHINA, sessions, utc
-from backend.services.position_timing.intraday.inputs import normalize_tdx_bars
+from backend.data_service.tdx_minute_bars import CHINA, normalize_tdx_minute_bars, sessions, utc
 
 from .projection import WorkbenchError, daily_projection, identity
 from .repository import ReadRepository, VERSION_COLUMNS
@@ -49,7 +48,7 @@ def minute_stop(rows, *, day, cutoff, received_at, entry_price, stop_bps, after=
     if not ends:
         return _pending("NO_CLOSED_MINUTES")
     bars = [
-        bar for bar in normalize_tdx_bars(rows, trade_date=day, received_at=received_at)
+        bar for bar in normalize_tdx_minute_bars(rows, trade_date=day, received_at=received_at)
         if bar.end in ends
     ]
     seen = {bar.end for bar in bars}

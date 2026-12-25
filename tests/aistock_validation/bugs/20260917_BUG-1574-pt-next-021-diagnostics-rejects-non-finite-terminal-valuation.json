@@ -8,7 +8,7 @@
   ],
   "assigned_agent": null,
   "bug_id": "BUG-1574",
-  "closed_at": null,
+  "closed_at": "2026-09-18T11:33:44Z",
   "closure_requirements": [
     "Fix the observed behavior.",
     "Run required verification plans.",
@@ -22,6 +22,12 @@
       "actor": "issue_flow",
       "note": "Promoted from IC-20260917-3f4af906ae75",
       "timestamp": "2026-09-17T18:52:47.246236Z"
+    },
+    {
+      "action": "sync_closed_github_issue",
+      "actor": "ops_cleanup_20261225",
+      "note": "Synced stale local BUG-1574 JSON status with already-closed GitHub Issue #4913 (merged PR #4930, commit c4b626e0a5c6ad285d6befea8cdb6fbabe9ce7c0).",
+      "timestamp": "2026-12-24T21:04:16.446515Z"
     }
   ],
   "evidence_uris": [
@@ -93,9 +99,9 @@
     ]
   },
   "first_seen_at": "2026-09-17T18:52:47.246267Z",
-  "fix_branch": null,
-  "fix_commit": null,
-  "fixed_at": null,
+  "fix_branch": "feature/pt-next-021-r7-wsl-parallel-20260918",
+  "fix_commit": "c4b626e0a5c6ad285d6befea8cdb6fbabe9ce7c0",
+  "fixed_at": "2026-09-18T11:33:43Z",
   "github_issue_number": 4913,
   "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/4913",
   "last_seen_at": "2026-09-17T18:52:47.246267Z",
@@ -103,6 +109,7 @@
   "non_goals": [
     "Do not start, stop, or restart any user backend without explicit per-target approval."
   ],
+  "pr_url": "https://github.com/licong01-cloud/AIstock/pull/4930",
   "production_backend_dependency_gate": "noop",
   "production_ddl_gate": "noop",
   "production_frontend_dependency_gate": "noop",
@@ -129,7 +136,7 @@
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P1",
-  "status": "open",
+  "status": "closed",
   "suspected_modules": [
     "position_timing"
   ],

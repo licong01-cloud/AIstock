@@ -28,7 +28,8 @@ ROSTER = [dict(program_id='p1', program_name='LSTM', list_version_id='l1', bindi
 def isolated(monkeypatch):
     import requests
     monkeypatch.setattr(requests.sessions.Session, 'request', lambda *a, **k: pytest.fail('network forbidden'))
-    for k in ('ENABLED', 'DETAILS_ENABLED', 'APP_ID', 'APP_SECRET', 'CHAT_ID', 'WEBHOOK_URL'):
+    for k in ('ENABLED', 'DETAILS_ENABLED', 'APP_ID', 'APP_SECRET', 'CHAT_ID', 'WEBHOOK_URL',
+              'PACKAGE_IDS', 'FIRST_SEND_AT'):
         monkeypatch.delenv('AISTOCK_ADVISORY_FEISHU_' + k, raising=False)
 
 

@@ -25,9 +25,43 @@ def put(path, value):
     return ref(path)
 
 
+@pytest.fixture(scope="module")
+def continuation_parent(tmp_path_factory):
+    # The parent study is digest-bound read-only input. Building it once per
+    # module keeps full 13-account native semantics while avoiding 15 identical
+    # multi-day replays; patches are re-applied per test by `continuation` so
+    # tests that do not request `continuation` observe unpatched module state.
+    root = tmp_path_factory.mktemp("period-continuation-parent")
+    with pytest.MonkeyPatch.context() as parent_patches:
+        built = build_continuation_input(root, parent_patches)
+        patches = (
+            (StrategyPackageManifest, "model_validate", StrategyPackageManifest.model_validate),
+            (campaign, "CandidateReader", campaign.CandidateReader),
+            (dual, "CandidateReader", dual.CandidateReader),
+            (dual, "native_backend_for", dual.native_backend_for),
+            (period, "CandidateReader", period.CandidateReader),
+            (period, "_source_declarations", period._source_declarations),
+        )
+    return built, patches
+
+
 @pytest.fixture
-def continuation(tmp_path, monkeypatch):
-    return build_continuation_input(tmp_path, monkeypatch)
+def continuation(continuation_parent, tmp_path, monkeypatch):
+    parent, patches = continuation_parent
+    for target, attr, value in patches:
+        monkeypatch.setattr(target, attr, value)
+    handoff = deepcopy(parent["handoff"])
+    handoff_ref = FileRef.model_validate(put(tmp_path / "handoff.json", handoff))
+    return {
+        **parent,
+        "handoff": handoff,
+        "handoff_ref": handoff_ref,
+        "kwargs": {
+            **parent["kwargs"],
+            "handoff_ref": handoff_ref,
+            "output_root": tmp_path / "prepared",
+        },
+    }
 
 
 def build_continuation_input(output_root, monkeypatch):
@@ -257,7 +291,7 @@ def test_full_13_opening_authority_is_not_new_money_or_account_replay(continuati
         ("symbols", "SYMBOL_POPULATION"),
     ],
 )
-def test_invalid_population_and_identity_publish_nothing(continuation, fault, reason):
+def test_invalid_population_and_identity_publish_nothing(continuation, tmp_path, fault, reason):
     h = deepcopy(continuation["handoff"])
     if fault == "duplicate":
         h["native_projections"].append(h["native_projections"][0])
@@ -271,7 +305,7 @@ def test_invalid_population_and_identity_publish_nothing(continuation, fault, re
         h["prior_held_symbols"] = []
     kwargs = {
         **continuation["kwargs"],
-        "handoff_ref": FileRef.model_validate(put(continuation["root"] / ("invalid_" + fault + ".json"), h)),
+        "handoff_ref": FileRef.model_validate(put(tmp_path / ("invalid_" + fault + ".json"), h)),
     }
     with pytest.raises(ValueError, match=reason):
         period.prepare_period(**kwargs)
@@ -280,10 +314,14 @@ def test_invalid_population_and_identity_publish_nothing(continuation, fault, re
 
 def test_corrupt_parent_journal_is_rejected(continuation):
     path = Path(continuation["handoff"]["prior_endpoints"][0]["account_receipt"]["path"])
-    path.write_bytes(path.read_bytes() + b" ")
-    with pytest.raises(IntradayError, match="IDENTITY_MISMATCH"):
-        period.prepare_period(**continuation["kwargs"])
-    assert not continuation["kwargs"]["output_root"].exists()
+    original = path.read_bytes()
+    try:
+        path.write_bytes(original + b" ")
+        with pytest.raises(IntradayError, match="IDENTITY_MISMATCH"):
+            period.prepare_period(**continuation["kwargs"])
+        assert not continuation["kwargs"]["output_root"].exists()
+    finally:
+        path.write_bytes(original)
 
 
 def test_market_unavailability_preserves_population_and_blocked_status(continuation, monkeypatch):
@@ -437,7 +475,7 @@ def test_historical_real_price_change_is_a_blocker(continuation, monkeypatch):
     assert {b["reason"] for b in pf["blockers"]} == {"PARENT_OPENING_VALUATION_INPUT_CHANGED"}
 
 
-def test_parent_endpoint_cash_and_nav_cannot_be_invented(continuation):
+def test_parent_endpoint_cash_and_nav_cannot_be_invented(continuation, tmp_path):
     parent = period._parent(continuation["handoff"])
     endpoint = continuation["handoff"]["prior_endpoints"][0]
     profile = next(
@@ -448,7 +486,7 @@ def test_parent_endpoint_cash_and_nav_cannot_be_invented(continuation):
     for field, value in (("cash_cny", "10000000.00"), ("terminal_nav_cny", "999999999.99")):
         day = read_json(Path(endpoint["day"]["path"]))
         day[field] = value
-        changed_ref = put(continuation["root"] / ("invented_" + field + ".json"), day)
+        changed_ref = put(tmp_path / ("invented_" + field + ".json"), day)
         changed_endpoint = {**endpoint, "day": changed_ref}
         changed = deepcopy(parent)
         account = next(a for a in changed["results"]["accounts"] if a["account_id"] == endpoint["account_id"])

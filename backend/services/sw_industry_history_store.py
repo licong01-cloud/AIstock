@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 from datetime import date, datetime
+from typing import Any, Mapping
 
 import psycopg2.extras as pgx
 
@@ -57,19 +58,7 @@ def _key(row):
     return row["l2_code"], row["ts_code"], _day(row["in_date"])
 
 
-def prepare_member_refresh(existing, incoming, code):
-    """Validate a full Y+N refresh without inferring an end from absent rows.
-
-    Dated membership out_date is inclusive, as in the shared PIT SQL readers.
-    No returned/retained interval may overlap, including a same-day handoff.
-    """
-    from .data_integrity.stock_scope import filter_stock_rows
-
-    # The collector already applies this supported-market contract to incoming
-    # rows. Compare like with like; retained BSE/B-share history is not a
-    # provider omission and is never deleted or assigned an inferred end date.
-    existing = filter_stock_rows(existing)
-    incoming = filter_stock_rows(incoming)
+def _select_incoming_rows(incoming, code):
     selected = {}
     for row in incoming:
         if row.get("l2_code") != code:
@@ -92,9 +81,70 @@ def prepare_member_refresh(existing, incoming, code):
         if key in selected and canonical_bytes(selected[key]) != canonical_bytes(row):
             raise ValueError("SW provider returned conflicting revisions for one identity")
         selected[key] = dict(row)
+    return selected
+
+
+def _confirmed_delist_date(
+    delisted_stocks: Mapping[str, Mapping[str, Any]] | None,
+    symbol: str,
+    check_date: date,
+) -> date | None:
+    if not delisted_stocks:
+        return None
+    info = delisted_stocks.get(symbol)
+    if not isinstance(info, Mapping) or info.get("list_status") != "D":
+        return None
+    raw_delist = info.get("delist_date")
+    if not raw_delist:
+        return None
+    delist_day = _day(raw_delist)
+    return delist_day if delist_day < check_date else None
+
+
+def plan_member_refresh(
+    existing,
+    incoming,
+    code,
+    *,
+    delisted_stocks: Mapping[str, Mapping[str, Any]] | None = None,
+    as_of_date: date | str | None = None,
+):
+    """Validate a full Y+N refresh without inferring an end from absent rows.
+
+    Dated membership out_date is inclusive, as in the shared PIT SQL readers.
+    No returned/retained interval may overlap, including a same-day handoff.
+    An omitted active row is retained unchanged only when authoritative
+    stock_basic facts confirm list_status='D' and delist_date < as_of_date.
+    """
+    from .data_integrity.catalog import CN
+    from .data_integrity.stock_scope import filter_stock_rows
+
+    # The collector already applies this supported-market contract to incoming
+    # rows. Compare like with like; retained BSE/B-share history is not a
+    # provider omission and is never deleted or assigned an inferred end date.
+    existing = filter_stock_rows(existing)
+    incoming = filter_stock_rows(incoming)
+    selected = _select_incoming_rows(incoming, code)
+    check_date = _day(as_of_date) if as_of_date is not None else datetime.now(CN).date()
+    retained_omissions = []
     for old in existing:
         if not old.get("out_date") and _key(old) not in selected:
-            raise ValueError(f"SW unexplained active member omission: {old['ts_code']}/{code}")
+            delist_day = _confirmed_delist_date(delisted_stocks, old["ts_code"], check_date)
+            if delist_day is None:
+                raise ValueError(f"SW unexplained active member omission: {old['ts_code']}/{code}")
+            retained_omissions.append(
+                {
+                    "l1_code": old.get("l1_code"),
+                    "l2_code": old.get("l2_code"),
+                    "l3_code": old.get("l3_code"),
+                    "ts_code": old["ts_code"],
+                    "in_date": _day(old["in_date"]).isoformat(),
+                    "out_date": None,
+                    "is_new": old.get("is_new"),
+                    "list_status": "D",
+                    "delist_date": delist_day.isoformat(),
+                }
+            )
         candidate = selected.get(_key(old))
         if old.get("out_date") and candidate is not None and not candidate.get("out_date"):
             raise ValueError("SW ended history cannot be reopened by a daily refresh")
@@ -108,7 +158,61 @@ def prepare_member_refresh(existing, incoming, code):
         for previous, current in zip(rows, rows[1:]):
             if not previous.get("out_date") or _day(previous["out_date"]) >= _day(current["in_date"]):
                 raise ValueError("SW membership interval overlap after refresh")
-    return list(selected.values())
+    retained_omissions.sort(key=lambda r: (r["l2_code"], r["ts_code"], r["in_date"]))
+    return list(selected.values()), retained_omissions
+
+
+def prepare_member_refresh(existing, incoming, code):
+    accepted, _ = plan_member_refresh(existing, incoming, code)
+    return accepted
+
+
+def _load_confirmed_delisted_stocks(cur, symbols, check_date: date) -> dict[str, dict[str, Any]]:
+    if not symbols:
+        return {}
+    cur.execute(
+        """SELECT ts_code, list_status, delist_date
+           FROM market.stock_basic
+           WHERE ts_code = ANY(%s)
+             AND list_status = 'D'
+             AND delist_date IS NOT NULL
+             AND delist_date < %s""",
+        (list(symbols), check_date),
+    )
+    return {
+        ts_code: {"list_status": list_status, "delist_date": delist_date}
+        for ts_code, list_status, delist_date in cur.fetchall()
+    }
+
+
+def _omitted_delisted_retention_facts(retained, code):
+    facts = []
+    for item in retained:
+        facts.append(
+            source_fact(
+                "aistock:omitted_delisted_active_retained",
+                "SW2021",
+                {
+                    "l1_code": item["l1_code"],
+                    "l2_code": item["l2_code"],
+                    "l3_code": item["l3_code"],
+                    "ts_code": item["ts_code"],
+                    "in_date": item["in_date"],
+                    "out_date": None,
+                    "is_new": item["is_new"],
+                },
+                {
+                    "event": "omitted_delisted_active_retained",
+                    "l2_code": code,
+                    "ts_code": item["ts_code"],
+                    "list_status": item["list_status"],
+                    "delist_date": item["delist_date"],
+                    "authority": "market.stock_basic",
+                    "action": "retain_existing_projection_row",
+                },
+            )
+        )
+    return facts
 
 
 def append_source_facts(conn, facts):
@@ -209,7 +313,15 @@ def _sector_revision_rows(cur, old, accepted, code):
     return accepted
 
 
-def store_member_refresh(conn, rows, write_projection):
+def store_member_refresh(
+    conn,
+    rows,
+    write_projection,
+    *,
+    l2_code: str | None = None,
+    as_of_date: date | str | None = None,
+    retained_omissions: list[dict[str, Any]] | None = None,
+):
     """One local atomic transaction: source append then non-destructive upsert.
 
     A table lock serializes writers across industries: a stock can move between
@@ -217,17 +329,25 @@ def store_member_refresh(conn, rows, write_projection):
     No implicit schema creation or fallback if the operator migration is absent.
     Return the committed projection rows for the revision-bound provider scan.
     """
+    from .data_integrity.catalog import CN
     from .data_integrity.stock_scope import filter_stock_rows
 
+    raw_codes = {row.get("l2_code") for row in rows if isinstance(row, Mapping)}
     rows = filter_stock_rows(rows)
-    if not rows:
+    codes = {row.get("l2_code") for row in rows} or raw_codes
+    if l2_code is not None:
+        if codes and codes != {l2_code}:
+            raise ValueError("SW refresh requires exactly one requested L2")
+        code = l2_code
+    elif not codes:
         return 0, []
-    codes = {row.get("l2_code") for row in rows}
-    if len(codes) != 1:
+    elif len(codes) != 1:
         raise ValueError("SW refresh requires exactly one requested L2")
-    code = next(iter(codes))
+    else:
+        code = next(iter(codes))
     if not conn.autocommit:
         raise ValueError("SW refresh requires a standalone transaction")
+    check_date = _day(as_of_date) if as_of_date is not None else datetime.now(CN).date()
     conn.autocommit = False
     try:
         with conn.cursor() as cur:
@@ -236,19 +356,41 @@ def store_member_refresh(conn, rows, write_projection):
             columns = [col.name for col in cur.description]
             old = [dict(zip(columns, row)) for row in cur.fetchall()]
         normalized, resolution_facts = _resolve_observed_handoff(rows, code)
-        accepted = prepare_member_refresh(old, normalized, code)
+        selected = _select_incoming_rows(filter_stock_rows(normalized), code)
+        old_scoped = filter_stock_rows(old)
+        omitted_codes = sorted({
+            row["ts_code"]
+            for row in old_scoped
+            if not row.get("out_date") and _key(row) not in selected
+        })
+        delisted_stocks = {}
+        if omitted_codes:
+            with conn.cursor() as cur:
+                delisted_stocks = _load_confirmed_delisted_stocks(cur, omitted_codes, check_date)
+        accepted, retained = plan_member_refresh(
+            old,
+            normalized,
+            code,
+            delisted_stocks=delisted_stocks,
+            as_of_date=check_date,
+        )
+        if not accepted and old_scoped and len(retained) < len(old_scoped):
+            raise RuntimeError("SW history refresh returned no rows; local facts preserved")
         raw_facts = [
             source_fact("tushare:index_member_all", "SW2021", r, {"l2_code": code, "is_new": r["is_new"]})
             for r in rows
         ]
-        append_source_facts(conn, raw_facts + resolution_facts)
-        count = write_projection(accepted)
+        retention_facts = _omitted_delisted_retention_facts(retained, code)
+        append_source_facts(conn, raw_facts + resolution_facts + retention_facts)
+        count = write_projection(accepted) if accepted else 0
         from .sector_data_repair import mark_membership_revision
 
         with conn.cursor() as cur:
             revised = _sector_revision_rows(cur, old, accepted, code)
         mark_membership_revision(conn, old, revised)
         conn.commit()
+        if retained_omissions is not None and retained:
+            retained_omissions.extend(retained)
         return count, accepted
     except Exception:
         conn.rollback()

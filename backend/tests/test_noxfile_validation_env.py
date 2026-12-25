@@ -170,6 +170,51 @@ def test_simulation_full_matrix_shards_only_primary_roots_and_retains_tail_regre
     assert len(direct) == 2
 
 
+def test_qlib_data_backend_shards_mixed_file_and_directory_targets_only_in_nightly(tmp_path, monkeypatch):
+    monkeypatch.setattr(noxfile, "ROOT", tmp_path)
+    (tmp_path / "pkg").mkdir()
+    for rel in ("pkg/test_dir_a.py", "pkg/test_dir_b.py", "test_single_a.py", "test_single_b.py"):
+        (tmp_path / rel).write_text("# fixture\n", encoding="utf-8")
+    groups = noxfile._pytest_file_shards(
+        ("pkg", "test_single_a.py", "test_single_b.py", "test_single_a.py"), workers=2,
+    )
+    flattened = [path for group in groups for path in group]
+    assert sorted(flattened) == ["pkg/test_dir_a.py", "pkg/test_dir_b.py", "test_single_a.py", "test_single_b.py"]
+    assert len(flattened) == len(set(flattened))
+
+    monkeypatch.setattr(noxfile, "_env", lambda env: env)
+    monkeypatch.setattr(noxfile, "_direct_neighbor_pr_targets", lambda **_: None)
+    shards = []
+    monkeypatch.setattr(noxfile, "_run_nightly_pytest_shards", lambda *args, **kwargs: shards.append((args, kwargs)) or True)
+    class Session:
+        name = "qlib_data_backend"
+        def run(self, *args, **kwargs):
+            pytest.fail("complete qlib_data_backend nightly run escaped its shard runner")
+    noxfile.qlib_data_backend(Session())
+    assert len(shards) == 1
+    args, options = shards[0]
+    assert "backend/tests/qlib_exporter" in args[1]
+    assert "backend/tests/dataset_release/test_monthly_build_resume.py" in args[1]
+    assert args[2] == ("-q", "-p", "no:cacheprovider") and options == {"workers": 4}
+    assert args[3] == {"AISTOCK_TEST_PLAN": "qlib_data_backend"}
+
+
+def test_validation_env_loader_ignores_live_advisory_feishu_preferences(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "AISTOCK_ADVISORY_FEISHU_PACKAGE_IDS=pkg_live\n"
+        "AISTOCK_ADVISORY_FEISHU_FIRST_SEND_AT=2026-12-25T08:00:00+08:00\n",
+        encoding="utf-8",
+    )
+    _reset_nox_env_loader(monkeypatch)
+    monkeypatch.setenv("AISTOCK_ENV_FILE", str(env_file))
+    monkeypatch.delenv("AISTOCK_ADVISORY_FEISHU_PACKAGE_IDS", raising=False)
+    monkeypatch.delenv("AISTOCK_ADVISORY_FEISHU_FIRST_SEND_AT", raising=False)
+    env = noxfile._env()
+    assert "AISTOCK_ADVISORY_FEISHU_PACKAGE_IDS" not in env
+    assert "AISTOCK_ADVISORY_FEISHU_FIRST_SEND_AT" not in env
+
+
 def test_retired_broker_has_no_nox_or_validation_catalog_entry():
     from backend.services.validation.catalog_integrity import CatalogIntegrityChecker
     from backend.tests.conftest import collect_ignore

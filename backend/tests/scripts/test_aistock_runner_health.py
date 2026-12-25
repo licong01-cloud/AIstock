@@ -15,13 +15,122 @@ def _online_runner(identifier, name, *roles):
             "labels": [{"name": label} for label in ("self-hosted", "Windows", *roles)]}
 
 
-def test_nightly_preflight_requires_distinct_general_and_security_roles() -> None:
-    root = Path(__file__).resolve().parents[3]
-    workflow = (root / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8")
+def test_nightly_preflight_decouples_optional_security_role_from_dr_and_l3() -> None:
+    import yaml
 
-    assert "--required-role general=self-hosted,windows,aistock-ci" in workflow
-    assert "--required-role security=self-hosted,windows,aistock-ci-security" in workflow
-    assert "--required-label aistock-ci" not in workflow
+    workflow_text = (Path(__file__).resolve().parents[3] / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
+    jobs = yaml.safe_load(workflow_text)["jobs"]
+    check = next(s for s in jobs["runner-preflight"]["steps"] if s.get("name") == "Check self-hosted runner availability")
+    compose = next(s for s in jobs["full-summary"]["steps"] if s.get("name") == "Compose nightly summary")
+    assert check["env"]["RUN_GENERAL_LANE"] == "${{ github.event_name != 'workflow_dispatch' || inputs.run_dr || inputs.run_nightly_l3 }}"
+    assert check["env"]["RUN_CODE_INTELLIGENCE"] == "${{ github.event_name == 'workflow_dispatch' && inputs.run_code_intelligence }}"
+    for flag in ("--required-role general=self-hosted,windows,aistock-ci", "--advisory-role general=self-hosted,windows,aistock-ci",
+                 "--required-role security=self-hosted,windows,aistock-ci-security", "--advisory-role security=self-hosted,windows,aistock-ci-security"):
+        assert flag in check["run"]
+    assert "--required-label aistock-ci" not in workflow_text
+    assert "## Runner Health Advisory" in compose["run"] and "runner-health.json" in compose["run"]
+
+
+@pytest.mark.parametrize("event,dr,l3,ci,gen_on,sec_on,rc,missing", [
+    ("repository_dispatch", False, True, False, True, False, 0, ["security"]),
+    ("schedule", False, True, False, True, False, 0, ["security"]),
+    ("workflow_dispatch", False, True, False, True, False, 0, ["security"]),
+    ("workflow_dispatch", True, True, False, True, False, 0, ["security"]),
+    ("workflow_dispatch", False, False, False, True, False, 0, ["security"]),
+    ("workflow_dispatch", False, True, True, True, False, 2, []),
+    ("workflow_dispatch", True, True, True, True, False, 2, []),
+    ("workflow_dispatch", False, False, True, True, False, 2, []),
+    ("workflow_dispatch", False, True, True, True, True, 0, []),
+    ("workflow_dispatch", False, False, True, False, True, 0, []),
+    ("repository_dispatch", False, True, False, False, False, 2, ["security"]),
+    ("workflow_dispatch", True, True, False, False, False, 2, ["security"]),
+])
+def test_nightly_preflight_role_selection_matrix(tmp_path, capsys, monkeypatch, event, dr, l3, ci, gen_on, sec_on, rc, missing) -> None:
+    run_gen, run_ci = (event != "workflow_dispatch" or dr or l3), (event == "workflow_dispatch" and ci)
+    role_args = (["--required-role" if (run_gen or not run_ci) else "--advisory-role", "general=self-hosted,windows,aistock-ci"]
+                 + ["--required-role" if run_ci else "--advisory-role", "security=self-hosted,windows,aistock-ci-security"])
+    runners = ([_online_runner(10, "aistock-general", "aistock-ci")] if gen_on else []) + (
+        [_online_runner(11, "aistock-security", "aistock-ci", "aistock-ci-security")] if sec_on else [])
+    rf, rsf, oj, om = (tmp_path / n for n in ("runners.json", "runs.json", "health.json", "health.md"))
+    rf.write_text(json.dumps({"total_count": len(runners), "runners": runners}), encoding="utf-8")
+    rsf.write_text(json.dumps({"workflow_runs": []}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert health.main(["doctor", "--workflow", "nightly.yml", *role_args, "--stale-queued-minutes", "30",
+                        "--runners-json", str(rf), "--runs-json", str(rsf), "--output-json", str(oj), "--output-md", str(om)]) == rc
+    report, err, md = json.loads(oj.read_text(encoding="utf-8")), capsys.readouterr().err, om.read_text(encoding="utf-8")
+    assert report["workflow_gate"] == ("ready" if rc == 0 else "blocked")
+    for role in missing:
+        assert report["advisory_runner_roles"][role] == []
+        assert any(f"advisory role {role} has no online GitHub Actions runner" in w for w in report["warnings"])
+        assert f"::warning title=Runner health advisory::advisory role {role}" in err
+        assert f"- `{role}`: `missing (advisory)`" in md
+    if rc == 0 and missing:
+        assert any("inspect offline advisory runner role(s): security" in a for a in report["next_actions"])
+
+
+@pytest.mark.parametrize("run_status,job_label,job_created,general_busy,blocked", [
+    ("queued", "aistock-ci-security", "2026-12-23T18:00:00Z", False, False),
+    ("queued", "aistock-ci", "2026-12-23T18:00:00Z", False, True),
+    ("in_progress", "aistock-ci", "2026-12-23T18:00:00Z", False, True),
+    ("in_progress", "aistock-ci-security", "2026-12-23T18:00:00Z", False, False),
+    ("in_progress", "aistock-ci", "2026-12-23T18:55:00Z", False, False),
+    ("in_progress", "aistock-ci", "2026-12-23T18:30:02Z", False, False),
+    ("in_progress", "aistock-ci", "2026-12-23T18:30:00Z", False, True),
+    ("in_progress", "aistock-ci", "2026-12-23T18:00:00Z", True, False),
+])
+def test_required_role_stale_queue_and_advisory_capacity_edges(run_status, job_label, job_created, general_busy, blocked) -> None:
+    runners = [{**_online_runner(26, "aistock-general", "aistock-ci"), "busy": general_busy},
+               {**_online_runner(27, "aistock-security", "aistock-ci-security"), "status": "offline"}]
+    queued = health.build_runner_health_report(
+        workflow="nightly.yml", required_roles={"general": ["self-hosted", "windows", "aistock-ci"]},
+        advisory_roles={"security": ["self-hosted", "windows", "aistock-ci-security"]}, stale_queued_minutes=30,
+        now=datetime(2026, 12, 23, 19, 0, tzinfo=timezone.utc),
+        runners_payload={"total_count": 2, "runners": runners},
+        runs_payload={"workflow_runs": [{"id": 51414778112, "status": run_status, "created_at": "2026-12-23T17:50:00Z"}]},
+        jobs_payloads={"51414778112": {"jobs": [{"id": 1001, "name": "job", "status": "queued", "created_at": job_created,
+                                                 "labels": ["self-hosted", "Windows", job_label]}]}})
+    assert queued["workflow_gate"] == ("blocked" if blocked else "ready")
+    assert queued["online_but_not_accepting_work"] is blocked
+    if job_created in {"2026-12-23T18:55:00Z", "2026-12-23T18:30:02Z"}:
+        assert queued["stale_queued_runs"] == []
+    elif job_created == "2026-12-23T18:30:00Z":
+        assert queued["stale_queued_runs"][0]["queued_jobs"][0]["age_minutes"] == 30.0
+        assert queued["stale_queued_runs"][0]["queued_jobs"][0]["age_seconds"] == 1800.0
+
+
+def test_doctor_queries_in_progress_runs_and_checks_advisory_capacity_and_unrelated_runner(monkeypatch) -> None:
+    seen: list[str] = []
+    def fake_get(path: str, *, token: str | None, timeout_seconds: int = 30):
+        seen.append(path)
+        if "/actions/runners" in path:
+            return {"total_count": 1, "runners": [_online_runner(26, "aistock-general", "aistock-ci")]}
+        if "status=queued" in path:
+            return {"workflow_runs": []}
+        if "status=in_progress" in path:
+            return {"workflow_runs": [{"id": 77, "status": "in_progress", "created_at": "2026-12-23T17:50:00Z"}]}
+        if "/runs/77/jobs" in path:
+            return {"jobs": [{"id": 88, "name": "DR snapshot prod DB", "status": "queued",
+                              "created_at": "2026-12-23T18:00:00Z", "labels": ["self-hosted", "Windows", "aistock-ci"]}]}
+        raise AssertionError(path)
+    monkeypatch.setattr(health, "_github_get", fake_get)
+    report = health.build_runner_health_report(
+        workflow="nightly.yml", required_roles={"general": ["self-hosted", "windows", "aistock-ci"]},
+        advisory_roles={"security": ["self-hosted", "windows", "aistock-ci-security"]}, stale_queued_minutes=30,
+        now=datetime(2026, 12, 23, 19, 0, tzinfo=timezone.utc), token="t")
+    assert any("status=queued" in p for p in seen) and any("status=in_progress" in p for p in seen)
+    assert report["workflow_gate"] == "blocked" and report["online_but_not_accepting_work"] is True
+    shared = health.build_runner_health_report(
+        workflow="nightly.yml", required_roles={"general": ["self-hosted", "windows", "aistock-ci"]},
+        advisory_roles={"security": ["self-hosted", "windows", "aistock-ci-security"]},
+        runners_payload={"total_count": 1, "runners": [_online_runner(11, "aistock-security", "aistock-ci", "aistock-ci-security")]},
+        runs_payload={"workflow_runs": []})
+    assert shared["workflow_gate"] == "ready" and any("distinct online capacity" in w for w in shared["warnings"])
+    unrelated = health.build_runner_health_report(
+        workflow="nightly.yml", required_roles={"general": ["self-hosted", "windows", "aistock-ci"]},
+        advisory_roles={"security": ["self-hosted", "windows", "aistock-ci-security"]},
+        runners_payload={"total_count": 1, "runners": [_online_runner(99, "unrelated-win", "other-role")]},
+        runs_payload={"workflow_runs": []})
+    assert unrelated["workflow_gate"] == "blocked" and any("matches role general" in b for b in unrelated["blocking"])
 
 
 @pytest.mark.parametrize("online", [False, True])
@@ -156,32 +265,8 @@ def test_runner_health_blocks_api_online_idle_runner_that_does_not_accept_work()
         required_labels=["self-hosted", "windows", "aistock-ci-security"],
         stale_queued_minutes=10,
         now=datetime(2026, 9, 3, 4, 20, tzinfo=timezone.utc),
-        runners_payload={
-            "total_count": 1,
-            "runners": [
-                {
-                    "id": 27,
-                    "name": "aistock-security",
-                    "os": "Windows",
-                    "status": "online",
-                    "busy": False,
-                    "labels": [
-                        {"name": "self-hosted"},
-                        {"name": "Windows"},
-                        {"name": "aistock-ci-security"},
-                    ],
-                }
-            ],
-        },
-        runs_payload={
-            "workflow_runs": [
-                {
-                    "id": 33713291574,
-                    "status": "queued",
-                    "created_at": "2026-09-03T04:07:00Z",
-                }
-            ]
-        },
+        runners_payload={"total_count": 1, "runners": [_online_runner(27, "aistock-security", "aistock-ci-security")]},
+        runs_payload={"workflow_runs": [{"id": 33713291574, "status": "queued", "created_at": "2026-09-03T04:07:00Z"}]},
     )
 
     assert payload["workflow_gate"] == "blocked"
@@ -198,51 +283,19 @@ def test_runner_health_does_not_attribute_other_role_queue_to_idle_runner() -> N
         runners_payload={
             "total_count": 2,
             "runners": [
-                {
-                    "id": 26,
-                    "name": "aistock-general",
-                    "os": "Windows",
-                    "status": "online",
-                    "busy": False,
-                    "labels": [
-                        {"name": "self-hosted"},
-                        {"name": "Windows"},
-                        {"name": "aistock-ci"},
-                    ],
-                },
-                {
-                    "id": 27,
-                    "name": "aistock-security",
-                    "os": "Windows",
-                    "status": "offline",
-                    "busy": False,
-                    "labels": [
-                        {"name": "self-hosted"},
-                        {"name": "Windows"},
-                        {"name": "aistock-ci-security"},
-                    ],
-                },
+                _online_runner(26, "aistock-general", "aistock-ci"),
+                {**_online_runner(27, "aistock-security", "aistock-ci-security"), "status": "offline"},
             ],
         },
-        runs_payload={
-            "workflow_runs": [
-                {
-                    "id": 34532760217,
-                    "status": "queued",
-                    "created_at": "2026-09-10T21:32:39Z",
-                }
-            ]
-        },
+        runs_payload={"workflow_runs": [{"id": 34532760217, "status": "queued", "created_at": "2026-09-10T21:32:39Z"}]},
         jobs_payloads={
             "34532760217": {
-                "jobs": [
-                    {
-                        "id": 103057261263,
-                        "name": "Code intelligence daily graph refresh and summary",
-                        "status": "queued",
-                        "labels": ["self-hosted", "Windows", "aistock-ci-security"],
-                    }
-                ]
+                "jobs": [{
+                    "id": 103057261263,
+                    "name": "Code intelligence daily graph refresh and summary",
+                    "status": "queued",
+                    "labels": ["self-hosted", "Windows", "aistock-ci-security"],
+                }]
             }
         },
     )
@@ -251,11 +304,7 @@ def test_runner_health_does_not_attribute_other_role_queue_to_idle_runner() -> N
     assert payload["online_but_not_accepting_work"] is False
     assert payload["matching_stale_queued_runs"] == []
     assert payload["other_role_stale_queued_runs"][0]["run_id"] == 34532760217
-    assert payload["stale_queued_runs"][0]["queued_jobs"][0]["labels"] == [
-        "aistock-ci-security",
-        "self-hosted",
-        "windows",
-    ]
+    assert payload["stale_queued_runs"][0]["queued_jobs"][0]["labels"] == ["aistock-ci-security", "self-hosted", "windows"]
     assert any("other runner roles" in item for item in payload["warnings"])
 
 
@@ -264,28 +313,8 @@ def test_runner_health_does_not_call_busy_runner_false_online() -> None:
         required_labels=["self-hosted", "windows", "aistock-ci"],
         stale_queued_minutes=10,
         now=datetime(2026, 9, 3, 4, 20, tzinfo=timezone.utc),
-        runners_payload={
-            "total_count": 1,
-            "runners": [
-                {
-                    "id": 26,
-                    "name": "aistock-ci",
-                    "os": "Windows",
-                    "status": "online",
-                    "busy": True,
-                    "labels": [
-                        {"name": "self-hosted"},
-                        {"name": "Windows"},
-                        {"name": "aistock-ci"},
-                    ],
-                }
-            ],
-        },
-        runs_payload={
-            "workflow_runs": [
-                {"id": 1, "status": "queued", "created_at": "2026-09-03T04:00:00Z"}
-            ]
-        },
+        runners_payload={"total_count": 1, "runners": [{**_online_runner(26, "aistock-ci", "aistock-ci"), "busy": True}]},
+        runs_payload={"workflow_runs": [{"id": 1, "status": "queued", "created_at": "2026-09-03T04:00:00Z"}]},
     )
 
     assert payload["workflow_gate"] == "ready"

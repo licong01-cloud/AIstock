@@ -505,6 +505,52 @@ def build_contract_evidence(
             and "cancel-in-progress: true" in refresh
         )
 
+    def nightly_preflight_requires_active_roles_only(text: str) -> bool:
+        preflight_block = next(
+            (block for block in _workflow_job_blocks(text) if block.startswith("  runner-preflight:")),
+            "",
+        )
+        check_step = next(
+            (
+                step
+                for step in _workflow_step_blocks(preflight_block)
+                if "name: Check self-hosted runner availability" in step
+            ),
+            "",
+        )
+        return (
+            "RUN_GENERAL_LANE: ${{ github.event_name != 'workflow_dispatch' || inputs.run_dr || inputs.run_nightly_l3 }}"
+            in check_step
+            and "RUN_CODE_INTELLIGENCE: ${{ github.event_name == 'workflow_dispatch' && inputs.run_code_intelligence }}"
+            in check_step
+            and re.search(
+                r'if \[ "\$\{RUN_GENERAL_LANE\}" = "true" \] \|\| \[ "\$\{RUN_CODE_INTELLIGENCE\}" != "true" \]; then\s+'
+                r'role_args\+=\(--required-role general=self-hosted,windows,aistock-ci\)\s+'
+                r'else\s+'
+                r'role_args\+=\(--advisory-role general=self-hosted,windows,aistock-ci\)\s+fi',
+                check_step,
+            )
+            is not None
+            and re.search(
+                r'if \[ "\$\{RUN_CODE_INTELLIGENCE\}" = "true" \]; then\s+'
+                r'role_args\+=\(--required-role security=self-hosted,windows,aistock-ci-security\)\s+'
+                r'else\s+'
+                r'role_args\+=\(--advisory-role security=self-hosted,windows,aistock-ci-security\)\s+fi',
+                check_step,
+            )
+            is not None
+            and re.search(
+                r'python\s+scripts/aistock_runner_health\.py\s+doctor\b(?:[^\n]*\\\r?\n)*[^\n#]*"\$\{role_args\[@\]\}"',
+                check_step,
+            )
+            is not None
+            and "--required-label aistock-ci" not in text
+            and not re.search(
+                r"(?m)^\s+--(?:required|advisory)-role\s+(?:general|security)=\S+\s*\\?\s*$",
+                check_step,
+            )
+        )
+
     nightly_code_intelligence_input_match = re.search(
         r"(?ms)^      run_code_intelligence:\n(?P<body>.*?)(?=^      [a-z0-9_]+:\n|^defaults:)",
         nightly_text,
@@ -711,10 +757,8 @@ def build_contract_evidence(
             and "if: github.event_name == 'workflow_dispatch' && inputs.run_code_intelligence" in nightly_text
             and "if: github.event_name == 'schedule' || inputs.run_code_intelligence" not in nightly_text
         ),
-        "nightly_preflight_requires_distinct_runner_roles": (
-            "--required-role general=self-hosted,windows,aistock-ci" in nightly_text
-            and "--required-role security=self-hosted,windows,aistock-ci-security" in nightly_text
-            and "--required-label aistock-ci" not in nightly_text
+        "nightly_preflight_requires_distinct_runner_roles": nightly_preflight_requires_active_roles_only(
+            nightly_text
         ),
         "redundant_issue_event_workflows_retired": (
             "issue-auto-link.yml" not in workflow_text
