@@ -4,6 +4,7 @@ import json
 import sqlite3
 import re
 from pathlib import Path
+from unittest.mock import Mock
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -12,18 +13,14 @@ import pytest
 
 from backend.services.manual_offline_sim.archive_bridge import ManualSimArchiveBridge as Bridge
 from backend.services.manual_offline_sim.checkpoint_store import ManualSimClaimAuthority
-from backend.services.manual_offline_sim.controlled_writer import QEArchiveService, backfill, sql
+from backend.services.manual_offline_sim.controlled_writer import ControlledWriter, QEArchiveService, backfill, sql
 from . import test_full_chain_e2e_and_invariants as chain
 
 
 @pytest.fixture
 def sealed(monkeypatch, tmp_path):
-    original = ManualSimClaimAuthority.claim_slot
     save = Bridge.save_bundle
     paths = []
-
-    def mirror(self, **kwargs):
-        return original(self, **kwargs, hub_claim_id="MSC_0123456789ABCDEF")
 
     class Sealed(Exception):
         pass
@@ -34,7 +31,6 @@ def sealed(monkeypatch, tmp_path):
         raise Sealed
 
     with monkeypatch.context() as ctx:
-        ctx.setattr(ManualSimClaimAuthority, "claim_slot", mirror)
         ctx.setattr(Bridge, "save_bundle", staticmethod(capture))
         with pytest.raises(Sealed):
             chain.test_full_ten_account_e2e_lifecycle_crash_resume_archive_reports_and_incremental_reuse(tmp_path)
@@ -120,6 +116,23 @@ class Cursor(sqlite3.Cursor):
                     }
                     for values in cursor
                 ]
+            item["manual_records"] = {}
+            for table in ("run_account_summary", "run_data_context", "run_reproducibility_manifest"):
+                cursor = self.connection.execute(f"SELECT * FROM {table} WHERE run_id=?", (item["run_id"],))
+                records = []
+                for values in cursor:
+                    record = dict(zip([field[0] for field in cursor.description], values))
+                    for field in ("id", "created_at", "updated_at"):
+                        record.pop(field, None)
+                    for field, value in record.items():
+                        if value is None:
+                            continue
+                        if field in sql.JSON_COLUMNS or field == "required_artifact_types":
+                            record[field] = json.loads(value)
+                        elif field in ("limit_suspend_authoritative", "git_dirty"):
+                            record[field] = bool(value)
+                    records.append(record)
+                item["manual_records"][table] = records
             result.append(item)
         return result
 
@@ -351,3 +364,96 @@ def test_cli_defaults_to_preview(sealed, capsys, monkeypatch):
         main([*args, "--allow-db-write"])
     with pytest.raises(ValueError):
         main([*args, "--allow-db-write", "--authorization", str(sealed)])
+
+
+@pytest.mark.parametrize("change", [{}, {"source_id": "bad"}, {"source_sub_id": "11"}, {"source_id": None}])
+def test_manual_claim_validity(sealed, change):
+    payload = Bridge.verify_sealed_bundle_file(sealed)["archive_payload"]
+    payload.update(change)
+    if change.get("source_id", "") is None:
+        del payload["source_id"]
+    run = QEArchiveService(repository=object()).process_payload(payload).extracted.run
+    assert run.research_valid is (not change)
+    if change:
+        assert run.invalid_reason == "sealed_manual_identity_invalid"
+
+
+@pytest.mark.parametrize("case", ["preview", "missing", "wrong", "disabled", "tampered", "scope"])
+def test_writer_rejects_before_connect(sealed, case):
+    saved = Bridge.verify_sealed_bundle_file(sealed)
+    payload = saved["archive_payload"]
+    approved = backfill(sealed)["scope"]
+    scope = {k: v for k, v in approved.items() if k not in ("run_id", "envelope_sha256")}
+    options = dict(allow_db_write=True, authorization=approved)
+    if case == "preview":
+        options.clear()
+    elif case == "missing":
+        options.pop("authorization")
+    elif case == "wrong":
+        options["authorization"] = {**approved, "envelope_sha256": "0" * 64}
+    elif case == "disabled":
+        options["allow_db_write"] = False
+    elif case == "tampered":
+        saved["bundle"]["metrics"].clear()
+    else:
+        scope["environment"] = "PRODUCTION"
+    connect = Mock(side_effect=AssertionError("unexpected connection"))
+    writer = ControlledWriter(saved, connect, scope, **options)
+    service = QEArchiveService(repository=writer)
+    with pytest.raises(ValueError):
+        writer(payload)
+    with pytest.raises(ValueError):
+        writer.append_manual_archive(service.process_payload(payload).extracted)
+    with pytest.raises(ValueError):
+        service.process_payload(payload, dry_run=False)
+    connect.assert_not_called()
+
+
+def test_authorized_callback_requires_exact_sealed_input(sealed):
+    saved = Bridge.verify_sealed_bundle_file(sealed)
+    approved = backfill(sealed)["scope"]
+    scope = {k: v for k, v in approved.items() if k not in ("run_id", "envelope_sha256")}
+    connect = Mock(side_effect=AssertionError("unexpected connection"))
+    writer = ControlledWriter(saved, connect, scope, allow_db_write=True, authorization=approved)
+    payload = deepcopy(saved["archive_payload"])
+    payload["hub_archive_evidence"]["result"]["source"]["attempt_id"] = "ATT_OTHER"
+    with pytest.raises(ValueError, match="payload hash"):
+        QEArchiveService(repository=writer).process_payload(payload, dry_run=False)
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize("table, mutation", [
+    ("run_account_summary", "total_return=0.123456"),
+    ("run_data_context", "market='changed'"),
+    ("run_reproducibility_manifest", "manifest_json='{}'"),
+])
+@pytest.mark.parametrize("action", ["missing", "changed", "duplicate"])
+def test_reuse_requires_exact_manual_rows(sealed, tmp_path, table, mutation, action):
+    database = tmp_path / "reuse.db"
+
+    def connect(readonly):
+        return sqlite3.connect(database, factory=Connection)
+
+    kwargs = dict(connect=connect, allow_db_write=True, authorization=backfill(sealed)["scope"])
+    assert backfill(sealed, **kwargs)["warehouse_archive_state"] == "ARCHIVED_VERIFIED"
+    from backend.services.qe_archive.verified_readback import committed_readback_sha256
+
+    source = QEArchiveService(repository=object()).process_payload(
+        Bridge.verify_sealed_bundle_file(sealed)["archive_payload"]
+    ).extracted.source
+    repo = sql.QEArchiveRepository(connection_provider=lambda: closing(connect(True)))
+    original = repo.get_verified_readback_sha256(source.run_id)
+    assert original == committed_readback_sha256(repo.get_committed_run_readback(source))
+    with closing(sqlite3.connect(database)) as conn:
+        if action == "missing":
+            conn.execute(f"DELETE FROM {table}")
+        elif action == "changed":
+            conn.execute(f"UPDATE {table} SET {mutation}")
+        else:
+            conn.execute(f"INSERT INTO {table} SELECT * FROM {table}")
+        conn.commit()
+        before = list(conn.iterdump())
+        assert original != committed_readback_sha256(repo.get_committed_run_readback(source))
+        with pytest.raises(ValueError, match=table.upper()):
+            backfill(sealed, **kwargs)
+        assert before == list(conn.iterdump())

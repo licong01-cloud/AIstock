@@ -434,6 +434,7 @@ def test_full_ten_account_e2e_lifecycle_crash_resume_archive_reports_and_increme
 
         # Sequential idempotent claim
         dec = auth.claim_slot(
+            hub_claim_id="MSC_0123456789ABCDEF" if slot == "01" else f"MSC_{int(slot):016X}",
             auth_group_id="GRP_E2E_10",
             account_slot=slot,
             canonical_economic_identity_sha256=plan.manual_semantic_identity_sha256,
@@ -562,6 +563,17 @@ def test_full_ten_account_e2e_lifecycle_crash_resume_archive_reports_and_increme
             warehouse_lookup={"state": dup_dec["state"], "identity_sha256": plan.manual_semantic_identity_sha256, "differences": dup_dec.get("differences", [])},
             in_flight_lookup={"state": "NO_MATCH", "identity_sha256": plan.manual_semantic_identity_sha256},
         )
+        if slot != "01":
+            from backend.services.qe_archive.payload_extractor import QEArchivePayloadExtractor
+
+            assert not QEArchivePayloadExtractor().extract(payload).run.research_valid
+            # Exercise successful archive against an independent empty warehouse.
+            payload = ManualSimArchiveBridge.build_qe_archive_payload(
+                plan=plan, bundle=bundle, node_id="N_E2E_ACCEPT", stage="RUNNING", node_revision=1,
+                attempt_id=f"ATT_{slot}", job_id=f"JOB_{slot}", task_id=f"TASK_{slot}",
+                warehouse_lookup={"state": "NO_MATCH", "identity_sha256": plan.manual_semantic_identity_sha256},
+                in_flight_lookup={"state": "NO_MATCH", "identity_sha256": plan.manual_semantic_identity_sha256},
+            )
         sealed_p = ManualSimArchiveBridge.save_bundle(tmp_path / "sealed" / f"slot_{slot}.json", bundle, payload)
         sealed_paths[slot] = sealed_p
         arch = ManualSimArchiveBridge.retry_archive_from_bundle(

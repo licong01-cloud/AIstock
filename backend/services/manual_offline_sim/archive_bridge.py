@@ -624,6 +624,12 @@ class ManualSimArchiveBridge:
     def verify_sealed_bundle_file(bundle_path: Path) -> dict[str, Any]:
         """Verify cryptographic envelope, bundle digest, and full archive payload binding BEFORE any write."""
         saved = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
+        ManualSimArchiveBridge.verify_sealed_bundle(saved)
+        return saved
+
+    @staticmethod
+    def verify_sealed_bundle(saved: dict[str, Any]) -> None:
+        """Apply the same integrity checks to in-memory writer inputs."""
         stored_env_sha = saved.get("envelope_sha256")
         body = {
             "bundle": saved.get("bundle"),
@@ -639,7 +645,6 @@ class ManualSimArchiveBridge:
             raise ValueError("SEALED_BUNDLE_TAMPERED: archive_payload_sha256 mismatch")
 
         _verify_bundle_payload_binding(bundle_data, archive_payload)
-        return saved
 
     @staticmethod
     def retry_archive_from_bundle(

@@ -10,7 +10,7 @@ import psycopg2
 from ..qe_archive import repository as sql
 from ..qe_archive.archive_service import QEArchiveService
 from ..qe_archive.models import IngestHistoryRecord, sha256_json, to_record_dict
-from ..qe_archive.verified_readback import export_hub_readback, verify_committed_archive
+from ..qe_archive.verified_readback import export_hub_readback, manual_records, verify_committed_archive
 from .admission import validate_manual
 from .archive_bridge import ManualSimArchiveBridge, archive_run_id
 
@@ -84,35 +84,8 @@ def append_rows(cur, x):
     """,
         x.config,
     )
-    insert(
-        cur,
-        "run_reproducibility_manifest",
-        """
-        run_id manifest_schema_version reproducibility_level verification_status manifest_json config_sha256
-        canonical_config_sha256 raw_config_sha256 factor_set_hash model_params_sha256 strategy_config_sha256
-        data_context_sha256 metrics_payload_sha256 enhanced_metrics_sha256 package_versions deterministic_flags
-        source_config_paths required_artifact_types missing_items
-    """,
-        x.reproducibility_manifest,
-    )
-    insert(
-        cur,
-        "run_data_context",
-        """
-        run_id context_type freq market universe benchmark backtest_start backtest_end dataset_snapshot_id
-        feature_snapshot_id data_version_hash factor_cache_snapshot_id pit_cutoff_date limit_suspend_authoritative
-        cost_config stock_pool_config data_quality_flags
-    """,
-        x.data_contexts[0],
-    )
-    insert(
-        cur,
-        "run_account_summary",
-        """
-        run_id total_return max_drawdown n_trading_days source_payload_path metadata
-    """,
-        x.account_summary,
-    )
+    for table, record in manual_records(x).items():
+        insert(cur, table, " ".join(record), record)
     for metric in x.metrics:
         insert(
             cur,
@@ -187,17 +160,52 @@ def check_history(cur, x, digest, fingerprint):
         raise ValueError("Manual archive history conflict")
 
 
+def bundle_scope(saved):
+    ManualSimArchiveBridge.verify_sealed_bundle(saved)
+    payload = saved["archive_payload"]
+    identity = validate_manual(payload)
+    run_id = archive_run_id(payload["source_id"], payload["source_sub_id"])
+    if (
+        saved["bundle"]["external_run_id"] != run_id
+        or saved["bundle"]["execution_attempt_id"] != payload["execution_attempt_id"]
+    ):
+        raise ValueError("Archive ID mismatch")
+    result = payload["hub_archive_evidence"]["result"]
+    source = result["source"]
+    scope = dict(
+        node_id=result["node_id"],
+        stage=result["stage"],
+        node_revision=result["node_revision"],
+        attempt_id=source["attempt_id"],
+        job_id=source["job_id"],
+        environment="DEV",
+    )
+    expected = {**scope, "envelope_sha256": saved["envelope_sha256"], "run_id": run_id}
+    return scope, expected, identity
+
+
 class ControlledWriter:
-    def __init__(self, saved, connect, scope):
+    def __init__(self, saved, connect, scope, *, allow_db_write=False, authorization=None):
+        self.allow_db_write = allow_db_write
+        self.authorization = authorization
         self.scope = scope
         self.saved = saved
         self.connect = connect
         self.repository = sql.QEArchiveRepository(connection_provider=self.reader)
 
     def reader(self):
+        self.require_authorization()
         return closing(self.connect(True))
 
+    def require_authorization(self):
+        if self.allow_db_write is not True or not isinstance(self.authorization, dict):
+            raise ValueError("Explicit DEV archive authorization required")
+        scope, expected, _ = bundle_scope(self.saved)
+        if self.scope != scope or self.authorization != expected:
+            raise ValueError("Sealed DEV archive authorization mismatch")
+
     def __call__(self, payload):
+        self.require_authorization()
         if sha256_json(payload) != sha256_json(self.saved["archive_payload"]):
             raise ValueError("Sealed payload changed")
         result = QEArchiveService(repository=self).process_payload(payload, dry_run=False)
@@ -206,12 +214,16 @@ class ControlledWriter:
         return result.extracted.source
 
     def append_manual_archive(self, x):
+        self.require_authorization()
         p = self.saved["archive_payload"]
         digest = self.saved["archive_payload_sha256"]
-        if sha256_json(p) != digest:
+        run_id = self.authorization["run_id"]
+        inputs = [row.payload_json for row in x.raw_payloads if row.payload_type == "qe_completion_payload"]
+        if len(inputs) != 1 or not isinstance(inputs[0], dict):
+            raise ValueError("Missing manual completion payload")
+        sealed_input = {k: v for k, v in inputs[0].items() if k != "_qe_asset_lifecycle"}
+        if sha256_json(sealed_input) != digest:
             raise ValueError("Manual archive payload hash mismatch")
-        binding = validate_manual(p)
-        run_id = binding["external_run_id"]
         if (
             x.source.source_id != p["source_id"]
             or x.source.source_sub_id != p["source_sub_id"]
@@ -287,25 +299,8 @@ class ControlledWriter:
 
 def backfill(bundle_path: Path, *, allow_db_write=False, authorization=None, connect=dev_connection):
     saved = ManualSimArchiveBridge.verify_sealed_bundle_file(bundle_path)
+    scope, expected, identity = bundle_scope(saved)
     payload = saved["archive_payload"]
-    identity = validate_manual(payload)
-    run_id = archive_run_id(payload["source_id"], payload["source_sub_id"])
-    if (
-        saved["bundle"]["external_run_id"] != run_id
-        or saved["bundle"]["execution_attempt_id"] != payload["execution_attempt_id"]
-    ):
-        raise ValueError("Archive ID mismatch")
-    result = payload["hub_archive_evidence"]["result"]
-    source = result["source"]
-    scope = dict(
-        node_id=result["node_id"],
-        stage=result["stage"],
-        node_revision=result["node_revision"],
-        attempt_id=source["attempt_id"],
-        job_id=source["job_id"],
-        environment="DEV",
-    )
-    expected = {**scope, "envelope_sha256": saved["envelope_sha256"], "run_id": run_id}
     if not allow_db_write:
         preview = QEArchiveService(repository=object()).process_payload(payload)
         if preview.stats["not_eligible"]:
@@ -313,7 +308,7 @@ def backfill(bundle_path: Path, *, allow_db_write=False, authorization=None, con
         return {"dry_run": True, "scope": expected, "identity": identity}
     if authorization != expected:
         raise ValueError("Sealed DEV archive authorization required")
-    writer = ControlledWriter(saved, connect, scope)
+    writer = ControlledWriter(saved, connect, scope, allow_db_write=allow_db_write, authorization=authorization)
     return ManualSimArchiveBridge.retry_archive_from_bundle(
         bundle_path=bundle_path, archive_writer=writer, repository=writer.repository, **scope
     )

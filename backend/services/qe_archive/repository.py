@@ -2684,7 +2684,15 @@ class QEArchiveRepository:
                                AND p.source_system = s.source_system AND p.source_id = s.source_id
                                AND p.payload_type IN ('qe_completion_payload', 'qe_metrics_payload',
                                                       'qe_enhanced_metrics_payload')
-                           ) AS raw_payloads
+                           ) AS raw_payloads,
+                           CASE WHEN s.source_system = 'manual_offline_sim' THEN jsonb_build_object(
+                               'run_account_summary', ARRAY(SELECT to_jsonb(a) - 'created_at' - 'updated_at'
+                                   FROM qe_archive.run_account_summary a WHERE a.run_id = r.run_id),
+                               'run_data_context', ARRAY(SELECT to_jsonb(d) - 'id' - 'created_at'
+                                   FROM qe_archive.run_data_context d WHERE d.run_id = r.run_id),
+                               'run_reproducibility_manifest', ARRAY(SELECT to_jsonb(v) - 'created_at' - 'updated_at'
+                                   FROM qe_archive.run_reproducibility_manifest v WHERE v.run_id = r.run_id)
+                           ) END AS manual_records
                     FROM qe_archive.run r
                     JOIN qe_archive.run_config c USING (run_id)
                     JOIN qe_archive.run_source s USING (run_id)

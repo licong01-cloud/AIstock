@@ -58,6 +58,17 @@ def _source_payload_hash(record: Mapping[str, Any]) -> str | None:
     return sha256_json({**raw, "_qe_asset_lifecycle": lifecycle})
 
 
+def manual_records(expected: ExtractedArchivePayload) -> dict[str, dict[str, Any]]:
+    """All business columns, including nullable fields, shared by INSERT and readback."""
+    if len(expected.data_contexts) != 1 or expected.account_summary is None:
+        raise ValueError("Incomplete manual archive")
+    return {
+        "run_account_summary": to_record_dict(expected.account_summary),
+        "run_data_context": to_record_dict(expected.data_contexts[0]),
+        "run_reproducibility_manifest": to_record_dict(expected.reproducibility_manifest),
+    }
+
+
 def verify_committed_archive(
     expected: ExtractedArchivePayload, observed: Mapping[str, Any] | None
 ) -> dict[str, Any]:
@@ -87,6 +98,12 @@ def verify_committed_archive(
         if not expected.metrics or _metric_signatures(observed["metrics"]) != _metric_signatures(expected.metrics):
             failures.append("ARCHIVE_METRICS_MISMATCH")
 
+        if expected.source.source_system == "manual_offline_sim":
+            stored = observed.get("manual_records") or {}
+            for table, record in manual_records(expected).items():
+                if sha256_json(stored.get(table)) != sha256_json([record]):
+                    failures.append(f"ARCHIVE_{table.upper()}_MISMATCH")
+
         source_payloads = {
             row.payload_type: _source_payload_hash(to_record_dict(row)) for row in expected.raw_payloads
         }
@@ -112,6 +129,7 @@ def committed_readback_sha256(observed: Mapping[str, Any]) -> str:
     """Bind reuse to the committed source, config and result, independent of SQL row order."""
 
     return sha256_json({
+        **({"manual_records": observed["manual_records"]} if observed.get("manual_records") is not None else {}),
         "logical_experiment_id": observed["logical_experiment_id"],
         "status": observed["status"],
         "research_valid": observed["research_valid"],

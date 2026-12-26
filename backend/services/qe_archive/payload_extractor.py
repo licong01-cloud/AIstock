@@ -152,10 +152,13 @@ class QEArchivePayloadExtractor:
             raw_identity=raw_identity,
         )
         invalid_manual = False
-        if source_system == "manual_offline_sim" and source_id.startswith("MSC_"):
+        if source_system == "manual_offline_sim":
             from ..manual_offline_sim.admission import manual_identity
 
-            invalid_manual = not manual_identity(data) or bool(factor_items)
+            invalid_manual = (
+                not manual_identity(data) or bool(factor_items)
+                or source_id != data.get("source_id") or source_sub_id != data.get("source_sub_id")
+            )
             if invalid_manual:
                 missing_items.append("sealed_manual_identity")
         config_capture_complete = len(missing_items) == 0
@@ -284,7 +287,11 @@ class QEArchivePayloadExtractor:
             "symbol_summary_count": len(symbol_summaries),
             "trade_count": len(trades),
             "execution_event_count": len(execution_events),
-            "raw_payload_sha256": sha256_json(data),
+            # Manual manifests bind the sealed input across lifecycle reclassification on retry.
+            "raw_payload_sha256": sha256_json(
+                {k: v for k, v in data.items() if k != "_qe_asset_lifecycle"}
+                if source_system == "manual_offline_sim" else data
+            ),
             "package_versions": runtime_metadata["package_versions"],
             "deterministic_flags": runtime_metadata["deterministic_flags"],
             "git_commit": runtime_metadata["git_commit"],
