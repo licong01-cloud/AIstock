@@ -30,7 +30,8 @@ def test_invalid_registry(tmp_path, field, value):
         builder.registry(path)
 
 
-def test_graph_and_fallback(tmp_path):
+@pytest.fixture
+def repo(tmp_path):
     def git(*args):
         subprocess.run(["git", *args], cwd=tmp_path, check=True)
 
@@ -51,20 +52,24 @@ def test_graph_and_fallback(tmp_path):
     git("add", ".")
     git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
     db = tmp_path / "codegraph.db"
-    args = tmp_path, REGISTRY, db
-    fallback = builder.build(*args)
-    assert fallback["dependency_source"] == "ast_fallback"
     with sqlite3.connect(db) as conn:
         conn.executescript("CREATE TABLE nodes(id, file_path); CREATE TABLE edges(source, target);")
         conn.executemany("INSERT INTO nodes VALUES (?,?)", enumerate(files))
         conn.executemany("INSERT INTO edges VALUES (?,?)", [(0, 1), (1, 2), (4, 5)])
-    db.with_name(".aistock-state.json").write_text(json.dumps({"git_commit": fallback["git_sha"]}))
+    sha = builder.git(tmp_path, "rev-parse", "HEAD").strip()
+    db.with_name(".aistock-state.json").write_text(json.dumps({"git_commit": sha}))
+    return tmp_path, REGISTRY, db
+
+
+def test_graph_and_fallback(repo):
+    args = repo
+    fallback = builder.build(*args, force_ast=True)
+    assert fallback["dependency_source"] == "ast_fallback"
     result = builder.build(*args)
     assert result["codegraph_meta"]["freshness"] == "fresh"
     assert result["dependency_source"] == "codegraph"
     assert result["edges"] == fallback["edges"]
     assert len(result["edges"]) == 3
-    assert builder.build(*args, force_ast=True)["edges"] == result["edges"]
     rows = {m["module_id"]: m for m in result["modules"]}
     assert rows["MOD_QMT_FALLBACK"]["retirement_safety"] == "DECOUPLE_FIRST"
     assert rows["MOD_EXEC_LEGACY"]["in_degree_from_core"] == 1
@@ -73,4 +78,48 @@ def test_graph_and_fallback(tmp_path):
     assert rows["MOD_UNASSIGNED"]["loc"] == 2
     assert rows["MOD_UNASSIGNED"]["last_commit_at"]
     assert result["summary"]["unassigned_files"] == 1
-    assert result["summary"]["total_files"] == len(files)
+    assert result["summary"]["total_files"] == 7
+
+
+LEGACY = "backend/execution_algos/vnpy_style/legacy_adapter.py"
+CALLER = "backend/services/miniqmt_execution_runtime/kernel_product_source_capability.py"
+
+
+@pytest.mark.parametrize("force_ast", [False, True])
+@pytest.mark.parametrize("suffix", ["py", "ts", "tsx", "yml", "yaml", "json"])
+def test_source_hash_dependency(repo, force_ast, suffix):
+    root, _, db = repo
+    caller = Path(CALLER).with_suffix("." + suffix).as_posix()
+    (root / "miniqmt_interface.py").write_text("x = 1")
+    (root / caller).parent.mkdir(parents=True)
+    (root / caller).write_text(json.dumps({LEGACY: "sha256"}))
+    (root / "tests").mkdir()
+    (root / "tests/test_hash.py").write_text(repr(LEGACY))
+    subprocess.run(["git", "add", caller, "tests"], cwd=root, check=True)
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM edges WHERE target = 2")
+    result = builder.build(*repo, force_ast=force_ast)
+    assert result["codegraph_meta"]["freshness"] == ("fallback" if force_ast else "fresh")
+    legacy = next(m for m in result["modules"] if m["module_id"] == "MOD_EXEC_LEGACY")
+    assert legacy["retirement_safety"] == "DECOUPLE_FIRST"
+    assert legacy["in_degree_from_core"] > 0
+    assert legacy["blocking_callers"] == [
+        dict(caller_module="MOD_QMT", edge_count=1, sample_refs=[f"path_ref: {caller} -> {LEGACY}"])
+    ]
+
+
+def test_stale_graph_keeps_graph_and_adds_new_import_and_path(repo):
+    root, _, db = repo
+    db.with_name(".aistock-state.json").write_text(json.dumps({"git_commit": "old"}))
+    (root / "backend/main.py").write_text(
+        f"import backend.execution_algos.vnpy_style.legacy_adapter\nfile = '{LEGACY}'\n"
+    )
+    result = builder.build(*repo)
+    assert result["codegraph_meta"]["ast_supplement_applied"] is True
+    rows = {m["module_id"]: m for m in result["modules"]}
+    assert rows["MOD_QMT_FALLBACK"]["retirement_safety"] == "DECOUPLE_FIRST"
+    legacy = rows["MOD_EXEC_LEGACY"]
+    assert legacy["retirement_safety"] == "DECOUPLE_FIRST"
+    refs = {ref for caller in legacy["blocking_callers"] for ref in caller["sample_refs"]}
+    assert f"backend/main.py -> {LEGACY}" in refs
+    assert f"path_ref: backend/main.py -> {LEGACY}" in refs

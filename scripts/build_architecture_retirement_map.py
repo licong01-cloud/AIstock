@@ -9,6 +9,7 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import warnings
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
@@ -22,6 +23,9 @@ CANDIDATES = {"RETIRE_CANDIDATE", "FREEZE"}
 LIFE = CANDIDATES | {"CORE", "KEEP", "RETIRED"}
 SAFETY = {"CORE_ACTIVE", "MAINTAINED", "SAFE_TO_RETIRE", "DECOUPLE_FIRST", "RETIRED"}
 ROLES = set("ADVISORY LOCALSIM DATA_PREP QE_NODE HMM TIMING PIPELINE FRONTEND".split())
+CODE = (".py", ".ts", ".tsx", ".js", ".jsx")
+SOURCES = CODE + (".yml", ".yaml", ".json")
+REPO_PATH = re.compile(r"""(?<![\w./-])(?:\./)?([\w.-]+(?:/[\w.-]+)+)(?![\w./-])""")
 
 
 def registry(path):
@@ -78,7 +82,10 @@ def imports(path, source):
     parts = path.split("/")[:-1]
     if path.endswith(".py"):
         try:
-            tree = ast.parse(source)
+            with warnings.catch_warnings():
+                # Parsing tracked third-party and legacy literals can warn on escapes.
+                warnings.filterwarnings("ignore", message=r".*invalid escape sequence", category=SyntaxWarning)
+                tree = ast.parse(source, filename=path)
         except (SyntaxError, ValueError):
             return
         for node in ast.walk(tree):
@@ -134,10 +141,12 @@ def build(root, registry_path, db, force_ast=False, days=90):
     history(root, owners, modules, days)
     pairs = defaultdict(Counter)
 
-    def add(a, b):
+    def add(a, b, prefix="", *, supplement=False):
         x, y = owners.get(a), owners.get(b)
         if x and y and x != y:
-            pairs[x, y][f"{a} -> {b}"] += 1
+            ref = f"{prefix}{a} -> {b}"
+            if not supplement or ref not in pairs[x, y]:
+                pairs[x, y][ref] += 1
 
     meta = dict(db_path=db.as_posix(), git_commit=None, published_at=None, freshness="fallback")
     if not force_ast and db.is_file():
@@ -146,10 +155,11 @@ def build(root, registry_path, db, force_ast=False, days=90):
         except (sqlite3.Error, ValueError, OSError) as error:
             print(f"CodeGraph unavailable: {error}")
             pairs.clear()
-    use_ast = meta["freshness"] == "fallback"
+    meta["ast_supplement_applied"] = meta["freshness"] == "stale"
+    scan_imports = meta["freshness"] != "fresh"
     lookup = {}
     for p in files:
-        if p.endswith((".py", ".ts", ".tsx", ".js", ".jsx")):
+        if p.endswith(CODE):
             stem = p.rsplit(".", 1)[0]
             lookup[stem.removesuffix("/__init__").removesuffix("/index")] = p
             lookup[stem] = lookup[p] = p
@@ -168,20 +178,27 @@ def build(root, registry_path, db, force_ast=False, days=90):
         if re.fullmatch(r"frontend/src/app/(?:.*/)?page\.[jt]sx?", p):
             bindings["ui_pages"].append(p)
         workflow = p in {".github/workflows/nightly.yml", ".github/workflows/code-intelligence-refresh.yml"}
-        if not workflow and not (use_ast and p in lookup):
+        scan_paths = (p.endswith(SOURCES) and path != registry_path
+                      and not {"tests", "test", "__tests__", "docs"}.intersection(p.split("/")[:-1])
+                      and not re.search(r"(?:^|/)test_|_test\.py$|\.(?:test|spec)\.[jt]sx?$", p))
+        if not workflow and not scan_paths and not (scan_imports and p.endswith(CODE)):
             continue
         source = data.decode("utf-8-sig", "replace")
+        if scan_paths:
+            for target in sorted(set(REPO_PATH.findall(source))):
+                if target in owners and owners[target] != UNASSIGNED:
+                    add(p, target, "path_ref: ")
         if workflow:
             for target in sorted(set(re.findall(r"[\w./-]+\.py\b", source))):
                 target = target.removeprefix("./")
                 if target in owners:
                     modules[owners[target]]["entry_bindings"]["nightly_jobs"].append(f"{p} -> {target}")
                     add(p, target)
-        if use_ast and p in lookup and p.endswith((".py", ".ts", ".tsx", ".js", ".jsx")):
+        if scan_imports and p.endswith(CODE):
             for ref in set(imports(p, source)):
                 target = lookup.get(ref) or lookup.get("backend/" + ref) or lookup.get("scripts/" + ref)
                 if target:
-                    add(p, target)
+                    add(p, target, supplement=True)
 
     active = {k for k, m in modules.items() if m["lifecycle"] == "CORE" or any(m["entry_bindings"].values())}
     outgoing = defaultdict(set)
@@ -221,7 +238,8 @@ def build(root, registry_path, db, force_ast=False, days=90):
                    safe_to_retire_loc=sum(m["loc"] for m in rows if m["retirement_safety"] == "SAFE_TO_RETIRE"),
                    unassigned_files=modules[UNASSIGNED]["file_count"])
     return dict(schema_version="aistock_arch_retirement_map_v1", generated_at=datetime.now(timezone.utc).isoformat(),
-                repo_root=root.as_posix(), git_sha=sha, dependency_source="ast_fallback" if use_ast else "codegraph",
+                repo_root=root.as_posix(), git_sha=sha,
+                dependency_source="ast_fallback" if meta["freshness"] == "fallback" else "codegraph",
                 codegraph_meta=meta, summary=summary, domains=domains, modules=rows, edges=edges)
 
 
