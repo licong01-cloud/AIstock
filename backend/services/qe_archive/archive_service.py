@@ -103,6 +103,13 @@ class QEArchiveService:
         backfill previews; production hooks must opt in explicitly.
         """
 
+        manual = "manual_offline_sim"
+        if manual in (source_system, payload.get("source_system")) and any(
+            override is not None and override != payload.get(key)
+            for key, override in (("source_system", source_system), ("source_id", source_id),
+                                  ("source_sub_id", source_sub_id))
+        ):
+            raise ValueError("MANUAL_SOURCE_OVERRIDE")
         prepared_payload, artifact_resolution = self._attach_prediction_store_manifest(payload)
         lifecycle = classify_qe_result(prepared_payload)
         preliminary_extracted = self._extractor.extract(
@@ -159,6 +166,15 @@ class QEArchiveService:
         )
 
         if not dry_run:
+            if extracted.source.source_system == manual and not lifecycle.archive_eligible:
+                stats["written"] = False
+                return ArchivePayloadResult(extracted.run.run_id, False, stats, extracted)
+            if extracted.source.source_system == manual:
+                if not getattr(self._repository, "append_manual_archive", None):
+                    raise ValueError("MANUAL_APPEND_ONLY_WRITER_REQUIRED")
+                written = self._repository.append_manual_archive(extracted)
+                stats.update(written=written, verified_reuse=not written)
+                return ArchivePayloadResult(extracted.run.run_id, False, stats, extracted)
             if is_reference_or_terminal(payload) and payload.get("status") == "completed":
                 from .verified_readback import verify_reuse_owner
 

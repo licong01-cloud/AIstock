@@ -426,7 +426,13 @@ class ManualSimClaimAuthority:
         canonical_economic_identity_sha256: str,
         job_name: str,
         enforce_sequential_gate: bool = True,
+        hub_claim_id: str | None = None,
     ) -> ClaimDecision:
+        if hub_claim_id is not None:
+            import re
+
+            if not re.fullmatch(r"MSC_[0-9A-F]{16}", hub_claim_id):
+                raise ValueError("Invalid Hub claim")
         if account_slot in QE_RESERVED_SLOTS:
             raise ClaimAuthorityError(
                 f"account_slot={account_slot!r} is owned by QE_NODE (11-12 forbidden)",
@@ -445,7 +451,7 @@ class ManualSimClaimAuthority:
             # 1. Check canonical economic identity first (catches same-identity different-job-name concurrency!)
             row = conn.execute(
                 """
-                SELECT claim_id, claim_state, external_run_id
+                SELECT claim_id, claim_state, external_run_id, auth_group_id, account_slot
                 FROM manual_sim_claims
                 WHERE canonical_economic_identity_sha256 = ?
                   AND claim_state IN ('CLAIMED_RESERVED', 'EXTERNAL_DISPATCHED',
@@ -454,6 +460,11 @@ class ManualSimClaimAuthority:
                 (canonical_economic_identity_sha256,),
             ).fetchone()
             if row is not None:
+                if hub_claim_id and (row["claim_id"], row["auth_group_id"], row["account_slot"]) != (
+                    hub_claim_id, auth_group_id, account_slot
+                ):
+                    conn.execute("ROLLBACK")
+                    raise ValueError("Hub mirror conflict")
                 conn.execute("COMMIT")
                 if row["claim_state"] == "ARCHIVED_VERIFIED":
                     return ClaimDecision(
@@ -507,7 +518,7 @@ class ManualSimClaimAuthority:
                             reason_code="SEQUENTIAL_SLOT_GATE_BLOCKED",
                         )
 
-            claim_id = f"msim_claim_{uuid4().hex[:16]}"
+            claim_id = hub_claim_id or f"msim_claim_{uuid4().hex[:16]}"
             now = self._now_iso()
             conn.execute(
                 """
@@ -618,6 +629,10 @@ class ManualSimClaimAuthority:
                 "account_slot": claim["account_slot"],
                 "canonical_economic_identity_sha256": claim["canonical_economic_identity_sha256"],
                 "claim_state": claim["claim_state"],
+                "execution_attempt_id": (
+                    json.loads(exec_row["sealed_bundle_json"]).get("execution_attempt_id")
+                    if exec_row is not None and exec_row["sealed_bundle_json"] else None
+                ),
                 "external_run_id": (
                     exec_row["external_run_id"] if exec_row is not None else claim["external_run_id"]
                 ),
@@ -729,6 +744,11 @@ class ManualSimClaimAuthority:
             raise ClaimAuthorityError("non-empty account_slot is required", reason_code="CLAIM_SLOT_MISMATCH")
         clean_group = auth_group_id.strip()
         clean_slot = account_slot.strip()
+        if claim_id.startswith("MSC_"):
+            from .archive_bridge import archive_run_id
+
+            if external_run_id != archive_run_id(claim_id, clean_slot):
+                raise ValueError("Hub archive ID mismatch")
 
         conn = self._connect()
         try:
@@ -977,7 +997,7 @@ class ManualSimClaimAuthority:
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT claim_state, external_run_id FROM manual_sim_claims WHERE claim_id = ?",
+                "SELECT claim_state, external_run_id, account_slot FROM manual_sim_claims WHERE claim_id = ?",
                 (claim_id,),
             ).fetchone()
             if row is None:
@@ -990,6 +1010,11 @@ class ManualSimClaimAuthority:
                     reason_code="INVALID_CLAIM_TRANSITION",
                 )
             run_id = external_run_id if external_run_id is not None else row["external_run_id"]
+            if claim_id.startswith("MSC_") and run_id is not None:
+                from .archive_bridge import archive_run_id
+
+                if run_id != archive_run_id(claim_id, row["account_slot"]):
+                    raise ValueError("Hub archive ID mismatch")
             conn.execute(
                 """
                 UPDATE manual_sim_claims

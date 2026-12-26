@@ -72,6 +72,20 @@ class ManualSimInFlightConflictError(RuntimeError):
         self.reason_code = reason_code
 
 
+def execution_attempt_id(claim_id: str, identity_sha: str) -> str:
+    return "msim_run_" + sha256_json({"claim": claim_id, "id": identity_sha})[:20]
+
+
+def archive_run_id(claim: str, slot: str) -> str:
+    key = {
+        "source_system": MANUAL_SIM_SOURCE_SYSTEM,
+        "source_id": claim,
+        "source_sub_id": slot,
+        "run_type": "single_experiment",
+    }
+    return "qear_run_" + sha256_json(key)[:24]
+
+
 def validate_manual_sim_claim_id(claim_id: Any) -> str:
     if not isinstance(claim_id, str) or not claim_id.strip():
         raise ManualSimClaimRequiredError("missing or blank manual_sim_claim_id")
@@ -143,6 +157,7 @@ def _bundle_to_dict(bundle: SimulationAccountBundle) -> dict[str, Any]:
         "manual_semantic_identity_sha256": bundle.manual_semantic_identity_sha256,
         "config_sha256": bundle.config_sha256,
         "external_run_id": bundle.external_run_id,
+        "execution_attempt_id": execution_attempt_id(bundle.manual_sim_claim_id, bundle.manual_semantic_identity_sha256),
         "status": bundle.status,
         "metrics": dict(bundle.metrics),
         "daily_navs": list(bundle.daily_navs),
@@ -570,6 +585,14 @@ class ManualSimArchiveBridge:
             "enhanced_metrics": {"daily_navs": list(bundle.daily_navs)},
             "hub_archive_evidence": hub_evidence,
         }
+        payload.update(
+            source_type=MANUAL_SIM_SOURCE_TYPE,
+            non_success_reason=bundle.non_success_reason,
+            factor_count=0,
+            bundle_sha256=bundle.bundle_sha256,
+            experiment_sha256=identity_sha,
+            execution_attempt_id=execution_attempt_id(claim_id, identity_sha),
+        )
         _verify_bundle_payload_binding(_bundle_to_dict(bundle), payload)
         return payload
 
@@ -882,7 +905,9 @@ class ManualOfflineSimulator:
                 )
 
         external_run_id = (
-            f"msim_run_{sha256_json({'claim': valid_claim_id, 'id': plan.manual_semantic_identity_sha256})[:20]}"
+            archive_run_id(valid_claim_id, account_slot)
+            if valid_claim_id.startswith("MSC_")
+            else execution_attempt_id(valid_claim_id, plan.manual_semantic_identity_sha256)
         )
 
         # P0-1: Bind acceptance, start-counting, and recovery ownership atomically in shared SQLite!

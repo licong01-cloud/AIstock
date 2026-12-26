@@ -271,6 +271,10 @@ def build_business_identity(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Build the full business identity while excluding paths and timestamps."""
 
     data = dict(payload)
+    if data.get("source_system") == "manual_offline_sim":
+        from ..manual_offline_sim.admission import manual_identity
+
+        return manual_identity(data)
     config = _mapping(data.get("config"))
     raw_config = _mapping(data.get("raw_config"))
     registration = _registration(data)
@@ -445,6 +449,8 @@ def _value_class(
 
 
 def _identity_complete(payload: Mapping[str, Any], identity: Mapping[str, Any]) -> bool:
+    if payload.get("source_system") == "manual_offline_sim":
+        return bool(identity)
     source_identity = bool(payload.get("source_id") or payload.get("experiment_id") or payload.get("task_id"))
     config = _mapping(payload.get("config"))
     factors_or_model = bool(

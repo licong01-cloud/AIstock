@@ -151,6 +151,13 @@ class QEArchivePayloadExtractor:
             is_manual_sim=is_manual_sim,
             raw_identity=raw_identity,
         )
+        invalid_manual = False
+        if source_system == "manual_offline_sim" and source_id.startswith("MSC_"):
+            from ..manual_offline_sim.admission import manual_identity
+
+            invalid_manual = not manual_identity(data) or bool(factor_items)
+            if invalid_manual:
+                missing_items.append("sealed_manual_identity")
         config_capture_complete = len(missing_items) == 0
 
         run_type = _run_type(data, event_type)
@@ -166,6 +173,9 @@ class QEArchivePayloadExtractor:
         )
 
         research_valid, invalid_reason, exclusion_tags = _research_validity(data, data_context)
+        if invalid_manual:
+            research_valid = False
+            invalid_reason = "sealed_manual_identity_invalid"
         run = QEArchiveRun(
             run_id=run_id,
             logical_experiment_id=logical_experiment_id,
