@@ -286,11 +286,23 @@ def test_dev_schema_roundtrip(sealed):
 
     with closing(dev_connection(False)) as db:
         with db, db.cursor() as cur:
-            cur.execute("SELECT current_database(), inet_server_port()")
-            assert cur.fetchone() == ("aistock_dev", 5433)
+            # Local DEV forwards port 5433 to the container's port 5432.
+            assert (db.info.host, db.info.port, db.info.dbname) == ("127.0.0.1", 5433, "aistock_dev")
+            cur.execute("SELECT current_database()")
+            assert cur.fetchone() == ("aistock_dev",)
             cur.execute(f"CREATE SCHEMA {schema}")
             for table in tables:
                 cur.execute(f"CREATE TABLE {schema}.{table} (LIKE qe_archive.{table} INCLUDING ALL)")
+                # LIKE copies SERIAL defaults verbatim. Never advance a shared DEV sequence.
+                cur.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema=%s AND table_name=%s AND column_default LIKE 'nextval(%%'",
+                    (schema, table),
+                )
+                for (column,) in cur.fetchall():
+                    assert column.isidentifier()
+                    cur.execute(f"ALTER TABLE {schema}.{table} ALTER COLUMN {column} DROP DEFAULT")
+                    cur.execute(f"ALTER TABLE {schema}.{table} ALTER COLUMN {column} ADD GENERATED ALWAYS AS IDENTITY")
         try:
             scope = backfill(sealed)["scope"]
             for _ in range(2):
