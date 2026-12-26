@@ -126,6 +126,9 @@ WORKFLOW_VALIDATION_FAST_LANE_FILES = {
     "prompt_packs/validation_llm/triage_failure.prompt.yml",
     "prompt_packs/validation_llm/design_drift_audit.prompt.yml",
     "prompt_packs/validation_llm/silent_degradation_audit.prompt.yml",
+    "scripts/aistock_issue_workflow_closure.py",
+    "scripts/build_architecture_retirement_map.py",
+    "tests/scripts/test_build_architecture_retirement_map.py",
     "scripts/aistock_issue_workflow.py",
     "scripts/aistock_validation_budget.py",
     "backend/tests/scripts/test_aistock_validation_budget.py",
@@ -182,6 +185,13 @@ WORKFLOW_TEST_TARGETS_BY_FILE: dict[str, tuple[str, ...]] = {
         "backend/tests/scripts/test_aistock_issue_workflow_fast.py",
         "backend/tests/scripts/test_aistock_issue_workflow_task_root.py",
     ),
+    "scripts/aistock_issue_workflow_closure.py": (
+        "backend/tests/scripts/test_aistock_issue_workflow_fast.py",
+        "backend/tests/scripts/test_aistock_issue_workflow_task_root.py",
+    ),
+    "scripts/build_architecture_retirement_map.py": ("tests/scripts/test_build_architecture_retirement_map.py",),
+    "docs/architecture/module_registry.yaml": ("tests/scripts/test_build_architecture_retirement_map.py",),
+    "tests/scripts/test_build_architecture_retirement_map.py": ("tests/scripts/test_build_architecture_retirement_map.py",),
     "backend/tests/scripts/test_aistock_issue_workflow_task_root.py": (
         "backend/tests/scripts/test_aistock_issue_workflow_task_root.py",
     ),
