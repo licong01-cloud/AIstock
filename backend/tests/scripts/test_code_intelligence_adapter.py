@@ -522,7 +522,7 @@ def test_graph_workflow_uses_lf_without_changing_global_git_and_retains_failures
     git("checkout-index", "--all", "--force")
     assert (tmp_path / "source.py").read_bytes() == content
     report = next(step for step in steps if step.get("name") == "Report refresh status")
-    assert report["if"] == "always()"
+    assert report["if"] == "always() && steps.background_window.outputs.background_admitted == 'true'"
     assert "codegraph_failure_diagnostic=" in report["run"]
     assert "oversized_critical_files" in report["run"] and "coverage_errors" in report["run"]
     assert not any("artifact@" in step.get("uses", "") for step in steps)
@@ -612,20 +612,24 @@ def test_graph_refresh_workflows_are_daily_required_deduplicated_and_source_scop
 
     assert not re.search(r"(?m)^\s{2}push:\s*$", refresh_workflow)
     assert "pull_request:" not in refresh_workflow
-    assert "schedule:" in refresh_workflow
+    # The host dispatches the daily cycle. A second cron would duplicate it.
+    assert "types: [aistock_code_intelligence]" in refresh_workflow
     assert "workflow_dispatch:" in refresh_workflow
-    assert "- cron: '30 18 * * *'" in refresh_workflow
+    assert '"code-intelligence-refresh.yml": ("aistock_code_intelligence", 2, 30, 45)' in Path(
+        "scripts/aistock_runner_health.py"
+    ).read_text(encoding="utf-8")
+    assert refresh_workflow.index("codegraph-sync") < refresh_workflow.index("build_architecture_retirement_map.py")
     assert "group: code-intelligence-refresh-main" in refresh_workflow
     assert "cancel-in-progress: true" in refresh_workflow
     assert refresh_workflow.index("jobs:") < refresh_workflow.index("concurrency:")
     assert "continue-on-error: true" not in refresh_workflow
-    assert "GITHUB_OUTPUT" not in refresh_workflow
+    assert "steps.background_window.outputs.background_admitted" in refresh_workflow
     assert "--require-publish-ready" in refresh_workflow
     assert "--output \"$outDir/codegraph-state-export.json\"" in refresh_workflow
     assert "steps.codegraph.outputs.publish_ready" not in refresh_workflow
     assert "refresh-plan `\n            --trigger main_push" in refresh_workflow
     assert "run_paid_ua_refresh:" in refresh_workflow
-    assert "if: github.event_name == 'workflow_dispatch' && inputs.run_paid_ua_refresh" in refresh_workflow
+    assert "&& (github.event_name == 'workflow_dispatch' && inputs.run_paid_ua_refresh)" in refresh_workflow
     assert 'AISTOCK_RUN_PAID_UA_REFRESH' in refresh_workflow
     assert 'if ($env:AISTOCK_RUN_PAID_UA_REFRESH -eq "true")' in refresh_workflow
     assert "scripts/code_intelligence_adapter.py ua-refresh" in refresh_workflow

@@ -1,0 +1,405 @@
+schema_version: aistock_module_registry_v1
+domains:
+- domain_id: DOM_LEGACY_ARCHIVE
+  name_zh: 历史兼容与退役
+  order: 1
+- domain_id: DOM_EXEC_SIM
+  name_zh: 交易模拟与执行
+  order: 2
+- domain_id: DOM_ADVISORY
+  name_zh: 持续荐股
+  order: 3
+- domain_id: DOM_DATA
+  name_zh: 数据平台
+  order: 4
+- domain_id: DOM_QE_FACTOR
+  name_zh: 因子研究
+  order: 5
+- domain_id: DOM_HMM_TIMING
+  name_zh: 状态与择时
+  order: 6
+- domain_id: DOM_RESEARCH_ASSISTANT
+  name_zh: 研究助手
+  order: 7
+- domain_id: DOM_FRONTEND
+  name_zh: 前端工作台
+  order: 8
+- domain_id: DOM_PIPELINE_OPS
+  name_zh: 工程与运行
+  order: 9
+modules:
+- module_id: MOD_QMT_FALLBACK
+  domain_id: DOM_LEGACY_ARCHIVE
+  name_zh: 旧行情接口
+  summary_zh: 旧行情接口的实现、配置与配套资源
+  lifecycle: RETIRE_CANDIDATE
+  owner_role: LOCALSIM
+  path_globs:
+  - miniqmt_interface.py
+  retirement_notes: 核对外部行情回退调用和订阅后再移除
+- module_id: MOD_SIM_LEGACY
+  domain_id: DOM_LEGACY_ARCHIVE
+  name_zh: 历史模拟组合
+  summary_zh: 历史模拟组合的实现、配置与配套资源
+  lifecycle: FREEZE
+  owner_role: LOCALSIM
+  path_globs:
+  - backend/services/paper_trading_v2/selection_portfolio_controller.py
+  retirement_notes: 保留历史组合账本读回并核对调度绑定
+- module_id: MOD_EXEC_LEGACY
+  domain_id: DOM_LEGACY_ARCHIVE
+  name_zh: 旧执行适配
+  summary_zh: 旧执行适配的实现、配置与配套资源
+  lifecycle: RETIRE_CANDIDATE
+  owner_role: LOCALSIM
+  path_globs:
+  - backend/execution_algos/vnpy_style/legacy_adapter.py
+  retirement_notes: 验证新执行算法覆盖订单类型
+- module_id: MOD_DATA_LEGACY
+  domain_id: DOM_LEGACY_ARCHIVE
+  name_zh: 历史发布目录
+  summary_zh: 历史发布目录的实现、配置与配套资源
+  lifecycle: FREEZE
+  owner_role: DATA_PREP
+  path_globs:
+  - backend/services/dataset_release/*legacy*
+  retirement_notes: 保留月度发布历史输入身份
+- module_id: MOD_OLD_SCRIPTS
+  domain_id: DOM_LEGACY_ARCHIVE
+  name_zh: 过期迁移脚本
+  summary_zh: 过期迁移脚本的实现、配置与配套资源
+  lifecycle: RETIRE_CANDIDATE
+  owner_role: PIPELINE
+  path_globs:
+  - scripts/*deprecated*
+  - scripts/*legacy*2026*.py
+  - backend/fix_missing_factors_2026-03-13.py
+  retirement_notes: 核查迁移回执与历史重放需求
+- module_id: MOD_DIAGNOSTICS
+  domain_id: DOM_LEGACY_ARCHIVE
+  name_zh: 专项诊断
+  summary_zh: 专项诊断的实现、配置与配套资源
+  lifecycle: RETIRE_CANDIDATE
+  owner_role: HMM
+  path_globs:
+  - scripts/diagnostics/hmm_loop10*
+  - debug_tools/**
+  retirement_notes: 核查研究引用后归档
+- module_id: MOD_MANUAL_OFFLINE_SIM
+  domain_id: DOM_EXEC_SIM
+  name_zh: 人工离线回放与核算
+  summary_zh: 人工离线回放与核算的实现、配置与配套资源
+  lifecycle: CORE
+  owner_role: LOCALSIM
+  path_globs:
+  - backend/services/manual_offline_sim/**
+  - scripts/manual_offline_sim_cli.py
+  retirement_notes: ''
+- module_id: MOD_PAPER
+  domain_id: DOM_EXEC_SIM
+  name_zh: 模拟账户与日内调度
+  summary_zh: 模拟账户与日内调度的实现、配置与配套资源
+  lifecycle: CORE
+  owner_role: LOCALSIM
+  path_globs:
+  - backend/services/paper_trading_v2/**
+  - backend/routers/paper*
+  retirement_notes: ''
+- module_id: MOD_QMT
+  domain_id: DOM_EXEC_SIM
+  name_zh: 券商行情与执行
+  summary_zh: 券商行情与执行的实现、配置与配套资源
+  lifecycle: CORE
+  owner_role: LOCALSIM
+  path_globs:
+  - backend/services/miniqmt*/**
+  - backend/infra/qmt*
+  - backend/routers/qmt*
+  - backend/data_service/miniqmt*
+  retirement_notes: ''
+- module_id: MOD_EXEC
+  domain_id: DOM_EXEC_SIM
+  name_zh: 订单执行算法
+  summary_zh: 订单执行算法的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: LOCALSIM
+  path_globs:
+  - backend/execution_algos/**
+  - rl_execution/**
+  retirement_notes: ''
+- module_id: MOD_ADVISORY
+  domain_id: DOM_ADVISORY
+  name_zh: 推荐生成与回放
+  summary_zh: 推荐生成与回放的实现、配置与配套资源
+  lifecycle: CORE
+  owner_role: ADVISORY
+  path_globs:
+  - backend/services/advisory*/**
+  - backend/routers/advisory*
+  - scripts/advisory*
+  retirement_notes: ''
+- module_id: MOD_STRATEGY
+  domain_id: DOM_ADVISORY
+  name_zh: 策略包管理
+  summary_zh: 策略包管理的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: ADVISORY
+  path_globs:
+  - backend/services/strategy_package/**
+  - backend/strategies/**
+  retirement_notes: ''
+- module_id: MOD_RELEASE
+  domain_id: DOM_DATA
+  name_zh: 月度数据发布
+  summary_zh: 月度数据发布的实现、配置与配套资源
+  lifecycle: CORE
+  owner_role: DATA_PREP
+  path_globs:
+  - backend/services/dataset_release/**
+  - scripts/monthly*
+  retirement_notes: ''
+- module_id: MOD_INGEST
+  domain_id: DOM_DATA
+  name_zh: 行情采集
+  summary_zh: 行情采集的实现、配置与配套资源
+  lifecycle: CORE
+  owner_role: DATA_PREP
+  path_globs:
+  - backend/ingestion/**
+  - scripts/update_*
+  retirement_notes: ''
+- module_id: MOD_DATA
+  domain_id: DOM_DATA
+  name_zh: 统一数据读取
+  summary_zh: 统一数据读取的实现、配置与配套资源
+  lifecycle: CORE
+  owner_role: DATA_PREP
+  path_globs:
+  - backend/data_service/**
+  - backend/data_access/**
+  - backend/repositories/**
+  retirement_notes: ''
+- module_id: MOD_DB
+  domain_id: DOM_DATA
+  name_zh: 数据库与迁移
+  summary_zh: 数据库与迁移的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: DATA_PREP
+  path_globs:
+  - backend/db/**
+  - backend/database/**
+  - backend/migrations/**
+  retirement_notes: ''
+- module_id: MOD_QLIB
+  domain_id: DOM_DATA
+  name_zh: 量化数据导出
+  summary_zh: 量化数据导出的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: DATA_PREP
+  path_globs:
+  - backend/qlib_exporter/**
+  - backend/quant_datasets/**
+  retirement_notes: ''
+- module_id: MOD_QE
+  domain_id: DOM_QE_FACTOR
+  name_zh: 因子进化
+  summary_zh: 因子进化的实现、配置与配套资源
+  lifecycle: CORE
+  owner_role: QE_NODE
+  path_globs:
+  - backend/services/quantevolver*/**
+  - backend/routers/quantevolver*
+  - scripts/qe_*
+  retirement_notes: ''
+- module_id: MOD_RDAGENT
+  domain_id: DOM_QE_FACTOR
+  name_zh: 研究代理集成
+  summary_zh: 研究代理集成的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: QE_NODE
+  path_globs:
+  - backend/services/rdagent*
+  - backend/routers/rdagent*
+  - scripts/rdagent*
+  retirement_notes: ''
+- module_id: MOD_FACTOR
+  domain_id: DOM_QE_FACTOR
+  name_zh: 因子计算与资产
+  summary_zh: 因子计算与资产的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: QE_NODE
+  path_globs:
+  - backend/services/factor*
+  - scripts/factor*
+  - rdagent_assets/**
+  retirement_notes: ''
+- module_id: MOD_HMM
+  domain_id: DOM_HMM_TIMING
+  name_zh: 状态模型研究
+  summary_zh: 状态模型研究的实现、配置与配套资源
+  lifecycle: CORE
+  owner_role: HMM
+  path_globs:
+  - backend/services/hmm*
+  - scripts/hmm*
+  - backend/routers/hmm*
+  retirement_notes: ''
+- module_id: MOD_TIMING
+  domain_id: DOM_HMM_TIMING
+  name_zh: 仓位择时
+  summary_zh: 仓位择时的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: TIMING
+  path_globs:
+  - backend/services/*timing*/**
+  - backend/routers/position_timing.py
+  - scripts/*timing*
+  retirement_notes: ''
+- module_id: MOD_ASSISTANT
+  domain_id: DOM_RESEARCH_ASSISTANT
+  name_zh: 研究上下文与问答
+  summary_zh: 研究上下文与问答的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: PIPELINE
+  path_globs:
+  - backend/services/research_assistant/**
+  - backend/agents/**
+  retirement_notes: ''
+- module_id: MOD_MCP
+  domain_id: DOM_RESEARCH_ASSISTANT
+  name_zh: 工具协议接入
+  summary_zh: 工具协议接入的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: PIPELINE
+  path_globs:
+  - backend/mcp/**
+  retirement_notes: ''
+- module_id: MOD_PAGES
+  domain_id: DOM_FRONTEND
+  name_zh: 页面与布局
+  summary_zh: 页面与布局的实现、配置与配套资源
+  lifecycle: CORE
+  owner_role: FRONTEND
+  path_globs:
+  - frontend/src/app/**
+  retirement_notes: ''
+- module_id: MOD_COMPONENTS
+  domain_id: DOM_FRONTEND
+  name_zh: 共享组件
+  summary_zh: 共享组件的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: FRONTEND
+  path_globs:
+  - frontend/src/components/**
+  retirement_notes: ''
+- module_id: MOD_UI
+  domain_id: DOM_FRONTEND
+  name_zh: 客户端服务与构建
+  summary_zh: 客户端服务与构建的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: FRONTEND
+  path_globs:
+  - frontend/**
+  retirement_notes: ''
+- module_id: MOD_API
+  domain_id: DOM_PIPELINE_OPS
+  name_zh: 接口与应用启动
+  summary_zh: 接口与应用启动的实现、配置与配套资源
+  lifecycle: CORE
+  owner_role: PIPELINE
+  path_globs:
+  - backend/main.py
+  - backend/routers/**
+  retirement_notes: ''
+- module_id: MOD_INFRA
+  domain_id: DOM_PIPELINE_OPS
+  name_zh: 外部服务连接
+  summary_zh: 外部服务连接的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: PIPELINE
+  path_globs:
+  - backend/infra/**
+  retirement_notes: ''
+- module_id: MOD_SERVICES
+  domain_id: DOM_PIPELINE_OPS
+  name_zh: 通用业务服务
+  summary_zh: 通用业务服务的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: PIPELINE
+  path_globs:
+  - backend/services/**
+  retirement_notes: ''
+- module_id: MOD_SERVER
+  domain_id: DOM_PIPELINE_OPS
+  name_zh: 后端配置与模型
+  summary_zh: 后端配置与模型的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: PIPELINE
+  path_globs:
+  - backend/**
+  retirement_notes: ''
+- module_id: MOD_CI
+  domain_id: DOM_PIPELINE_OPS
+  name_zh: 自动验证与夜间任务
+  summary_zh: 自动验证与夜间任务的实现、配置与配套资源
+  lifecycle: CORE
+  owner_role: PIPELINE
+  path_globs:
+  - .github/workflows/**
+  - scripts/ci/**
+  retirement_notes: ''
+- module_id: MOD_GRAPH
+  domain_id: DOM_PIPELINE_OPS
+  name_zh: 代码索引与架构地图
+  summary_zh: 代码索引与架构地图的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: PIPELINE
+  path_globs:
+  - scripts/code_intelligence*
+  - scripts/build_architecture*
+  - docs/architecture/module_registry.yaml
+  retirement_notes: ''
+- module_id: MOD_ISSUE
+  domain_id: DOM_PIPELINE_OPS
+  name_zh: 缺陷与交付流程
+  summary_zh: 缺陷与交付流程的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: PIPELINE
+  path_globs:
+  - scripts/aistock_*
+  retirement_notes: ''
+- module_id: MOD_TOOLS
+  domain_id: DOM_PIPELINE_OPS
+  name_zh: 运维工具
+  summary_zh: 运维工具的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: PIPELINE
+  path_globs:
+  - scripts/**
+  retirement_notes: ''
+- module_id: MOD_TESTS
+  domain_id: DOM_PIPELINE_OPS
+  name_zh: 测试与验证
+  summary_zh: 测试与验证的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: PIPELINE
+  path_globs:
+  - tests/**
+  retirement_notes: ''
+- module_id: MOD_DOCS
+  domain_id: DOM_PIPELINE_OPS
+  name_zh: 设计与交接
+  summary_zh: 设计与交接的实现、配置与配套资源
+  lifecycle: KEEP
+  owner_role: PIPELINE
+  path_globs:
+  - docs/**
+  retirement_notes: ''
+- module_id: MOD_UNASSIGNED
+  domain_id: DOM_PIPELINE_OPS
+  name_zh: 待归属文件
+  summary_zh: 未命中前序规则的跟踪文件
+  lifecycle: KEEP
+  owner_role: PIPELINE
+  path_globs: []
+  retirement_notes: ''

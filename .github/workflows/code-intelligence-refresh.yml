@@ -142,6 +142,16 @@ jobs:
             throw "CodeGraph state export failed."
           }
 
+      # CodeGraph is the sole nightly graph authority. Paid UA is manual legacy only.
+      - name: Publish architecture retirement map
+        if: steps.background_window.outputs.background_admitted == 'true'
+        run: |
+          python scripts/build_architecture_retirement_map.py --output "${env:AISTOCK_CODE_INTELLIGENCE_STATE_ROOT}/architecture_retirement_map.json"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Architecture map publication failed"
+            exit 0
+          }
+
       - name: Assess Understand Anything work without LLM
         id: ua_assessment
         if: steps.background_window.outputs.background_admitted == 'true'
