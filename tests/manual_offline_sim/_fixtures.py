@@ -17,6 +17,7 @@ from backend.services.manual_offline_sim.shared_capacity_matcher import MatcherO
 from backend.services.qe_archive.models import RunSourceRecord, sha256_json
 from backend.services.qe_archive.payload_extractor import QEArchivePayloadExtractor
 from backend.services.qe_archive.verified_readback import (
+    manual_records,
     committed_readback_sha256,
     verify_committed_archive,
 )
@@ -140,6 +141,7 @@ class InMemoryQEArchiveRepo:
             "factor_count": ex.run.factor_count, "config_capture_complete": ex.config.config_capture_complete,
             "config_sha256": ex.config.config_sha256, "canonical_config": dict(ex.config.canonical_config),
             "factor_list": list(ex.config.factor_list or []),
+            "manual_records": {table: [row] for table, row in manual_records(ex).items()},
             "metrics": [
                 {
                     "metric_key": m.metric_key, "metric_scope": m.metric_scope,

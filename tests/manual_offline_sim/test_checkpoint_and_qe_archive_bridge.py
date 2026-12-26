@@ -213,7 +213,11 @@ def test_p0_2_cross_plan_mismatch_missing_coverage_validity_readback_and_termina
     o1 = make_order("o1", limit_price="10.15", effective_at=datetime(2026, 5, 11, 14, 30, 10, tzinfo=CST))
 
     # Missing required_trade_dates rejected BEFORE execution (0 starts)
-    cid02 = _claim(auth, plan02, group="G1", job="j_primary")
+    cid02 = auth.claim_slot(
+        auth_group_id="G1", account_slot="02", job_name="j_primary",
+        canonical_economic_identity_sha256=plan02.manual_semantic_identity_sha256,
+        enforce_sequential_gate=False, hub_claim_id="MSC_0123456789ABCDEF",
+    ).claim_id
     with pytest.raises(ValueError, match="REQUIRED_TRADE_DATES_MISSING"):
         ManualOfflineSimulator(work_dir=tmp_path / "sim_no_cov").run_account(
             plan=plan02, claim_id=cid02, auth_group_id="G1", claim_authority=auth,

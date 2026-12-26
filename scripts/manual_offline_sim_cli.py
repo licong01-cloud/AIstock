@@ -103,6 +103,25 @@ def _cmd_render_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_backfill(args: argparse.Namespace) -> int:
+    from backend.services.manual_offline_sim.controlled_writer import backfill
+
+    approved = None
+    if args.allow_db_write:
+        import hashlib
+        import os
+
+        if not args.authorization:
+            raise ValueError("Missing DEV authorization manifest")
+        manifest = Path(args.authorization).read_bytes()
+        if hashlib.sha256(manifest).hexdigest() != os.environ.get("MANUAL_SIM_DEV_AUTH_SHA256"):
+            raise ValueError("Unpinned DEV authorization manifest")
+        approved = json.loads(manifest)
+    receipt = backfill(Path(args.bundle), allow_db_write=args.allow_db_write, authorization=approved)
+    print(json.dumps(receipt, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Offline pure-manual trading simulation CLI (zero live/QMT access)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -124,6 +143,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--output", type=str, default=None)
     p_report.add_argument("--evidence-label", type=str, default="ENGINEERING_FIXTURE_NON_ECONOMIC")
     p_report.set_defaults(func=_cmd_render_report)
+    archive = sub.add_parser("archive-only", help="Verify or append a sealed DEV account")
+    archive.add_argument("--bundle", required=True)
+    archive.add_argument("--allow-db-write", action="store_true")
+    archive.add_argument("--authorization", help="Operator-pinned DEV scope JSON")
+    archive.set_defaults(func=_cmd_backfill)
     return parser
 
 
