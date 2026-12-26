@@ -64,7 +64,7 @@ def test_graph_and_fallback(tmp_path):
     assert result["dependency_source"] == "codegraph"
     assert result["edges"] == fallback["edges"]
     assert len(result["edges"]) == 3
-    assert builder.build(*args, fallback=True)["edges"] == result["edges"]
+    assert builder.build(*args, force_ast=True)["edges"] == result["edges"]
     rows = {m["module_id"]: m for m in result["modules"]}
     assert rows["MOD_QMT_FALLBACK"]["retirement_safety"] == "DECOUPLE_FIRST"
     assert rows["MOD_EXEC_LEGACY"]["in_degree_from_core"] == 1

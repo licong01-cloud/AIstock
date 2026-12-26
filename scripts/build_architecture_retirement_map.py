@@ -124,7 +124,7 @@ def graph(db, meta, sha, add):
     meta["freshness"] = "fresh" if meta["git_commit"] == sha else "stale"
 
 
-def build(root, registry_path, db, fallback=False, days=90):
+def build(root, registry_path, db, force_ast=False, days=90):
     domains, modules = registry(registry_path)
     sha = git(root, "rev-parse", "HEAD").strip()
     rules = [(re.compile(re.escape(g).replace(r"\*\*", ".*").replace(r"\*", "[^/]*")), key)
@@ -140,7 +140,7 @@ def build(root, registry_path, db, fallback=False, days=90):
             pairs[x, y][f"{a} -> {b}"] += 1
 
     meta = dict(db_path=db.as_posix(), git_commit=None, published_at=None, freshness="fallback")
-    if not fallback and db.is_file():
+    if not force_ast and db.is_file():
         try:
             graph(db, meta, sha, add)
         except (sqlite3.Error, ValueError, OSError) as error:
@@ -228,15 +228,15 @@ def build(root, registry_path, db, fallback=False, days=90):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--days", type=int, default=90)
     parser.add_argument("--registry", type=Path)
     parser.add_argument("--codegraph-db", type=Path, default=STATE / ".codegraph/codegraph.db")
     parser.add_argument("--output", type=Path, default=STATE / "architecture_retirement_map.json")
-    parser.add_argument("--fallback-ast", action="store_true")
-    parser.add_argument("--days", type=int, default=90)
+    parser.add_argument("--fallback-ast", dest="force_ast", action="store_true")
     args = parser.parse_args()
     root = args.repo_root.resolve()
     result = build(root, args.registry or root / "docs/architecture/module_registry.yaml",
-                   args.codegraph_db.resolve(), args.fallback_ast, args.days)
+                   args.codegraph_db.resolve(), args.force_ast, args.days)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", encoding="utf8", dir=args.output.parent, delete=False) as tmp:
         json.dump(result, tmp, ensure_ascii=False, indent=2)
