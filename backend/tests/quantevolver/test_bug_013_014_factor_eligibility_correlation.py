@@ -117,13 +117,15 @@ class TestBug014CorrelationCacheDependency:
         the official factor full compute first. We test this by verifying the code path exists in the source."""
         import inspect
         from backend.services.quantevolver.correlation_compute_service import (
+            _compute_verified_matrix,
             _run_correlation_compute_local,
         )
-        source = inspect.getsource(_run_correlation_compute_local)
-        # Verify the new early-exit for all-missing-cache case
-        assert "CORRELATION_FACTOR_VALUE_CACHE_DIR" in source, (
-            "BUG-014: correlation compute must reference the offline research/backtest cache"
-        )
+        worker = inspect.getsource(_run_correlation_compute_local)
+        assert 'generation_root(plan) / version / "factor_values"' in worker
+        assert "inspect_generation(plan, factor_names, root=cache_root)" in worker
+        source = inspect.getsource(_compute_verified_matrix)
+        assert "FactorValuePipeline(output_dir=str(cache_root))" in source
+        assert "CORRELATION_FACTOR_VALUE_CACHE_DIR" not in worker + source
         assert "run_official_factor_full_compute_first" in source, (
             "BUG-014: correlation compute must include the current official full-compute hint for missing cache"
         )

@@ -230,6 +230,8 @@ MODULE_TOOL_NAMES: dict[str, tuple[str, ...]] = {
         "qe_archive_health",
         "qe_archive_list_runs",
         "qe_archive_get_run_quality",
+        "qe_archive_check_duplicate",
+        "qe_archive_get_hub_readback",
         "qe_archive_list_outbox",
         "qe_archive_list_jobs",
         "qe_archive_list_skips",
