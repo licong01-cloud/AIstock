@@ -5,8 +5,6 @@ import ManualFactorDialog from "./ManualFactorDialog";
 import IcSeriesChart from "./charts/IcSeriesChart";
 
 const API = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8001/api/v1";
-const FACTOR_CACHE_DEFAULT_START = "2018-08-01";
-const FACTOR_CACHE_DEFAULT_END = "2026-06-30";
 const FACTOR_CACHE_WARMUP_TOLERANCE_DAYS = 60;
 
 type FactorCacheCoverageInput = {
@@ -525,18 +523,14 @@ export default function FactorList({
   const [remoteSyncBusy, setRemoteSyncBusy] = useState(false);
   const [cacheWorkers, setCacheWorkers] = useState(4);
   const [cacheBusy, setCacheBusy] = useState(false);
-  const [cacheStartDate, setCacheStartDate] = useState(FACTOR_CACHE_DEFAULT_START);
-  const [cacheEndDate, setCacheEndDate] = useState(FACTOR_CACHE_DEFAULT_END);
+  const [cacheStartDate, setCacheStartDate] = useState("");
+  const [cacheEndDate, setCacheEndDate] = useState("");
+  const [cacheBinding, setCacheBinding] = useState("");
   const [cacheCoverageFilter, setCacheCoverageFilter] = useState("all");
   const [cacheTasks, setCacheTasks] = useState<CacheTask[]>([]);
   const [cacheTaskLoading, setCacheTaskLoading] = useState(false);
   const [selectedCacheTaskId, setSelectedCacheTaskId] = useState<string | null>(null);
   const [selectedCacheTask, setSelectedCacheTask] = useState<CacheTaskDetail | null>(null);
-
-  useEffect(() => {
-    if (cacheContext?.trainStart) setCacheStartDate(cacheContext.trainStart);
-    if (cacheContext?.backtestEnd) setCacheEndDate(cacheContext.backtestEnd);
-  }, [cacheContext?.trainStart, cacheContext?.backtestEnd]);
 
   const isSelection = mode === "selection";
   const hasActiveCacheCompute = cacheTasks.some(task => task.status === "running" || task.status === "queued" || task.status === "paused");
@@ -547,8 +541,17 @@ export default function FactorList({
     try {
       const r = await fetch(`${API}/quantevolver/factor-cache/stats`);
       const d = await r.json();
-      if (d.ok) setCacheStats(d);
-    } catch {}
+      if (!r.ok || !d.binding_digest) throw new Error("active release unavailable");
+      setCacheStats(d);
+      setCacheStartDate(d.start_date);
+      setCacheEndDate(d.backtest_end);
+      setCacheBinding(d.binding_digest);
+    } catch {
+      setCacheBinding("");
+      setCacheStats(null);
+      setCacheStartDate("");
+      setCacheEndDate("");
+    }
   }, []);
 
   const fetchRemoteStats = useCallback(async (nodeId?: string | null) => {
@@ -635,7 +638,7 @@ export default function FactorList({
   const submitOfficialFullCompute = useCallback(async (
     factorNames?: string[],
   ) => {
-    if (!cacheStartDate || !cacheEndDate) {
+    if (!cacheBinding || !cacheStartDate || !cacheEndDate) {
       throw new Error("请先选择官方缓存窗口开始/结束日期");
     }
     if (cacheStartDate > cacheEndDate) {
@@ -645,6 +648,7 @@ export default function FactorList({
     const body: any = {
       workers: cacheWorkers,
       timeout_per_factor: 1800,
+      binding_digest: cacheBinding,
       start_date: cacheStartDate,
       end_date: cacheEndDate,
       include_disabled: includeDisabled,
@@ -656,9 +660,13 @@ export default function FactorList({
     const d = await r.json();
     if (!r.ok || d.ok === false) throw new Error(d.detail || d.error || "官方离线因子任务提交失败");
     setSelectedCacheTaskId(d.task_id);
+    if (d.status === "already_current") {
+      await fetchCacheStats();
+      return d;
+    }
     await Promise.all([fetchCacheStats(), fetchRemoteStats(), fetchCacheTasks(), fetchCacheTaskDetail(d.task_id)]);
     return d;
-  }, [cacheWorkers, cacheStartDate, cacheEndDate, cacheContext?.experimentId, fetchCacheStats, fetchRemoteStats, fetchCacheTasks, fetchCacheTaskDetail]);
+  }, [cacheBinding, cacheWorkers, cacheStartDate, cacheEndDate, cacheContext?.experimentId, fetchCacheStats, fetchRemoteStats, fetchCacheTasks, fetchCacheTaskDetail]);
 
   const triggerCacheCompute = useCallback(async (
     factorNames?: string[],
@@ -992,8 +1000,8 @@ export default function FactorList({
         if (!f.has_cache) return 0;
         if (f.cache_hash_match === false) return 1;
         // partial range
-        const s = cacheStartDate || cacheContext?.trainStart;
-        const e = cacheEndDate || cacheContext?.backtestEnd;
+        const s = cacheStartDate;
+        const e = cacheEndDate;
         if (s && e && f.cache_date_range?.includes("~")) {
           if (factorCacheCoversRequestedWindow(f, s, e)) return 3; // full match including warm-up window
           return 2; // partial
@@ -1992,9 +2000,9 @@ export default function FactorList({
                 </>
               ) : null}
               <span style={{ fontSize: 11, color: "#9ca3af" }}>官方全量数据集区间:</span>
-              <input type="date" value={cacheStartDate} onChange={e => setCacheStartDate(e.target.value)} style={{ padding: "3px 6px", fontSize: 11, borderRadius: 4, border: "1px solid #d1d5db" }} />
+              <input type="date" value={cacheStartDate} readOnly style={{ padding: "3px 6px", fontSize: 11, borderRadius: 4, border: "1px solid #d1d5db" }} />
               <span style={{ fontSize: 11, color: "#9ca3af" }}>~</span>
-              <input type="date" value={cacheEndDate} onChange={e => setCacheEndDate(e.target.value)} style={{ padding: "3px 6px", fontSize: 11, borderRadius: 4, border: "1px solid #d1d5db" }} />
+              <input type="date" value={cacheEndDate} readOnly style={{ padding: "3px 6px", fontSize: 11, borderRadius: 4, border: "1px solid #d1d5db" }} />
               <span style={{ fontSize: 11, color: "#9ca3af" }}>筛选:</span>
               <select
                 value={cacheCoverageFilter}
@@ -2038,7 +2046,7 @@ export default function FactorList({
             </div>
           </div>
           <div style={{ marginTop: 8, fontSize: 11, color: "#64748b", lineHeight: 1.6 }}>
-            官方路径: <code>rdagent_assets/factor_values</code>；当前窗口 {cacheStartDate || FACTOR_CACHE_DEFAULT_START} ~ {cacheEndDate || FACTOR_CACHE_DEFAULT_END}。该缓存由 official full compute 生成，独立指标、因子相关性和 QE 回测共用。
+            官方路径: <code>rdagent_assets/factor_values</code>；当前窗口 {cacheStartDate || "???"} ~ {cacheEndDate || "???"}。该缓存由 official full compute 生成，独立指标、因子相关性和 QE 回测共用。
           </div>
           {cacheTasks.length > 0 && (
             <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid #eef2f7" }}>
@@ -2681,8 +2689,8 @@ export default function FactorList({
                   f.cache_window_train_start || f.cache_window_backtest_end ? `请求窗口: ${f.cache_window_train_start || "-"} ~ ${f.cache_window_backtest_end || "-"}` : null,
                   f.cache_as_of_date ? `截至: ${f.cache_as_of_date}` : null,
                 ].filter(Boolean).join("\n");
-                const cacheTargetStart = cacheStartDate || cacheContext?.trainStart;
-                const cacheTargetEnd = cacheEndDate || cacheContext?.backtestEnd;
+                const cacheTargetStart = cacheStartDate;
+                const cacheTargetEnd = cacheEndDate;
                 const cacheCoverageOk = factorCacheCoversRequestedWindow(f, cacheTargetStart, cacheTargetEnd);
                 const officialUpdatedAt = f.cache_computed_at || f.ind_calculated_at || null;
                 const officialUpdateTitle = [

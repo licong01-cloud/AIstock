@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import numpy as np
 import math
 import os
 import threading
@@ -33,7 +34,7 @@ from .factor_universe_mask_service import (
     OFFICIAL_FACTOR_UNIVERSE_KEY,
     OFFICIAL_FACTOR_UNIVERSE_RULE_VERSION,
     OFFICIAL_FACTOR_INDEX_POLICY,
-    FactorUniverseMaskService,
+    FactorUniverseMaskService as FactorUniverseMaskService,
 )
 from .factor_eligibility_service import FactorEligibilityService
 from .factor_value_loader import FactorValueLoader
@@ -780,15 +781,49 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
     data_date is scheduler metadata only; correlation never selects non-official caches.
     """
     assert_wsl_runtime("correlation_compute_local")
-    cache_universe_key = _official_cache_universe_key()
-    universe_metadata: dict[str, Any] = {"universe_key": cache_universe_key}
-    if as_of_date:
-        # Correlation reuses the offline research cache; its universe metadata must match the ST PIT state.
-        universe_metadata = FactorUniverseMaskService().metadata(
-            start_date="2018-08-01",
-            end_date=as_of_date,
-            universe_key=cache_universe_key,
-        )
+    from .factor_compute_preflight import inspect_generation, generation_root
+    from .monthly_factor_plan import preview, verify_worker
+    from uuid import UUID
+
+    payload = _kwargs.get("frozen_payload")
+    if not payload:
+        raise ValueError("correlation requires frozen dispatch")
+    if factor_names != payload["factor_names"] or as_of_date != payload["backtest_end"]:
+        raise ValueError("correlation request differs from frozen dispatch")
+    if os.environ.get("AISTOCK_DATASET_BINDING_SHA256") != payload["monthly_binding"]["dataset_binding"]["binding_sha256"]:
+        raise ValueError("worker environment differs from dispatch")
+    mask = verify_worker(payload)
+    plan = payload["monthly_binding"]
+    version = UUID(payload["cache_generation"]).hex
+    cache_root = generation_root(plan) / version / "factor_values"
+    delta = inspect_generation(plan, factor_names, root=cache_root)
+    if (delta["pending"] or len(delta["ready"]) != len(factor_names)
+            or delta["definitions"] != payload["definitions"]):
+        raise ValueError("same-version correlation inputs changed")
+    selected = {delta["names"][k] for k in delta["ready"]}
+    if selected != set(factor_names):
+        raise ValueError("catalog names differ from published cache")
+    universe_metadata = mask.metadata(start_date=plan["start_date"], end_date=plan["backtest_end"])
+    universe_metadata["binding_digest"] = plan["binding_digest"]
+    outcome = _compute_verified_matrix(
+        factor_names, as_of_date, job_id, data_date, plan, cache_root, universe_metadata,
+    )
+    return {**preview(plan), **outcome}
+
+
+def require_complete_matrix(result, requested, records, validation):
+    count = len(requested)
+    if (count < 2 or len(set(requested)) != count or set(result.factor_names) != set(requested)
+            or result.matrix.shape != (count, count)
+            or validation["gate_status"] != "passed"
+            or len(records) != count * (count - 1) // 2
+            or not np.isfinite(result.matrix).all()):
+        raise ValueError("partial matrix cannot be published")
+
+
+def _compute_verified_matrix(factor_names, as_of_date, job_id, data_date, plan, cache_root, universe_metadata):
+    from uuid import UUID
+    from .monthly_factor_plan import preview
 
     global _latest_result
     timeout_timer = None
@@ -812,39 +847,21 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
             _correlation_logs.append("[保护] 校验与计算期间保留已发布 DB 和 HDF5 结果")
             # Invalidate process-local caches, not persistent state.
             FactorValueLoader.invalidate_single_cache()
-            FactorValueLoader.invalidate_merged_cache(str(CORRELATION_FACTOR_VALUE_CACHE_DIR))
+            FactorValueLoader.invalidate_merged_cache(str(cache_root))
             _correlation_logs.append("[清空] 内存缓存已清除")
 
             # Phase 1: 检查独立指标缓存完整性
             # Correlation requires offline research/backtest single/ cache and reads no non-official cache.
-            pipeline = get_correlation_factor_value_pipeline()
+            from .factor_value_pipeline import FactorValuePipeline
+            pipeline = FactorValuePipeline(output_dir=str(cache_root))
             _correlation_logs.append(
-                f"[缓存源] 使用离线研究/回测因子缓存: {CORRELATION_FACTOR_VALUE_CACHE_DIR}"
+                f"[缓存源] 使用离线研究/回测因子缓存: {cache_root}"
             )
 
-            # Phase 0: cache integrity visibility.
-            # Offline research caches may have all single/*.parquet files but stale/incomplete
-            # _meta.json. Correlation must not fall back to non-official caches; it proceeds with
-            # parquet as availability source and validates/infers metadata below.
+            # Never infer missing release metadata from a physical parquet.
             integrity = pipeline.validate_meta_integrity()
             if not integrity.get("ok"):
-                _warning_msg = (
-                    f"offline factor cache meta integrity warning: "
-                    f"orphan_parquets={len(integrity.get('orphan_parquets') or [])}, "
-                    f"orphan_meta_entries={len(integrity.get('orphan_meta_entries') or [])}, "
-                    f"as_of_date_distribution={integrity.get('as_of_date_distribution')}, "
-                    f"incomplete_entries={len(integrity.get('incomplete_entries') or [])}, "
-                    f"top_level_aod_mismatch={integrity.get('top_level_aod_mismatch')}, "
-                    f"factor_count={integrity.get('factor_count')}, "
-                    f"error={integrity.get('error')}; continue with offline single/*.parquet "
-                    "and infer missing request-factor metadata in memory only"
-                )
-                _correlation_logs.append(f"[Phase0 cache check] {_warning_msg}", "WARN")
-            else:
-                _correlation_logs.append(
-                    f"[Phase0 cache check] ok: factor_count={integrity['factor_count']}, "
-                    f"as_of_date={integrity['top_level_as_of_date']}"
-                )
+                raise ValueError("invalid same-version cache index")
 
             cached_singles = pipeline.get_cached_singles()
             cached_names = {c["factor_name"] for c in cached_singles}
@@ -864,7 +881,7 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
                 if len(missing_factors) == len(factor_names):
                     _error_msg = (
                         f"全部 {len(factor_names)} 个因子均无离线研究/回测因子值缓存 (single/*.parquet)。"
-                        f"请先补齐 {CORRELATION_FACTOR_VALUE_CACHE_DIR}，"
+                        f"请先补齐 {cache_root}，"
                         "然后再触发相关性计算。"
                     )
                     _correlation_logs.append(f"[缓存检查] {_error_msg}", "ERROR")
@@ -877,7 +894,7 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
                         "missing_factors": missing_factors,
                         "hint": "run_official_factor_full_compute_first",
                         "cache_source": CORRELATION_FACTOR_VALUE_CACHE_SOURCE,
-                        "cache_root": str(CORRELATION_FACTOR_VALUE_CACHE_DIR),
+                        "cache_root": str(cache_root),
                     }
 
             compute_factors = [f for f in factor_names if f in cached_names]
@@ -977,7 +994,7 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
                         "error": _error_msg,
                         "missing_meta_factors": _missing_meta,
                         "cache_source": CORRELATION_FACTOR_VALUE_CACHE_SOURCE,
-                        "cache_root": str(CORRELATION_FACTOR_VALUE_CACHE_DIR),
+                        "cache_root": str(cache_root),
                     }
 
             # 全量校验 as_of_date 一致性
@@ -1002,15 +1019,6 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
                     "as_of_date_distribution": _detail,
                 }
             _aod_value = list(_as_of_dates.keys())[0] if _as_of_dates else "unknown"
-            if not as_of_date and _aod_value != "unknown":
-                universe_metadata = FactorUniverseMaskService().metadata(
-                    start_date="2018-08-01",
-                    end_date=_aod_value,
-                    universe_key=cache_universe_key,
-                )
-
-            # ── Bug E 修复: 调用方 as_of_date 必须与 meta 中实际值对齐 ──
-            # 若调用方显式指定 as_of_date, 它必须与 meta 中的实际值完全匹配, 否则拒绝计算
             if as_of_date and _aod_value != "unknown" and as_of_date != _aod_value:
                 _error_msg = (
                     f"调用方请求 as_of_date={as_of_date}, 但 meta 中实际快照为 {_aod_value}。"
@@ -1031,8 +1039,9 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
 
             # Phase 2: 计算相关性
             _correlation_progress.advance(phase="matrix_compute", phase_label="计算相关性矩阵", done=0, total=1)
-            loader = get_correlation_factor_value_loader(source="single")
-            engine = CorrelationEngine(loader)
+            loader = FactorValueLoader(source="single", pipeline_dir=str(cache_root))
+            job_key = UUID(str(job_id)).hex
+            engine = CorrelationEngine(loader, hdf5_dir=str(cache_root / "matrices" / job_key))
             phase2_t0 = time.time()
 
             # 超时保护: 仅保护阶段2矩阵计算（GEMM 应在 2 分钟内完成，30 分钟兜底）
@@ -1065,7 +1074,7 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
                 expected_index_policy=universe_metadata.get("index_policy"),
             )
             _correlation_progress.advance(done=1)
-            records = result.to_db_records(threshold=0)
+            records = result.to_db_records(threshold=-1)
             no_valid_pair_factors = sorted(result.get_no_valid_pair_factors())
             phase2_elapsed = round(time.time() - phase2_t0, 1)
             _correlation_logs.append(
@@ -1114,18 +1123,17 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
                 failed_count=_failed_count, missing_factors=missing_factors,
                 degenerate_factors=_degenerate_factors,
                 no_valid_pair_factors=_no_valid_pair_factors, record_count=len(records),
-                as_of_date=as_of_date, cache_root=CORRELATION_FACTOR_VALUE_CACHE_DIR,
+                as_of_date=as_of_date, cache_root=cache_root,
                 integrity=integrity, universe_metadata=universe_metadata,
             )
             # Publish only after the existing result invariants have been evaluated.
             _correlation_progress.advance(phase="db_persist", phase_label="写入数据库", done=0, total=1)
             phase3_t0 = time.time()
+            require_complete_matrix(result, factor_names, records, runtime_validation)
+            target = cache_root / "matrices" / job_key / f"corr_{plan['backtest_end'].replace('-', '')}.h5"
+            result.metadata.update(preview(plan), hdf5_path=str(target))
+            universe_metadata.update(preview(plan))
             if records:
-                result.metadata.setdefault(
-                    "hdf5_path",
-                    str(Path(getattr(engine, "_hdf5_dir", REPO_ROOT / "data" / "correlation_matrices"))
-                        / f"corr_{result.as_of_date.replace('-', '')}.h5"),
-                )
                 _persist_correlations_batch(
                     records, universe_metadata=universe_metadata,
                     replace_all=True, correlation_result=result,
@@ -1157,6 +1165,7 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
                 f"records={len(records)}, elapsed={total_elapsed}s"
             )
             return {
+                **preview(plan),
                 "success": True,
                 "status": "success",
                 "requested_factor_count": _requested_count,
@@ -1176,7 +1185,7 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
                 "data_date": data_date,
                 "as_of_date": as_of_date,
                 "cache_source": CORRELATION_FACTOR_VALUE_CACHE_SOURCE,
-                "cache_root": str(CORRELATION_FACTOR_VALUE_CACHE_DIR),
+                "cache_root": str(cache_root),
                 "runtime_validation": runtime_validation,
             }
 
@@ -1195,7 +1204,7 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
                 "data_date": data_date,
                 "as_of_date": as_of_date,
                 "cache_source": CORRELATION_FACTOR_VALUE_CACHE_SOURCE,
-                "cache_root": str(CORRELATION_FACTOR_VALUE_CACHE_DIR),
+                "cache_root": str(cache_root),
                 "traceback": traceback.format_exc().splitlines()[-20:] if not was_cancelled else None,
             }
         finally:
@@ -1325,6 +1334,9 @@ def _persist_correlations_batch(
                     universe_metadata.get("index_policy"),
                 )
 
+            if replace_all and (universe_metadata or {}).get("binding_digest") and (
+                    skipped_unknown or len(seen) != len(records)):
+                raise ValueError("catalog changed while computing matrix")
             values = list(seen.values())
             if not values:
                 raise RuntimeError(

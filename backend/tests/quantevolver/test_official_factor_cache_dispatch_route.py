@@ -99,7 +99,12 @@ def test_official_evaluation_prefers_active_profile_paths(monkeypatch) -> None:
     assert result["universe_key"] == "aistock_equity_pit_canonical_v2"
 
 
-def test_official_full_compute_dispatch_preserves_explicit_universe_key() -> None:
+def test_official_full_compute_dispatch_preserves_explicit_universe_key(monkeypatch) -> None:
+    from backend.services.quantevolver import factor_compute_preflight
+    monkeypatch.setattr(factor_compute_preflight, "active_compute", lambda plan: None)
+    monkeypatch.setattr(factor_compute_preflight, "batch_inputs", lambda opts: {
+        **opts, "backtest_end": opts["end_date"], "universe_key": "aistock_equity_pit_canonical_v2", "monthly_binding": {"dataset_binding": {}},
+    })
     from backend.services.quantevolver.official_factor_full_compute_dispatch_service import (
         OfficialFactorFullComputeDispatchService,
     )
@@ -330,8 +335,9 @@ def test_factor_cache_compute_submits_official_dispatch(monkeypatch):
     assert result["cache_source"] == "official_offline_backtest_factor_data"
     assert result["code_source"] == "code_text"
     assert captured["factor_names"] == ["factor_a", "factor_b"]
-    assert captured["factor_data_dir"] == "/mnt/f/factor_data"
-    assert captured["qlib_bin_path"] == "/mnt/f/qlib_bin"
+    # Empty inputs delegate both paths to the same active consumer in submit().
+    assert not captured["factor_data_dir"]
+    assert captured["qlib_bin_path"] is None
     assert captured["start_date"] == "2018-08-01"
     assert captured["end_date"] == "2026-04-30"
     assert captured["node_id"] == "node-a"
@@ -468,6 +474,13 @@ def test_factor_metrics_scheduler_submits_official_full_compute_dispatch(monkeyp
     monkeypatch.setattr(scheduler_mod, "get_conn", lambda: _NoopConn())
     monkeypatch.setattr("backend.services.quantevolver.config_composer.ConfigComposer", _FakeComposer)
 
+    monkeypatch.setattr("backend.services.quantevolver.factor_compute_preflight.batch_inputs", lambda opts, **kwargs: {
+        **opts, "definitions": {}, "monthly_binding": {
+            "dataset_binding": {}, "backtest_end": opts["end_date"], "start_date": opts["start_date"],
+            "factor_data_dir": "/mnt/f/factor_data", "qlib_bin_path": "/mnt/f/qlib_bin",
+        },
+    })
+    monkeypatch.setattr("backend.services.quantevolver.factor_compute_preflight.active_compute", lambda plan: None)
     scheduler = scheduler_mod.FactorMetricsScheduler()
     try:
         job_id = scheduler.submit_job(
@@ -626,6 +639,7 @@ def test_factor_cache_retry_failed_submits_only_persisted_retry_subset(monkeypat
         "status": "failed",
         "node_id": "wsl2-5080",
         "dispatch_payload": {
+            "monthly_binding": {"release_id": "frozen-original"},
             "task_id": "worker-failed-1",
             "factor_data_dir": "/home/lc999/data/factor_data",
             "qlib_bin_path": "/home/lc999/data/qlib_bin",
@@ -655,6 +669,7 @@ def test_factor_cache_retry_failed_submits_only_persisted_retry_subset(monkeypat
     assert result["resumed_from_task_id"] == "dispatch-failed-1"
     assert result["recovery_source"] == "checkpoint"
     assert result["retry_factor_count"] == 2
+    assert captured["dispatch"]["resume_payload"]["monthly_binding"] == {"release_id": "frozen-original"}
     assert captured["dispatch"]["factor_names"] == ["factor_b", "factor_c"]
     assert captured["dispatch"]["workers"] == 1
     assert captured["dispatch"]["force"] is False

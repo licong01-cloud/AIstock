@@ -23,6 +23,11 @@ def test_submit_uses_schema_valid_job_type_and_keeps_dataset_identity(monkeypatc
     monkeypatch.setattr(scheduler, "_update_job_status", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(scheduler, "_update_schedule_status", lambda *_args, **_kwargs: None)
 
+    from backend.services.quantevolver import factor_compute_preflight
+    monkeypatch.setattr(factor_compute_preflight, "batch_inputs", lambda *args, **kwargs: {
+        "factor_names": ["factor_a", "factor_b"], "monthly_binding": {"dataset_binding": {}},
+        "as_of_date": "2024-03-28", "data_date": "2024-03-28",
+    })
     scheduler.submit_job(
         schedule_id=None,
         dataset="correlation_full",
@@ -39,4 +44,6 @@ def test_submit_uses_schema_valid_job_type_and_keeps_dataset_identity(monkeypatc
     assert summary["dataset"] == "correlation_full"
     dispatch_request = dispatch.create_and_submit_task.await_args.args[0]
     assert dispatch_request["task_type"] == "correlation_compute"
-    assert dispatch_request["payload"]["factor_names"] == ["factor_a"]
+    assert dispatch_request["payload"]["factor_names"] == ["factor_a", "factor_b"]
+    assert dispatch_request["payload"]["as_of_date"] == dispatch_request["payload"]["data_date"] == "2024-03-28"
+    assert dispatch_request["dataset_binding"] == dispatch_request["payload"]["monthly_binding"]["dataset_binding"]

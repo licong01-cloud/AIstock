@@ -752,7 +752,30 @@ def test_correlation_cache_status_reports_offline_orphan_parquets(monkeypatch, t
     assert status["window_backtest_end"] == "2026-04-30"
 
 
-def test_correlation_infers_missing_meta_from_offline_parquet(monkeypatch, tmp_path) -> None:
+def test_unbound_correlation_cannot_infer_missing_meta(monkeypatch):
+    from backend.services.quantevolver import correlation_compute_service as svc
+
+    monkeypatch.setattr(svc, "assert_wsl_runtime", lambda operation: None)
+    with pytest.raises(ValueError, match="frozen"):
+        svc.run_correlation_compute_local(["factor_a", "factor_b"], data_date="20260410")
+
+
+def _run_frozen_matrix(monkeypatch, root, names):
+    import uuid
+
+    from backend.services.quantevolver import correlation_compute_service as svc
+    from backend.services.quantevolver import factor_value_pipeline
+
+    monkeypatch.setattr(factor_value_pipeline, "FactorValuePipeline",
+                        lambda **kwargs: svc.get_correlation_factor_value_pipeline())
+    fake_engine = svc.CorrelationEngine
+    monkeypatch.setattr(svc, "CorrelationEngine", lambda loader, **kw: fake_engine(loader))
+    return svc._compute_verified_matrix(
+        names, None, str(uuid.uuid4()), None, {"backtest_end": "2026-04-30"}, root, {"universe_key": "frozen"}
+    )
+
+
+def test_monthly_correlation_refuses_unindexed_offline_parquet(monkeypatch, tmp_path) -> None:
     from backend.services.quantevolver import correlation_compute_service as svc
     from backend.services.quantevolver.correlation_engine import CorrelationResult
 
@@ -856,11 +879,10 @@ def test_correlation_infers_missing_meta_from_offline_parquet(monkeypatch, tmp_p
     monkeypatch.setattr(svc.FactorValueLoader, "invalidate_merged_cache", lambda pipeline_dir=None: None)
     monkeypatch.setattr("glob.glob", lambda pattern: [])
 
-    result = svc.run_correlation_compute_local(["factor_a", "factor_b"], data_date="20260410")
+    result = _run_frozen_matrix(monkeypatch, cache_root, ["factor_a", "factor_b"])
 
-    assert result["success"] is True
-    assert result["cache_source"] == "offline_research_backtest_factor_values"
-    assert result["cache_root"].endswith("factor_values")
+    assert result["success"] is False
+    assert "invalid same-version cache index" in result["error"]
 
 
 @pytest.mark.parametrize("failure_stage", [None, "preflight", "matrix"])
@@ -975,7 +997,7 @@ def test_local_correlation_compute_path_is_service_owned_and_db_safe(monkeypatch
     monkeypatch.setattr(svc.FactorValueLoader, "invalidate_single_cache", lambda factor_name=None: None)
     monkeypatch.setattr(svc.FactorValueLoader, "invalidate_merged_cache", lambda pipeline_dir=None: None)
 
-    result = svc.run_correlation_compute_local(["factor_a", "factor_b"])
+    result = _run_frozen_matrix(monkeypatch, tmp_path / "factor_values", ["factor_a", "factor_b"])
 
     assert not statements, "Preflight/computation must not mutate published DB state"
     assert old_snapshot.read_bytes() == b"existing published snapshot"
@@ -989,7 +1011,7 @@ def test_local_correlation_compute_path_is_service_owned_and_db_safe(monkeypatch
     assert result["record_count"] == 1
     assert result["as_of_date"] is None
     assert result["cache_source"] == "offline_research_backtest_factor_values"
-    assert result["cache_root"] == str(tmp_path)
+    assert result["cache_root"] == str(tmp_path / "factor_values")
 
 
 @pytest.mark.parametrize("failure_stage", [None, "insert", "catalog", "metadata", "h5", "replace", "commit"])
@@ -1193,34 +1215,11 @@ def test_local_correlation_compute_classifies_matrix_factor_with_no_valid_pairs(
     monkeypatch.setattr(svc.FactorValueLoader, "invalidate_merged_cache", lambda pipeline_dir=None: None)
     monkeypatch.setattr("glob.glob", lambda pattern: [])
 
-    result = svc.run_correlation_compute_local(factors)
-
-    assert result["success"] is True
-    assert result["requested_factor_count"] == 3
-    assert result["success_factor_count"] == 2
-    assert result["failed_factor_count"] == 1
-    assert result["record_count"] == 1
-    assert result["success_factors"] == ["factor_a", "factor_b"]
-    assert result["excluded_factors"]["missing_from_cache"] == []
-    assert result["excluded_factors"]["degenerate_nan"] == []
-    assert result["excluded_factors"]["no_valid_pairs"] == ["quality_structure_composite"]
-    assert result["runtime_validation"]["excluded_summary"] == {
-        "missing_from_cache": 0,
-        "degenerate_nan": 0,
-        "no_valid_pairs": 1,
-    }
-    assert result["runtime_validation"]["checks"]["excluded_factors_classified"] is True
-    assert persisted_records == [
-        {
-            "factor_a": "factor_a",
-            "factor_b": "factor_b",
-            "correlation": 0.42,
-            "method": "spearman_ewma",
-            "data_period": "252d_as_of_2026-04-30",
-        }
-    ]
-    assert persisted_metadata[0]["num_pair_valid_factors"] == 2
-    assert persisted_metadata[0]["no_valid_pair_factors"] == ["quality_structure_composite"]
+    result = _run_frozen_matrix(monkeypatch, tmp_path / "factor_values", factors)
+    assert result["success"] is False
+    assert "partial matrix" in result["error"]
+    assert not persisted_records
+    assert not persisted_metadata
 
 
 def test_correlation_engine_excludes_all_nan_factor_without_aborting_matrix(tmp_path) -> None:

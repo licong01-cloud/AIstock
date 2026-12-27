@@ -11,7 +11,7 @@ from psycopg2.extras import RealDictCursor
 from backend.db.pg_pool import get_conn
 from backend.services.mcp_payload_budget import artifact_ref, clamp_limit, clamp_offset, strip_forbidden_fields, summary_envelope
 from backend.services.quantevolver.factor_metrics_scheduler import factor_metrics_scheduler
-from backend.services.quantevolver.factor_metrics_scheduler import OFFICIAL_FACTOR_WINDOW_END
+from backend.services.quantevolver.monthly_factor_plan import current_plan, preview
 from backend.services.quantevolver.factor_compute_preflight import build_official_cache_preflight
 
 router = APIRouter(prefix="/factor-metrics", tags=["factor-metrics"])
@@ -22,12 +22,28 @@ CALC_ENGINE = "qe_eval_v2"
 class FactorMetricsPlanRequest(BaseModel):
     factor_names: list[str] | None = None
     dataset: str = "factor_metrics_compute"
+    release_id: str | None = None
+    binding_digest: str | None = None
     options: dict[str, Any] = Field(default_factory=dict)
+
+    class Config:
+        extra = "forbid"
 
 
 class FactorMetricsSubmitRequest(FactorMetricsPlanRequest):
     confirm: str | None = None
     schedule_id: str | None = None
+
+
+def request_options(req):
+    options = dict(req.options)
+    for key in ("binding_digest", "release_id"):
+        value = getattr(req, key)
+        if value is not None:
+            if options.get(key, value) != value:
+                raise HTTPException(409, f"refresh preview: {key}")
+            options[key] = value
+    return options
 
 
 def _rows(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
@@ -64,14 +80,12 @@ def plan_metrics(req: FactorMetricsPlanRequest) -> dict[str, Any]:
         found = _rows("SELECT factor_name, source, is_available FROM aistock_factor_catalog WHERE is_available = TRUE ORDER BY factor_name LIMIT 20")
         count_row = _one("SELECT COUNT(*) AS total FROM aistock_factor_catalog WHERE is_available = TRUE") or {}
         eligible_count = int(count_row.get("total") or 0)
-    target_end = str(
-        req.options.get("end_date")
-        or req.options.get("window_backtest_end")
-        or req.options.get("data_date")
-        or OFFICIAL_FACTOR_WINDOW_END
-    )
+    try:
+        plan = current_plan(request_options(req))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     cache_preflight = build_official_cache_preflight(
-        target_end=target_end,
+        plan=plan, factor_names=names,
         eligible_factor_count=eligible_count,
     )
     return {
@@ -83,7 +97,7 @@ def plan_metrics(req: FactorMetricsPlanRequest) -> dict[str, Any]:
         "eligible_factor_count": eligible_count,
         "eligible_preview": strip_forbidden_fields(found[:20]),
         "eligible_preview_count": min(len(found), 20),
-        "target_end": target_end,
+        **preview(plan),
         "cache_preflight": cache_preflight,
         "cache_rebuild_required": not cache_preflight["ok"],
         "required_confirmation": SUBMIT_FACTOR_METRICS_CONFIRM,
@@ -112,11 +126,16 @@ def validate_inputs(req: FactorMetricsPlanRequest) -> dict[str, Any]:
 def submit_confirmed(req: FactorMetricsSubmitRequest) -> dict[str, Any]:
     if req.confirm != SUBMIT_FACTOR_METRICS_CONFIRM:
         raise HTTPException(status_code=400, detail={"error": "confirmation_required", "expected": SUBMIT_FACTOR_METRICS_CONFIRM})
-    options = dict(req.options or {})
+    options = request_options(req)
     if req.factor_names is not None:
         options["factor_names"] = [str(name).strip() for name in req.factor_names if str(name).strip()]
     options["one_shot"] = True
-    job_id = factor_metrics_scheduler.submit_job(req.schedule_id, req.dataset, options, triggered_by="mcp")
+    try:
+        job_id = factor_metrics_scheduler.submit_job(req.schedule_id, req.dataset, options, triggered_by="mcp")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if isinstance(job_id, dict):
+        return job_id
     return {"ok": True, "domain": "factor_metrics", "job_id": str(job_id), "status": "submitted", "confirmation": SUBMIT_FACTOR_METRICS_CONFIRM, "detail_tool": "aistock-factor-metrics/factor_metrics_get_job"}
 
 
@@ -144,6 +163,14 @@ def get_result(
     safe_offset = clamp_offset(offset)
     clauses = ["calc_engine = %s"]
     params: list[Any] = [CALC_ENGINE]
+    if not calc_batch_id:
+        from backend.services.quantevolver.factor_compute_preflight import inspect_generation
+
+        plan = current_plan({})
+        delta = inspect_generation(plan, [factor_name] if factor_name else None)
+        batches = [delta["batches"][k] for k in delta["ready"] if delta["batches"].get(k)]
+        clauses.append("calc_batch_id::text = ANY(%s::text[])")
+        params.append(batches)
     if factor_name:
         clauses.append("factor_name = %s")
         params.append(factor_name)
@@ -171,8 +198,11 @@ def get_result(
         """,
         tuple([*params, safe_limit, safe_offset]),
     )
-    total = _one(f"SELECT COUNT(*) AS total FROM aistock_factor_metrics WHERE {where}", tuple(params))
-    return summary_envelope(
+    total = _one(
+        f"SELECT COUNT(*) AS total FROM aistock_factor_metrics WHERE {where}",  # calc_engine scoped above
+        tuple(params),
+    )
+    response = summary_envelope(
         domain="factor_metrics.result",
         items=rows,
         total=int((total or {}).get("total") or len(rows)),
@@ -182,6 +212,9 @@ def get_result(
         detail_tool="aistock-factor-library/factor_library_get_metric_summary",
         detail_args_hint={"factor_name": factor_name or "<factor_name>"},
     )
+    if not calc_batch_id:
+        response.update(preview(plan))
+    return response
 
 
 @router.get("/compare-versions")

@@ -40,7 +40,6 @@ OFFICIAL_FACTOR_CACHE_SINGLE_DIR = OFFICIAL_FACTOR_CACHE_ROOT / "single"
 OFFICIAL_FACTOR_CACHE_META_PATH = OFFICIAL_FACTOR_CACHE_ROOT / "_meta.json"
 OFFICIAL_FACTOR_CACHE_CHECKPOINT_DIR = OFFICIAL_FACTOR_CACHE_ROOT / "checkpoints"
 OFFICIAL_FACTOR_WINDOW_START = "2018-08-01"
-OFFICIAL_FACTOR_WINDOW_END = "2026-06-30"
 OFFICIAL_CACHE_SCHEMA_VERSION = "official_factor_cache_v3"
 OFFICIAL_CACHE_SOURCE_SYSTEM = "official_offline_backtest_factor_data"
 DEFAULT_BATCH_SIZE = 16
@@ -195,11 +194,41 @@ class OfficialFactorBatchComputeService:
         self._universe_service = FactorUniverseMaskService()
         self._event_emitter = event_emitter
         self._active_meta_context: dict[str, Any] | None = None
+        self._generation_dir = None
+        self._monthly = None
+        self._factor_keys = {}
+        self._pending_metrics = []
+        self._pending_monthly_ic = {}
         self._resource_limits = FactorResourceLimits.from_env()
 
+    @property
+    def _cache_root(self):
+        return getattr(self, "_generation_dir", None) or OFFICIAL_FACTOR_CACHE_ROOT
+
+    @property
+    def _meta_path(self):
+        if getattr(self, "_generation_dir", None):
+            return self._cache_root / "_meta.json"
+        return OFFICIAL_FACTOR_CACHE_META_PATH
+
     def compute(self, config: BatchComputeConfig | dict[str, Any]) -> dict[str, Any]:
-        cfg = self._coerce_config(config)
+        from .factor_compute_preflight import publish_generation, stage_generation
+        from .monthly_factor_plan import preview, verify_worker
+
         assert_wsl_runtime("official_factor_full_compute")
+        if self._monthly:
+            raise RuntimeError("compute service is scoped to a single generation")
+        if isinstance(config, dict) and "monthly_binding" in config:
+            self._universe_service = verify_worker(config)
+            self._monthly = config["monthly_binding"]
+            if self._monthly["dataset_binding"]["binding_sha256"] != os.environ.get(
+                    "AISTOCK_DATASET_BINDING_SHA256"):
+                raise ValueError("worker environment differs from frozen dispatch")
+            if not config.get("factor_names"):
+                raise ValueError("empty monthly delta cannot expand to all factors")
+            self._generation_dir, previous = stage_generation(self._monthly)
+            config = {**config, "universe_key": OFFICIAL_FACTOR_UNIVERSE_KEY}
+        cfg = self._coerce_config(config)
         self._assert_official_cache_root()
         task_id = cfg.task_id or f"official_factor_full_{int(time.time() * 1000)}"
         self._progress_receipt = OfficialFactorComputeProgressReceipt(task_id)
@@ -215,6 +244,14 @@ class OfficialFactorBatchComputeService:
             include_disabled=cfg.include_disabled,
             source_mode="official_offline",
         )
+        if self._monthly:
+            if not cfg.factor_names or set(cfg.factor_names) != {row["factor_name"] for row in eligible}:
+                raise ValueError("eligible catalog no longer matches dispatch")
+            for row in eligible:
+                self._factor_keys[row["factor_name"]] = str(row["id"])
+                definition = config["definitions"][str(row["id"])]
+                if definition["digest"] != _code_hash(row["code_text"]):
+                    raise ValueError("catalog changed after submission")
         requested = list(cfg.factor_names or [row["factor_name"] for row in eligible])
         eligible_names = [row["factor_name"] for row in eligible]
         skipped = sorted(set(requested) - set(eligible_names)) if cfg.factor_names else []
@@ -248,6 +285,7 @@ class OfficialFactorBatchComputeService:
             start_date=start_date,
             end_date=end_date,
             universe_key=cfg.universe_key,
+            **({"trading_dates": self._monthly["calendar"]} if self._monthly else {}),
         )
 
         resource_at_start = _resource_snapshot()
@@ -276,6 +314,7 @@ class OfficialFactorBatchComputeService:
 
             qlib_bin_path = self._resolve_qlib_bin_path(cfg.qlib_bin_path)
             metrics_ctx = prepare_shared_context(
+                **({"frozen_universe": self._universe_service} if self._monthly else {}),
                 qlib_bin_path=qlib_bin_path,
                 start_date=start_date,
                 end_date=end_date,
@@ -297,7 +336,7 @@ class OfficialFactorBatchComputeService:
 
         factor_ids = self._load_factor_ids()
         executor = OfflineCodeTextFactorExecutor(base_cache)
-        OFFICIAL_FACTOR_CACHE_SINGLE_DIR.mkdir(parents=True, exist_ok=True)
+        (self._cache_root / "single").mkdir(parents=True, exist_ok=True)
         results: list[dict[str, Any]] = []
         db_result = {
             "inserted": 0,
@@ -510,6 +549,13 @@ class OfficialFactorBatchComputeService:
                     "batch_id": batch_id,
                     "moneyflow_unit_contract_version": MONEYFLOW_UNIT_CONTRACT_VERSION,
                 }
+                if self._monthly:
+                    meta_entry.update(binding_digest=self._monthly["binding_digest"], factor_id=str(row["id"]),
+                                      calc_batch_id=calc_batch_id)
+                    if df.iloc[:, 0].count() < 2:
+                        meta_entry["classification"] = "immature"
+                    elif df.iloc[:, 0].nunique() < 2:
+                        meta_entry["classification"] = "constant"
                 meta_entry.update(universe_meta)
                 parquet_path = self._write_single_atomic(name, df)
                 pending_written_paths.append(parquet_path)
@@ -642,13 +688,15 @@ class OfficialFactorBatchComputeService:
         self._active_meta_context = None
         gc.collect()
         overall_success = success_count > 0 and fail_count == 0 and not db_result.get("save_failures") and not metrics_error
+        if self._monthly and (skipped or success_count != len(requested)):
+            overall_success = False
         summary = {
             "total": len(results),
             "success": success_count,
             "failed": fail_count,
             "success_rate": f"{(success_count / len(results) * 100):.1f}%" if results else "0.0%",
             "factor_results": results,
-            "output_path": str(OFFICIAL_FACTOR_CACHE_SINGLE_DIR),
+            "output_path": str((self._cache_root / "single")),
             "total_elapsed_sec": round(time.time() - started, 1),
             "batch_count": len(batches),
         }
@@ -672,6 +720,25 @@ class OfficialFactorBatchComputeService:
             end_date=end_date,
         )
         retry_factor_names = self._retry_factor_names(results, db_result)
+        if self._monthly and runtime_validation["gate_status"] != "passed":
+            overall_success = False
+        if self._monthly and overall_success:
+            from .factor_compute_preflight import inspect_generation
+
+            check = inspect_generation(self._monthly, requested, root=self._cache_root)
+            if check["pending"] or check["unknown"]:
+                raise ValueError("generation failed pre-publication readback")
+            metric_names = {row.get("factor_name") for row in self._pending_metrics}
+            if metric_names != set(requested):
+                raise ValueError("metric coverage differs from the frozen delta")
+            saved = self._metric_writer()._save_metrics(
+                {"metrics": self._pending_metrics, "calc_batch_id": calc_batch_id, "monthly_generation": True,
+                 "monthly_ic": self._pending_monthly_ic},
+                snapshot_date=end_date, factor_ids=factor_ids,
+            )
+            db_result["inserted"] = saved["inserted"]
+            if not saved["inserted"] or saved["errors"] or saved["skipped"]:
+                raise ValueError("incomplete monthly metric write")
         snapshot_promotion = self._promote_snapshot_if_ready(
             overall_success=overall_success,
             cfg=cfg,
@@ -706,8 +773,8 @@ class OfficialFactorBatchComputeService:
             "pipeline_version": OFFICIAL_CACHE_SCHEMA_VERSION,
             "code_source": "code_text",
             "cache_source": OFFICIAL_CACHE_SOURCE_SYSTEM,
-            "cache_root": str(OFFICIAL_FACTOR_CACHE_ROOT),
-            "single_dir": str(OFFICIAL_FACTOR_CACHE_SINGLE_DIR),
+            "cache_root": str(self._cache_root),
+            "single_dir": str((self._cache_root / "single")),
             "data_start": start_date,
             "data_end": end_date,
             "snapshot_date": end_date,
@@ -724,6 +791,14 @@ class OfficialFactorBatchComputeService:
             "checkpoint": checkpoint,
             "snapshot_promotion": snapshot_promotion,
         }
+        if self._monthly:
+            result.update(preview(self._monthly), calc_batch_id=calc_batch_id)
+            if overall_success:
+                publish_generation(self._monthly, self._cache_root, previous)
+                result["published_generation"] = self._cache_root.parent.name
+            else:
+                result.update(success=False, status="failed")
+                overall_success = False
         if metrics_error or db_result.get("errors") or fail_count:
             result["error"] = " | ".join([x for x in [metrics_error, "; ".join(db_result.get("errors", [])[:5])] if x]) or f"failed factors={fail_count}"
         self._emit("success" if overall_success else "failed", task_id=task_id, result=result)
@@ -733,11 +808,13 @@ class OfficialFactorBatchComputeService:
         if isinstance(raw, BatchComputeConfig):
             return raw
         data = dict(raw or {})
+        if not (data.get("end_date") or data.get("window_backtest_end") or data.get("data_date")):
+            raise ValueError("worker requires a frozen backtest_end")
         return BatchComputeConfig(
             factor_names=list(data.get("factor_names") or []) or None,
             factor_data_dir=str(data.get("factor_data_dir") or ""),
             start_date=str(data.get("start_date") or data.get("window_train_start") or OFFICIAL_FACTOR_WINDOW_START),
-            end_date=str(data.get("end_date") or data.get("window_backtest_end") or data.get("data_date") or OFFICIAL_FACTOR_WINDOW_END),
+            end_date=str(data.get("end_date") or data.get("window_backtest_end") or data.get("data_date") or ""),
             include_disabled=bool(data.get("include_disabled", False)),
             batch_size=int(data.get("batch_size") or DEFAULT_BATCH_SIZE),
             workers=int(data.get("workers") or data.get("max_workers") or 1),
@@ -871,11 +948,16 @@ class OfficialFactorBatchComputeService:
                             rec["eval_window"] = window_name
                             flat_metrics.append(rec)
                         if flat_metrics:
-                            save_result = self._metric_writer()._save_metrics(
-                                {"metrics": flat_metrics, "calc_batch_id": calc_batch_id},
-                                snapshot_date=end_date,
-                                factor_ids=factor_ids,
-                            )
+                            if self._monthly:
+                                self._pending_metrics.extend(flat_metrics)
+                                metric_ok = True
+                                save_result = {"inserted": 0, "skipped": 0, "errors": []}
+                            else:
+                                save_result = self._metric_writer()._save_metrics(
+                                    {"metrics": flat_metrics, "calc_batch_id": calc_batch_id},
+                                    snapshot_date=end_date,
+                                    factor_ids=factor_ids,
+                                )
                             db_result["inserted"] += int(save_result.get("inserted") or 0)
                             db_result["skipped"] += int(save_result.get("skipped") or 0)
                             if save_result.get("errors"):
@@ -885,7 +967,9 @@ class OfficialFactorBatchComputeService:
                                 metric_ok = True
                             full_metrics = metrics_by_window.get("full", {})
                             monthly_series = full_metrics.get("monthly_ic_series")
-                            if monthly_series:
+                            if monthly_series and self._monthly:
+                                self._pending_monthly_ic[name] = monthly_series
+                            if monthly_series and not self._monthly:
                                 self._metric_writer()._save_monthly_ic(name, end_date, monthly_series)
                         else:
                             metric_error = "metrics_empty"
@@ -1479,7 +1563,7 @@ class OfficialFactorBatchComputeService:
                 return {str(row[0]): int(row[1]) for row in cur.fetchall()}
 
     def _write_single_atomic(self, factor_name: str, df: pd.DataFrame) -> Path:
-        path = OFFICIAL_FACTOR_CACHE_SINGLE_DIR / f"{factor_name}.parquet"
+        path = (self._cache_root / "single") / f"{factor_name}.parquet"
         tmp = path.with_suffix(path.suffix + f".{uuid.uuid4().hex}.tmp")
         df.rename(columns={df.columns[0]: "value"}).to_parquet(tmp, engine="pyarrow", compression="snappy")
         tmp.replace(path)
@@ -1530,13 +1614,13 @@ class OfficialFactorBatchComputeService:
                 "updated_at": datetime.now(timezone.utc).isoformat(),
                 "status": "in_progress",
             }
-        tmp = OFFICIAL_FACTOR_CACHE_META_PATH.with_suffix(".json.tmp")
+        tmp = self._meta_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
-        tmp.replace(OFFICIAL_FACTOR_CACHE_META_PATH)
+        tmp.replace(self._meta_path)
 
     def _load_meta(self) -> dict[str, Any]:
-        if OFFICIAL_FACTOR_CACHE_META_PATH.exists():
-            return json.loads(OFFICIAL_FACTOR_CACHE_META_PATH.read_text(encoding="utf-8"))
+        if self._meta_path.exists():
+            return json.loads(self._meta_path.read_text(encoding="utf-8"))
         return {"factors": {}}
 
     @staticmethod
@@ -1623,6 +1707,13 @@ class OfficialFactorBatchComputeService:
             include_disabled=False,
             source_mode="official_offline",
         )
+        if self._monthly:
+            from .factor_compute_preflight import inspect_generation
+
+            catalog = inspect_generation(self._monthly, root=self._cache_root, rows=all_eligible)
+            if catalog["pending"]:
+                return {"status": "not_promoted", "reason": "catalog_delta_pending",
+                        "pending": catalog["pending"]}
         if not all_eligible:
             return {"status": "not_promoted", "reason": "no_official_eligible_factors"}
         meta = self._load_meta()
@@ -1637,7 +1728,7 @@ class OfficialFactorBatchComputeService:
                 or str(entry.get("window_train_start") or "") != start_date
                 or str(entry.get("window_backtest_end") or entry.get("as_of_date") or "") != end_date
                 or str(entry.get("code_hash") or "") != _code_hash(str(row.get("code_text") or ""))
-                or not (OFFICIAL_FACTOR_CACHE_SINGLE_DIR / f"{name}.parquet").exists()
+                or not ((self._cache_root / "single") / f"{name}.parquet").exists()
             ):
                 missing_cache.append(name)
         metric_counts: dict[str, int] = {}
@@ -1693,14 +1784,17 @@ class OfficialFactorBatchComputeService:
             "source_hash_raw": _code_hash(str(code_text or "")),
             "code_hash": _code_hash(str(code_text or "")),
         }
+        if getattr(self, "_monthly", None):
+            entry.update(binding_digest=self._monthly["binding_digest"], factor_id=self._factor_keys[factor_name],
+                         moneyflow_unit_contract_version=MONEYFLOW_UNIT_CONTRACT_VERSION)
         if self._active_meta_context:
             self._update_meta_atomic({factor_name: entry}, **self._active_meta_context)
             return
         meta = self._load_meta()
         meta.setdefault("factors", {})[factor_name] = entry
-        tmp = OFFICIAL_FACTOR_CACHE_META_PATH.with_suffix(".json.tmp")
+        tmp = self._meta_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
-        tmp.replace(OFFICIAL_FACTOR_CACHE_META_PATH)
+        tmp.replace(self._meta_path)
 
     def _create_worker_frame_dir(self, *, task_id: str | None, batch_id: str | None) -> Path | None:
         configured = os.getenv("AISTOCK_OFFICIAL_FACTOR_WORKER_TMP_DIR")
@@ -1801,7 +1895,7 @@ class OfficialFactorBatchComputeService:
 
         checks = {
             "wsl_runtime_entered": True,
-            "official_cache_only": OFFICIAL_FACTOR_CACHE_ROOT.name == "factor_values",
+            "official_cache_only": self._cache_root.name == "factor_values",
             "code_text_source": True,
             "requested_count_classified": len(requested) == success_count + fail_count + len(skipped),
             "expected_factor_count_met": (
@@ -1842,8 +1936,8 @@ class OfficialFactorBatchComputeService:
             "task_id": task_id,
             "mode": mode,
             "gate_status": gate_status,
-            "cache_root": str(OFFICIAL_FACTOR_CACHE_ROOT),
-            "single_dir": str(OFFICIAL_FACTOR_CACHE_SINGLE_DIR),
+            "cache_root": str(self._cache_root),
+            "single_dir": str((self._cache_root / "single")),
             "cache_source": OFFICIAL_CACHE_SOURCE_SYSTEM,
             "code_source": "code_text",
             "data_start": start_date,
@@ -1897,7 +1991,7 @@ class OfficialFactorBatchComputeService:
         }
 
     def _assert_official_cache_root(self) -> None:
-        if OFFICIAL_FACTOR_CACHE_ROOT.name != "factor_values":
+        if self._cache_root.name != "factor_values":
             raise RuntimeError("official factor full compute must use the factor_values cache root")
 
     def _emit(self, event_type: str, **payload: Any) -> None:

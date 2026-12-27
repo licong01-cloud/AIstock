@@ -56,7 +56,10 @@ def main() -> int:
                 data_date=payload.get("data_date"),
             )
         elif mode == "full":
+            if not payload.get("monthly_binding"):
+                raise ValueError("full correlation requires frozen release inputs")
             result = compute_service.run_correlation_compute_local(
+                frozen_payload=payload,
                 factor_names=list(payload.get("factor_names") or []),
                 as_of_date=payload.get("as_of_date"),
                 job_id=payload.get("job_id"),

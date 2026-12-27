@@ -1151,12 +1151,30 @@ class DispatchService:
         if not isinstance(payload, dict):
             raise ValueError("custom task payload 必须为对象")
 
-        frozen_dataset_binding = _freeze_dispatch_dataset_binding(
-            task_type=task_type,
-            node_id=str(node["node_id"]),
-            explicit_profile_path=str(data.get("dataset_profile_path") or "").strip() or None,
-            frozen_binding=data.get("dataset_binding"),
-        )
+        retry_id = payload.get("resumed_from_task_id")
+        if retry_id and payload.get("monthly_binding"):
+            original = self.get_task(str(retry_id)) or {}
+            stored = original.get("config") or {}
+            if isinstance(stored, str):
+                stored = json.loads(stored)
+            prior = stored.get("payload", {})
+            if (original.get("status") != "failed" or original.get("task_type") != task_type
+                    or prior.get("monthly_binding") != payload["monthly_binding"]
+                    or prior.get("definitions") != payload.get("definitions")
+                    or not set(payload.get("factor_names") or ()) <= set(prior.get("factor_names") or ())
+                    or stored.get("dataset_binding") != data.get("dataset_binding")):
+                raise ValueError("resume requires the original failed dispatch binding")
+            frozen_dataset_binding = require_frozen_dataset_task_binding(
+                stored["dataset_binding"], consumer_id="factor_research", node_id=str(node["node_id"]))
+        else:
+            frozen_dataset_binding = _freeze_dispatch_dataset_binding(
+                task_type=task_type,
+                node_id=str(node["node_id"]),
+                explicit_profile_path=str(data.get("dataset_profile_path") or "").strip() or None,
+                frozen_binding=data.get("dataset_binding"),
+            )
+        if payload.get("monthly_binding") and payload["monthly_binding"]["dataset_binding"] != frozen_dataset_binding:
+            raise ValueError("monthly input differs from dispatch envelope")
         config = {
             "task_type": task_type,
             "payload": payload,

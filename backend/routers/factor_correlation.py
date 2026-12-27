@@ -12,7 +12,7 @@ from backend.db.pg_pool import get_conn
 from backend.services.mcp_payload_budget import artifact_ref, clamp_limit, clamp_offset, strip_forbidden_fields, summary_envelope
 from backend.services.quantevolver.correlation_scheduler import correlation_scheduler
 from backend.services.quantevolver.factor_compute_preflight import build_official_cache_preflight
-from backend.services.quantevolver.factor_metrics_scheduler import OFFICIAL_FACTOR_WINDOW_END
+from backend.services.quantevolver.monthly_factor_plan import current_plan, preview
 
 router = APIRouter(prefix="/factor-correlation", tags=["factor-correlation"])
 SUBMIT_FACTOR_CORRELATION_CONFIRM = "SUBMIT_FACTOR_CORRELATION"
@@ -22,12 +22,28 @@ class FactorCorrelationPlanRequest(BaseModel):
     factor_names: list[str] | None = None
     dataset: str = "correlation_full"
     method: str = "spearman_ewma"
+    release_id: str | None = None
+    binding_digest: str | None = None
     options: dict[str, Any] = Field(default_factory=dict)
+
+    class Config:
+        extra = "forbid"
 
 
 class FactorCorrelationSubmitRequest(FactorCorrelationPlanRequest):
     confirm: str | None = None
     schedule_id: str | None = None
+
+
+def request_options(req):
+    options = dict(req.options)
+    for key in ("binding_digest", "release_id"):
+        value = getattr(req, key)
+        if value is not None:
+            if options.get(key, value) != value:
+                raise HTTPException(409, f"refresh preview: {key}")
+            options[key] = value
+    return options
 
 
 def _rows(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
@@ -52,14 +68,12 @@ def plan_correlation(req: FactorCorrelationPlanRequest) -> dict[str, Any]:
         found = _rows("SELECT factor_name, source, is_available FROM aistock_factor_catalog WHERE is_available = TRUE ORDER BY factor_name LIMIT 20")
         count_row = _one("SELECT COUNT(*) AS total FROM aistock_factor_catalog WHERE is_available = TRUE") or {}
         count = int(count_row.get("total") or 0)
-    target_end = str(
-        req.options.get("as_of_date")
-        or req.options.get("end_date")
-        or req.options.get("data_date")
-        or OFFICIAL_FACTOR_WINDOW_END
-    )
+    try:
+        plan = current_plan(request_options(req))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     cache_preflight = build_official_cache_preflight(
-        target_end=target_end,
+        plan=plan, factor_names=names,
         eligible_factor_count=count,
     )
     return {
@@ -72,7 +86,7 @@ def plan_correlation(req: FactorCorrelationPlanRequest) -> dict[str, Any]:
         "eligible_factor_count": count,
         "eligible_factor_count_preview": min(len(found), 20),
         "estimated_pair_count": max(0, count * (count - 1) // 2),
-        "target_end": target_end,
+        **preview(plan),
         "cache_preflight": cache_preflight,
         "required_confirmation": SUBMIT_FACTOR_CORRELATION_CONFIRM,
         "async_job": True,
@@ -95,12 +109,17 @@ def validate_inputs(req: FactorCorrelationPlanRequest) -> dict[str, Any]:
 def submit_confirmed(req: FactorCorrelationSubmitRequest) -> dict[str, Any]:
     if req.confirm != SUBMIT_FACTOR_CORRELATION_CONFIRM:
         raise HTTPException(status_code=400, detail={"error": "confirmation_required", "expected": SUBMIT_FACTOR_CORRELATION_CONFIRM})
-    options = dict(req.options or {})
+    options = request_options(req)
     if req.factor_names is not None:
         options["factor_names"] = [str(name).strip() for name in req.factor_names if str(name).strip()]
     options["method"] = req.method
     options["one_shot"] = True
-    job_id = correlation_scheduler.submit_job(req.schedule_id, req.dataset, options, triggered_by="mcp")
+    try:
+        job_id = correlation_scheduler.submit_job(req.schedule_id, req.dataset, options, triggered_by="mcp")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if isinstance(job_id, dict):
+        return job_id
     return {"ok": True, "domain": "factor_correlation", "job_id": str(job_id), "status": "submitted", "confirmation": SUBMIT_FACTOR_CORRELATION_CONFIRM, "detail_tool": "aistock-factor-correlation/factor_corr_get_job"}
 
 
@@ -128,10 +147,13 @@ def get_top_pairs(
     limit: int | None = Query(None, ge=1),
     offset: int | None = Query(0, ge=0),
 ) -> dict[str, Any]:
+    matrix = get_matrix_ref()
+    if not matrix["artifact_ref"]:
+        return {"ok": False, "status": "pending", "items": [], "total": 0}
     safe_limit = clamp_limit(limit)
     safe_offset = clamp_offset(offset)
-    clauses = ["ABS(q.correlation) >= %s"]
-    params: list[Any] = [min_abs_corr]
+    clauses = ["ABS(q.correlation) >= %s", "q.as_of_date = %s"]
+    params: list[Any] = [min_abs_corr, matrix["backtest_end"]]
     if method:
         clauses.append("q.method = %s")
         params.append(method)
@@ -168,6 +190,8 @@ def get_top_pairs(
 
 @router.get("/clusters")
 def get_clusters(min_abs_corr: float = Query(0.7, ge=0, le=1), limit: int | None = Query(None, ge=1)) -> dict[str, Any]:
+    if not get_matrix_ref()["artifact_ref"]:
+        return {"ok": False, "status": "pending", "items": [], "total": 0}
     safe_limit = clamp_limit(limit)
     pairs = _rows(
         """
@@ -191,6 +215,8 @@ def get_clusters(min_abs_corr: float = Query(0.7, ge=0, le=1), limit: int | None
 
 @router.get("/suggest-replacements")
 def suggest_replacements(factor_name: str, max_abs_corr: float = Query(0.4, ge=0, le=1), limit: int | None = Query(None, ge=1)) -> dict[str, Any]:
+    if not get_matrix_ref()["artifact_ref"]:
+        return {"ok": False, "status": "pending", "items": [], "total": 0}
     safe_limit = clamp_limit(limit)
     rows = _rows(
         """
@@ -223,13 +249,18 @@ def suggest_replacements(factor_name: str, max_abs_corr: float = Query(0.4, ge=0
 
 @router.get("/matrix-ref")
 def get_matrix_ref(as_of_date: str | None = None) -> dict[str, Any]:
-    if as_of_date:
-        row = _one("SELECT * FROM qe_correlation_metadata WHERE as_of_date = %s ORDER BY created_at DESC LIMIT 1", (as_of_date,))
-    else:
-        row = _one("SELECT * FROM qe_correlation_metadata ORDER BY as_of_date DESC NULLS LAST, created_at DESC LIMIT 1")
+    plan = current_plan({"as_of_date": as_of_date})
+    row = _one(
+        "SELECT * FROM qe_correlation_metadata WHERE as_of_date = %s AND hdf5_path LIKE %s "
+        "ORDER BY created_at DESC LIMIT 1",
+        (plan["backtest_end"], f"%/{plan['binding_digest']}/%"),
+    )
+    if row and plan["binding_digest"] not in str(row.get("hdf5_path") or ""):
+        row = None
     if not row:
         return {"ok": True, "domain": "factor_correlation.matrix_ref", "artifact_ref": None, "message": "no correlation metadata found", "matrix_inline_allowed": False}
     return {
+        **preview(plan),
         "ok": True,
         "domain": "factor_correlation.matrix_ref",
         "matrix_inline_allowed": False,

@@ -386,43 +386,28 @@ class FactorOfficialEvaluationService:
         qlib_bin_path: str | None = None,
         node_id: str | None = None,
     ) -> Dict[str, Any]:
-        from .config_composer import ConfigComposer
-        from ..canonical_equity_pit import CANONICAL_PIT_UNIVERSE_KEY
-        from .official_factor_batch_compute_service import (
-            OFFICIAL_FACTOR_WINDOW_END,
-            OFFICIAL_FACTOR_WINDOW_START,
-        )
         from .official_factor_full_compute_dispatch_service import (
             OfficialFactorFullComputeDispatchService,
         )
 
         requested = factor_names or []
-        resolved_start = _normalize_official_window_date(start_date or OFFICIAL_FACTOR_WINDOW_START)
-        resolved_end = _normalize_official_window_date(end_date or data_date or OFFICIAL_FACTOR_WINDOW_END)
-        if not resolved_start or not resolved_end:
-            raise ValueError("official factor compute requires start_date/end_date")
-        if resolved_start > resolved_end:
-            raise ValueError(f"invalid official factor window: {resolved_start} > {resolved_end}")
-
-        effective_node_id = node_id or _DEFAULT_DISPATCH_NODE_ID
         from .qe_active_dataset_profile import resolve_active_dataset_node_binding
+        from ..canonical_equity_pit import CANONICAL_PIT_UNIVERSE_KEY
 
-        active_binding = resolve_active_dataset_node_binding(node_id=effective_node_id)
-        cfg = active_binding if active_binding is not None else ConfigComposer()._fetch_workspace_config(node_id)
-        resolved_factor_data_dir = factor_data_dir or cfg.get("factor_data_dir")
-        resolved_qlib_bin_path = qlib_bin_path or cfg.get("qlib_data_path") or os.getenv("QLIB_BIN_PATH")
-        resolved_universe_key = (
-            CANONICAL_PIT_UNIVERSE_KEY
-            if active_binding is not None
-            else str(cfg.get("universe_key") or "").strip() or None
-        )
-        if not resolved_factor_data_dir:
-            raise ValueError("failed to resolve QE factor_data_dir for official full compute")
+        if data_date and end_date and data_date != end_date:
+            raise ValueError("refresh preview: data_date")
+        resolved_start = start_date
+        resolved_end = end_date or data_date
+        effective_node_id = node_id or _DEFAULT_DISPATCH_NODE_ID
+        active_binding = resolve_active_dataset_node_binding(node_id=effective_node_id) or {}
+        resolved_factor_data_dir = factor_data_dir or active_binding.get("factor_data_dir")
+        resolved_qlib_bin_path = qlib_bin_path or active_binding.get("qlib_data_path")
+        resolved_universe_key = CANONICAL_PIT_UNIVERSE_KEY
 
         submitter = OfficialFactorFullComputeDispatchService(self._dispatch_service)
         result = submitter.submit(
             factor_names=factor_names,
-            factor_data_dir=str(resolved_factor_data_dir),
+            factor_data_dir=resolved_factor_data_dir or None,
             start_date=resolved_start,
             end_date=resolved_end,
             include_disabled=include_disabled,
@@ -434,9 +419,15 @@ class FactorOfficialEvaluationService:
             **({"universe_key": resolved_universe_key} if resolved_universe_key else {}),
             node_id=effective_node_id,
         )
+        dispatched = result.get("payload") or {}
+        resolved_start = dispatched.get("start_date") or resolved_start
+        resolved_end = dispatched.get("end_date") or resolved_end
+        if not resolved_end or not resolved_start:
+            raise ValueError("dispatch omitted the resolved evaluation window")
         ok = bool(result.get("ok", True))
         return {
-            **result,
+            **{key: value for key, value in result.items() if key != "payload"},
+            **{key: value for key, value in dispatched.items() if key in ("release_id", "manifest_sha256", "binding_digest", "pit_version")},
             "ok": ok,
             "success": ok,
             "status": result.get("status", "queued"),
@@ -445,7 +436,7 @@ class FactorOfficialEvaluationService:
             "data_end": resolved_end,
             "snapshot_date": resolved_end,
             "as_of_date": resolved_end,
-            "factor_data_dir": str(resolved_factor_data_dir),
+            "factor_data_dir": dispatched.get("factor_data_dir") or resolved_factor_data_dir,
             "qlib_bin_path": str(resolved_qlib_bin_path) if resolved_qlib_bin_path else None,
             "universe_key": resolved_universe_key,
             "active_profile_generation": (active_binding or {}).get("generation"),
@@ -1036,43 +1027,48 @@ class FactorOfficialEvaluationService:
         monthly_rows = _prepare_monthly_ic_rows(monthly_series)
         with get_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    "DELETE FROM aistock_factor_monthly_ic WHERE factor_name = %s",
-                    (factor_name,),
-                )
-                deleted = cur.rowcount
-                for rec in monthly_rows:
-                    month = rec.get("month")
-                    if not month:
-                        continue
-                    cur.execute("""
-                        INSERT INTO aistock_factor_monthly_ic
-                            (factor_name, month_end, snapshot_date,
-                             ic_mean, rank_ic_mean, ic_std, ic_ewma_6m, n_days,
-                             sign_consistency_12m, trend_slope_12m, oos_is_ratio)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (factor_name, month_end, snapshot_date) DO UPDATE SET
-                            ic_mean = EXCLUDED.ic_mean,
-                            rank_ic_mean = EXCLUDED.rank_ic_mean,
-                            ic_std = EXCLUDED.ic_std,
-                            ic_ewma_6m = EXCLUDED.ic_ewma_6m,
-                            n_days = EXCLUDED.n_days,
-                            sign_consistency_12m = EXCLUDED.sign_consistency_12m,
-                            trend_slope_12m = EXCLUDED.trend_slope_12m,
-                            oos_is_ratio = EXCLUDED.oos_is_ratio,
-                            created_at = NOW()
-                    """, (
-                        factor_name, month, snapshot_date,
-                        rec.get("ic_mean"), rec.get("rank_ic_mean"),
-                        rec.get("ic_std"), rec.get("ic_ewma_6m"),
-                        rec.get("n_days"),
-                        rec.get("sign_consistency_12m"),
-                        rec.get("trend_slope_12m"),
-                        rec.get("oos_is_ratio"),
-                    ))
-                    inserted += 1
+                inserted = self._upsert_monthly_ic(cur, factor_name, snapshot_date, monthly_rows)
                 conn.commit()
-        logger.info(f"因子 {factor_name} 月频IC入库: 删除旧 {deleted} 条, 插入新 {inserted} 条")
+        return inserted
+
+    @staticmethod
+    def _upsert_monthly_ic(cur, factor_name, snapshot_date, monthly_rows, *, versioned=False):
+        inserted = 0
+        if not versioned:
+            cur.execute(
+                "DELETE FROM aistock_factor_monthly_ic WHERE factor_name = %s",
+                (factor_name,),
+            )
+        for rec in monthly_rows:
+            month = rec.get("month")
+            if not month:
+                continue
+            cur.execute("""
+                INSERT INTO aistock_factor_monthly_ic
+                    (factor_name, month_end, snapshot_date,
+                     ic_mean, rank_ic_mean, ic_std, ic_ewma_6m, n_days,
+                     sign_consistency_12m, trend_slope_12m, oos_is_ratio)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (factor_name, month_end, snapshot_date) DO UPDATE SET
+                    ic_mean = EXCLUDED.ic_mean,
+                    rank_ic_mean = EXCLUDED.rank_ic_mean,
+                    ic_std = EXCLUDED.ic_std,
+                    ic_ewma_6m = EXCLUDED.ic_ewma_6m,
+                    n_days = EXCLUDED.n_days,
+                    sign_consistency_12m = EXCLUDED.sign_consistency_12m,
+                    trend_slope_12m = EXCLUDED.trend_slope_12m,
+                    oos_is_ratio = EXCLUDED.oos_is_ratio,
+                    created_at = NOW()
+            """, (
+                factor_name, month, snapshot_date,
+                rec.get("ic_mean"), rec.get("rank_ic_mean"),
+                rec.get("ic_std"), rec.get("ic_ewma_6m"),
+                rec.get("n_days"),
+                rec.get("sign_consistency_12m"),
+                rec.get("trend_slope_12m"),
+                rec.get("oos_is_ratio"),
+            ))
+            inserted += 1
         return inserted
 
     def _save_metrics(self, engine_data: Dict[str, Any], snapshot_date: str, factor_ids: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
@@ -1108,7 +1104,7 @@ class FactorOfficialEvaluationService:
                         for rec in engine_data.get("metrics", [])
                         if isinstance(rec, dict) and rec.get("factor_name")
                     })
-                    if batch_factor_names:
+                    if batch_factor_names and not engine_data.get("monthly_generation"):
                         cur.execute(
                             "DELETE FROM aistock_factor_metrics WHERE factor_name = ANY(%s)",
                             (batch_factor_names,),
@@ -1207,6 +1203,11 @@ class FactorOfficialEvaluationService:
                         cur.execute(_UPSERT_SQL, params)
                         inserted += 1
 
+                    for name, series in engine_data.get("monthly_ic", {}).items():
+                        self._upsert_monthly_ic(cur, name, snapshot_date, _prepare_monthly_ic_rows(series),
+                                                versioned=True)
+                if engine_data.get("monthly_generation") and (errors or skipped):
+                    raise ValueError("monthly metric publication incomplete")
                 conn.commit()
                 tx_committed = True
             except Exception:

@@ -122,7 +122,7 @@ class CorrelationScheduler:
                     options = json.loads(options)
                 snapshot = json.dumps({
                     "frequency": row.get("frequency"),
-                    "options": options,
+                    "options": {k: v for k, v in options.items() if k not in ("monthly_binding", "definitions")},
                     "dataset": row.get("dataset"),
                 }, ensure_ascii=False, default=str)
                 seen.add(schedule_id)
@@ -173,18 +173,26 @@ class CorrelationScheduler:
         triggered_by: str = "manual",
     ) -> uuid.UUID:
         """创建 ingestion_jobs 记录并提交 dispatch 任务。"""
+        from .factor_compute_preflight import batch_inputs
+        from .monthly_factor_plan import preview
+
+        bound = batch_inputs(options, correlation=True)
+        if not bound["factor_names"]:
+            raise ValueError("correlation requires an eligible pair")
+        options = {**options, **bound}
         job_id = uuid.uuid4()
-        factor_names = self._resolve_factor_names("full", options)
+        factor_names = bound["factor_names"]
         factor_count = len(factor_names)
         node_id = str(options.get("node_id") or _DEFAULT_DISPATCH_NODE_ID)
         job_type = "init"
 
         summary_payload = {
+            **preview(bound["monthly_binding"]),
             "dataset": dataset,
             "job_type": job_type,
             "triggered_by": triggered_by,
             "schedule_id": str(schedule_id) if schedule_id else None,
-            "options": options,
+            "options": {k: v for k, v in options.items() if k not in ("monthly_binding", "definitions")},
             "node_id": node_id,
             "requested_factor_count": len(options.get("factor_names") or factor_names),
             "eligible_factor_count": factor_count,
@@ -211,10 +219,11 @@ class CorrelationScheduler:
             return job_id
 
         payload = {
+            **bound,
             "factor_names": factor_names,
-            "as_of_date": options.get("as_of_date"),
+            "as_of_date": bound["as_of_date"],
             "job_id": str(job_id),
-            "data_date": options.get("data_date"),
+            "data_date": bound["data_date"],
         }
 
         try:
@@ -223,6 +232,7 @@ class CorrelationScheduler:
                 "task_type": "correlation_compute",
                 "node_id": node_id,
                 "payload": payload,
+                "dataset_binding": bound["monthly_binding"]["dataset_binding"],
             }))
         except Exception as exc:
             logger.error("提交相关性 dispatch 任务失败: %s", exc, exc_info=True)
@@ -234,7 +244,7 @@ class CorrelationScheduler:
             })
             if schedule_id:
                 self._update_schedule_status(schedule_id, last_status="failed")
-            return job_id
+            raise
 
         dispatch_task_id = str(created["task_id"])
         initial_status = str(created.get("status") or "queued")

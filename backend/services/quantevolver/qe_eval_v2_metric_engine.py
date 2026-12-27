@@ -972,6 +972,7 @@ def prepare_shared_context(
     load_st_pit_mask: bool = True,
     universe_key: str = OFFICIAL_FACTOR_UNIVERSE_KEY,
     *,
+    frozen_universe=None,
     holding_periods: Optional[Sequence[int]] = None,
 ) -> dict[str, Any]:
     """One-time shared data preparation: load close prices + compute forward returns.
@@ -1035,7 +1036,7 @@ def prepare_shared_context(
         True, index=dates, columns=close_unstacked.columns, dtype=bool
     )
     if load_st_pit_mask:
-        universe_service = FactorUniverseMaskService()
+        universe_service = frozen_universe or FactorUniverseMaskService()
         eligible_arr = universe_service.build_eligible_mask(
             dates,
             list(close_unstacked.columns),

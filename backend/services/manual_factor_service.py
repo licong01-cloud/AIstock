@@ -392,14 +392,13 @@ class ManualFactorService:
         This is the single product path for independent metrics. The legacy
         WSL script is no longer a writer and is not called here.
         """
-        from .quantevolver.official_factor_batch_compute_service import (
-            OFFICIAL_FACTOR_WINDOW_END,
-            OFFICIAL_FACTOR_WINDOW_START,
-        )
+        from .quantevolver.monthly_factor_plan import current_plan
 
-        resolved_start = start_date or OFFICIAL_FACTOR_WINDOW_START
-        resolved_end = end_date or data_date or OFFICIAL_FACTOR_WINDOW_END
-        if not resolved_start or not resolved_end or resolved_start > resolved_end:
+        try:
+            plan = current_plan(dict(start_date=start_date, end_date=end_date, data_date=data_date))
+            resolved_start = plan["start_date"]
+            resolved_end = plan["backtest_end"]
+        except ValueError:
             return {
                 "success": False,
                 "error": "valid official offline cache start_date/end_date is required before computing official metrics.",
@@ -446,14 +445,13 @@ class ManualFactorService:
         end_date: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Full manual-factor flow: validate -> save -> official metrics -> classification -> official rating."""
-        from .quantevolver.official_factor_batch_compute_service import (
-            OFFICIAL_FACTOR_WINDOW_END,
-            OFFICIAL_FACTOR_WINDOW_START,
-        )
+        from .quantevolver.monthly_factor_plan import current_plan
 
-        resolved_start = start_date or OFFICIAL_FACTOR_WINDOW_START
-        resolved_end = end_date or data_date or OFFICIAL_FACTOR_WINDOW_END
-        if not resolved_start or not resolved_end or resolved_start > resolved_end:
+        try:
+            plan = current_plan(dict(start_date=start_date, end_date=end_date, data_date=data_date))
+            resolved_start = plan["start_date"]
+            resolved_end = plan["backtest_end"]
+        except ValueError:
             return {
                 "success": False,
                 "stage": "official_metrics",

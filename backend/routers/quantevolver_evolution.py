@@ -89,8 +89,6 @@ from ..services.quantevolver.node_execution import (
 from ..services.strategy_package.promotion_review import PromotionReviewService
 from ..services.trading_core.errors import TradingCoreError
 
-OFFICIAL_FACTOR_WINDOW_START = "2018-08-01"
-OFFICIAL_FACTOR_WINDOW_END = "2026-06-30"
 
 # RD-Agent QE workspace API base URL
 RDAGENT_QE_BASE = os.getenv("RDAGENT_RESULTS_API_BASE_URL", "http://127.0.0.1:9000").rstrip("/")
@@ -3584,7 +3582,15 @@ def _run_correlation_compute_via_dispatch(
 
     global _active_dispatch_task_id
 
+    bound = {}
+    if not target_factor_name:
+        from ..services.quantevolver.factor_compute_preflight import batch_inputs
+
+        bound = batch_inputs(dict(factor_names=factor_names, as_of_date=as_of_date, data_date=data_date),
+                             correlation=True)
+        factor_names, as_of_date, data_date = bound["factor_names"], bound["as_of_date"], bound["data_date"]
     payload = {
+        **bound,
         "mode": "target_only" if target_factor_name else "full",
         "factor_names": list(factor_names or []),
         "target_factor_name": target_factor_name,
@@ -3609,6 +3615,7 @@ def _run_correlation_compute_via_dispatch(
                 ),
                 "task_type": "correlation_compute",
                 "node_id": os.getenv("AISTOCK_DEFAULT_GPU_NODE_ID", "wsl2-5080"),
+                **({"dataset_binding": bound["monthly_binding"]["dataset_binding"]} if bound else {}),
                 "payload": payload,
             }
             if dataset_profile_path:
@@ -3707,6 +3714,8 @@ def _get_loader(source: str = "single") -> FactorValueLoader:
 
 
 class CorrelationComputeRequest(BaseModel):
+    binding_digest: Optional[str] = None
+    release_id: Optional[str] = None
     as_of_date: Optional[str] = Field(
         None,
         description=(
@@ -3738,58 +3747,24 @@ def compute_correlations(req: CorrelationComputeRequest):
 
     每次计算前清空所有历史相关性数据，使用独立指标计算的 single/*.parquet 缓存全量重算。
     """
-    if _computing_lock.locked() and not req.force_recompute:
-        return {
-            "status": "computing",
-            "message": "相关性计算正在进行中",
-            "progress": _correlation_progress.snapshot(),
-        }
+    if _computing_lock.locked():
+        from ..services.quantevolver.factor_compute_preflight import inspect_generation
+        from ..services.quantevolver.monthly_factor_plan import current_plan, preview
 
-    eligibility_service = FactorEligibilityService()
+        plan = current_plan(req.dict(exclude_none=True))
+        return {"status": "computing", **preview(plan),
+                "cache_delta": inspect_generation(plan, req.factor_names),
+                "progress": _correlation_progress.snapshot()}
 
-    # 确定因子列表
-    if req.factor_names:
-        factor_names = eligibility_service.get_eligible_factor_names(
-            factor_names=req.factor_names,
-            include_disabled=req.include_disabled,
-        )
-        skipped = set(req.factor_names) - set(factor_names)
-        if skipped:
-            logger.warning(f"跳过不可用/未改造的因子: {skipped}")
-    else:
-        factor_names = eligibility_service.get_eligible_factor_names(
-            include_disabled=req.include_disabled,
-        )
+    from ..services.quantevolver.correlation_scheduler import correlation_scheduler
 
-    if not factor_names:
-        return {"status": "error", "message": "无可计算的因子"}
-
-    cache_status = _correlation_compute_service.get_correlation_factor_cache_status()
-    resolved_as_of_date = req.as_of_date or cache_status.get("as_of_date")
-
-    global _compute_future
-    _compute_future = _compute_executor.submit(
-        _run_correlation_compute,
-        factor_names,
-        resolved_as_of_date,
-        None,
-        req.data_date,
-    )
-
-    return {
-        "status": "accepted",
-        "message": f"已提交 {len(factor_names)} 因子的相关性计算任务",
-        "factor_count": len(factor_names),
-        "as_of_date": resolved_as_of_date or "latest",
-        "official_cache_window": {
-            "start": cache_status.get("window_train_start") or "2018-08-01",
-            "end": cache_status.get("window_backtest_end")
-            or cache_status.get("as_of_date")
-            or OFFICIAL_FACTOR_WINDOW_END,
-            "cache_root": cache_status.get("cache_root"),
-            "cache_source": cache_status.get("cache_source"),
-        },
-    }
+    try:
+        job = correlation_scheduler.submit_job(None, "correlation_full", req.dict(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if isinstance(job, dict):
+        return job
+    return {"status": "accepted", "job_id": str(job)}
 
 
 @router.post(
@@ -3884,7 +3859,9 @@ async def analyze_correlation_pair(request: CorrelationAnalyzeRequest):
 def get_cache_status():
     """返回单因子 parquet 缓存的状态概览。"""
     try:
-        return _correlation_compute_service.get_correlation_factor_cache_status()
+        from .quantevolver import factor_cache_stats
+
+        return factor_cache_stats()
     except Exception as e:
         logger.error(f"获取缓存状态失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -4219,29 +4196,12 @@ def get_correlation_matrix(
     """
     import numpy as np
 
-    result = _latest_result
+    from .factor_correlation import get_matrix_ref
 
-    # 指定 as_of_date 时，从对应 HDF5 加载（不使用内存缓存）
-    if as_of_date:
-        loader = _get_loader()
-        engine = CorrelationEngine(loader)
-        hdf5_path = engine.get_hdf5_by_date(as_of_date)
-        if not hdf5_path:
-            raise HTTPException(
-                status_code=404,
-                detail=f"未找到 {as_of_date} 对应的相关性矩阵文件。请先用该日期触发计算。",
-            )
-        result = CorrelationResult.from_hdf5(hdf5_path)
-        logger.info(f"从 HDF5 加载指定日期矩阵: {hdf5_path}, {len(result.factor_names)} 因子")
-
-    # 未指定日期时，使用内存/最新 HDF5
-    if result is None:
-        loader = _get_loader()
-        engine = CorrelationEngine(loader)
-        hdf5_path = engine.get_latest_hdf5()
-        if hdf5_path and os.path.exists(hdf5_path):
-            result = CorrelationResult.from_hdf5(hdf5_path)
-            logger.info(f"从 HDF5 加载相关性矩阵: {hdf5_path}, {len(result.factor_names)} 因子")
+    matrix = get_matrix_ref(as_of_date)
+    if not matrix["artifact_ref"]:
+        raise HTTPException(409, "active version matrix pending")
+    result = CorrelationResult.from_hdf5(matrix["metadata"]["hdf5_path"])
 
     if result is None:
         raise HTTPException(
@@ -5038,7 +4998,12 @@ def run_correlation_schedule_now(schedule_id: str):
         return {"status": "computing", "message": "正在计算中", "progress": _correlation_progress.snapshot()}
 
     from ..services.quantevolver.correlation_scheduler import correlation_scheduler
-    job_id = correlation_scheduler.submit_job(schedule_id, dataset, options, triggered_by="manual")
+    try:
+        job_id = correlation_scheduler.submit_job(schedule_id, dataset, options, triggered_by="manual")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if isinstance(job_id, dict):
+        return job_id
     return {"status": "accepted", "job_id": str(job_id), "schedule_id": schedule_id}
 
 
@@ -5130,8 +5095,8 @@ class FactorMetricsScheduleRequest(BaseModel):
     at: Optional[str] = Field("18:30", description="每日运行时间 HH:MM")
     day_of_week: Optional[str] = Field("sunday", description="周几运行（weekly 时有效）")
     data_date: Optional[str] = Field(None, description="数据快照日期 YYYYMMDD，留空用最新")
-    start_date: str = Field(OFFICIAL_FACTOR_WINDOW_START, description="Official factor cache window start date YYYY-MM-DD")
-    end_date: str = Field(OFFICIAL_FACTOR_WINDOW_END, description="Official factor cache window end date YYYY-MM-DD")
+    start_date: Optional[str] = Field(None, description="Official factor cache window start date YYYY-MM-DD")
+    end_date: Optional[str] = Field(None, description="Official factor cache window end date YYYY-MM-DD")
     workers: int = Field(4, description="并行度 1-8")
     one_shot: bool = Field(False, description="单次任务（执行完自动禁用）")
     enabled: bool = Field(True, description="是否启用")
@@ -5269,7 +5234,12 @@ def run_factor_metrics_schedule_now(schedule_id: str):
                 options = {}
 
     from ..services.quantevolver.factor_metrics_scheduler import factor_metrics_scheduler
-    job_id = factor_metrics_scheduler.submit_job(schedule_id, dataset, options, triggered_by="manual")
+    try:
+        job_id = factor_metrics_scheduler.submit_job(schedule_id, dataset, options, triggered_by="manual")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if isinstance(job_id, dict):
+        return job_id
     return {"status": "accepted", "job_id": str(job_id), "schedule_id": schedule_id}
 
 

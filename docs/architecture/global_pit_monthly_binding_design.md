@@ -20,9 +20,17 @@ Isolated fixtures exercise active A with noncalendar cutoff, staged B, activated
 ## Design Acceptance Matrix
 |design_item|implementation_refs|test_or_evidence|status|gap_or_exception|
 |---|---|---|---|---|
-|F-001|factor_metrics_scheduler and correlation_scheduler|activation and stale preview|OPEN|entrypoint parity pending|
-|F-002|official_factor_batch_compute_service|resume and PIT revision|OPEN|worker verification pending|
-|F-003|factor_compute_preflight and correlation_compute_service|mixed cache and failed cells|OPEN|publication pending|
+|F-001|monthly_factor_plan.py, factor_metrics_scheduler.py, correlation_scheduler.py, API and MCP|backend/tests/test_monthly_factor_plan.py|DONE|None|
+|F-002|active_task_binding.py, official_factor_batch_compute_service.py, factor_universe_mask_service.py|backend/tests/test_monthly_factor_plan.py|DONE|None|
+|F-003|factor_compute_preflight.py, correlation_compute_service.py|backend/tests/test_correlation_compute_independence.py and backend/tests/test_monthly_factor_plan.py|DONE|None|
+
+### Isolated acceptance evidence
+
+Run `python -m pytest -q backend/tests/test_monthly_factor_plan.py backend/tests/test_correlation_compute_independence.py`.
+A is pinned through activation of B. A candidate has no authority until activation. Changing only canonical PIT spans, rule or generation selects a distinct cache namespace. The worker replays compressed spans through the formal release validator and the holiday-aware trading calendar. New jobs refresh stale previews. Disabled, immature and constant IDs are excluded from the matrix denominator. A missing or failed ID blocks standalone correlation and stays eligible for a metrics repair. Same-version reuse, mixed identities, duplicate suppression, failed publication and incomplete-pair rejection use local fixtures.
+
+Each accepted generation owns immutable single-factor files and a catalog-ID index. A sibling JSON pointer advances under an exclusive writer lock. Readers resolve the digest before accessing the pointer. The correlation database transaction publishes a unique HDF5 path with its release digest. A dispatch retry carries the failed task identity and frozen inputs. Database and filesystem stores have separate commit boundaries. Readbacks reconcile their batch IDs and matrix paths.
+
 ## Rollout and rollback
 Verify preview and job readback before enabling compute. Roll back reader to previous complete generation with explicit identity.
 ## Risks and production gates
