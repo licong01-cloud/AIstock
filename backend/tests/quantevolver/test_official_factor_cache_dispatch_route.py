@@ -321,6 +321,7 @@ def test_factor_cache_compute_submits_official_dispatch(monkeypatch):
     )
 
     req = router.FactorCacheComputeRequest(
+        binding_digest="a" * 64, release_id="preview",
         factor_names=["factor_a", "factor_b"],
         experiment_id="exp-1",
         start_date="2018-08-01",
@@ -569,6 +570,7 @@ def test_factor_cache_compute_explicit_factors_can_include_disabled(monkeypatch)
     )
 
     req = router.FactorCacheComputeRequest(
+        binding_digest="a" * 64, release_id="preview",
         factor_names=["disabled_factor"],
         include_disabled=True,
         start_date="2018-08-01",

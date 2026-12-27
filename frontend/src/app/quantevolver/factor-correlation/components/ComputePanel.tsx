@@ -36,6 +36,8 @@ export interface ComputeStatus {
   official_cache?: OfficialCacheStatus;
 }
 
+export type PreviewBinding = { binding_digest: string; release_id: string };
+
 export type ComputeScope = "cache";
 
 export interface OfficialCacheStatus {
@@ -102,7 +104,7 @@ interface Props {
   officialCacheWindow: OfficialCacheWindow | null;
   onScopeChange: (s: ComputeScope) => void;
   onIncludeDisabledChange: (v: boolean) => void;
-  onCompute: () => void;
+  onCompute: (binding: PreviewBinding) => void;
 }
 
 const SCOPE_OPTIONS: { value: ComputeScope; label: string; desc: string }[] = [
@@ -177,6 +179,19 @@ export default function ComputePanel({
   onIncludeDisabledChange,
   onCompute,
 }: Props) {
+  const [binding, setBinding] = useState<PreviewBinding | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`${BASE}/correlations/preview`, { signal: controller.signal })
+      .then((response) => response.ok ? response.json() : null)
+      .then((plan) => {
+        if (plan?.binding_digest && plan.release_id) {
+          setBinding({ binding_digest: plan.binding_digest, release_id: plan.release_id });
+        }
+      })
+      .catch(() => setBinding(null));
+    return () => controller.abort();
+  }, []);
   const lc = status?.latest_computation;
   const progress = status?.progress;
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
@@ -274,7 +289,14 @@ export default function ComputePanel({
   };
 
   const handleRunNow = async (id: string) => {
-    await fetch(`${BASE}/correlations/schedules/${id}/run`, { method: "POST" });
+    if (!binding) return;
+    const response = await fetch(`${BASE}/correlations/schedules/${id}/run`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(binding),
+    });
+    if (!response.ok) {
+      setBinding(null);
+      return;
+    }
   };
 
   const handleDelete = async (id: string) => {
@@ -334,7 +356,7 @@ export default function ComputePanel({
           <select
             value={scope}
             onChange={(e) => onScopeChange(e.target.value as ComputeScope)}
-            disabled={isComputing}
+            disabled={isComputing || !binding}
             title="计算范围"
             style={{ ...selectStyle, cursor: isComputing ? "not-allowed" : "pointer" }}
           >
@@ -368,7 +390,7 @@ export default function ComputePanel({
             含禁用因子
           </label>
           <button
-            onClick={onCompute}
+            onClick={() => binding && onCompute(binding)}
             disabled={isComputing}
             style={{
               padding: "10px 24px",

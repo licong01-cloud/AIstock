@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -11,7 +13,7 @@ from psycopg2.extras import RealDictCursor
 from backend.db.pg_pool import get_conn
 from backend.services.mcp_payload_budget import artifact_ref, clamp_limit, clamp_offset, strip_forbidden_fields, summary_envelope
 from backend.services.quantevolver.factor_metrics_scheduler import factor_metrics_scheduler
-from backend.services.quantevolver.monthly_factor_plan import current_plan, preview
+from backend.services.quantevolver.monthly_factor_plan import current_plan, preview, frozen_job_identity
 from backend.services.quantevolver.factor_compute_preflight import build_official_cache_preflight
 
 router = APIRouter(prefix="/factor-metrics", tags=["factor-metrics"])
@@ -126,7 +128,14 @@ def validate_inputs(req: FactorMetricsPlanRequest) -> dict[str, Any]:
 def submit_confirmed(req: FactorMetricsSubmitRequest) -> dict[str, Any]:
     if req.confirm != SUBMIT_FACTOR_METRICS_CONFIRM:
         raise HTTPException(status_code=400, detail={"error": "confirmation_required", "expected": SUBMIT_FACTOR_METRICS_CONFIRM})
+    from backend.services.quantevolver.monthly_factor_plan import require_preview
+
     options = request_options(req)
+    try:
+        require_preview(options)
+        current_plan(options)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     if req.factor_names is not None:
         options["factor_names"] = [str(name).strip() for name in req.factor_names if str(name).strip()]
     options["one_shot"] = True
@@ -146,9 +155,9 @@ def get_job(job_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail={"error": "job_not_found", "job_id": job_id})
     summary = row.get("summary") or {}
     if isinstance(summary, str):
-        summary = {"raw_summary_ref": artifact_ref("ingestion_job_summary", f"market.ingestion_jobs:{job_id}:summary")}
+        summary = json.loads(summary)
     row["summary"] = strip_forbidden_fields(summary)
-    return {"ok": True, "domain": "factor_metrics", "job": strip_forbidden_fields(row), "omitted_sections": ["dispatch_full_log", "raw_result_payload"]}
+    return {**frozen_job_identity(row["summary"]), "ok": True, "domain": "factor_metrics", "job": strip_forbidden_fields(row), "omitted_sections": ["dispatch_full_log", "raw_result_payload"]}
 
 
 @router.get("/results")
@@ -156,94 +165,85 @@ def get_result(
     factor_name: str | None = None,
     calc_batch_id: str | None = None,
     eval_window: str | None = None,
+    binding_digest: str | None = None,
+    cache_generation: str | None = None,
     limit: int | None = Query(None, ge=1),
     offset: int | None = Query(0, ge=0),
 ) -> dict[str, Any]:
     safe_limit = clamp_limit(limit)
     safe_offset = clamp_offset(offset)
-    clauses = ["calc_engine = %s"]
-    params: list[Any] = [CALC_ENGINE]
-    if not calc_batch_id:
-        from backend.services.quantevolver.factor_compute_preflight import inspect_generation
+    from backend.services.quantevolver.factor_compute_preflight import (
+        inspect_generation, metric_rows, published_versions,
+    )
 
+    if binding_digest or cache_generation:
+        from backend.services.quantevolver.factor_compute_preflight import resolve_published_version
+        if not binding_digest or not cache_generation:
+            raise HTTPException(409, "history requires binding and cache generation")
+        root, plan = resolve_published_version(binding_digest, cache_generation)
+        rows = list(metric_rows(root, {factor_name} if factor_name else None, calc_batch_id, eval_window))
+    elif calc_batch_id:
+        plan = current_plan({})
+        rows = list(metric_rows(next((version for version in published_versions(plan)
+                                      if version.parent.name == str(calc_batch_id).replace("-", "")), None),
+                                {factor_name} if factor_name else None, calc_batch_id, eval_window))
+    else:
         plan = current_plan({})
         delta = inspect_generation(plan, [factor_name] if factor_name else None)
-        batches = [delta["batches"][k] for k in delta["ready"] if delta["batches"].get(k)]
-        clauses.append("calc_batch_id::text = ANY(%s::text[])")
-        params.append(batches)
-    if factor_name:
-        clauses.append("factor_name = %s")
-        params.append(factor_name)
-    if calc_batch_id:
-        clauses.append("calc_batch_id = %s")
-        params.append(calc_batch_id)
-    if eval_window:
-        clauses.append("eval_window = %s")
-        params.append(eval_window)
-    where = " AND ".join(clauses)
-    rows = _rows(
-        f"""
-        SELECT id, factor_name, eval_window, return_horizon, universe, ic_mean, rank_ic_mean,
-               icir, rank_icir, ic_positive_ratio, top_excess_sharpe, top_excess_annual_return,
-               top_max_drawdown, group_return_monotonicity, turnover, coverage, n_trading_days,
-               h20_return_horizon, h20_ic_mean, h20_ic_std,
-               h20_rank_ic_mean, h20_rank_ic_std, h20_icir, h20_rank_icir,
-               h20_icir_hac, h20_rank_icir_hac, h20_ic_positive_ratio,
-               h20_n_obs, h20_hac_lag,
-               snapshot_date, calc_batch_id, calculated_at
-        FROM aistock_factor_metrics
-        WHERE {where}
-        ORDER BY snapshot_date DESC NULLS LAST, calculated_at DESC NULLS LAST, factor_name ASC
-        LIMIT %s OFFSET %s
-        """,
-        tuple([*params, safe_limit, safe_offset]),
-    )
-    total = _one(
-        f"SELECT COUNT(*) AS total FROM aistock_factor_metrics WHERE {where}",  # calc_engine scoped above
-        tuple(params),
-    )
+        names = {delta["names"][key] for key in delta["ready"]}
+        from pathlib import Path
+        rows = list(metric_rows(Path(delta["root"]) if delta["root"] else None, names, window=eval_window))
+    rows.sort(key=lambda row: (row["factor_name"], row["eval_window"]))
+    total = len(rows)
+    rows = [{k: v for k, v in row.items() if k not in ("monthly_ic_series", "reports")}
+            for row in rows[safe_offset:safe_offset + safe_limit]]
     response = summary_envelope(
         domain="factor_metrics.result",
         items=rows,
-        total=int((total or {}).get("total") or len(rows)),
+        total=total,
         limit=safe_limit,
         offset=safe_offset,
         omitted_sections=["ic_time_series", "monthly_ic_rows", "group_return_details", "raw_factor_values"],
         detail_tool="aistock-factor-library/factor_library_get_metric_summary",
         detail_args_hint={"factor_name": factor_name or "<factor_name>"},
     )
-    if not calc_batch_id:
-        response.update(preview(plan))
+    response.update(frozen_job_identity(plan))
+    if cache_generation:
+        response["cache_generation"] = cache_generation
+    elif calc_batch_id:
+        response["cache_generation"] = UUID(calc_batch_id).hex if rows else None
+    elif delta["root"]:
+        response["cache_generation"] = Path(delta["root"]).parent.name
     return response
 
 
 @router.get("/compare-versions")
 def compare_versions(factor_name: str, limit: int | None = Query(20, ge=1)) -> dict[str, Any]:
     safe_limit = clamp_limit(limit)
-    rows = _rows(
-        """
-        SELECT factor_name, eval_window, snapshot_date, calc_batch_id, ic_mean, rank_ic_mean,
-               icir, rank_icir, coverage, n_trading_days,
-               h20_return_horizon, h20_ic_mean, h20_ic_std,
-               h20_rank_ic_mean, h20_rank_ic_std, h20_icir, h20_rank_icir,
-               h20_icir_hac, h20_rank_icir_hac, h20_ic_positive_ratio,
-               h20_n_obs, h20_hac_lag, calculated_at
-        FROM aistock_factor_metrics
-        WHERE factor_name = %s AND calc_engine = %s
-        ORDER BY snapshot_date DESC NULLS LAST, calculated_at DESC NULLS LAST
-        LIMIT %s
-        """,
-        (factor_name, CALC_ENGINE, safe_limit),
-    )
+    from backend.services.quantevolver.factor_compute_preflight import metric_rows, published_versions
+
+    rows = []
+    for root in published_versions(current_plan({})):
+        rows.extend(row for row in metric_rows(root, {factor_name}, str(UUID(root.parent.name))))
+        if len(rows) >= safe_limit:
+            break
+    rows = rows[:safe_limit]
     return summary_envelope(domain="factor_metrics.compare_versions", items=rows, total=len(rows), limit=safe_limit, omitted_sections=["full_metric_json", "time_series"])
 
 
 @router.get("/export-result-ref")
 def export_result_ref(factor_name: str | None = None, calc_batch_id: str | None = None) -> dict[str, Any]:
-    key = calc_batch_id or factor_name or "latest"
-    return {
-        "ok": True,
-        "domain": "factor_metrics.export_ref",
-        "artifact_ref": artifact_ref("factor_metrics_result", f"aistock_factor_metrics:{key}", {"factor_name": factor_name, "calc_batch_id": calc_batch_id, "inline": False}),
-        "omitted_sections": ["full_result_rows", "ic_time_series", "group_return_details"],
-    }
+    from backend.services.quantevolver.factor_compute_preflight import published_root, published_versions
+
+    plan = current_plan({})
+    root = published_root(plan)
+    if calc_batch_id:
+        root = next((item for item in published_versions(plan)
+                     if item.parent.name == UUID(calc_batch_id).hex), None)
+    if root is None:
+        return {**frozen_job_identity(plan), "ok": False, "status": "pending", "artifact_ref": None}
+    identity = dict(**frozen_job_identity(plan), cache_generation=root.parent.name,
+                    factor_name=factor_name, calc_batch_id=calc_batch_id)
+    return {**identity, "ok": True, "domain": "factor_metrics.export_ref",
+            "artifact_ref": artifact_ref("factor_metrics_result", str(root / "metrics"),
+                                         {**identity, "inline": False})}

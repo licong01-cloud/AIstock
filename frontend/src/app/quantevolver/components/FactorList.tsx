@@ -525,7 +525,7 @@ export default function FactorList({
   const [cacheBusy, setCacheBusy] = useState(false);
   const [cacheStartDate, setCacheStartDate] = useState("");
   const [cacheEndDate, setCacheEndDate] = useState("");
-  const [cacheBinding, setCacheBinding] = useState("");
+  const [cacheBinding, setCacheBinding] = useState<{ binding_digest: string; release_id: string } | null>(null);
   const [cacheCoverageFilter, setCacheCoverageFilter] = useState("all");
   const [cacheTasks, setCacheTasks] = useState<CacheTask[]>([]);
   const [cacheTaskLoading, setCacheTaskLoading] = useState(false);
@@ -541,13 +541,13 @@ export default function FactorList({
     try {
       const r = await fetch(`${API}/quantevolver/factor-cache/stats`);
       const d = await r.json();
-      if (!r.ok || !d.binding_digest) throw new Error("active release unavailable");
+      if (!r.ok || !d.binding_digest || !d.release_id) throw new Error("active release unavailable");
       setCacheStats(d);
       setCacheStartDate(d.start_date);
       setCacheEndDate(d.backtest_end);
-      setCacheBinding(d.binding_digest);
+      setCacheBinding({ binding_digest: d.binding_digest, release_id: d.release_id });
     } catch {
-      setCacheBinding("");
+      setCacheBinding(null);
       setCacheStats(null);
       setCacheStartDate("");
       setCacheEndDate("");
@@ -648,7 +648,7 @@ export default function FactorList({
     const body: any = {
       workers: cacheWorkers,
       timeout_per_factor: 1800,
-      binding_digest: cacheBinding,
+      ...cacheBinding,
       start_date: cacheStartDate,
       end_date: cacheEndDate,
       include_disabled: includeDisabled,

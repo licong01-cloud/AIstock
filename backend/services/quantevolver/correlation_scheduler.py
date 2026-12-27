@@ -176,6 +176,11 @@ class CorrelationScheduler:
         from .factor_compute_preflight import batch_inputs
         from .monthly_factor_plan import preview
 
+        if triggered_by == "schedule":
+            from .monthly_factor_plan import frozen_job_identity
+            options = {key: value for key, value in options.items()
+                       if key not in frozen_job_identity(options)
+                       and key not in ("start_date", "window_train_start", "window_backtest_end")}
         bound = batch_inputs(options, correlation=True)
         if not bound["factor_names"]:
             raise ValueError("correlation requires an eligible pair")
@@ -188,6 +193,7 @@ class CorrelationScheduler:
 
         summary_payload = {
             **preview(bound["monthly_binding"]),
+            "cache_generation": bound["cache_generation"], "catalog_digest": bound["catalog_digest"],
             "dataset": dataset,
             "job_type": job_type,
             "triggered_by": triggered_by,
@@ -216,7 +222,7 @@ class CorrelationScheduler:
             self._update_job_status(str(job_id), "failed", {"error": msg, "counters": self._build_counters("failed", 0), "progress": 0})
             if schedule_id:
                 self._update_schedule_status(schedule_id, last_status="failed")
-            return job_id
+            return dict(ok=False, status="failed", job_id=str(job_id), **preview(bound["monthly_binding"]))
 
         payload = {
             **bound,
@@ -264,7 +270,7 @@ class CorrelationScheduler:
         if local_status in {"failed", "canceled"}:
             if schedule_id:
                 self._update_schedule_status(schedule_id, last_status=local_status)
-            return job_id
+            return dict(ok=False, status=local_status, job_id=str(job_id), **preview(bound["monthly_binding"]))
 
         key = f"correlation:{schedule_id}" if schedule_id else f"correlation-manual:{job_id}"
         future = self._executor.submit(
@@ -285,7 +291,8 @@ class CorrelationScheduler:
             "提交相关性计算: job=%s, dispatch=%s, factors=%d, node=%s",
             job_id, dispatch_task_id, factor_count, node_id,
         )
-        return job_id
+        return dict(ok=True, status="submitted", job_id=str(job_id), cache_generation=bound["cache_generation"],
+                    catalog_digest=bound["catalog_digest"], **preview(bound["monthly_binding"]))
 
     def _monitor_dispatch_task(
         self,

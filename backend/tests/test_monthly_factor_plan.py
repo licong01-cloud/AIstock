@@ -142,6 +142,17 @@ def test_cache_publication_and_pit_only_rotation(monkeypatch, snapshot, tmp_path
     meta = root / "_meta.json"
     meta.write_text(json.dumps({"factors": entries}))
     assert checks.inspect_generation(a, rows=rows)["missing"] == ["0", "1", "3", "4"]
+    import uuid
+    from backend.services.quantevolver.qe_eval_v2_metric_engine import EVAL_WINDOWS
+    batch_id = str(uuid.UUID(root.parent.name))
+    enabled = [name for name in entries if name != "off"]
+    for name in enabled:
+        entries[name]["calc_batch_id"] = batch_id
+    del entries["off"]
+    checks.write_index(meta, {"factors": entries, "snapshot_status": "complete"})
+    checks.stage_metrics(a, root, enabled, [dict(factor_name=name, eval_window=w)
+                         for name in enabled for w in EVAL_WINDOWS], batch_id, "fixture")
+    entries = json.loads(meta.read_text())["factors"]
     checks.publish_generation(a, root, previous)
     clean = checks.inspect_generation(a, rows=rows)
     assert clean["ready"] == ["0", "1"]
@@ -164,7 +175,7 @@ def test_same_version_dispatch_and_correlation_guard(monkeypatch, snapshot):
 
     plan = monthly_plan(snapshot, {}) | dict(factor_data_dir="/f", qlib_bin_path="/q", dataset_binding={})
     monkeypatch.setattr(checks, "current_plan", lambda options: plan)
-    delta = dict(root=None, ready=["1"], definitions={"1": {"state": "enabled"}, "2": {"state": "enabled"}}, pending=["second"], unknown=[],
+    delta = dict(root=None, batches={"1": "x", "2": "y"}, ready=["1"], definitions={"1": {"state": "enabled"}, "2": {"state": "enabled"}}, pending=["second"], unknown=[],
                  names={"1": "first", "2": "second"})
     monkeypatch.setattr(checks, "inspect_generation", lambda *args: delta)
     with pytest.raises(ValueError, match="second"):
@@ -235,12 +246,14 @@ def test_workflow_locking(monkeypatch, snapshot, tmp_path):
     plan = monthly_plan(snapshot, {})
     one, previous = checks.stage_generation(plan)
     two, same = checks.stage_generation(plan)
+    checks.write_index(one / "_meta.json", {"factors": {}, "snapshot_status": "complete", "metric_contract": 1, "frozen_identity": plan})
     checks.publish_generation(plan, one, previous)
     with pytest.raises(ValueError, match="concurrent"):
         checks.publish_generation(plan, two, same)
     assert checks.published_root(plan) == one
     three, last = checks.stage_generation(plan)
     assert last == one
+    checks.write_index(three / "_meta.json", {"factors": {}, "snapshot_status": "complete", "metric_contract": 1, "frozen_identity": plan})
     checks.publish_generation(plan, three, last)
     assert checks.published_root(plan) == three
     assert one.is_dir()
@@ -269,3 +282,175 @@ def test_frozen_retry_after_another_activation(monkeypatch, snapshot):
     )
     assert result["payload"]["release_id"] == "A"
     assert result["payload"]["end_date"] == plan["backtest_end"]
+
+
+def test_batch_workspace_failed_subset_readback_and_publication(monkeypatch, tmp_path, snapshot):
+    import uuid
+    import pandas as pd
+    import json
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+    from backend.services.quantevolver import factor_compute_preflight as checks
+    from backend.services.quantevolver.qe_eval_v2_metric_engine import EVAL_WINDOWS
+
+    monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", tmp_path)
+    plan = monthly_plan(snapshot, {})
+    rotated = monthly_plan(snapshot | {"pit_version": "same-date-rotation"}, {})
+    rows = [dict(id=i, factor_name=name, code_text=name, code_text_hash=batch._code_hash(name),
+                 is_available=True) for i, name in enumerate(("x", "y"), 1)]
+    calls = []
+
+    def run(frozen, subset, task, failed=None, resume=None):
+        service = batch.OfficialFactorBatchComputeService()
+        service._monthly = frozen
+        service._generation_dir, previous = checks.stage_generation(frozen, resume)
+        service._factor_keys = {row["factor_name"]: str(row["id"]) for row in rows}
+        root = service._cache_root
+        identity = str(uuid.UUID(root.parent.name))
+        pending = []
+        for name in subset:
+            calls.append((task, name))
+            if failed == name:
+                service._record_error_meta(name, name, "fixture")
+                continue
+            service._write_single_atomic(name, pd.DataFrame({"value": [1., 2.]}))
+            service._update_meta_atomic({name: dict(
+                status="ok", factor_id=service._factor_keys[name], code_hash=batch._code_hash(name),
+                window_train_start=frozen["start_date"], window_backtest_end=frozen["backtest_end"],
+                moneyflow_unit_contract_version=checks.MONEYFLOW_UNIT_CONTRACT_VERSION,
+                binding_digest=frozen["binding_digest"], calc_batch_id=identity)},
+                data_start=frozen["start_date"], data_end=frozen["backtest_end"],
+                factor_data_dir="/f", qlib_bin_path=None, universe_meta={}, base_cache_manifest={})
+            pending.extend(dict(factor_name=name, eval_window=window, rank_ic_mean=0.1)
+                           for window in EVAL_WINDOWS)
+        count, failures = checks.stage_metrics(frozen, root, subset, pending, identity, task)
+        assert count == len(EVAL_WINDOWS) * (len(subset) - bool(failed))
+        assert failures == ([failed] if failed else [])
+        service._eligibility_service.list_eligible_factors = lambda **kw: rows
+        promotion = service._promote_snapshot_if_ready(
+            overall_success=not failed, cfg=batch.BatchComputeConfig(subset, "/f", frozen["start_date"],
+                                                                     frozen["backtest_end"], task_id=task),
+            eligible_names=subset, start_date=frozen["start_date"], end_date=frozen["backtest_end"],
+            universe_meta={}, base_cache_manifest={}, qlib_bin_path=None)
+        return root, previous, promotion["status"]
+
+    failed, _, status = run(plan, ["x", "y"], "A", "y")
+    assert status == "not_promoted" and not checks.published_root(plan)
+    delta = checks.inspect_generation(plan, rows=rows)
+    assert delta["failed"] == ["2"] and delta["missing"] == ["1"]
+    first_bytes = (failed / "single/x.parquet").read_bytes()
+    sibling = checks.metric_path(failed, "x").read_bytes()
+    active, old, status = run(rotated, ["x", "y"], "B")
+    assert status == "promoted"
+    checks.publish_generation(rotated, active, old)
+    saved = list(checks.metric_rows(active))
+    recovery, previous, status = run(plan, ["y"], "retry", resume="A")
+    assert status == "promoted"
+    assert [name for task, name in calls if task == "retry"] == ["y"]
+    assert (recovery / "single/x.parquet").read_bytes() == first_bytes
+    assert checks.metric_path(recovery, "x").read_bytes() == sibling
+    checks.publish_generation(plan, recovery, previous)
+    assert {row["factor_name"] for row in checks.metric_rows(checks.published_root(plan))} == {"x", "y"}
+    assert checks.published_root(rotated) == active
+    assert list(checks.metric_rows(active)) == saved
+    pinned, receipt = checks.resolve_published_version(plan["binding_digest"], recovery.parent.name)
+    assert pinned == recovery and receipt["release_id"] == "A"
+    first, prior, _ = run(plan, ["x"], "first")
+    loser, same, _ = run(plan, ["x"], "second")
+    with monkeypatch.context() as ctx:
+        real_replace = checks.os.replace
+        def interrupt(source, dest):
+            if dest.name == "current.json" and dest.parent == checks.generation_root(plan):
+                raise OSError("post-write failure")
+            real_replace(source, dest)
+        ctx.setattr(checks.os, "replace", interrupt)
+        with pytest.raises(OSError, match="post-write"):
+            checks.publish_generation(plan, first, prior)
+    assert checks.published_root(plan) == recovery
+    checks.publish_generation(plan, first, prior)
+    with pytest.raises(ValueError, match="concurrent"):
+        checks.publish_generation(plan, loser, same)
+    assert checks.metric_path(recovery, "x").read_bytes() == sibling
+    assert (recovery / "single/x.parquet").read_bytes() == first_bytes
+    assert list(checks.metric_rows(active)) == saved
+    broken = checks.metric_path(loser, "x")
+    payload = json.loads(broken.read_text())
+    payload["rows"].pop()
+    checks.write_index(broken, payload)
+    assert checks.inspect_generation(plan, root=loser, rows=rows)["pending"] == ["x"]
+    damaged, base, _ = run(plan, ["y"], "damaged")
+    (damaged / "single/y.parquet").write_bytes(b"truncated")
+    with pytest.raises(ValueError, match="readback"):
+        checks.publish_generation(plan, damaged, base)
+    assert checks.published_root(plan) == first
+
+
+@pytest.mark.parametrize("domain", ["factor_metrics", "factor_correlation"])
+def test_submit_requires_frozen_identity(monkeypatch, snapshot, domain):
+    from importlib import import_module
+
+    api = import_module("backend.routers." + domain)
+    mcp = import_module("backend.mcp.modules." + domain)
+    plan = monthly_plan(snapshot, {})
+    active = dict(snapshot)
+    monkeypatch.setattr(api, "current_plan", lambda options: monthly_plan(active, options))
+    model = api.FactorMetricsSubmitRequest if domain == "factor_metrics" else api.FactorCorrelationSubmitRequest
+    scheduler = api.factor_metrics_scheduler if domain == "factor_metrics" else api.correlation_scheduler
+    submitted = []
+    def submit(*args, **kwargs):
+        submitted.append(args[2])
+        return dict(ok=True, job_id="frozen", **plan)
+    monkeypatch.setattr(scheduler, "submit_job", submit)
+    confirm = api.SUBMIT_FACTOR_METRICS_CONFIRM if domain == "factor_metrics" else api.SUBMIT_FACTOR_CORRELATION_CONFIRM
+    body = dict(release_id=plan["release_id"], binding_digest=plan["binding_digest"])
+    for invalid in ({}, body | {"stock_pool": "old"}, body | {"filtered_pool_key": "old"},
+                    body | {"data_date": "2020-02-26"}):
+        with pytest.raises((api.HTTPException, ValueError)):
+            api.submit_confirmed(model(**mcp._body(invalid), confirm=confirm))
+    response = api.submit_confirmed(model(**mcp._body(body), confirm=confirm))
+    active["release_id"] = "B"
+    with pytest.raises(api.HTTPException):
+        api.submit_confirmed(model(**mcp._body(body), confirm=confirm))
+    assert len(submitted) == 1 and response["release_id"] == "A"
+
+
+def test_page_preview_request_contract(monkeypatch, snapshot):
+    from pathlib import Path
+    from backend.routers import quantevolver_evolution as ui
+    from backend.services.quantevolver import monthly_factor_plan as monthly
+    from backend.services.quantevolver.correlation_scheduler import correlation_scheduler
+    from pydantic import ValidationError
+
+    app = Path(__file__).resolve().parents[2] / "frontend/src/app/quantevolver/factor-correlation"
+    assert "onCompute(binding)" in (app / "components/ComputePanel.tsx").read_text(encoding="utf-8")
+    assert "...binding, force_recompute: true" in (app / "page.tsx").read_text(encoding="utf-8")
+    active = dict(snapshot)
+    monkeypatch.setattr(monthly, "current_plan", lambda options: monthly_plan(active, options))
+    monkeypatch.setattr(correlation_scheduler, "submit_job", lambda *args: dict(ok=True, **monthly_plan(active, args[2])))
+    frozen = monthly_plan(snapshot, {})
+    payload = dict(binding_digest=frozen["binding_digest"], release_id="A", force_recompute=True, include_disabled=False)
+    with pytest.raises(ValidationError):
+        ui.CorrelationComputeRequest(**payload, stock_pool="legacy")
+    with pytest.raises(ui.HTTPException):
+        ui.compute_correlations(ui.CorrelationComputeRequest())
+    assert ui.compute_correlations(ui.CorrelationComputeRequest(**payload))["release_id"] == "A"
+    active["release_id"] = "B"
+    with pytest.raises(ui.HTTPException):
+        ui.compute_correlations(ui.CorrelationComputeRequest(**payload))
+
+@pytest.mark.parametrize("domain", ["factor_metrics", "factor_correlation"])
+def test_job_lookup_uses_stored_preview_after_rotation(monkeypatch, snapshot, domain):
+    import json
+    from importlib import import_module
+
+    api = import_module("backend.routers." + domain)
+    frozen = monthly_plan(snapshot, {})
+    summary = dict(frozen, job_id="old")
+    monkeypatch.setattr(api, "current_plan", lambda options: pytest.fail("job must not consult active release"))
+    if domain == "factor_metrics":
+        monkeypatch.setattr(api, "_job", lambda *args: dict(job_id="old", summary=json.dumps(summary)))
+    else:
+        monkeypatch.setattr(api, "_one", lambda *args: dict(job_id="old", summary=summary))
+    result = api.get_job("old")
+    for key in ("release_id", "manifest_sha256", "binding_digest", "target_end", "end_date", "as_of_date",
+                "data_date", "universe_key", "pit_version"):
+        assert result[key] == result["job"]["summary"][key] == frozen[key]

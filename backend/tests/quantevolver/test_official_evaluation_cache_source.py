@@ -88,25 +88,16 @@ def test_official_constructor_uses_offline_single_loader(monkeypatch):
     assert not hasattr(service, "_pipeline")
 
 
-@pytest.mark.parametrize("active_profile", [False, True])
-def test_compute_forwards_to_official_full_compute_dispatch(monkeypatch, active_profile):
+def test_compute_forwards_to_official_full_compute_dispatch(monkeypatch):
     captured = {}
-    fixture_paths = {"factor_data_dir": "/mnt/f/factor_data", "qlib_data_path": "/mnt/f/qlib_bin"}
 
-    def _active_binding(*, node_id):
-        captured["binding_node_id"] = node_id
-        return dict(fixture_paths, generation="test_profile") if active_profile else None
+    def unexpected_binding(**kwargs):
+        pytest.fail("manual frozen evaluation must not resolve a second profile")
 
     monkeypatch.setattr(
         "backend.services.quantevolver.qe_active_dataset_profile.resolve_active_dataset_node_binding",
-        _active_binding,
+        unexpected_binding,
     )
-
-    class _FakeComposer:
-        def _fetch_workspace_config(self, node_id=None):
-            assert not active_profile, "active profile must not fall back to legacy workspace configuration"
-            captured["config_node_id"] = node_id
-            return fixture_paths
 
     class _FakeFullComputeDispatch:
         def __init__(self, dispatch_service=None):
@@ -121,16 +112,15 @@ def test_compute_forwards_to_official_full_compute_dispatch(monkeypatch, active_
                 "dispatch_task_id": "official_factor_full_test",
                 "node_id": kwargs.get("node_id"),
                 "payload": {
+                    "monthly_binding": {"binding_digest": "frozen", "release_id": "A", "pit_version": "v1"},
+                    "start_date": "2018-08-01", "end_date": "2026-04-30",
+                    "factor_data_dir": "/mnt/f/factor_data", "qlib_bin_path": "/mnt/f/qlib_bin",
                     "cache_source": "official_offline_backtest_factor_data",
                     "code_source": "code_text",
                 },
                 "cache_root": "rdagent_assets/factor_values",
             }
 
-    monkeypatch.setattr(
-        "backend.services.quantevolver.config_composer.ConfigComposer",
-        lambda: _FakeComposer(),
-    )
     monkeypatch.setattr(
         "backend.services.quantevolver.official_factor_full_compute_dispatch_service.OfficialFactorFullComputeDispatchService",
         _FakeFullComputeDispatch,
@@ -141,7 +131,7 @@ def test_compute_forwards_to_official_full_compute_dispatch(monkeypatch, active_
 
     result = service.compute(
         factor_names=["Alpha_Test"],
-        data_date="20260430",
+        data_date="2026-04-30", release_id="A", binding_digest="frozen",
         include_disabled=True,
         max_workers=4,
         timeout_per_factor=900,
@@ -152,16 +142,15 @@ def test_compute_forwards_to_official_full_compute_dispatch(monkeypatch, active_
     assert result["legacy_compatibility"] == "official_evaluation_compute_forwarded_to_official_factor_full_compute"
     assert result["cache_source"] == "official_offline_backtest_factor_data"
     assert captured["submit"]["factor_names"] == ["Alpha_Test"]
-    assert captured["submit"]["factor_data_dir"] == "/mnt/f/factor_data"
-    assert captured["submit"]["qlib_bin_path"] == "/mnt/f/qlib_bin"
-    assert captured["submit"]["start_date"] == "2018-08-01"
-    assert captured["submit"]["end_date"] == "2026-04-30"
+    assert captured["submit"]["binding_digest"] == result["binding_digest"] == "frozen"
+    assert captured["submit"]["release_id"] == result["release_id"] == "A"
+    assert result["pit_version"] == "v1"
+    assert result["factor_data_dir"] == "/mnt/f/factor_data"
+    assert result["qlib_bin_path"] == "/mnt/f/qlib_bin"
+    assert result["data_start"] == "2018-08-01"
+    assert result["data_end"] == "2026-04-30"
     assert captured["submit"]["workers"] == 4
     assert captured["submit"]["batch_size"] == 16
-    assert captured["binding_node_id"] == captured["submit"]["node_id"]
-    assert result["active_profile_generation"] == ("test_profile" if active_profile else None)
-    assert ("config_node_id" in captured) is not active_profile
-
 
 
 def test_compute_local_reads_backtest_cache_without_snapshot_or_pipeline(monkeypatch):

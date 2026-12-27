@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -12,7 +14,15 @@ from backend.db.pg_pool import get_conn
 from backend.services.mcp_payload_budget import artifact_ref, clamp_limit, clamp_offset, strip_forbidden_fields, summary_envelope
 from backend.services.quantevolver.correlation_scheduler import correlation_scheduler
 from backend.services.quantevolver.factor_compute_preflight import build_official_cache_preflight
-from backend.services.quantevolver.monthly_factor_plan import current_plan, preview
+from backend.services.quantevolver.monthly_factor_plan import current_plan, preview, frozen_job_identity
+
+from backend.services.quantevolver.correlation_compute_service import matrix_snapshot, query_pairs
+from backend.services.quantevolver.factor_compute_preflight import inspect_generation, metric_rows
+
+
+def matrix_identity(matrix):
+    return {k: matrix["metadata"][k] for k in ("binding_digest", "cache_generation", "catalog_digest", "matrix_batch")}
+
 
 router = APIRouter(prefix="/factor-correlation", tags=["factor-correlation"])
 SUBMIT_FACTOR_CORRELATION_CONFIRM = "SUBMIT_FACTOR_CORRELATION"
@@ -109,7 +119,14 @@ def validate_inputs(req: FactorCorrelationPlanRequest) -> dict[str, Any]:
 def submit_confirmed(req: FactorCorrelationSubmitRequest) -> dict[str, Any]:
     if req.confirm != SUBMIT_FACTOR_CORRELATION_CONFIRM:
         raise HTTPException(status_code=400, detail={"error": "confirmation_required", "expected": SUBMIT_FACTOR_CORRELATION_CONFIRM})
+    from backend.services.quantevolver.monthly_factor_plan import require_preview
+
     options = request_options(req)
+    try:
+        require_preview(options)
+        current_plan(options)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     if req.factor_names is not None:
         options["factor_names"] = [str(name).strip() for name in req.factor_names if str(name).strip()]
     options["method"] = req.method
@@ -136,8 +153,10 @@ def get_job(job_id: str) -> dict[str, Any]:
     )
     if not row:
         raise HTTPException(status_code=404, detail={"error": "job_not_found", "job_id": job_id})
+    if isinstance(row.get("summary"), str):
+        row["summary"] = json.loads(row["summary"])
     row["summary"] = strip_forbidden_fields(row.get("summary") or {})
-    return {"ok": True, "domain": "factor_correlation", "job": strip_forbidden_fields(row), "omitted_sections": ["full_dispatch_log", "full_matrix"]}
+    return {**frozen_job_identity(row["summary"]), "ok": True, "domain": "factor_correlation", "job": strip_forbidden_fields(row), "omitted_sections": ["full_dispatch_log", "full_matrix"]}
 
 
 @router.get("/top-pairs")
@@ -152,119 +171,88 @@ def get_top_pairs(
         return {"ok": False, "status": "pending", "items": [], "total": 0}
     safe_limit = clamp_limit(limit)
     safe_offset = clamp_offset(offset)
-    clauses = ["ABS(q.correlation) >= %s", "q.as_of_date = %s"]
-    params: list[Any] = [min_abs_corr, matrix["backtest_end"]]
+    predicate = "abs(correlation) >= ?"
+    params = [min_abs_corr]
     if method:
-        clauses.append("q.method = %s")
+        predicate += " AND method = ?"
         params.append(method)
-    where = " AND ".join(clauses)
-    rows = _rows(
-        f"""
-        SELECT q.id, ca.factor_name AS factor_a, cb.factor_name AS factor_b, q.correlation,
-               q.method, q.as_of_date, q.data_window_days, q.computed_at, q.universe,
-               q.universe_rule_version
-        FROM qe_factor_correlations q
-        JOIN aistock_factor_catalog ca ON ca.id = q.factor_a_id
-        JOIN aistock_factor_catalog cb ON cb.id = q.factor_b_id
-        WHERE {where}
-        ORDER BY ABS(q.correlation) DESC, q.computed_at DESC NULLS LAST
-        LIMIT %s OFFSET %s
-        """,
-        tuple([*params, safe_limit, safe_offset]),
-    )
-    total = _one(
-        f"SELECT COUNT(*) AS total FROM qe_factor_correlations q WHERE {where}",
-        tuple(params),
-    )
-    return summary_envelope(
+    rows, total = query_pairs(matrix["metadata"], predicate, params, limit=safe_limit, offset=safe_offset)
+    return {**matrix_identity(matrix), **summary_envelope(
         domain="factor_correlation.top_pairs",
         items=rows,
-        total=int((total or {}).get("total") or len(rows)),
+        total=total,
         limit=safe_limit,
         offset=safe_offset,
         omitted_sections=["daily_correlations", "full_matrix"],
         detail_tool="aistock-factor-correlation/factor_corr_get_matrix_ref",
         detail_args_hint={"method": method, "as_of_date": "<as_of_date>"},
-    )
+    )}
 
 
 @router.get("/clusters")
 def get_clusters(min_abs_corr: float = Query(0.7, ge=0, le=1), limit: int | None = Query(None, ge=1)) -> dict[str, Any]:
-    if not get_matrix_ref()["artifact_ref"]:
+    matrix = get_matrix_ref()
+    if not matrix["artifact_ref"]:
         return {"ok": False, "status": "pending", "items": [], "total": 0}
     safe_limit = clamp_limit(limit)
-    pairs = _rows(
-        """
-        SELECT ca.factor_name AS factor_a, cb.factor_name AS factor_b, q.correlation, q.as_of_date, q.method
-        FROM qe_factor_correlations q
-        JOIN aistock_factor_catalog ca ON ca.id = q.factor_a_id
-        JOIN aistock_factor_catalog cb ON cb.id = q.factor_b_id
-        WHERE ABS(q.correlation) >= %s
-        ORDER BY ABS(q.correlation) DESC
-        LIMIT %s
-        """,
-        (min_abs_corr, safe_limit * 5),
-    )
+    pairs, _ = query_pairs(matrix["metadata"], "abs(correlation) >= ?", (min_abs_corr,), limit=safe_limit * 5)
     clusters: dict[str, set[str]] = {}
     for row in pairs:
         anchor = row["factor_a"]
         clusters.setdefault(anchor, set()).update([row["factor_a"], row["factor_b"]])
     items = [{"cluster_id": key, "factor_count": len(values), "factors_preview": sorted(values)[:20]} for key, values in list(clusters.items())[:safe_limit]]
-    return summary_envelope(domain="factor_correlation.clusters", items=items, total=len(items), limit=safe_limit, omitted_sections=["full_graph", "full_matrix"])
+    return {**matrix_identity(matrix), **summary_envelope(domain="factor_correlation.clusters", items=items, total=len(items), limit=safe_limit, omitted_sections=["full_graph", "full_matrix"])}
 
 
 @router.get("/suggest-replacements")
 def suggest_replacements(factor_name: str, max_abs_corr: float = Query(0.4, ge=0, le=1), limit: int | None = Query(None, ge=1)) -> dict[str, Any]:
-    if not get_matrix_ref()["artifact_ref"]:
+    matrix = get_matrix_ref()
+    if not matrix["artifact_ref"]:
         return {"ok": False, "status": "pending", "items": [], "total": 0}
     safe_limit = clamp_limit(limit)
-    rows = _rows(
-        """
-        WITH target AS (SELECT id FROM aistock_factor_catalog WHERE factor_name = %s LIMIT 1),
-        correlated AS (
-            SELECT CASE WHEN factor_a_id = target.id THEN factor_b_id ELSE factor_a_id END AS other_id,
-                   ABS(correlation) AS abs_corr
-            FROM qe_factor_correlations, target
-            WHERE factor_a_id = target.id OR factor_b_id = target.id
-        )
-        SELECT c.factor_name, c.source, c.factor_type, c.data_source, COALESCE(corr.abs_corr, 0) AS abs_corr_to_target,
-               m.rank_ic_mean, m.icir, m.coverage, m.snapshot_date
-        FROM aistock_factor_catalog c
-        LEFT JOIN correlated corr ON corr.other_id = c.id
-        LEFT JOIN LATERAL (
-            SELECT rank_ic_mean, icir, coverage, snapshot_date
-            FROM aistock_factor_metrics m
-            WHERE m.factor_name = c.factor_name AND m.calc_engine = 'qe_eval_v2'
-            ORDER BY snapshot_date DESC NULLS LAST, calculated_at DESC NULLS LAST
-            LIMIT 1
-        ) m ON TRUE
-        WHERE c.factor_name <> %s AND COALESCE(corr.abs_corr, 0) <= %s AND COALESCE(c.is_available, TRUE) = TRUE
-        ORDER BY m.rank_ic_mean DESC NULLS LAST, m.icir DESC NULLS LAST, c.factor_name ASC
-        LIMIT %s
-        """,
-        (factor_name, factor_name, max_abs_corr, safe_limit),
-    )
-    return summary_envelope(domain="factor_correlation.replacements", items=rows, total=len(rows), limit=safe_limit, omitted_sections=["full_factor_metrics", "factor_values"])
+    meta = matrix["metadata"]
+    pairs, _ = query_pairs(meta, "(factor_a = ? OR factor_b = ?) AND abs(correlation) <= ?",
+                           (factor_name, factor_name, max_abs_corr))
+    measured = {row["factor_b"] if row["factor_a"] == factor_name else row["factor_a"]:
+                abs(row["correlation"]) for row in pairs}
+    rows = []
+    for metric in metric_rows(Path(meta["hdf5_path"]).parents[2], set(measured), window="full"):
+        name = metric["factor_name"]
+        rows.append(dict(factor_name=name, abs_corr_to_target=measured[name],
+                         **{k: metric.get(k) for k in ("rank_ic_mean", "icir", "coverage", "snapshot_date")}))
+    rows.sort(key=lambda item: tuple((item[k] is None, -(item[k] or 0)) for k in ("rank_ic_mean", "icir"))
+              + (item["factor_name"],))
+    total = len(rows)
+    rows = rows[:safe_limit]
+    return {**matrix_identity(matrix), **summary_envelope(domain="factor_correlation.replacements", items=rows, total=total, limit=safe_limit, omitted_sections=["full_factor_metrics", "factor_values"])}
 
 
 @router.get("/matrix-ref")
-def get_matrix_ref(as_of_date: str | None = None) -> dict[str, Any]:
-    plan = current_plan({"as_of_date": as_of_date})
-    row = _one(
-        "SELECT * FROM qe_correlation_metadata WHERE as_of_date = %s AND hdf5_path LIKE %s "
-        "ORDER BY created_at DESC LIMIT 1",
-        (plan["backtest_end"], f"%/{plan['binding_digest']}/%"),
-    )
-    if row and plan["binding_digest"] not in str(row.get("hdf5_path") or ""):
-        row = None
+def get_matrix_ref(as_of_date: str | None = None, matrix_batch: str | None = None,
+                   binding_digest: str | None = None, cache_generation: str | None = None,
+                   catalog_digest: str | None = None) -> dict[str, Any]:
+    if binding_digest or cache_generation or catalog_digest:
+        from backend.services.quantevolver.correlation_compute_service import archived_matrix
+        if not all((binding_digest, cache_generation, catalog_digest, matrix_batch)):
+            raise HTTPException(409, "historical matrix requires binding, generation, catalog and batch")
+        row = archived_matrix(binding_digest, cache_generation, catalog_digest, matrix_batch)
+        if row and as_of_date and row["as_of_date"] != as_of_date:
+            raise HTTPException(409, "historical matrix date mismatch")
+        plan = frozen_job_identity(row or {})
+    else:
+        plan = current_plan({"as_of_date": as_of_date})
+        row = matrix_snapshot(plan, inspect_generation(plan), matrix_batch)
     if not row:
-        return {"ok": True, "domain": "factor_correlation.matrix_ref", "artifact_ref": None, "message": "no correlation metadata found", "matrix_inline_allowed": False}
+        return {**preview(plan), "status": "pending", "ok": True, "domain": "factor_correlation.matrix_ref", "artifact_ref": None, "message": "no correlation metadata found", "matrix_inline_allowed": False}
     return {
         **preview(plan),
         "ok": True,
         "domain": "factor_correlation.matrix_ref",
         "matrix_inline_allowed": False,
+        **{k: row[k] for k in ("cache_generation", "catalog_digest", "matrix_batch")},
         "metadata": strip_forbidden_fields(row),
-        "artifact_ref": artifact_ref("factor_correlation_matrix", row.get("hdf5_path") or f"qe_correlation_metadata:{row.get('id')}", {"as_of_date": row.get("as_of_date"), "num_factors": row.get("num_factors")}),
+        "artifact_ref": artifact_ref("factor_correlation_matrix", row["hdf5_path"],
+                                     {k: row[k] for k in ("binding_digest", "cache_generation", "catalog_digest",
+                                                         "matrix_batch", "as_of_date", "num_factors")}),
         "omitted_sections": ["full_correlation_matrix"],
     }

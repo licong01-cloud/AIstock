@@ -176,11 +176,16 @@ class FactorMetricsScheduler:
         dataset: str,
         options: Dict[str, Any],
         triggered_by: str = "manual",
-    ) -> uuid.UUID | dict[str, Any]:
+    ) -> dict[str, Any]:
         """创建 ingestion_jobs 记录并提交 dispatch 任务。"""
         from .factor_compute_preflight import active_compute, batch_inputs
         from .monthly_factor_plan import preview
 
+        if triggered_by == "schedule":
+            from .monthly_factor_plan import frozen_job_identity
+            options = {key: value for key, value in options.items()
+                       if key not in frozen_job_identity(options)
+                       and key not in ("start_date", "window_train_start", "window_backtest_end")}
         bound = batch_inputs(options, correlation=False)
 
         existing = active_compute(bound["monthly_binding"])
@@ -231,6 +236,7 @@ class FactorMetricsScheduler:
                 )
             conn.commit()
 
+        payload["task_id"] = str(job_id)
         try:
             created = asyncio.run(self._dispatch_service.create_and_submit_task({
                 "task_name": f"official_factor_full_compute_{payload['end_date']}_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}",
@@ -270,7 +276,7 @@ class FactorMetricsScheduler:
         if local_status in {"failed", "canceled"}:
             if schedule_id:
                 self._update_schedule_status(schedule_id, last_status=local_status)
-            return job_id
+            return dict(ok=False, status=local_status, job_id=str(job_id), **preview(bound["monthly_binding"]))
 
         key = f"factor_metrics:{schedule_id}" if schedule_id else f"factor_metrics-manual:{job_id}"
         future = self._executor.submit(
@@ -291,7 +297,7 @@ class FactorMetricsScheduler:
             "提交因子指标计算: job=%s, dispatch=%s, dataset=%s, node=%s",
             job_id, dispatch_task_id, dataset, node_id,
         )
-        return job_id
+        return dict(ok=True, status="submitted", job_id=str(job_id), **preview(bound["monthly_binding"]))
 
     def _build_official_full_compute_payload(
         self,

@@ -122,7 +122,8 @@ class TestBug014CorrelationCacheDependency:
         )
         worker = inspect.getsource(_run_correlation_compute_local)
         assert 'generation_root(plan) / version / "factor_values"' in worker
-        assert "inspect_generation(plan, factor_names, root=cache_root)" in worker
+        assert "inspect_generation(plan, root=cache_root)" in worker
+        assert 'catalog_digest(delta) != payload["catalog_digest"]' in worker
         source = inspect.getsource(_compute_verified_matrix)
         assert "FactorValuePipeline(output_dir=str(cache_root))" in source
         assert "CORRELATION_FACTOR_VALUE_CACHE_DIR" not in worker + source

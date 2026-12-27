@@ -32,7 +32,7 @@ from ..services.quantevolver.correlation_engine import CorrelationEngine, Correl
 from ..services.quantevolver import correlation_compute_service as _correlation_compute_service
 from ..services.trading_core.execution_algo_retirement import ExecutionAlgoRetiredError
 from ..db.pg_pool import get_conn
-from psycopg2.extras import RealDictCursor, execute_values
+from psycopg2.extras import RealDictCursor
 
 from ..services.quantevolver.factor_eligibility_service import FactorEligibilityService
 from ..services.quantevolver.qe_resource_phase_service import (
@@ -75,7 +75,6 @@ from ..services.quantevolver.experiment_config import (
     split_qe_runtime_metadata,
 )
 from ..services.qe_templates.validator import validate_qe_historical_stock_pool_window
-from ..services.quantevolver.factor_official_evaluation_service import CALC_ENGINE
 from ..services.quantevolver.label_horizon_schema import ensure_qe_label_horizon_schema
 from ..services.quantevolver.seed_contract import ensure_loop_fixed_seed, raise_http_seed_error
 from ..services.quantevolver.payload_summary import derive_position_summary_from_enhanced_metrics
@@ -3470,77 +3469,6 @@ def _current_correlation_eligible_factor_ids(include_disabled: bool = False) -> 
     return factor_ids
 
 
-def _reconcile_correlation_state(reset_all: bool = False) -> Dict[str, int]:
-    """清理相关性历史脏状态，确保 DB 与当前 official 准入规则一致。"""
-    stats = {
-        "eligible_factors": 0,
-        "deleted_pairs": 0,
-        "reset_ineligible_catalog": 0,
-        "reset_orphan_catalog": 0,
-        "reset_all_catalog": 0,
-    }
-
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            if reset_all:
-                # reset_all 不依赖准入规则, 清空全表状态
-                cur.execute(
-                    """
-                    UPDATE aistock_factor_catalog
-                    SET correlation_computed_at = NULL,
-                        correlation_pair_count = 0
-                    WHERE correlation_computed_at IS NOT NULL
-                       OR COALESCE(correlation_pair_count, 0) <> 0
-                    """
-                )
-                stats["reset_all_catalog"] = cur.rowcount
-            else:
-                # 增量收敛必须基于当前 eligible 集合
-                eligible_ids = _current_correlation_eligible_factor_ids()
-                stats["eligible_factors"] = len(eligible_ids)
-                cur.execute(
-                    """
-                    DELETE FROM qe_factor_correlations
-                    WHERE NOT (factor_a_id = ANY(%s) AND factor_b_id = ANY(%s))
-                    """,
-                    (eligible_ids, eligible_ids),
-                )
-                stats["deleted_pairs"] = cur.rowcount
-
-                cur.execute(
-                    """
-                    UPDATE aistock_factor_catalog
-                    SET correlation_computed_at = NULL,
-                        correlation_pair_count = 0
-                    WHERE (correlation_computed_at IS NOT NULL
-                           OR COALESCE(correlation_pair_count, 0) <> 0)
-                      AND NOT (id = ANY(%s))
-                    """,
-                    (eligible_ids,),
-                )
-                stats["reset_ineligible_catalog"] = cur.rowcount
-
-                cur.execute(
-                    """
-                    UPDATE aistock_factor_catalog c
-                    SET correlation_computed_at = NULL,
-                        correlation_pair_count = 0
-                    WHERE c.id = ANY(%s)
-                      AND c.correlation_computed_at IS NOT NULL
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM qe_factor_correlations q
-                          WHERE q.factor_a_id = c.id OR q.factor_b_id = c.id
-                      )
-                    """,
-                    (eligible_ids,),
-                )
-                stats["reset_orphan_catalog"] = cur.rowcount
-        conn.commit()
-
-    return stats
-
-
 def _run_correlation_compute_local(
     factor_names: list,
     as_of_date: str = None,
@@ -3690,30 +3618,9 @@ def _run_correlation_compute(factor_names: list, as_of_date: str = None, job_id:
     )
 
 
-def _run_target_correlation_refresh_via_dispatch(
-    *,
-    target_factor_name: str,
-    as_of_date: str | None,
-    data_date: str | None,
-    dataset_profile_path: str,
-):
-    return _run_correlation_compute_via_dispatch(
-        factor_names=[target_factor_name],
-        as_of_date=as_of_date,
-        data_date=data_date,
-        target_factor_name=target_factor_name,
-        dataset_profile_path=dataset_profile_path,
-    )
-
-
-def _get_loader(source: str = "single") -> FactorValueLoader:
-    global _correlation_loader
-    if _correlation_loader is None or getattr(_correlation_loader, '_source', None) != source:
-        _correlation_loader = _correlation_compute_service.get_correlation_factor_value_loader(source=source)
-    return _correlation_loader
-
-
 class CorrelationComputeRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
     binding_digest: Optional[str] = None
     release_id: Optional[str] = None
     as_of_date: Optional[str] = Field(
@@ -3730,28 +3637,34 @@ class CorrelationComputeRequest(BaseModel):
     include_disabled: bool = Field(False, description="为 True 时包含已禁用因子")
 
 
-class CorrelationTargetRefreshRequest(BaseModel):
+class CorrelationTargetRefreshRequest(CorrelationComputeRequest):
     target_factor_name: str = Field(..., min_length=1)
-    as_of_date: str = Field(..., description="Must equal the official cache cutoff")
-    data_date: Optional[str] = Field(None, description="Scheduler metadata only")
-    dataset_profile_path: str = Field(
-        ...,
-        min_length=1,
-        description="Absolute canonical profile for the same official cache release",
-    )
+
+
+@router.get("/correlations/preview")
+def correlation_preview():
+    from ..services.quantevolver.monthly_factor_plan import current_plan, preview
+    from ..services.quantevolver.factor_compute_preflight import inspect_generation
+
+    plan = current_plan({})
+    return {**preview(plan), "cache_delta": inspect_generation(plan)}
 
 
 @router.post("/correlations/compute", summary="触发因子相关性矩阵计算")
 def compute_correlations(req: CorrelationComputeRequest):
-    """触发因子相关性矩阵计算（后台线程池执行）。
+    """Submit one complete monthly matrix from a verified preview."""
+    from ..services.quantevolver.monthly_factor_plan import current_plan, require_preview, preview
+    from ..services.quantevolver.factor_compute_preflight import inspect_generation
 
-    每次计算前清空所有历史相关性数据，使用独立指标计算的 single/*.parquet 缓存全量重算。
-    """
+    options = req.model_dump(exclude_none=True)
+    if req.db_threshold != 0 or req.include_disabled:
+        raise HTTPException(409, "monthly matrix requires all enabled factors and all measured pairs")
+    try:
+        require_preview(options)
+        plan = current_plan(options)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     if _computing_lock.locked():
-        from ..services.quantevolver.factor_compute_preflight import inspect_generation
-        from ..services.quantevolver.monthly_factor_plan import current_plan, preview
-
-        plan = current_plan(req.dict(exclude_none=True))
         return {"status": "computing", **preview(plan),
                 "cache_delta": inspect_generation(plan, req.factor_names),
                 "progress": _correlation_progress.snapshot()}
@@ -3759,10 +3672,12 @@ def compute_correlations(req: CorrelationComputeRequest):
     from ..services.quantevolver.correlation_scheduler import correlation_scheduler
 
     try:
-        job = correlation_scheduler.submit_job(None, "correlation_full", req.dict(exclude_none=True))
+        job = correlation_scheduler.submit_job(None, "correlation_full", req.model_dump(exclude_none=True))
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     if isinstance(job, dict):
+        if job.get("ok"):
+            job.update(status="accepted")
         return job
     return {"status": "accepted", "job_id": str(job)}
 
@@ -3772,42 +3687,20 @@ def compute_correlations(req: CorrelationComputeRequest):
     summary="Refresh one factor's official correlations without resetting unrelated rows",
 )
 def refresh_target_correlations(req: CorrelationTargetRefreshRequest):
-    if _computing_lock.locked():
-        return {
-            "status": "computing",
-            "message": "another correlation computation is already running",
-            "progress": _correlation_progress.snapshot(),
-        }
-    target = req.target_factor_name.strip()
-    eligible = FactorEligibilityService().get_eligible_factor_names(
-        factor_names=[target],
-        include_disabled=False,
-    )
-    if eligible != [target]:
-        raise HTTPException(status_code=409, detail="target factor is not official-eligible")
-    cache_status = _correlation_compute_service.get_correlation_factor_cache_status()
-    if cache_status.get("as_of_date") != req.as_of_date:
-        raise HTTPException(
-            status_code=409,
-            detail="target correlation as_of_date differs from official cache",
-        )
-
-    global _compute_future
-    _compute_future = _compute_executor.submit(
-        _run_target_correlation_refresh_via_dispatch,
-        target_factor_name=target,
-        as_of_date=req.as_of_date,
-        data_date=req.data_date,
-        dataset_profile_path=req.dataset_profile_path,
-    )
-    return {
-        "status": "accepted",
-        "mode": "target_only",
-        "target_factor_name": target,
-        "as_of_date": req.as_of_date,
-        "dataset_profile_path": req.dataset_profile_path,
-        "unrelated_rows_reset": False,
-    }
+    # A target change invalidates the complete matrix. Rebuild from one frozen cache.
+    if req.factor_names:
+        raise HTTPException(409, "target refresh requires the complete catalog")
+    from ..services.quantevolver.monthly_factor_plan import require_preview
+    try:
+        require_preview(req.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if req.target_factor_name.strip() not in FactorEligibilityService().get_eligible_factor_names(
+            factor_names=[req.target_factor_name.strip()], include_disabled=False):
+        raise HTTPException(409, "target factor is not eligible")
+    return compute_correlations(CorrelationComputeRequest(
+        **req.model_dump(exclude={"target_factor_name", "force_recompute"}, exclude_none=True), force_recompute=True,
+    ))
 
 
 @router.post("/correlations/cancel", summary="取消正在进行的相关性计算")
@@ -3859,9 +3752,7 @@ async def analyze_correlation_pair(request: CorrelationAnalyzeRequest):
 def get_cache_status():
     """返回单因子 parquet 缓存的状态概览。"""
     try:
-        from .quantevolver import factor_cache_stats
-
-        return factor_cache_stats()
+        return get_correlation_status()["official_cache"]
     except Exception as e:
         logger.error(f"获取缓存状态失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -3869,11 +3760,7 @@ def get_cache_status():
 
 @router.get("/correlations/overview", summary="Correlation overview using official offline factor cache")
 def get_correlation_overview(data_date: Optional[str] = None):
-    """Return correlation page overview from the official offline cache only.
-
-    data_date filters the official metric snapshot_date only; it never
-    changes the offline cache source used by correlation.
-    """
+    """Return catalog coverage, metric date and matrix identity from one published cache."""
     target_snapshot_date = None
     if data_date:
         raw = str(data_date).strip()
@@ -3882,154 +3769,25 @@ def get_correlation_overview(data_date: Optional[str] = None):
         else:
             target_snapshot_date = raw
 
-    metric_snapshots = []
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT snapshot_date, COUNT(DISTINCT factor_name) AS factor_count
-                FROM aistock_factor_metrics
-                WHERE calc_engine = 'qe_eval_v2'
-                GROUP BY snapshot_date
-                ORDER BY snapshot_date DESC
-            """)
-            for row in cur.fetchall():
-                metric_snapshots.append({
-                    "snapshot_date": str(row[0]),
-                    "factor_count": row[1],
-                })
+    from ..services.quantevolver.monthly_factor_plan import current_plan
+    from ..services.quantevolver.factor_compute_preflight import inspect_generation
 
-    factor_stats = {
-        "all": {"total": 0, "evaluated": 0, "correlation_cached": 0, "correlation_computed": 0},
-        "enabled": {"total": 0, "evaluated": 0, "correlation_cached": 0, "correlation_computed": 0},
-        "disabled": {"total": 0, "evaluated": 0, "correlation_cached": 0, "correlation_computed": 0},
-    }
-
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT COALESCE(is_available, TRUE) AS is_avail, COUNT(*)
-                FROM aistock_factor_catalog
-                WHERE transformation_status = 'SUCCESS'
-                GROUP BY is_avail
-            """)
-            for row in cur.fetchall():
-                is_avail, count = row[0], row[1]
-                factor_stats["all"]["total"] += count
-                if is_avail:
-                    factor_stats["enabled"]["total"] += count
-                else:
-                    factor_stats["disabled"]["total"] += count
-
-            if target_snapshot_date:
-                cur.execute(
-                    """
-                    SELECT m.factor_name, COALESCE(c.is_available, TRUE) AS is_avail
-                    FROM (
-                        SELECT DISTINCT factor_name
-                        FROM aistock_factor_metrics
-                        WHERE calc_engine = 'qe_eval_v2'
-                          AND snapshot_date = %s
-                    ) m
-                    JOIN aistock_factor_catalog c ON c.factor_name = m.factor_name
-                    """,
-                    (target_snapshot_date,),
-                )
-            else:
-                cur.execute("""
-                    SELECT m.factor_name, COALESCE(c.is_available, TRUE) AS is_avail
-                    FROM (
-                        SELECT DISTINCT factor_name
-                        FROM aistock_factor_metrics
-                        WHERE calc_engine = 'qe_eval_v2'
-                    ) m
-                    JOIN aistock_factor_catalog c ON c.factor_name = m.factor_name
-                """)
-            for row in cur.fetchall():
-                is_avail = row[1]
-                factor_stats["all"]["evaluated"] += 1
-                if is_avail:
-                    factor_stats["enabled"]["evaluated"] += 1
-                else:
-                    factor_stats["disabled"]["evaluated"] += 1
-
-    pipeline = _correlation_compute_service.get_correlation_factor_value_pipeline()
-    cached_singles = pipeline.get_cached_singles()
-    cached_names = {c["factor_name"] for c in cached_singles}
-    factor_stats["all"]["correlation_cached"] = len(cached_names)
-
-    if cached_names:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT COALESCE(is_available, TRUE), COUNT(*)
-                    FROM aistock_factor_catalog
-                    WHERE factor_name = ANY(%s) AND transformation_status = 'SUCCESS'
-                    GROUP BY is_available
-                    """,
-                    (list(cached_names),),
-                )
-                for row in cur.fetchall():
-                    is_avail, count = row[0], row[1]
-                    if is_avail:
-                        factor_stats["enabled"]["correlation_cached"] = count
-                    else:
-                        factor_stats["disabled"]["correlation_cached"] = count
-
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT COALESCE(is_available, TRUE) AS is_avail, COUNT(*)
-                FROM aistock_factor_catalog
-                WHERE transformation_status = 'SUCCESS'
-                  AND correlation_computed_at IS NOT NULL
-                GROUP BY is_avail
-            """)
-            for row in cur.fetchall():
-                is_avail, count = row[0], row[1]
-                factor_stats["all"]["correlation_computed"] += count
-                if is_avail:
-                    factor_stats["enabled"]["correlation_computed"] = count
-                else:
-                    factor_stats["disabled"]["correlation_computed"] = count
-
-    cs = _correlation_compute_service.get_correlation_factor_cache_status()
-    single_cache = {
-        "cached_count": cs.get("cached_count", 0),
-        "total_size_mb": cs.get("total_size_mb", 0),
-        "date_range": cs.get("date_range"),
-        "as_of_date": cs.get("as_of_date"),
-        "cache_source": cs.get("cache_source"),
-        "cache_root": cs.get("cache_root"),
-        "data_source_mode": cs.get("data_source_mode"),
-        "window_train_start": cs.get("window_train_start"),
-        "window_backtest_end": cs.get("window_backtest_end"),
-        "disk_factor_count": cs.get("disk_factor_count"),
-        "meta_factor_count": cs.get("meta_factor_count"),
-        "orphan_parquet_count": cs.get("orphan_parquet_count"),
-        "integrity_ok": cs.get("integrity_ok"),
-    }
-
-    correlation_meta = None
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT as_of_date, num_factors, num_high_corr_pairs,
-                       avg_correlation, computation_time_sec, hdf5_path, created_at
-                FROM qe_correlation_metadata
-                ORDER BY created_at DESC LIMIT 1
-            """)
-            row = cur.fetchone()
-            if row:
-                correlation_meta = {
-                    "as_of_date": str(row[0]),
-                    "num_factors": row[1],
-                    "num_high_corr_pairs": row[2],
-                    "avg_correlation": row[3],
-                    "computation_time_sec": row[4],
-                    "hdf5_path": row[5],
-                    "created_at": row[6].isoformat() if row[6] else None,
-                }
+    plan = current_plan({"data_date": target_snapshot_date})
+    delta = inspect_generation(plan)
+    status = _monthly_correlation_status(plan, delta, False)
+    single_cache = status["official_cache"]
+    correlation_meta = status["latest_computation"]
+    target_snapshot_date = plan["backtest_end"]
+    ready = len(delta["ready"])
+    metric_snapshots = [{"snapshot_date": target_snapshot_date, "factor_count": ready}] if ready else []
+    total = len(delta["definitions"])
+    disabled = len(delta["disabled"])
+    evaluated = ready + len(delta["constant"]) + len(delta["immature"])
+    factor_stats = {}
+    for bucket, count in (("all", total), ("enabled", total - disabled), ("disabled", disabled)):
+        factor_stats[bucket] = dict(total=count, evaluated=evaluated if bucket != "disabled" else 0,
+                                    correlation_cached=ready if bucket != "disabled" else 0,
+                                    correlation_computed=status["db_correlation_count"] if bucket != "disabled" else 0)
 
     return {
         "metric_snapshots": metric_snapshots,
@@ -4049,120 +3807,39 @@ def get_correlation_overview(data_date: Optional[str] = None):
 
 @router.get("/correlations/status", summary="查询相关性计算状态")
 def get_correlation_status(include_disabled: bool = False):
-    """查询最新的因子相关性计算状态和结果摘要。
+    """Read the matrix and cache coverage from one frozen release."""
+    from ..services.quantevolver.factor_compute_preflight import inspect_generation
+    from ..services.quantevolver.monthly_factor_plan import current_plan
 
-    计算进行中时跳过 DB 查询（直接返回缓存值），避免与计算线程竞争连接池。
-    仅 idle 状态才查 DB 刷新缓存。
+    plan = current_plan({})
+    delta = inspect_generation(plan)
+    return _monthly_correlation_status(plan, delta, include_disabled)
 
-    include_disabled: True 时, db_correlation_count/uncorrelated_factor_count
-    按 "所有改造成功因子" 口径统计 (含禁用); False 时仅启用因子。
-    缓存按 include_disabled 分桶, 勾选切换时会回落到对应桶的旧值直到下一次刷新完成。
-    """
-    is_computing = _computing_lock.locked()
-    counts_bucket = _status_db_cache["counts_by_include_disabled"][include_disabled]
 
-    refresh_errors: List[str] = []
-    if not is_computing:
-        # idle 状态: 查 DB 刷新缓存；若刷新失败，保留旧缓存并显式返回错误，避免静默回退为 0
-        meta = _status_db_cache.get("meta")
-        db_count = counts_bucket["db_count"]
-        uncorrelated_count = counts_bucket["uncorrelated_count"]
-        try:
-            with get_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        SELECT as_of_date, num_factors, num_high_corr_pairs,
-                               avg_correlation, computation_time_sec, hdf5_path, created_at
-                        FROM qe_correlation_metadata
-                        ORDER BY created_at DESC LIMIT 1
-                    """)
-                    row = cur.fetchone()
-                    meta = {
-                        "as_of_date": str(row[0]),
-                        "num_factors": row[1],
-                        "num_high_corr_pairs": row[2],
-                        "avg_correlation": row[3],
-                        "computation_time_sec": row[4],
-                        "hdf5_path": row[5],
-                        "created_at": row[6].isoformat() if row[6] else None,
-                    } if row else None
-        except Exception as e:
-            msg = f"读取相关性 job 元数据失败: {e}"
-            logger.error(msg)
-            refresh_errors.append(msg)
+def _monthly_correlation_status(plan, delta, include_disabled):
+    from ..services.quantevolver.monthly_factor_plan import preview
+    from ..services.quantevolver.correlation_compute_service import matrix_snapshot, query_pairs
 
-        try:
-            eligible_ids = _current_correlation_eligible_factor_ids(include_disabled=include_disabled)
-            with get_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT COUNT(*)
-                        FROM qe_factor_correlations
-                        WHERE factor_a_id = ANY(%s)
-                          AND factor_b_id = ANY(%s)
-                        """,
-                        (eligible_ids, eligible_ids),
-                    )
-                    db_count = cur.fetchone()[0]
-                    cur.execute(
-                        """
-                        SELECT COUNT(*)
-                        FROM aistock_factor_catalog c
-                        WHERE c.id = ANY(%s)
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM qe_factor_correlations q
-                              WHERE q.factor_a_id = c.id OR q.factor_b_id = c.id
-                          )
-                        """,
-                        (eligible_ids,),
-                    )
-                    uncorrelated_count = cur.fetchone()[0]
-                    # live 高相关计数 (|corr|>0.7 和 |corr|>0.5), 按 eligible 过滤
-                    cur.execute(
-                        """
-                        SELECT
-                            COUNT(*) FILTER (WHERE ABS(correlation) > 0.7) AS hc07,
-                            COUNT(*) FILTER (WHERE ABS(correlation) > 0.5) AS hc05
-                        FROM qe_factor_correlations
-                        WHERE factor_a_id = ANY(%s)
-                          AND factor_b_id = ANY(%s)
-                        """,
-                        (eligible_ids, eligible_ids),
-                    )
-                    hc_row = cur.fetchone()
-                    high_corr_count_07 = hc_row[0] if hc_row else 0
-                    high_corr_count_05 = hc_row[1] if hc_row else 0
-        except Exception as e:
-            msg = f"读取相关性统计计数失败: {e}"
-            logger.error(msg)
-            refresh_errors.append(msg)
-
-        if not refresh_errors:
-            _status_db_cache["meta"] = meta
-            counts_bucket["db_count"] = db_count
-            counts_bucket["uncorrelated_count"] = uncorrelated_count
-            counts_bucket["high_corr_count_07"] = high_corr_count_07
-            counts_bucket["high_corr_count_05"] = high_corr_count_05
-    # else: computing 状态 — 跳过 DB 查询，使用缓存值
-
-    official_cache_status = _correlation_compute_service.get_correlation_factor_cache_status()
-
+    meta = matrix_snapshot(plan, delta)
+    count = meta["num_factors"] if meta else 0
+    ready = len(delta["ready"])
     return {
-        "status": "computing" if is_computing else "idle",
+        **preview(plan),
+        "status": "computing" if _computing_lock.locked() else "idle",
+        "matrix_status": "ready" if meta else "pending",
         "progress": _correlation_progress.snapshot(),
-        "db_correlation_count": counts_bucket["db_count"],
-        "uncorrelated_factor_count": counts_bucket["uncorrelated_count"],
-        # live 实时高相关计数 (随禁用/删除同步, 无需重算相关性)
-        "live_high_corr_count_07": counts_bucket.get("high_corr_count_07", 0),
-        "live_high_corr_count_05": counts_bucket.get("high_corr_count_05", 0),
+        "db_correlation_count": count,
+        "uncorrelated_factor_count": ready + len(delta["pending"]) - count,
+        "live_high_corr_count_07": meta["num_high_corr_pairs"] if meta else None,
+        "live_high_corr_count_05": query_pairs(meta, "abs(correlation) > ?", (0.5,), limit=1)[1] if meta else None,
         "include_disabled": include_disabled,
-        "latest_computation": _status_db_cache.get("meta"),
-        "in_memory_result": _latest_result is not None,
+        "latest_computation": meta,
+        "in_memory_result": False,
         "active_dispatch_task_id": _active_dispatch_task_id,
-        "refresh_errors": refresh_errors,
-        "official_cache": official_cache_status,
+        "refresh_errors": [],
+        "official_cache": dict(cached_count=ready, cache_root=delta["root"], integrity_ok=not delta["pending"],
+                               window_train_start=plan["start_date"], window_backtest_end=plan["backtest_end"],
+                               as_of_date=plan["backtest_end"], cache_source="official_offline_backtest_factor_data"),
     }
 
 
@@ -4196,7 +3873,7 @@ def get_correlation_matrix(
     """
     import numpy as np
 
-    from .factor_correlation import get_matrix_ref
+    from .factor_correlation import get_matrix_ref, matrix_identity
 
     matrix = get_matrix_ref(as_of_date)
     if not matrix["artifact_ref"]:
@@ -4269,6 +3946,7 @@ def get_correlation_matrix(
             safe_metadata[k] = v
 
     return {
+        **matrix_identity(matrix),
         "as_of_date": result.as_of_date,
         "factor_names": factor_names,
         "factor_count": len(factor_names),
@@ -4295,47 +3973,24 @@ async def get_correlation_pair(
     FactorValueLoader 内置单因子 DataFrame 缓存（TTL 1h），
     不同因子对共享已加载因子，避免重复 I/O。
     """
-    logger.info(f"[correlations/pair] fa={fa}, fb={fb}, include_daily={include_daily}")
-    # 查 DB
-    try:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                # 获取 catalog_id
-                cur.execute("""
-                    SELECT DISTINCT ON (factor_name) factor_name, id
-                    FROM aistock_factor_catalog
-                    WHERE factor_name IN (%s, %s)
-                    ORDER BY factor_name, id
-                """, (fa, fb))
-                id_map = {row[0]: row[1] for row in cur.fetchall()}
-                fa_id, fb_id = id_map.get(fa), id_map.get(fb)
-                row = None
-                if fa_id and fb_id:
-                    a_id, b_id = min(fa_id, fb_id), max(fa_id, fb_id)
-                    cur.execute("""
-                        SELECT correlation, method, computed_at, as_of_date, data_window_days
-                        FROM qe_factor_correlations
-                        WHERE factor_a_id = %s AND factor_b_id = %s
-                    """, (a_id, b_id))
-                    row = cur.fetchone()
-    except Exception as e:
-        raise HTTPException(503, f"查询因子对相关性数据库失败: {e}")
+    from .factor_correlation import get_matrix_ref, query_pairs, metric_rows
+    from pathlib import Path
 
-    db_result = None
-    if row:
-        as_of = row[3]
-        db_result = {
-            "correlation": float(row[0]),
-            "method": row[1],
-            "computed_at": row[2].isoformat() if row[2] else None,
-            "data_period": f"{row[4]}d_as_of_{as_of}" if as_of else None,
-        }
-
-    # include_daily: 使用带缓存的 compute_pairwise 计算每日时序
+    reference = get_matrix_ref(as_of_date)
+    if not reference["artifact_ref"]:
+        raise HTTPException(409, "matrix pending")
+    meta = reference["metadata"]
+    root = Path(meta["hdf5_path"]).parents[2]
+    pairs, _ = query_pairs(meta, "factor_a = ? AND factor_b = ?", sorted((fa, fb)))
+    if not pairs:
+        raise HTTPException(404, "pair unknown")
+    db_result = pairs[0]
+    db_result["data_period"] = f"252d_as_of_{meta['as_of_date']}"
+    measured = {item["factor_name"]: item for item in metric_rows(root, {fa, fb}, window="full")}
     daily_data = None
     if include_daily:
         try:
-            loader = _get_loader(source="single")
+            loader = FactorValueLoader(source="single", pipeline_dir=str(root))
             engine = CorrelationEngine(loader)
             loop = asyncio.get_event_loop()
             pair_result = await loop.run_in_executor(
@@ -4353,22 +4008,6 @@ async def get_correlation_pair(
             daily_data = {"error": str(e)}
 
     # 无 DB 记录且无 daily_data 时，使用缓存计算（仅在 DB 无记录时触发，非 DB 故障兜底）
-    if not db_result and not daily_data:
-        loader = _get_loader(source="single")
-        engine = CorrelationEngine(loader)
-        loop = asyncio.get_event_loop()
-        pair_result = await loop.run_in_executor(
-            None,
-            lambda: engine.compute_pairwise(fa, fb, as_of_date),
-        )
-        daily_data = {
-            "correlation_ewma": pair_result.correlation,
-            "effective_days": pair_result.effective_days,
-            "avg_stocks_per_day": pair_result.avg_stocks_per_day,
-            "daily_correlations": pair_result.daily_correlations[-60:],
-        }
-
-    # 查询两个因子的完整指标（catalog + independent + classification + source_code）
     factor_metrics = {}
     try:
         with get_conn() as conn:
@@ -4381,15 +4020,7 @@ async def get_correlation_pair(
                     """, (fn,))
                     catalog_row = cur.fetchone()
 
-                    cur.execute("""
-                        SELECT ic_mean, ic_std, rank_ic_mean, rank_ic_std, icir, rank_icir,
-                               ic_positive_ratio, top_sharpe, top_max_drawdown, top_annual_return,
-                               top_excess_annual_return, coverage, turnover, group_return_monotonicity
-                        FROM aistock_factor_metrics
-                        WHERE factor_name = %s AND eval_window = 'full' AND calc_engine = %s
-                        ORDER BY calculated_at DESC LIMIT 1
-                    """, (fn, CALC_ENGINE))
-                    ind_row = cur.fetchone()
+                    ind_row = measured.get(fn)
 
                     cur.execute("""
                         SELECT fr.official_grade, fr.official_score,
@@ -4455,6 +4086,7 @@ async def get_correlation_pair(
     return {
         "factor_a": fa,
         "factor_b": fb,
+        "matrix_batch": meta["matrix_batch"],
         "db_result": db_result,
         "daily_analysis": daily_data,
         "factor_metrics": factor_metrics,
@@ -4476,51 +4108,16 @@ def get_correlation_subset(
     if len(factor_names) < 2:
         return {"pairs": [], "total": 0}
 
-    try:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT DISTINCT ON (factor_name) id, factor_name
-                    FROM aistock_factor_catalog
-                    WHERE factor_name = ANY(%s)
-                      AND is_available = TRUE
-                    ORDER BY factor_name, id
-                """, (factor_names,))
-                id_map = {}
-                name_map = {}
-                for row in cur.fetchall():
-                    fid, fname = row
-                    if fname not in id_map:
-                        id_map[fname] = fid
-                        name_map[fid] = fname
+    from .factor_correlation import get_matrix_ref, query_pairs
 
-                if len(id_map) < 2:
-                    return {"pairs": [], "total": 0}
+    matrix = get_matrix_ref()
+    if not matrix["artifact_ref"]:
+        raise HTTPException(409, "matrix pending")
+    names = set(factor_names)
+    rows, _ = query_pairs(matrix["metadata"], "abs(correlation) > ?", (threshold,))
+    pairs = [row for row in rows if row["factor_a"] in names and row["factor_b"] in names]
+    return {"pairs": pairs, "total": len(pairs), "matrix_batch": matrix["metadata"]["matrix_batch"]}
 
-                fids = list(name_map.keys())
-                cur.execute("""
-                    SELECT factor_a_id, factor_b_id, correlation
-                    FROM qe_factor_correlations
-                    WHERE factor_a_id = ANY(%s) AND factor_b_id = ANY(%s)
-                      AND ABS(correlation) > %s
-                    ORDER BY ABS(correlation) DESC
-                """, (fids, fids, threshold))
-
-                pairs = []
-                for row in cur.fetchall():
-                    a_name = name_map.get(row[0])
-                    b_name = name_map.get(row[1])
-                    if a_name and b_name:
-                        pairs.append({
-                            "factor_a": a_name,
-                            "factor_b": b_name,
-                            "correlation": round(float(row[2]), 6),
-                        })
-
-        return {"pairs": pairs, "total": len(pairs)}
-    except Exception as e:
-        logger.exception("查询因子子集相关性失败")
-        raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/correlations/factors/{factor_name}/related", summary="查询某个因子的高相关因子")
 def get_related_factors(
@@ -4536,190 +4133,26 @@ def get_related_factors(
     以及基准因子自身的 base_metrics。用于因子去重批量管理。
     include_disabled=True 时 JOIN 不过滤 is_available。
     """
-    try:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                # 获取因子的 catalog_id
-                cur.execute("""
-                    SELECT DISTINCT ON (factor_name) id
-                    FROM aistock_factor_catalog
-                    WHERE factor_name = %s
-                    ORDER BY factor_name, id
-                """, (factor_name,))
-                f_row = cur.fetchone()
-                if not f_row:
-                    return {
-                        "factor_name": factor_name,
-                        "threshold": threshold,
-                        "related_count": 0,
-                        "related_factors": [],
-                    }
-                f_id = f_row[0]
+    from .factor_correlation import get_matrix_ref, query_pairs, metric_rows
+    from pathlib import Path
 
-                if include_metrics:
-                    if include_disabled:
-                        cur.execute("""
-                            SELECT
-                                CASE WHEN c.factor_a_id = %s THEN cat_b.factor_name
-                                     ELSE cat_a.factor_name END AS related_factor,
-                                c.correlation,
-                                c.method,
-                                c.computed_at,
-                                CASE WHEN c.factor_a_id = %s THEN cat_b.source
-                                     ELSE cat_a.source END AS factor_source,
-                                CASE WHEN c.factor_a_id = %s THEN cat_b.is_available
-                                     ELSE cat_a.is_available END AS factor_available
-                            FROM qe_factor_correlations c
-                            JOIN aistock_factor_catalog cat_a ON c.factor_a_id = cat_a.id
-                            JOIN aistock_factor_catalog cat_b ON c.factor_b_id = cat_b.id
-                            WHERE (c.factor_a_id = %s OR c.factor_b_id = %s)
-                              AND ABS(c.correlation) > %s
-                            ORDER BY ABS(c.correlation) DESC
-                            LIMIT %s
-                        """, (f_id, f_id, f_id, f_id, f_id, threshold, limit))
-                    else:
-                        cur.execute("""
-                            SELECT
-                                CASE WHEN c.factor_a_id = %s THEN cat_b.factor_name
-                                     ELSE cat_a.factor_name END AS related_factor,
-                                c.correlation,
-                                c.method,
-                                c.computed_at,
-                                CASE WHEN c.factor_a_id = %s THEN cat_b.source
-                                     ELSE cat_a.source END AS factor_source,
-                                CASE WHEN c.factor_a_id = %s THEN cat_b.is_available
-                                     ELSE cat_a.is_available END AS factor_available
-                            FROM qe_factor_correlations c
-                            JOIN aistock_factor_catalog cat_a ON c.factor_a_id = cat_a.id
-                                AND cat_a.is_available = TRUE
-                            JOIN aistock_factor_catalog cat_b ON c.factor_b_id = cat_b.id
-                                AND cat_b.is_available = TRUE
-                            WHERE (c.factor_a_id = %s OR c.factor_b_id = %s)
-                              AND ABS(c.correlation) > %s
-                            ORDER BY ABS(c.correlation) DESC
-                            LIMIT %s
-                        """, (f_id, f_id, f_id, f_id, f_id, threshold, limit))
-
-                    related = []
-                    factor_names_to_fetch = []
-                    for row in cur.fetchall():
-                        factor_names_to_fetch.append(row[0])
-                        related.append({
-                            "factor": row[0],
-                            "correlation": round(float(row[1]), 6),
-                            "method": row[2],
-                            "computed_at": row[3].isoformat() if row[3] else None,
-                            "source": row[4],
-                            "is_available": row[5],
-                        })
-
-                    # 批量获取独立指标（包含基准因子）
-                    all_names = list(set(factor_names_to_fetch + [factor_name]))
-                    metrics_map = {}
-                    cur.execute("""
-                        SELECT DISTINCT ON (factor_name)
-                               factor_name, ic_mean, rank_ic_mean, icir, rank_icir,
-                               top_sharpe, top_excess_sharpe,
-                               top_annual_return, top_excess_annual_return,
-                               top_max_drawdown, ic_positive_ratio
-                        FROM aistock_factor_metrics
-                        WHERE factor_name = ANY(%s) AND eval_window = 'full' AND calc_engine = %s
-                        ORDER BY factor_name, calculated_at DESC
-                    """, (all_names, CALC_ENGINE))
-                    for mrow in cur.fetchall():
-                        metrics_map[mrow[0]] = {
-                            "ic_mean": float(mrow[1]) if mrow[1] is not None else None,
-                            "rank_ic_mean": float(mrow[2]) if mrow[2] is not None else None,
-                            "icir": float(mrow[3]) if mrow[3] is not None else None,
-                            "rank_icir": float(mrow[4]) if mrow[4] is not None else None,
-                            "top_sharpe": float(mrow[5]) if mrow[5] is not None else None,
-                            "top_excess_sharpe": float(mrow[6]) if mrow[6] is not None else None,
-                            "top_annual_return": float(mrow[7]) if mrow[7] is not None else None,
-                            "top_excess_annual_return": float(mrow[8]) if mrow[8] is not None else None,
-                            "top_max_drawdown": float(mrow[9]) if mrow[9] is not None else None,
-                            "ic_positive_ratio": float(mrow[10]) if mrow[10] is not None else None,
-                        }
-
-                    # 将指标附加到 related factors
-                    for item in related:
-                        item["metrics"] = metrics_map.get(item["factor"], {})
-
-                    # 基准因子自身信息
-                    cur.execute("""
-                        SELECT source, is_available
-                        FROM aistock_factor_catalog
-                        WHERE id = %s
-                    """, (f_id,))
-                    base_row = cur.fetchone()
-                    base_metrics = None
-                    if base_row:
-                        base_metrics = {
-                            **metrics_map.get(factor_name, {}),
-                            "source": base_row[0],
-                            "is_available": base_row[1],
-                        }
-
-                    return {
-                        "factor_name": factor_name,
-                        "threshold": threshold,
-                        "related_count": len(related),
-                        "related_factors": related,
-                        "base_metrics": base_metrics,
-                    }
-                else:
-                    if include_disabled:
-                        cur.execute("""
-                            SELECT
-                                CASE WHEN c.factor_a_id = %s THEN cat_b.factor_name
-                                     ELSE cat_a.factor_name END AS related_factor,
-                                c.correlation,
-                                c.method,
-                                c.computed_at
-                            FROM qe_factor_correlations c
-                            JOIN aistock_factor_catalog cat_a ON c.factor_a_id = cat_a.id
-                            JOIN aistock_factor_catalog cat_b ON c.factor_b_id = cat_b.id
-                            WHERE (c.factor_a_id = %s OR c.factor_b_id = %s)
-                              AND ABS(c.correlation) > %s
-                            ORDER BY ABS(c.correlation) DESC
-                            LIMIT %s
-                        """, (f_id, f_id, f_id, threshold, limit))
-                    else:
-                        cur.execute("""
-                            SELECT
-                                CASE WHEN c.factor_a_id = %s THEN cat_b.factor_name
-                                     ELSE cat_a.factor_name END AS related_factor,
-                                c.correlation,
-                                c.method,
-                                c.computed_at
-                            FROM qe_factor_correlations c
-                            JOIN aistock_factor_catalog cat_a ON c.factor_a_id = cat_a.id
-                                AND cat_a.is_available = TRUE
-                            JOIN aistock_factor_catalog cat_b ON c.factor_b_id = cat_b.id
-                                AND cat_b.is_available = TRUE
-                            WHERE (c.factor_a_id = %s OR c.factor_b_id = %s)
-                              AND ABS(c.correlation) > %s
-                            ORDER BY ABS(c.correlation) DESC
-                            LIMIT %s
-                        """, (f_id, f_id, f_id, threshold, limit))
-
-                    related = []
-                    for row in cur.fetchall():
-                        related.append({
-                            "factor": row[0],
-                            "correlation": round(float(row[1]), 6),
-                            "method": row[2],
-                            "computed_at": row[3].isoformat() if row[3] else None,
-                        })
-
-                    return {
-                        "factor_name": factor_name,
-                        "threshold": threshold,
-                        "related_count": len(related),
-                        "related_factors": related,
-                    }
-    except Exception as e:
-        logger.error(f"查询 {factor_name} 相关因子失败: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    ref = get_matrix_ref()
+    if not ref["artifact_ref"]:
+        raise HTTPException(409, "matrix pending")
+    meta = ref["metadata"]
+    rows, _ = query_pairs(meta, "(factor_a = ? OR factor_b = ?) AND abs(correlation) > ?",
+                          (factor_name, factor_name, threshold), limit=limit)
+    related = [dict(row, factor=row["factor_b"] if row["factor_a"] == factor_name else row["factor_a"])
+               for row in rows]
+    metrics = {}
+    if include_metrics:
+        names = {factor_name, *(item["factor"] for item in related)}
+        metrics = {item["factor_name"]: item for item in
+                   metric_rows(Path(meta["hdf5_path"]).parents[2], names, window="full")}
+        for row in related:
+            row["metrics"] = metrics.get(row["factor"])
+    return {"factor_name": factor_name, "threshold": threshold, "related_count": len(related),
+            "related_factors": related, "base_metrics": metrics.get(factor_name), "matrix_batch": meta["matrix_batch"]}
 
 
 class CorrelationBatchAnalyzeRequest(BaseModel):
@@ -4750,142 +4183,6 @@ def batch_analyze_factors(req: CorrelationBatchAnalyzeRequest):
 
 
 # ── 相关性 DB 持久化辅助函数 ──
-
-def _persist_correlations_batch(records: List[Dict[str, Any]]) -> int:
-    """批量写入相关性记录到 qe_factor_correlations 表。
-
-    使用 execute_values 批量 UPSERT，替代逐条 INSERT。
-    10 万条记录从 ~20 分钟降至 ~10 秒。
-    """
-    if not records:
-        return 0
-
-    # 写库只做 catalog → id 映射, 不再按 is_available 过滤;
-    # 准入策略由调用方（compute_correlations）通过 include_disabled 决定, 此处只负责持久化.
-    catalog_rows = FactorEligibilityService().list_eligible_factors(include_disabled=True)
-    catalog_name_to_id = {
-        row["factor_name"]: int(row["id"])
-        for row in catalog_rows
-        if row.get("id") is not None
-    }
-    if not catalog_name_to_id:
-        raise RuntimeError("catalog 中无可用于写入相关性的因子")
-
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            # 预处理: 构建去重的 (a_id, b_id) -> row 映射.
-            # 如果某一侧因子在 catalog 里查不到 id (异常状态), 记 WARN 并 skip.
-            seen = {}
-            skipped_unknown = 0
-            for r in records:
-                fa_id = catalog_name_to_id.get(r["factor_a"])
-                fb_id = catalog_name_to_id.get(r["factor_b"])
-                if fa_id is None or fb_id is None:
-                    skipped_unknown += 1
-                    logger.warning(
-                        "相关性记录因子在 catalog 中未找到 id, skip: factor_a=%s factor_b=%s",
-                        r.get("factor_a"), r.get("factor_b"),
-                    )
-                    continue
-                a_id, b_id = min(fa_id, fb_id), max(fa_id, fb_id)
-                as_of_date = None
-                data_period = r.get("data_period", "")
-                if data_period and "as_of_" in data_period:
-                    try:
-                        as_of_date = data_period.split("as_of_")[1]
-                    except (IndexError, ValueError):
-                        raise RuntimeError(f"无法从 data_period 解析 as_of_date: {data_period}")
-                if as_of_date is None:
-                    raise RuntimeError(f"相关性记录缺少 as_of_date: {r}")
-                seen[(a_id, b_id)] = (a_id, b_id, r["correlation"], r["method"], as_of_date, 252)
-
-            values = list(seen.values())
-            if not values:
-                raise RuntimeError(
-                    f"相关性结果全部无法映射到 catalog id, 拒绝写入, skip={skipped_unknown} 条"
-                )
-
-            execute_values(
-                cur,
-                """
-                INSERT INTO qe_factor_correlations
-                    (factor_a_id, factor_b_id, correlation, method,
-                     as_of_date, data_window_days, computed_at)
-                VALUES %s
-                ON CONFLICT (factor_a_id, factor_b_id) DO UPDATE SET
-                    correlation = EXCLUDED.correlation,
-                    method = EXCLUDED.method,
-                    as_of_date = EXCLUDED.as_of_date,
-                    data_window_days = EXCLUDED.data_window_days,
-                    computed_at = NOW()
-                """,
-                values,
-                template="(%s, %s, %s, %s, %s::DATE, %s, NOW())",
-                page_size=2000,
-            )
-
-            computed_id_list = sorted({factor_id for pair in seen.keys() for factor_id in pair})
-            cur.execute(
-                """
-                UPDATE aistock_factor_catalog
-                SET correlation_computed_at = NULL,
-                    correlation_pair_count = 0
-                WHERE id = ANY(%s)
-                """,
-                (computed_id_list,),
-            )
-            cur.execute("""
-                UPDATE aistock_factor_catalog c SET
-                    correlation_computed_at = NOW(),
-                    correlation_pair_count = COALESCE(sub.cnt, 0)
-                FROM (
-                    SELECT factor_id, COUNT(*) AS cnt FROM (
-                        SELECT factor_a_id AS factor_id FROM qe_factor_correlations
-                        WHERE factor_a_id = ANY(%s)
-                        UNION ALL
-                        SELECT factor_b_id AS factor_id FROM qe_factor_correlations
-                        WHERE factor_b_id = ANY(%s)
-                    ) t GROUP BY factor_id
-                ) sub
-                WHERE c.id = sub.factor_id
-            """, (computed_id_list, computed_id_list))
-
-        conn.commit()
-
-    written = len(values)
-    logger.info(
-        f"批量写入 {written} 条相关性记录（去重后），skip {skipped_unknown} 条因子在 catalog 中未找到 id"
-    )
-    return written
-
-
-def _persist_correlation_metadata(result: CorrelationResult) -> None:
-    """写入相关性计算元数据。"""
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO qe_correlation_metadata
-                    (as_of_date, num_factors, num_high_corr_pairs,
-                     avg_correlation, computation_time_sec, hdf5_path)
-                VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (as_of_date) DO UPDATE SET
-                    num_factors = EXCLUDED.num_factors,
-                    num_high_corr_pairs = EXCLUDED.num_high_corr_pairs,
-                    avg_correlation = EXCLUDED.avg_correlation,
-                    computation_time_sec = EXCLUDED.computation_time_sec,
-                    hdf5_path = EXCLUDED.hdf5_path,
-                    created_at = NOW()
-            """, (
-                result.as_of_date,
-                len(result.factor_names),
-                result.metadata.get("num_high_corr_07", 0),
-                float(result.metadata.get("avg_correlation", 0)),
-                result.computation_time_sec,
-                result.metadata.get("hdf5_path"),
-            ))
-
-
-# ── 相关性计算调度 API ────────────────────────────────────────
 
 class CorrelationScheduleRequest(BaseModel):
     dataset: str = Field(
@@ -4977,7 +4274,7 @@ def toggle_correlation_schedule(schedule_id: str, enabled: bool = True):
 
 
 @router.post("/correlations/schedules/{schedule_id}/run", summary="立即执行调度")
-def run_correlation_schedule_now(schedule_id: str):
+def run_correlation_schedule_now(schedule_id: str, req: CorrelationComputeRequest):
     """手动触发一个调度的立即执行。"""
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -4999,11 +4296,15 @@ def run_correlation_schedule_now(schedule_id: str):
 
     from ..services.quantevolver.correlation_scheduler import correlation_scheduler
     try:
-        job_id = correlation_scheduler.submit_job(schedule_id, dataset, options, triggered_by="manual")
+        from ..services.quantevolver.monthly_factor_plan import require_preview
+
+        request = req.model_dump(exclude_unset=True)
+        require_preview(request)
+        job_id = correlation_scheduler.submit_job(schedule_id, dataset, {**options, **request}, triggered_by="manual")
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     if isinstance(job_id, dict):
-        return job_id
+        return {**job_id, "schedule_id": schedule_id}
     return {"status": "accepted", "job_id": str(job_id), "schedule_id": schedule_id}
 
 
@@ -5216,7 +4517,7 @@ def toggle_factor_metrics_schedule(schedule_id: str, enabled: bool = True):
 
 @factor_metrics_router.post("/schedules/{schedule_id}/run", summary="Run factor metrics schedule now")
 @router.post("/factor-metrics/schedules/{schedule_id}/run", summary="立即执行因子指标调度")
-def run_factor_metrics_schedule_now(schedule_id: str):
+def run_factor_metrics_schedule_now(schedule_id: str, req: CorrelationComputeRequest):
     """手动触发一个因子指标调度。"""
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -5235,11 +4536,15 @@ def run_factor_metrics_schedule_now(schedule_id: str):
 
     from ..services.quantevolver.factor_metrics_scheduler import factor_metrics_scheduler
     try:
-        job_id = factor_metrics_scheduler.submit_job(schedule_id, dataset, options, triggered_by="manual")
+        from ..services.quantevolver.monthly_factor_plan import require_preview
+
+        request = req.model_dump(exclude_unset=True)
+        require_preview(request)
+        job_id = factor_metrics_scheduler.submit_job(schedule_id, dataset, {**options, **request}, triggered_by="manual")
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     if isinstance(job_id, dict):
-        return job_id
+        return {**job_id, "schedule_id": schedule_id}
     return {"status": "accepted", "job_id": str(job_id), "schedule_id": schedule_id}
 
 

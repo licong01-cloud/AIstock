@@ -107,7 +107,7 @@ class OfficialFactorComputeProgressReceipt:
         self._write(event_type)
 
     def _write(self, event_type: str) -> None:
-        OFFICIAL_FACTOR_CACHE_CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+        self._path.parent.mkdir(parents=True, exist_ok=True)
         success_count = sum(1 for ok in self._completed.values() if ok)
         failed_count = sum(1 for ok in self._completed.values() if not ok)
         payload = {
@@ -216,7 +216,7 @@ class OfficialFactorBatchComputeService:
         from .monthly_factor_plan import preview, verify_worker
 
         assert_wsl_runtime("official_factor_full_compute")
-        if self._monthly:
+        if self._generation_dir:
             raise RuntimeError("compute service is scoped to a single generation")
         if isinstance(config, dict) and "monthly_binding" in config:
             self._universe_service = verify_worker(config)
@@ -226,12 +226,20 @@ class OfficialFactorBatchComputeService:
                 raise ValueError("worker environment differs from frozen dispatch")
             if not config.get("factor_names"):
                 raise ValueError("empty monthly delta cannot expand to all factors")
-            self._generation_dir, previous = stage_generation(self._monthly)
+            self._generation_dir, previous = stage_generation(self._monthly, config.get("resumed_from_task_id"))
             config = {**config, "universe_key": OFFICIAL_FACTOR_UNIVERSE_KEY}
+        elif isinstance(config, dict) and config.get("dataset_profile_path"):
+            if not config.get("dataset_profile_sha256"):
+                raise ValueError("historical output requires the frozen profile hash")
+            from .monthly_factor_plan import digest
+            self._generation_dir = (OFFICIAL_FACTOR_CACHE_ROOT / "historical" /
+                                    digest(config["dataset_profile_sha256"]) / uuid.uuid4().hex / "factor_values")
         cfg = self._coerce_config(config)
         self._assert_official_cache_root()
         task_id = cfg.task_id or f"official_factor_full_{int(time.time() * 1000)}"
         self._progress_receipt = OfficialFactorComputeProgressReceipt(task_id)
+        if self._generation_dir:
+            self._progress_receipt._path = self._cache_root / "checkpoints" / f"{task_id}.progress.json"
         started = time.time()
         start_date = _normalize_date(cfg.start_date)
         end_date = _normalize_date(cfg.end_date)
@@ -308,7 +316,7 @@ class OfficialFactorBatchComputeService:
         qlib_bin_path: Path | None = None
         metrics_ctx = None
         metrics_error: str | None = None
-        calc_batch_id = str(uuid.uuid4())
+        calc_batch_id = str(uuid.UUID(self._cache_root.parent.name) if self._generation_dir else uuid.uuid4())
         try:
             from .qe_eval_v2_metric_engine import compute_single_factor_metrics, prepare_shared_context
 
@@ -720,25 +728,31 @@ class OfficialFactorBatchComputeService:
             end_date=end_date,
         )
         retry_factor_names = self._retry_factor_names(results, db_result)
-        if self._monthly and runtime_validation["gate_status"] != "passed":
+        if self._generation_dir and runtime_validation["gate_status"] != "passed":
             overall_success = False
-        if self._monthly and overall_success:
-            from .factor_compute_preflight import inspect_generation
+        if self._monthly:
+            from .factor_compute_preflight import stage_metrics
 
-            check = inspect_generation(self._monthly, requested, root=self._cache_root)
-            if check["pending"] or check["unknown"]:
-                raise ValueError("generation failed pre-publication readback")
-            metric_names = {row.get("factor_name") for row in self._pending_metrics}
-            if metric_names != set(requested):
-                raise ValueError("metric coverage differs from the frozen delta")
-            saved = self._metric_writer()._save_metrics(
-                {"metrics": self._pending_metrics, "calc_batch_id": calc_batch_id, "monthly_generation": True,
-                 "monthly_ic": self._pending_monthly_ic},
-                snapshot_date=end_date, factor_ids=factor_ids,
-            )
-            db_result["inserted"] = saved["inserted"]
-            if not saved["inserted"] or saved["errors"] or saved["skipped"]:
-                raise ValueError("incomplete monthly metric write")
+            successful_metrics = {row["factor_name"] for row in self._pending_metrics}
+            for row in eligible:
+                if row["factor_name"] not in successful_metrics:
+                    self._record_error_meta(row["factor_name"], row["code_text"], "metric or cache failure")
+            inserted, failures = stage_metrics(self._monthly, self._cache_root, requested,
+                                               self._pending_metrics, calc_batch_id, task_id)
+            db_result["staged_rows"] = inserted
+            retry_factor_names = sorted(set(retry_factor_names + failures))
+            if failures:
+                db_result["save_failures"] = sorted(set(db_result["save_failures"] + failures))
+                db_result["errors"].append(f"incomplete metric windows: {failures[:10]}")
+                runtime_validation["checks"]["metrics_write_ok"] = False
+                runtime_validation["gate_status"] = "failed"
+                overall_success = False
+        elif self._generation_dir:
+            from .factor_compute_preflight import write_index
+            write_index(self._cache_root / "historical_metrics.json",
+                        json.loads(json.dumps(dict(metrics=self._pending_metrics,
+                                                   monthly_ic=self._pending_monthly_ic,
+                                                   calc_batch_id=calc_batch_id), default=str)))
         snapshot_promotion = self._promote_snapshot_if_ready(
             overall_success=overall_success,
             cfg=cfg,
@@ -749,6 +763,17 @@ class OfficialFactorBatchComputeService:
             base_cache_manifest=base_cache_manifest,
             qlib_bin_path=qlib_bin_path,
         )
+        if self._monthly:
+            if overall_success and snapshot_promotion["status"] == "promoted":
+                try:
+                    publish_generation(self._monthly, self._cache_root, previous)
+                except (OSError, ValueError) as exc:
+                    snapshot_promotion = dict(status="not_promoted", reason=str(exc))
+                    retry_factor_names = sorted(set(requested))
+            if snapshot_promotion["status"] != "promoted":
+                overall_success = False
+                retry_factor_names = sorted(set(retry_factor_names) | (
+                    set(snapshot_promotion.get("pending", [])) & set(requested)))
         checkpoint = self._write_checkpoint_atomic(
             task_id=task_id,
             status="success" if overall_success else "failed",
@@ -792,13 +817,12 @@ class OfficialFactorBatchComputeService:
             "snapshot_promotion": snapshot_promotion,
         }
         if self._monthly:
-            result.update(preview(self._monthly), calc_batch_id=calc_batch_id)
+            result.update(preview(self._monthly), calc_batch_id=calc_batch_id,
+                          cache_generation=self._cache_root.parent.name)
             if overall_success:
-                publish_generation(self._monthly, self._cache_root, previous)
                 result["published_generation"] = self._cache_root.parent.name
             else:
-                result.update(success=False, status="failed")
-                overall_success = False
+                result.update(success=False, status="failed", error=snapshot_promotion.get("reason"))
         if metrics_error or db_result.get("errors") or fail_count:
             result["error"] = " | ".join([x for x in [metrics_error, "; ".join(db_result.get("errors", [])[:5])] if x]) or f"failed factors={fail_count}"
         self._emit("success" if overall_success else "failed", task_id=task_id, result=result)
@@ -948,7 +972,7 @@ class OfficialFactorBatchComputeService:
                             rec["eval_window"] = window_name
                             flat_metrics.append(rec)
                         if flat_metrics:
-                            if self._monthly:
+                            if self._generation_dir:
                                 self._pending_metrics.extend(flat_metrics)
                                 metric_ok = True
                                 save_result = {"inserted": 0, "skipped": 0, "errors": []}
@@ -967,9 +991,9 @@ class OfficialFactorBatchComputeService:
                                 metric_ok = True
                             full_metrics = metrics_by_window.get("full", {})
                             monthly_series = full_metrics.get("monthly_ic_series")
-                            if monthly_series and self._monthly:
+                            if monthly_series and self._generation_dir:
                                 self._pending_monthly_ic[name] = monthly_series
-                            if monthly_series and not self._monthly:
+                            if monthly_series and not self._generation_dir:
                                 self._metric_writer()._save_monthly_ic(name, end_date, monthly_series)
                         else:
                             metric_error = "metrics_empty"
@@ -1649,8 +1673,10 @@ class OfficialFactorBatchComputeService:
         start_date: str,
         end_date: str,
     ) -> dict[str, Any]:
-        OFFICIAL_FACTOR_CACHE_CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
-        checkpoint_path = OFFICIAL_FACTOR_CACHE_CHECKPOINT_DIR / f"{task_id}.json"
+        checkpoint_dir = (self._cache_root / "checkpoints" if getattr(self, "_generation_dir", None)
+                          else OFFICIAL_FACTOR_CACHE_CHECKPOINT_DIR)
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        checkpoint_path = checkpoint_dir / f"{task_id}.json"
         completed = [
             str(item.get("name") or "").strip()
             for item in results
@@ -1700,6 +1726,8 @@ class OfficialFactorBatchComputeService:
         base_cache_manifest: dict[str, Any],
         qlib_bin_path: Path | None,
     ) -> dict[str, Any]:
+        if getattr(self, "_generation_dir", None) and not self._monthly:
+            return {"status": "isolated_history"}
         if not overall_success:
             return {"status": "not_promoted", "reason": "task_not_successful"}
         all_eligible = self._eligibility_service.list_eligible_factors(
@@ -1711,7 +1739,9 @@ class OfficialFactorBatchComputeService:
             from .factor_compute_preflight import inspect_generation
 
             catalog = inspect_generation(self._monthly, root=self._cache_root, rows=all_eligible)
-            if catalog["pending"]:
+            if not self._load_meta().get("metric_contract"):
+                raise ValueError("missing metric readback contract")
+            if catalog["pending"] or not catalog["ready"]:
                 return {"status": "not_promoted", "reason": "catalog_delta_pending",
                         "pending": catalog["pending"]}
         if not all_eligible:
@@ -1733,21 +1763,26 @@ class OfficialFactorBatchComputeService:
                 missing_cache.append(name)
         metric_counts: dict[str, int] = {}
         names = [str(row.get("factor_name") or "").strip() for row in all_eligible]
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT factor_name, COUNT(DISTINCT eval_window)
-                    FROM aistock_factor_metrics
-                    WHERE snapshot_date = %s
-                      AND factor_name = ANY(%s)
-                      AND calc_engine = %s
-                    GROUP BY factor_name
-                    """,
-                    (end_date, names, CALC_ENGINE),
-                )
-                metric_counts = {str(name): int(count) for name, count in cur.fetchall()}
-        missing_metrics = [name for name in names if metric_counts.get(name, 0) < 5]
+        if self._monthly:
+            from .factor_compute_preflight import valid_metrics
+            missing_metrics = [name for name in names
+                               if not valid_metrics(self._cache_root, name, factors.get(name, {}), verify_file=True)]
+        else:
+            with get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT factor_name, COUNT(DISTINCT eval_window)
+                        FROM aistock_factor_metrics
+                        WHERE snapshot_date = %s
+                          AND factor_name = ANY(%s)
+                          AND calc_engine = %s
+                        GROUP BY factor_name
+                        """,
+                        (end_date, names, CALC_ENGINE),
+                    )
+                    metric_counts = {str(name): int(count) for name, count in cur.fetchall()}
+            missing_metrics = [name for name in names if metric_counts.get(name, 0) < 5]
         if missing_cache or missing_metrics:
             return {
                 "status": "not_promoted",

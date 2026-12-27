@@ -4431,6 +4431,8 @@ def factor_cache_compute(req: FactorCacheComputeRequest, background_tasks: Backg
         node_id = exp_record.get("node_id") or None
 
     factor_data_dir = qlib_bin_path = None
+    if not req.dataset_profile_path and not (req.release_id and req.binding_digest):
+        raise HTTPException(409, "refresh preview: release_id and binding_digest required")
     if req.dataset_profile_path and not resolved_end:
         raise HTTPException(400, "historical profile requires an explicit end_date")
     if req.dataset_profile_path and (req.binding_digest or req.release_id):

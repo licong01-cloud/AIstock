@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import uuid
 import math
 import os
 import time
@@ -349,6 +350,8 @@ class FactorOfficialEvaluationService:
         factor_data_dir: str | None = None,
         qlib_bin_path: str | None = None,
         node_id: str | None = None,
+        binding_digest: str | None = None,
+        release_id: str | None = None,
     ) -> Dict[str, Any]:
         try:
             return self._compute_via_dispatch(
@@ -362,7 +365,7 @@ class FactorOfficialEvaluationService:
                 force=force,
                 factor_data_dir=factor_data_dir,
                 qlib_bin_path=qlib_bin_path,
-                node_id=node_id,
+                node_id=node_id, binding_digest=binding_digest, release_id=release_id,
             )
         except Exception as exc:
             logger.error("official evaluation compute failed: %s", exc, exc_info=True)
@@ -385,13 +388,14 @@ class FactorOfficialEvaluationService:
         factor_data_dir: str | None = None,
         qlib_bin_path: str | None = None,
         node_id: str | None = None,
+        binding_digest: str | None = None,
+        release_id: str | None = None,
     ) -> Dict[str, Any]:
         from .official_factor_full_compute_dispatch_service import (
             OfficialFactorFullComputeDispatchService,
         )
 
         requested = factor_names or []
-        from .qe_active_dataset_profile import resolve_active_dataset_node_binding
         from ..canonical_equity_pit import CANONICAL_PIT_UNIVERSE_KEY
 
         if data_date and end_date and data_date != end_date:
@@ -399,7 +403,9 @@ class FactorOfficialEvaluationService:
         resolved_start = start_date
         resolved_end = end_date or data_date
         effective_node_id = node_id or _DEFAULT_DISPATCH_NODE_ID
-        active_binding = resolve_active_dataset_node_binding(node_id=effective_node_id) or {}
+        from .qe_active_dataset_profile import resolve_active_dataset_node_binding
+        active_binding = {} if binding_digest else (
+            resolve_active_dataset_node_binding(node_id=effective_node_id) or {})
         resolved_factor_data_dir = factor_data_dir or active_binding.get("factor_data_dir")
         resolved_qlib_bin_path = qlib_bin_path or active_binding.get("qlib_data_path")
         resolved_universe_key = CANONICAL_PIT_UNIVERSE_KEY
@@ -417,8 +423,9 @@ class FactorOfficialEvaluationService:
             force=force,
             qlib_bin_path=str(resolved_qlib_bin_path) if resolved_qlib_bin_path else None,
             **({"universe_key": resolved_universe_key} if resolved_universe_key else {}),
-            node_id=effective_node_id,
+            node_id=effective_node_id, binding_digest=binding_digest, release_id=release_id,
         )
+        from .monthly_factor_plan import preview
         dispatched = result.get("payload") or {}
         resolved_start = dispatched.get("start_date") or resolved_start
         resolved_end = dispatched.get("end_date") or resolved_end
@@ -427,7 +434,7 @@ class FactorOfficialEvaluationService:
         ok = bool(result.get("ok", True))
         return {
             **{key: value for key, value in result.items() if key != "payload"},
-            **{key: value for key, value in dispatched.items() if key in ("release_id", "manifest_sha256", "binding_digest", "pit_version")},
+            **preview(dispatched.get("monthly_binding", {})),
             "ok": ok,
             "success": ok,
             "status": result.get("status", "queued"),
@@ -437,10 +444,10 @@ class FactorOfficialEvaluationService:
             "snapshot_date": resolved_end,
             "as_of_date": resolved_end,
             "factor_data_dir": dispatched.get("factor_data_dir") or resolved_factor_data_dir,
-            "qlib_bin_path": str(resolved_qlib_bin_path) if resolved_qlib_bin_path else None,
+            "qlib_bin_path": dispatched.get("qlib_bin_path") or resolved_qlib_bin_path,
             "universe_key": resolved_universe_key,
-            "active_profile_generation": (active_binding or {}).get("generation"),
-            "active_profile_sha256": (active_binding or {}).get("profile_sha256"),
+            "active_profile_generation": dispatched.get("profile_generation", active_binding.get("generation")),
+            "active_profile_sha256": dispatched.get("profile_sha256", active_binding.get("profile_sha256")),
             "cache_source": "official_offline_backtest_factor_data",
             "data_source_mode": "official_offline_backtest_factor_data",
             "code_source": "code_text",
@@ -901,103 +908,35 @@ class FactorOfficialEvaluationService:
         eval_window: Optional[str] = None,
         limit: int = 10,
     ) -> Dict[str, Any]:
-        conditions = ["factor_name = %s", "calc_engine = %s"]
-        params: List[Any] = [factor_name, CALC_ENGINE]
-        if eval_window:
-            conditions.append("eval_window = %s")
-            params.append(eval_window)
+        from .factor_compute_preflight import metric_rows, published_versions
+        from .monthly_factor_plan import current_plan, frozen_job_identity
 
-        where = " AND ".join(conditions)
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"""
-                    SELECT factor_name, eval_window, data_start, data_end, calculated_at,
-                           return_horizon, universe,
-                           ic_mean, ic_std, rank_ic_mean, rank_ic_std, icir, rank_icir,
-                           ic_positive_ratio,
-                           top_annual_return, top_excess_annual_return, top_sharpe,
-                           top_max_drawdown, top_excess_sharpe, benchmark_annual_return,
-                           group_return_monotonicity, turnover, ic_decay_half_life,
-                           ic_csz_mean, rank_ic_1d, rank_ic_5d, rank_ic_10d, rank_ic_20d,
-                           h20_return_horizon, h20_ic_mean, h20_ic_std,
-                           h20_rank_ic_mean, h20_rank_ic_std, h20_icir, h20_rank_icir,
-                           h20_icir_hac, h20_rank_icir_hac, h20_ic_positive_ratio,
-                           h20_n_obs, h20_hac_lag,
-                           icir_annualized, rank_icir_annualized,
-                           direction, best_horizon, best_horizon_advantage,
-                           coverage, n_trading_days, source_task_id, calc_engine,
-                           snapshot_date, calc_batch_id
-                    FROM aistock_factor_metrics
-                    WHERE {where}
-                    ORDER BY snapshot_date DESC NULLS LAST, calculated_at DESC
-                    LIMIT %s
-                    """,
-                    params + [limit],
-                )
-                cols = [desc[0] for desc in cur.description]
-                rows = [dict(zip(cols, row)) for row in cur.fetchall()]
-
-        for row in rows:
-            for key in ("data_start", "data_end", "calculated_at", "snapshot_date"):
-                if row.get(key) is not None:
-                    row[key] = str(row[key])
-        return {"ok": True, "factor_name": factor_name, "metrics": rows, "total": len(rows)}
+        plan = current_plan({})
+        rows = []
+        for root in published_versions(plan):
+            rows.extend(metric_rows(root, {factor_name}, str(uuid.UUID(root.parent.name)), eval_window))
+            if len(rows) >= limit:
+                break
+        return {**frozen_job_identity(plan), "ok": True, "factor_name": factor_name,
+                "metrics": rows[:limit], "total": len(rows[:limit])}
 
     def get_summary(self) -> Dict[str, Any]:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT DISTINCT ON (factor_name)
-                        factor_name, ic_mean, top_excess_sharpe, top_excess_annual_return,
-                        rank_ic_mean, icir, icir_annualized, rank_icir_annualized,
-                        direction, best_horizon, best_horizon_advantage,
-                        calculated_at, snapshot_date, calc_batch_id,
-                        h20_return_horizon, h20_ic_mean, h20_ic_std,
-                        h20_rank_ic_mean, h20_rank_ic_std, h20_icir, h20_rank_icir,
-                        h20_icir_hac, h20_rank_icir_hac, h20_ic_positive_ratio,
-                        h20_n_obs, h20_hac_lag
-                    FROM aistock_factor_metrics
-                    WHERE eval_window = 'full'
-                      AND calc_engine = %s
-                    ORDER BY factor_name, snapshot_date DESC NULLS LAST, calculated_at DESC
-                    """,
-                    (CALC_ENGINE,),
-                )
-                rows = cur.fetchall()
+        from .factor_compute_preflight import inspect_generation, metric_rows
+        from .monthly_factor_plan import current_plan, frozen_job_identity
 
+        plan = current_plan({})
+        catalog = inspect_generation(plan)
+        names = {catalog["names"][k] for k in catalog["ready"]}
+        root = Path(catalog["root"]) if catalog["root"] else None
         summary = {}
-        for row in rows:
-            summary[row[0]] = {
-                "ic_mean": row[1],
-                "sharpe": row[2],
-                "annual_return": row[3],
-                "rank_ic_mean": row[4],
-                "icir": row[5],
-                "icir_annualized": row[6],
-                "rank_icir_annualized": row[7],
-                "direction": row[8],
-                "best_horizon": row[9],
-                "best_horizon_advantage": row[10],
-                "calculated_at": str(row[11]) if row[11] is not None else None,
-                "snapshot_date": str(row[12]) if row[12] is not None else None,
-                "calc_batch_id": row[13],
-                "h20_return_horizon": row[14],
-                "h20_ic_mean": row[15],
-                "h20_ic_std": row[16],
-                "h20_rank_ic_mean": row[17],
-                "h20_rank_ic_std": row[18],
-                "h20_icir": row[19],
-                "h20_rank_icir": row[20],
-                "h20_icir_hac": row[21],
-                "h20_rank_icir_hac": row[22],
-                "h20_ic_positive_ratio": row[23],
-                "h20_n_obs": row[24],
-                "h20_hac_lag": row[25],
+        for row in metric_rows(root, names, window="full"):
+            summary[row["factor_name"]] = {
+                **{k: v for k, v in row.items() if k not in ("monthly_ic_series", "reports")},
+                "sharpe": row.get("top_excess_sharpe"),
+                "annual_return": row.get("top_excess_annual_return"),
             }
-        return {"ok": True, "summary": summary, "total": len(summary), "calc_engine": CALC_ENGINE}
-
+        return {**frozen_job_identity(plan), "ok": True, "summary": summary,
+                "total": len(summary), "calc_engine": CALC_ENGINE}
 
     def _resolve_qlib_bin_path(self) -> Optional[Path]:
         env_path = (os.getenv("QLIB_BIN_PATH") or "").strip()
@@ -1072,6 +1011,8 @@ class FactorOfficialEvaluationService:
         return inserted
 
     def _save_metrics(self, engine_data: Dict[str, Any], snapshot_date: str, factor_ids: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+        if engine_data.get("monthly_generation"):
+            raise ValueError("monthly metrics require generation staging")
         inserted = 0
         skipped = 0
         errors: List[str] = []
@@ -1104,7 +1045,7 @@ class FactorOfficialEvaluationService:
                         for rec in engine_data.get("metrics", [])
                         if isinstance(rec, dict) and rec.get("factor_name")
                     })
-                    if batch_factor_names and not engine_data.get("monthly_generation"):
+                    if batch_factor_names:
                         cur.execute(
                             "DELETE FROM aistock_factor_metrics WHERE factor_name = ANY(%s)",
                             (batch_factor_names,),
@@ -1206,8 +1147,6 @@ class FactorOfficialEvaluationService:
                     for name, series in engine_data.get("monthly_ic", {}).items():
                         self._upsert_monthly_ic(cur, name, snapshot_date, _prepare_monthly_ic_rows(series),
                                                 versioned=True)
-                if engine_data.get("monthly_generation") and (errors or skipped):
-                    raise ValueError("monthly metric publication incomplete")
                 conn.commit()
                 tx_committed = True
             except Exception:

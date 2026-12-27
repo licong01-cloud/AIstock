@@ -25,7 +25,7 @@ def test_submit_uses_schema_valid_job_type_and_keeps_dataset_identity(monkeypatc
 
     from backend.services.quantevolver import factor_compute_preflight
     monkeypatch.setattr(factor_compute_preflight, "batch_inputs", lambda *args, **kwargs: {
-        "factor_names": ["factor_a", "factor_b"], "monthly_binding": {"dataset_binding": {}},
+        "factor_names": ["factor_a", "factor_b"], "monthly_binding": {"dataset_binding": {}}, "cache_generation": "cache", "catalog_digest": "catalog",
         "as_of_date": "2024-03-28", "data_date": "2024-03-28",
     })
     scheduler.submit_job(

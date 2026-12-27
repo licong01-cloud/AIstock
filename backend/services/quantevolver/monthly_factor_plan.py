@@ -87,11 +87,13 @@ def monthly_plan(snapshot, params):
     for key in ("dataset_binding", "monthly_binding", "pool", "pool_key", "stock_pool", "universe",
                 "dataset_profile_path", "stock_universe", "legacy_pool", "pool_id", "universe_mode",
                 "instruments", "universe_filter", "dataset_override", "dataset_root"):
-        if params.get(key):
+        if key in params:
             raise ValueError(f"unauthorized override: {key}")
     for key in ("execution_mode", "execution_method", "trade_price"):
         if params.get(key) not in (None, "TWAP"):
             raise ValueError(f"execution must use TWAP: {key}")
+    if any(key.lower().endswith("_pool") or key.lower().startswith("filtered_pool_") for key in params):
+        raise ValueError("static pool override")
     for key, expected in identity.items():
         if key in params and params[key] is not None and params[key] != expected:
             raise ValueError(f"refresh preview: {key}")
@@ -179,6 +181,11 @@ def freeze_authority(profile):
                 snapshot=base64.b64encode(zlib.compress(snapshot.canonical_bytes())).decode())
 
 
+def require_preview(options):
+    if not options.get("binding_digest") or not options.get("release_id"):
+        raise ValueError("refresh preview: binding_digest and release_id required")
+
+
 def current_plan(options):
     node = options.get("node_id") or os.getenv("AISTOCK_DEFAULT_GPU_NODE_ID", "wsl2-5080")
     return resolve_monthly_plan(node, options)
@@ -186,6 +193,13 @@ def current_plan(options):
 
 def preview(plan):
     return {k: v for k, v in plan.items() if k not in ("dataset_binding", "snapshot", "manifest", "calendar")}
+
+
+def frozen_job_identity(summary):
+    keys = ("release_id", "manifest_sha256", "binding_digest", "target_end", "end_date",
+            "as_of_date", "data_date", "universe_key", "pit_version", "backtest_end",
+            "cache_generation", "catalog_digest")
+    return {key: summary[key] for key in keys if key in summary}
 
 
 def verify_worker(payload):
