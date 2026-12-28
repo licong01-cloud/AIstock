@@ -23,9 +23,7 @@ load_dotenv(REPO_ROOT / ".env", override=False)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend.services.quantevolver.official_factor_batch_compute_service import (  # noqa: E402
-    OfficialFactorBatchComputeService,
-)
+from backend.services.quantevolver import wsl_custom_compute  # noqa: E402
 from backend.services.quantevolver.wsl_runtime_guard import assert_wsl_runtime  # noqa: E402
 
 
@@ -39,23 +37,26 @@ def main() -> int:
         return 1
 
     payload_path = Path(sys.argv[1])
+    payload = {}
     try:
         assert_wsl_runtime("run_official_factor_full_compute_wsl")
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
+        wsl_custom_compute.enter(payload)
+        from backend.services.quantevolver.official_factor_batch_compute_service import OfficialFactorBatchComputeService
         svc = OfficialFactorBatchComputeService(event_emitter=_emit)
         result = svc.compute(payload)
-        _emit({"type": "result", "data": result})
+        _emit({"type": "result", "data": wsl_custom_compute.scheduler_result(result, payload)})
         return 0 if result.get("success") else 1
     except Exception as exc:
         logger.error("official full factor WSL runner failed: %s", exc, exc_info=True)
         _emit({
             "type": "result",
-            "data": {
+            "data": wsl_custom_compute.scheduler_result({
                 "success": False,
                 "status": "failed",
                 "error": str(exc),
                 "traceback": traceback.format_exc().splitlines()[-20:],
-            },
+            }, payload if isinstance(payload, dict) else {}),
         })
         return 1
 

@@ -6,8 +6,6 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-import numpy as np
-
 
 def _device_constraints(value):
     """Read every policy in the JSON tree, including wrapped dispatch payloads."""
@@ -81,6 +79,11 @@ class DailyChunks:
         self.computed = 0
 
     def block(self, index, section, engine):
+        # Keep device_route importable before the user scope and native thread limits.
+        import numpy as np
+        from .wsl_custom_compute import capacity
+
+        capacity(1)
         path = self.folder / f"{index:06d}.npz"
         header = json.dumps(dict(identity=self.identity, index=index, date=self.identity["dates"][index],
                                  pair_range=[0, self.size * (self.size - 1) // 2], stocks=len(section)),

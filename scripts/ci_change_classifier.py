@@ -267,6 +267,9 @@ PROMPT_EVALUATION_FILES = {
 DIRECT_BACKEND_PLAN_KEYS_BY_FILE = {
     "backend/tests/test_factor_metrics_h20_contract.py": ("qe_read_backend",),
     "backend/services/quantevolver/monthly_factor_plan.py": ("qlib_data_backend",),
+    "backend/services/quantevolver/factor_zero_base.py": ("qlib_data_backend",),
+    "backend/scripts/inspect_custom_compute_orphan_wsl.py": ("platform_api_backend",),
+    "backend/services/quantevolver/wsl_custom_compute.py": ("qe_read_backend", "qlib_data_backend"),
     "backend/tests/test_monthly_factor_plan.py": ("qlib_data_backend",),
     "backend/tests/test_correlation_chunks.py": ("qlib_data_backend",),
     "backend/services/quantevolver/correlation_chunks.py": ("qlib_data_backend",),

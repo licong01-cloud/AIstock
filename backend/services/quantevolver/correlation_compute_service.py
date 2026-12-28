@@ -36,6 +36,7 @@ from .factor_universe_mask_service import (
 )
 from .factor_eligibility_service import FactorEligibilityService
 from .factor_value_loader import FactorValueLoader
+from .wsl_custom_compute import capacity
 from .wsl_runtime_guard import assert_wsl_runtime
 
 logger = logging.getLogger("aistock.quantevolver.correlation_compute_service")
@@ -419,6 +420,8 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
         raise ValueError("correlation request differs from frozen dispatch")
     if os.environ.get("AISTOCK_DATASET_BINDING_SHA256") != payload["monthly_binding"]["dataset_binding"]["binding_sha256"]:
         raise ValueError("worker environment differs from dispatch")
+    # Matrix execution is serial. Native pools are pinned before importing numpy.
+    capacity(1, base=4 * 1024**3)
     from .correlation_chunks import device_route
     route = device_route(payload)
     mask = verify_worker(payload)
@@ -707,6 +710,8 @@ def _compute_verified_matrix(factor_names, as_of_date, job_id, data_date, plan, 
             def _matrix_progress(done: int, total: int):
                 _correlation_progress.advance(done=done, total=total)
 
+            # Matrix input pages have yet to be loaded by the engine.
+            capacity(1, base=4 * 1024**3)
             result = engine.compute_full_matrix(
                 matrix_factors,
                 as_of_date=as_of_date,

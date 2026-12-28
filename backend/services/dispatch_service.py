@@ -812,8 +812,19 @@ class DispatchService:
     def _insert_task(self, data: Dict[str, Any]) -> Dict[str, Any]:
         task_id = data.get("task_id") or str(uuid.uuid4())
         config = data.get("config", {})
-        with get_conn() as conn:
+        monthly = (data["task_type"] == "official_factor_full_compute"
+                   and bool(config.get("payload", {}).get("monthly_binding")))
+        transaction = {"autocommit": False, "manage_transaction": True} if monthly else {}
+        with get_conn(**transaction) as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                if monthly:
+                    if conn.autocommit:
+                        raise RuntimeError("official compute admission requires a transaction")
+                    from .quantevolver.factor_compute_preflight import lock_compute_submission
+
+                    lock_compute_submission(cur, data["node_id"], config["payload"], data.get("retry_source"))
+                    if data.get("_insert_metrics_job") is not None:
+                        data["_insert_metrics_job"](cur, task_id)
                 cur.execute(
                     """
                     INSERT INTO infra.dispatch_tasks
@@ -880,11 +891,16 @@ class DispatchService:
         task_id = str(task["task_id"])
         expected_status = task.get("status")
         expected_remote_task_id = task.get("remote_task_id")
+        # The compact observation snapshot intentionally omits the payload.
+        # Fence a structured exit against its worker key at the existing CAS write.
+        exit_worker = task.get("_exit_worker_task_id")
+        worker_clause = "AND config #>> '{payload,task_id}' = %s" if exit_worker is not None else ""
         params = [
             *assignment_values,
             task_id,
             expected_status,
             expected_remote_task_id,
+            *([str(exit_worker)] if exit_worker is not None else []),
             *difference_values,
         ]
         with get_conn() as conn:
@@ -896,6 +912,7 @@ class DispatchService:
                     WHERE task_id = %s
                       AND status IS NOT DISTINCT FROM %s
                       AND remote_task_id IS NOT DISTINCT FROM %s
+                      {worker_clause}
                       AND ({" OR ".join(difference_terms)})
                     RETURNING *
                     """,
@@ -1151,15 +1168,23 @@ class DispatchService:
         if not isinstance(payload, dict):
             raise ValueError("custom task payload 必须为对象")
 
+        from .quantevolver.wsl_custom_compute import CONTRACT
+
+        payload = dict(payload, compute_isolation=CONTRACT)
+        payload.pop("zero_base", None)
+        payload.pop("resume_attempt_id", None)
+
         if task_type == "correlation_compute":
             from .quantevolver.correlation_chunks import device_route
             payload = {**payload, **device_route(data, preserve_constraints=True)}
+        if (task_type == "official_evaluation" and payload.get("monthly_binding")
+                and "official_factor_full_compute" in (payload.get("task_type"), payload.get("handler_task_type"))):
+            task_type = "official_factor_full_compute"
+        original = None
         retry_id = payload.get("resumed_from_task_id")
         if task_type == "official_factor_full_compute" and payload.get("monthly_binding"):
             # Persist the worker's attempt key before submission, even for jobless callers.
-            payload = dict(payload)
             payload["task_id"] = str(payload.get("task_id") or "").strip() or str(uuid.uuid4())
-            payload.pop("resume_attempt_id", None)
         if retry_id and payload.get("monthly_binding"):
             original = self.get_task(str(retry_id)) or {}
             stored = original.get("config") or {}
@@ -1177,6 +1202,16 @@ class DispatchService:
                 if not attempt_id or attempt_id == payload["task_id"]:
                     raise ValueError("resume requires a distinct persisted worker attempt key")
                 payload["resume_attempt_id"] = attempt_id
+                if (str(original.get("node_id")) != str(node["node_id"]) or not original.get("remote_task_id")
+                        or str(original.get("task_id")) != str(retry_id)):
+                    raise ValueError("failed dispatch has no native worker identity")
+                from .quantevolver.factor_zero_base import verify_retry
+
+                try:
+                    await verify_retry(ComputeNodeClient(node["api_base_url"]), original, prior, payload)
+                except Exception as exc:
+                    raise ValueError(f"unverified native failure for dispatch {retry_id}, "
+                                     f"remote {original['remote_task_id']} ({type(exc).__name__})") from exc
             frozen_dataset_binding = require_frozen_dataset_task_binding(
                 stored["dataset_binding"], consumer_id="factor_research", node_id=str(node["node_id"]))
         else:
@@ -1205,6 +1240,8 @@ class DispatchService:
                 "task_type": task_type,
                 "node_id": node["node_id"],
                 "config": config,
+                "retry_source": original,
+                "_insert_metrics_job": data.get("_insert_metrics_job"),
                 "env_overrides": env_overrides,
                 "total_loops": 1,
                 "time_limit": data.get("all_duration"),
@@ -1643,6 +1680,29 @@ class DispatchService:
                     updates["progress_pct"] = progress["progress_pct"]
                 if "status" in progress:
                     node_status = progress["status"]
+                    if node_status == "running" and task.get("task_type") in _CUSTOM_TASK_TYPES:
+                        # Custom children have no RD-Agent loop completion contract.
+                        # A crash between record_result and status persistence can
+                        # leave a durable exit receipt behind a running row.
+                        from .quantevolver.wsl_custom_compute import failed_exit
+
+                        try:
+                            results = await client.get_scheduler_results(task["remote_task_id"])
+                        except Exception as error:
+                            # Progress is authoritative for reachability. An optional
+                            # result probe must never consume the sync failure budget.
+                            logger.warning("custom result read failed for %s: %s", task["task_id"], type(error).__name__)
+                            results = {}
+                        config = task.get("config") or {}
+                        if isinstance(config, str):
+                            config = json.loads(config)
+                        worker = task.get("worker_task_id") or (config.get("payload") or {}).get("task_id")
+                        if failed_exit(results, task["remote_task_id"], worker):
+                            receipt_worker = results["items"][0].get("worker_task_id")
+                            if receipt_worker is not None and task["task_type"] == "official_factor_full_compute":
+                                task = dict(task, _exit_worker_task_id=receipt_worker)
+                            node_status = "failed"
+                            progress["error_message"] = "custom_worker_nonzero_exit"
                     if node_status in ("success", "fail", "failed", "canceled"):
                         if node_status == "success":
                             ok, reason, meta = await self._validate_remote_rdagent_success(
@@ -1664,11 +1724,13 @@ class DispatchService:
                                 )
                         elif node_status in ("fail", "failed"):
                             updates["status"] = "failed"
+                            if task.get("task_type") in _CUSTOM_TASK_TYPES:
+                                updates["error_message"] = progress.get("error_message") or "custom_worker_exit"
                         else:
                             updates["status"] = node_status
                         updates["finished_at"] = datetime.now(timezone.utc).isoformat()
                         clear_node_task = True
-                    elif node_status == "running":
+                    elif node_status == "running" and task.get("task_type") not in _CUSTOM_TASK_TYPES:
                         cur_loop = progress.get("current_loop", 0)
                         tot_loop = progress.get("total_loops", 0)
                         if tot_loop > 0 and cur_loop >= tot_loop:

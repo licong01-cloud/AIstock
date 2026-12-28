@@ -161,12 +161,16 @@ class FactorMetricsScheduler:
         job.do(self._scheduled_run, schedule_id, dataset, options).tag(f"factor_metrics:{schedule_id}")
         return job
 
-    def _scheduled_run(self, schedule_id: str, dataset: str, options: Dict[str, Any]) -> None:
+    def _scheduled_run(self, schedule_id: str, dataset: str, options: Dict[str, Any]) -> dict[str, Any] | None:
         key = f"factor_metrics:{schedule_id}"
         if self._tracker.is_running(key):
             logger.info(f"跳过调度 {schedule_id}: 上一次计算仍在运行")
             return
-        self.submit_job(schedule_id, dataset, options, triggered_by="schedule")
+        result = self.submit_job(schedule_id, dataset, options, triggered_by="schedule")
+        if result.get("status") == "busy":
+            logger.info("schedule %s blocked by official dispatch %s (%s)",
+                        schedule_id, result["task_id"], result["job_status"])
+        return result
 
     # ── 提交任务 ──
 
@@ -178,7 +182,7 @@ class FactorMetricsScheduler:
         triggered_by: str = "manual",
     ) -> dict[str, Any]:
         """创建 ingestion_jobs 记录并提交 dispatch 任务。"""
-        from .factor_compute_preflight import active_compute, batch_inputs
+        from .factor_compute_preflight import ComputeConflict, active_compute, batch_inputs
         from .monthly_factor_plan import preview
 
         if triggered_by == "schedule":
@@ -188,9 +192,9 @@ class FactorMetricsScheduler:
                        and key not in ("start_date", "window_train_start", "window_backtest_end")}
         bound = batch_inputs(options, correlation=False)
 
-        existing = active_compute(bound["monthly_binding"])
         if not bound["factor_names"]:
             return dict(ok=True, status="already_current", **preview(bound["monthly_binding"]))
+        existing = active_compute(bound["monthly_binding"], bound)
         if existing:
             return dict(ok=False, **existing, pending=bound["factor_names"], **preview(bound["monthly_binding"]))
         options = {**options, **bound}
@@ -226,15 +230,16 @@ class FactorMetricsScheduler:
             "counters": self._build_counters("queued", 0),
             "progress": 0,
         }
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """INSERT INTO market.ingestion_jobs
-                       (job_id, job_type, status, created_at, summary)
-                       VALUES (%s, %s, 'queued', NOW(), %s)""",
-                    (str(job_id), job_type, json.dumps(summary_payload, ensure_ascii=False, default=str)),
-                )
-            conn.commit()
+
+        def insert_job(cur, dispatch_id):
+            # Called locally only, after admission, inside the dispatch transaction.
+            summary = dict(summary_payload, dispatch_task_id=dispatch_id)
+            cur.execute(
+                """INSERT INTO market.ingestion_jobs
+                   (job_id, job_type, status, created_at, summary)
+                   VALUES (%s, %s, 'queued', NOW(), %s)""",
+                (str(job_id), job_type, json.dumps(summary, ensure_ascii=False, default=str)),
+            )
 
         payload["task_id"] = str(job_id)
         try:
@@ -244,8 +249,11 @@ class FactorMetricsScheduler:
                 "node_id": node_id,
                 "payload": payload,
                 "dataset_binding": bound["monthly_binding"]["dataset_binding"],
+                "_insert_metrics_job": insert_job,
                 "all_duration": options.get("all_duration") or "72:00:00",
             }))
+        except ComputeConflict as exc:
+            return dict(ok=False, **exc.conflict, pending=bound["factor_names"], **preview(bound["monthly_binding"]))
         except Exception as exc:
             logger.error("submit official factor full-compute dispatch task failed: %s", exc, exc_info=True)
             self._update_job_status(str(job_id), "failed", {

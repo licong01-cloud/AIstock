@@ -1,0 +1,1142 @@
+"""No node, database, catalog, model or factor execution in these tests."""
+import asyncio
+import hashlib
+import io
+import json
+import os
+import queue
+import sys
+from unittest.mock import AsyncMock, MagicMock, Mock
+
+import pytest
+
+from backend.scripts import run_correlation_compute_wsl, run_official_evaluation_wsl, run_official_factor_full_compute_wsl
+from backend.services.quantevolver import factor_zero_base as recovery
+from backend.services.quantevolver import wsl_custom_compute as scope
+
+G = scope.GIB
+
+
+@pytest.mark.parametrize("runner", [run_correlation_compute_wsl, run_official_evaluation_wsl,
+                                    run_official_factor_full_compute_wsl])
+@pytest.mark.parametrize("failure", ["control", "launch", "oom"])
+def test_bootstrap_before_any_business_import(monkeypatch, tmp_path, capsys, runner, failure):
+    payload = tmp_path / "input.json"
+    payload.write_text('{"task_type":"official_factor_full_compute"}')
+    monkeypatch.setattr(sys, "argv", [runner.__file__, str(payload)])
+    monkeypatch.setattr(runner, "assert_wsl_runtime", lambda operation: None)
+    monkeypatch.setattr(scope, "current_group", lambda: scope.guard.API_GROUP)
+    monkeypatch.setattr(scope.guard, "validate_control_limits", lambda group: None)
+    monkeypatch.setattr(scope, "ROOT", tmp_path)
+    control = tmp_path / scope.guard.API_GROUP.lstrip("/")
+    control.mkdir(parents=True)
+    for key in ("memory.max", "memory.swap.max"):
+        (control / key).write_text(str(4 * G))
+    monkeypatch.setattr(scope.guard, "process_start", lambda pid: "42")
+    monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(os, "getpgrp", os.getpid, raising=False)
+    monkeypatch.setattr(os, "getsid", lambda _: os.getpid(), raising=False)
+    monkeypatch.delenv("AISTOCK_CUSTOM_SCOPE", raising=False)
+    monkeypatch.setattr(scope, "_scope", None)
+    monkeypatch.setattr(scope, "_peak", scope.PEAK)
+    reservation = Mock()
+    monkeypatch.setattr(scope, "reserve", reservation)
+
+    def execute(binary, args, env):
+        assert binary == "/usr/bin/systemd-run"
+        assert {"--user", "--scope", "--collect", "--slice=qe-training.slice", "--same-dir"} <= set(args)
+        assert args[-3:] == [sys.executable, runner.__file__, str(payload)]
+        assert f"--property=MemoryMax={20 * G}" in args
+        assert f"--property=MemorySwapMax={16 * G}" in args
+        if failure == "launch":
+            raise OSError("scope bus unavailable")
+        if failure == "oom":
+            raise SystemExit(137)
+        monkeypatch.setenv("AISTOCK_CUSTOM_SCOPE", env["AISTOCK_CUSTOM_SCOPE"])
+        monkeypatch.setattr(scope, "Path", lambda _: tmp_path)
+        (tmp_path / "aistock-qe-memory").mkdir()
+        (tmp_path / "aistock-qe-memory/leases.json").write_text("{}")
+        scope.enter({})
+
+    monkeypatch.setattr(os, "execve", execute)
+    if failure == "oom":
+        with pytest.raises(SystemExit) as error:
+            runner.main()
+        assert error.value.code == 137
+    else:
+        assert runner.main() == 1
+        row = json.loads(capsys.readouterr().out.splitlines()[-1])
+        result = row.get("data", row)
+        assert result["success"] is False
+        assert ("identity_mismatch" if failure == "control" else "scope bus unavailable") in result["error"]
+    reservation.assert_called_once()
+
+
+@pytest.mark.parametrize("job_max,used,parent_used,available,expected", [
+    (4, 0, 0, 57, 0), (12, 0, 0, 57, 1), (20, 5, 5, 57, 2),
+    (20, 4, 48, 14, 0), (12, 4, 4, 57, 0),
+    (20, 1, 49, 57, 0), (20, 0, 0, 14, 1), (20, 0, 0, 57, 3),
+])
+def test_budget(job_max, used, parent_used, available, expected):
+    job = {"max": job_max * G, "current": used * G}
+    parent = {"max": 56 * G, "current": parent_used * G}
+    proof = scope.budget(job, parent, available * G, 8, 4 * G, 4 * G)
+    assert proof["effective_max_workers"] == expected
+    assert proof["effective_cgroup_limit_bytes"] == job_max * G
+    assert proof["parent_slice_headroom_bytes"] == (56 - parent_used) * G
+    if (job_max, used, parent_used, available) in {(20, 4, 48, 14), (12, 4, 4, 57)}:
+        assert scope.budget(job, parent, available * G, 8, 0, 4 * G)["additional_workers"] == 1
+
+
+@pytest.mark.parametrize("data", [b"", b"abc", b"\x00\xff" * 1048576 + b"tail"], ids=["empty", "abc", "multi"])
+def test_value_checksum_streams_sha256_on_python310(tmp_path, data):
+    from backend.services.quantevolver.factor_compute_preflight import value_checksum
+
+    (tmp_path / "single").mkdir()
+    (tmp_path / "single" / "A.parquet").write_bytes(data)
+    expected = hashlib.sha256(data).hexdigest()
+    assert value_checksum(tmp_path, "A") == expected
+    with pytest.raises(FileNotFoundError):
+        value_checksum(tmp_path, "missing")
+    stream = io.BytesIO(data)
+    stream.read = Mock(wraps=stream.read)
+    root = MagicMock()
+    (root / "single" / "A.parquet").open.return_value.__enter__.return_value = stream
+    assert value_checksum(root, "A") == expected
+    assert stream.read.call_count >= len(data) // (1024 * 1024) + 1
+    assert all(0 < call.args[0] <= 1024 * 1024 for call in stream.read.call_args_list)
+
+
+def test_kernel_readback_and_drift(monkeypatch, tmp_path, capsys):
+    job = tmp_path / "qe-training.slice" / "qe-job-fixture.scope"
+    job.mkdir(parents=True)
+    for group, ram, swap in [(job, 12, 4), (job.parent, 56, 32)]:
+        for key, value in {"max": ram, "current": 1, "swap.max": swap, "swap.current": 1}.items():
+            (group / ("memory." + key)).write_text(str(value * G))
+    monkeypatch.setattr(scope, "_scope", job)
+    monkeypatch.setattr(scope, "last_proof", None)
+    monkeypatch.setattr(scope, "ROOT", tmp_path)
+    monkeypatch.setattr(scope, "current_group", lambda: "/qe-training.slice/qe-job-fixture.scope")
+    monkeypatch.setattr(scope.guard, "memory_snapshot", lambda group: {"available": 57 * G})
+    assert scope.capacity(8, base=4 * G) == 1
+    assert json.loads(capsys.readouterr().out)["job"]["swap.current"] == G
+    (job.parent / "memory.max").write_text(str(4 * G))
+    with pytest.raises(RuntimeError, match="limits_mismatch"):
+        scope.capacity(1)
+
+
+def test_exit_receipt_must_be_terminal_and_bound():
+    row = dict(task_id="286", success=False, returncode=-9)
+    assert scope.failed_exit({"items": [row]}, "286")
+    for rows in ([], [row, row], [dict(row, success=True)], [dict(row, returncode=0)], [dict(row, task_id="287")]):
+        assert not scope.failed_exit({"items": rows}, "286")
+
+
+@pytest.fixture
+def empty(tmp_path, monkeypatch):
+    from backend.services.quantevolver import official_factor_batch_compute_service as service
+
+    monkeypatch.setattr(service, "OFFICIAL_FACTOR_CACHE_ROOT", tmp_path)
+    plan = dict(binding_digest="a" * 64, release_id="release", manifest_sha256="b" * 64,
+                pit_version="pit", universe_key="formal", factor_data_dir="/f", qlib_bin_path="/q",
+                start_date="2026-01-01", backtest_end="2026-01-02")
+    plan["dataset_binding"] = {"node_id": "node", "binding_sha256": "a" * 64}
+    names = [f"f{i}" for i in range(606)]
+    payload = dict(**plan, monthly_binding=plan, factor_names=names, task_id="worker",
+                   definitions={str(i): {"digest": str(i), "state": "enabled"} for i in range(606)},
+                   compute_isolation=scope.CONTRACT)
+    root = recovery.generation_root(plan) / ("c" * 32) / "factor_values"
+    (root / "single").mkdir(parents=True)
+    (root / "checkpoints").mkdir()
+    (root.parent / "base.json").write_text("null")
+    receipt = service.OfficialFactorComputeProgressReceipt("worker")
+    receipt._path = root / "checkpoints/worker.progress.json"
+    receipt.frozen_batch = recovery.frozen(payload)
+    receipt.observe(dict(type="factor_plan_ready", eligible_count=606))
+    return root, payload
+
+
+def test_reuses_logical_batch_once_without_fabricating_checkpoint(empty):
+    root, prior = empty
+    old = next((root / "checkpoints").iterdir())
+    before = old.read_bytes()
+    task = dict(remote_task_id="286", task_id="original", node_id="node")
+    client = Mock()
+    client.get_scheduler_task = AsyncMock(return_value={"task": dict(id=286, status="fail", payload=prior)})
+    client.get_scheduler_results = AsyncMock(return_value={"items": [dict(task_id=286, success=False, returncode=-9)]})
+    payload = dict(prior, task_id="second", resumed_from_task_id="original", resume_attempt_id="worker")
+    asyncio.run(recovery.verify_retry(client, task, prior, payload))
+    assert recovery.claim(payload) == (root, None)
+    assert old.read_bytes() == before
+    assert list(root.parent.parent.iterdir()) == [root.parent]
+    assert not recovery.attempt_path(prior["monthly_binding"], "worker").exists()
+    with pytest.raises(ValueError):
+        recovery.claim(payload)
+
+
+@pytest.mark.parametrize("change", ["base", "meta", "file", "progress", "binding_digest", "manifest_sha256",
+                                    "pit_version", "release_id", "roster", "worker", "active"])
+def test_dirty_or_different_batch_refused(empty, change):
+    root, payload = empty
+    worker = "worker"
+    if change == "base":
+        (root.parent / "base.json").write_text('"published"')
+    elif change == "file":
+        (root / "single/x").touch()
+    elif change == "meta":
+        (root / "_meta.json").write_text("{}")
+    elif change in ("progress", "active"):
+        path = next((root / "checkpoints").iterdir())
+        data = json.loads(path.read_bytes())
+        if change == "progress":
+            data["completed_count"] = 1
+        else:
+            data["active_factor_names"] = ["x"]
+        path.write_text(json.dumps(data))
+    elif change == "roster":
+        payload["factor_names"].reverse()
+    elif change == "worker":
+        worker = "foreign"
+    else:
+        payload[change] = "wrong"
+    with pytest.raises((ValueError, OSError)):
+        recovery.inspect_empty(payload, worker)
+
+
+@pytest.fixture
+def incident(empty, monkeypatch, tmp_path):
+    root, payload = empty
+    state = tmp_path / "state"
+    (state / "logs/_pids").mkdir(parents=True)
+    (state / "data").mkdir()
+    task = dict(id=286, status="running", name="pinned", payload=payload, task_type="official_evaluation",
+                updated_at="2026-12-28T14:36:31.027526+08:00")
+    raw = json.dumps(task).encode()
+    (state / "data/tasks.jsonl").write_bytes(raw)
+    (state / "data/results.jsonl").touch()
+    (state / "logs/286.log").write_bytes(b"started")
+    monkeypatch.setattr(recovery, "INCIDENT", dict(dispatch="dispatch", worker="worker", remote="286",
+                        binding=payload["binding_digest"], native=recovery.sha(raw), log=recovery.sha(b"started"),
+                        updated_at=task["updated_at"]))
+    from backend.services.quantevolver.monthly_factor_plan import digest
+
+    recovery.INCIDENT["batch"] = recovery.frozen(payload)
+    recovery.INCIDENT["roster"] = digest(sorted(payload["factor_names"]))
+    recovery.INCIDENT["version"] = root.parent.name
+    progress = root / "checkpoints/worker.progress.json"
+    data = json.loads(progress.read_bytes())
+    data["frozen_batch"] = recovery.frozen(payload)
+    progress.write_text(json.dumps(data))
+    recovery.INCIDENT["progress"] = recovery.sha(progress.read_bytes())
+    original = dict(task_id="dispatch", status="running", remote_task_id="286", config={"payload": payload},
+                    task_type="official_factor_full_compute", node_id="node")
+    client = Mock()
+    client.get_scheduler_task = AsyncMock(return_value={"task": task})
+    client.get_scheduler_results = AsyncMock(return_value={"items": []})
+    client.proxy_request = AsyncMock(return_value=Mock())
+    from backend.scripts import inspect_custom_compute_orphan_wsl as probe
+
+    monkeypatch.setattr(probe, "restored_and_idle", Mock(return_value=456))
+    # Exercise the actual worker probe on a private fixture on both platforms.
+    monkeypatch.setattr(probe, "os", Mock(name="posix"))
+    probe.os.name = "posix"
+
+    monkeypatch.setattr(probe, "subprocess", Mock())
+    probe.subprocess.check_output.return_value = str(state)
+
+    def evidence(path, status):
+        return probe.inspect(path, recovery.INCIDENT, status)
+
+    def write_fail(*args, **kwargs):
+        assert kwargs["json_body"] == {"status": "fail"}
+        task.update(status="fail", updated_at="2026-12-28T15:00:00+08:00")
+        (state / "data/tasks.jsonl").write_text(json.dumps(task) + "\n")
+        return Mock()
+
+    client.proxy_request.side_effect = write_fail
+    monkeypatch.setattr(recovery, "runtime_manifest", evidence)
+    return root, state, original, task, client
+
+
+def test_orphan_requires_native_and_runtime_evidence(incident):
+    root, state, original, task, client = incident
+    pid = state / "logs/_pids/286.pid.json"
+    pid.touch()
+    with pytest.raises(ValueError):
+        asyncio.run(recovery.reconcile_orphan(client, original, state, recovery.runtime_manifest))
+    pid.unlink()
+    with pytest.raises(ValueError):
+        asyncio.run(recovery.reconcile_orphan(client, original, state, lambda *_: False))
+    client.proxy_request.assert_not_called()
+    for expected in ("reconciled_failed", "already_failed"):
+        assert asyncio.run(recovery.reconcile_orphan(client, original, state, recovery.runtime_manifest)) == expected
+    client.proxy_request.assert_awaited_once()
+    original["status"] = "failed"
+    prior = task["payload"]
+    retry = dict(prior, resumed_from_task_id="dispatch", resume_attempt_id="worker", task_id="second")
+    asyncio.run(recovery.verify_retry(client, original, prior, retry))
+    assert recovery.claim(retry) == (root, None)
+    with pytest.raises(ValueError):
+        recovery.claim(retry)
+    assert list(root.parent.parent.iterdir()) == [root.parent]
+
+
+@pytest.mark.parametrize("change", ["missing", "null", "object", "results", "pid", "log", "worker", "name",
+                                    "ledger", "timestamp", "deleted", "process", "outputs", "disk_result", "legacy"])
+def test_fail_rechecks_all_evidence(incident, change, monkeypatch):
+    from backend.scripts import inspect_custom_compute_orphan_wsl as probe
+
+    root, state, original, task, client = incident
+    asyncio.run(recovery.reconcile_orphan(client, original, state, recovery.runtime_manifest))
+    original["status"] = "failed"
+    prior = task["payload"]
+    retry = dict(prior, resumed_from_task_id="dispatch", resume_attempt_id="worker", task_id="second")
+    invalid = {"missing": {}, "null": {"items": None}, "object": {"items": {}}, "results": {"items": [{}]}}
+    ledger = state / "data/tasks.jsonl"
+    if change in invalid:
+        client.get_scheduler_results.return_value = invalid[change]
+    elif change == "pid":
+        (state / "logs/_pids/286.pid.json").touch()
+    elif change == "log":
+        (state / "logs/286.log").write_text("changed")
+    elif change == "worker":
+        client.get_scheduler_task.return_value = {"task": dict(task, payload=dict(prior, task_id="changed"))}
+    elif change == "name":
+        client.get_scheduler_task.return_value = {"task": dict(task, name="other")}
+    elif change == "ledger":
+        ledger.write_text(json.dumps(dict(task, arbitrary=True)))
+    elif change == "timestamp":
+        ledger.write_text(json.dumps(dict(task, updated_at=recovery.INCIDENT["updated_at"])))
+    elif change == "deleted":
+        ledger.unlink()
+    elif change == "process":
+        monkeypatch.setattr(probe, "restored_and_idle", Mock(side_effect=RuntimeError("live")))
+    elif change == "outputs":
+        (root / "single/factor").touch()
+    else:
+        key = "worker" if change == "legacy" else 286
+        (state / "data/results.jsonl").write_text(json.dumps({"task_id": key}))
+    with pytest.raises((ValueError, RuntimeError, OSError)):
+        asyncio.run(recovery.verify_retry(client, original, prior, retry))
+    assert "zero_base" not in retry
+    with pytest.raises((ValueError, RuntimeError, OSError)):
+        asyncio.run(recovery.reconcile_orphan(client, original, state, recovery.runtime_manifest))
+    client.proxy_request.assert_awaited_once()
+
+
+@pytest.mark.parametrize("status", ["fail", "running"])
+def test_first_observation_terminal_without_waiting_for_sync_timeout(monkeypatch, status):
+    from backend.services import dispatch_service as dispatch
+
+    service = dispatch.DispatchService()
+    task = dict(task_id="dispatch", remote_task_id="286", node_id="local", status="running",
+                task_type="official_factor_full_compute")
+    snapshot = dict(tasks=[task], nodes=[dict(node_id="local", api_base_url="isolated")])
+    monkeypatch.setattr(dispatch, "get_conn", Mock(return_value=MagicMock()))
+    client = Mock()
+    client.get_task_progress = AsyncMock(return_value={"status": status})
+    client.get_scheduler_results = AsyncMock(return_value={"items": [
+        dict(task_id=286, returncode=-9, success=False)]})
+    monkeypatch.setattr(dispatch, "ComputeNodeClient", lambda url: client)
+    monkeypatch.setattr(service, "publish_task_observation", Mock())
+    update = Mock(return_value=dict(task, status="failed"))
+    monkeypatch.setattr(service, "_update_observed_task_fields", update)
+    monkeypatch.setattr(service, "_add_event", Mock())
+    asyncio.run(service.sync_running_tasks(snapshot=snapshot))
+    assert update.call_args.kwargs["status"] == "failed"
+    assert update.call_args.kwargs["finished_at"]
+    assert not service._sync_fail_counts.get("dispatch")
+    assert client.get_scheduler_results.await_count == int(status == "running")
+
+
+def test_contention_stops_before_submission():
+    from backend.services.quantevolver.factor_compute_preflight import lock_compute_submission
+
+    cursor = Mock()
+    cursor.fetchone.return_value = {"task_id": "sibling", "status": "pending", "remote_task_id": None}
+    with pytest.raises(ValueError, match="active"):
+        lock_compute_submission(cursor, "node", {"resumed_from_task_id": "old"})
+    assert "pg_advisory_xact_lock" in cursor.execute.call_args_list[0].args[0]
+    assert cursor.execute.call_args_list[1].args[1][:2] == ("node", "old")
+
+
+def test_controller_requires_business_job_failure():
+    from backend.services.quantevolver.factor_compute_preflight import lock_compute_submission
+
+    cur = Mock()
+    cur.fetchone.side_effect = [None, None]
+    payload = {"zero_base": {"worker": recovery.INCIDENT["worker"]},
+               "resumed_from_task_id": recovery.INCIDENT["dispatch"]}
+    with pytest.raises(ValueError, match="business"):
+        lock_compute_submission(cur, "node", payload)
+    assert "FOR UPDATE" in cur.execute.call_args.args[0]
+
+
+@pytest.mark.parametrize("state", ["running", "queued", "success", "canceled", "unknown"])
+def test_timeout_or_missing_pid_never_grants_retry(empty, state):
+    _, prior = empty
+    original = dict(task_id="dispatch", remote_task_id="286", node_id="node")
+    client = Mock()
+    client.get_scheduler_task = AsyncMock(return_value={"task": dict(id=286, status=state, payload=prior)})
+    client.get_scheduler_results = AsyncMock(return_value={"items": []})
+    payload = dict(prior, resumed_from_task_id="dispatch")
+    with pytest.raises(ValueError, match="native failure"):
+        asyncio.run(recovery.verify_retry(client, original, prior, payload))
+    client.get_scheduler_results.assert_not_awaited()
+    assert "zero_base" not in payload
+
+
+def test_manager_identity_and_session_survive_reexec(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(scope, "ROOT", tmp_path)
+    monkeypatch.setattr(scope, "_scope", None)
+    monkeypatch.setattr(scope, "last_proof", None)
+    monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(os, "getpgrp", os.getpid, raising=False)
+    monkeypatch.setattr(os, "getsid", lambda _: os.getpid(), raising=False)
+    monkeypatch.setattr(scope.guard, "process_start", lambda pid: "42")
+    monkeypatch.setattr(scope.guard, "memory_snapshot", lambda _: {"available": 57 * G})
+    identity = hashlib.sha256(f"{os.getpid()}:42".encode()).hexdigest()
+    unit = f"qe-job-{identity[:40]}.scope"
+    group = f"/user.slice/user-1000.slice/user@1000.service/qe.slice/{scope.guard.SLICE}/{unit}"
+    target = tmp_path / group.lstrip("/")
+    target.mkdir(parents=True)
+    runtime = tmp_path / "runtime"
+    leases = runtime / "aistock-qe-memory/leases.json"
+    leases.parent.mkdir(parents=True)
+    record = dict(unit=unit, pid=os.getpid(), start="42", peak_bytes=scope.PEAK, kind="cpu")
+    leases.write_text(json.dumps({identity: record}))
+    monkeypatch.setenv("AISTOCK_CUSTOM_SCOPE", identity)
+    monkeypatch.setattr(scope, "Path", lambda _: runtime)
+    monkeypatch.setattr(scope, "current_group", lambda: group)
+    for path, ram, swap in [(target, 20, 16), (target.parent, 56, 32)]:
+        for field, amount in {"max": ram, "current": 0, "swap.max": swap, "swap.current": 0}.items():
+            (path / ("memory." + field)).write_text(str(amount * G))
+        (path / "memory.high").write_text("max")
+    payload = {"workers": 8, "max_workers": 1}
+    scope.enter(payload)
+    assert json.loads(capsys.readouterr().out)["cgroup"] == group
+    assert payload == {"workers": 3, "max_workers": 1}
+    assert (target / "memory.oom.group").read_text() == "1"
+    monkeypatch.setattr(scope, "current_group", lambda: scope.guard.API_GROUP)
+    with pytest.raises(RuntimeError, match="identity_mismatch"):
+        scope.enter(payload)
+
+
+def test_changed_native_status_and_frozen_digest_are_rechecked(empty):
+    root, prior = empty
+    original = dict(task_id="original", remote_task_id="286", node_id="node")
+    client = Mock()
+    client.get_scheduler_task = AsyncMock(return_value={"task": dict(id=286, status="fail", payload=prior)})
+    client.get_scheduler_results = AsyncMock(return_value={"items": []})
+    payload = dict(prior, resumed_from_task_id="original")
+    with pytest.raises(ValueError, match="native crash"):
+        asyncio.run(recovery.verify_retry(client, original, prior, payload))
+    changed = dict(payload, factor_names=payload["factor_names"][::-1])
+    with pytest.raises(ValueError, match="full retry"):
+        asyncio.run(recovery.verify_retry(client, original, prior, changed))
+    assert not (root.parent / "recovery.json").exists()
+
+
+def test_worker_claim_precedes_publish_only_lookup(empty, monkeypatch):
+    from backend.services.quantevolver import monthly_factor_plan as monthly
+    from backend.services.quantevolver import official_factor_batch_compute_service as service
+
+    root, original = empty
+    request = dict(original, resume_attempt_id="worker", resumed_from_task_id="original",
+                   task_id="new", start_date="2026-01-01", end_date="2026-01-05", factor_data_dir="/fixture")
+    _, request["zero_base"] = recovery.inspect_empty(original, "worker")
+    monkeypatch.setattr(monthly, "verify_worker", lambda config: None)
+    monkeypatch.setenv("AISTOCK_DATASET_BINDING_SHA256", "a" * 64)
+    monkeypatch.setattr(service, "assert_wsl_runtime", lambda operation: None)
+    worker = service.OfficialFactorBatchComputeService()
+    worker._recover_metric_publication = lambda *args: pytest.fail("zero base must not require an attempt index")
+    worker._assert_official_cache_root = Mock(side_effect=RuntimeError("before any data"))
+    with pytest.raises(RuntimeError, match="before any data"):
+        worker.compute(request)
+    assert worker._generation_dir == root
+    assert json.loads((root.parent / "recovery.json").read_bytes())["attempt"] == "new"
+
+
+@pytest.mark.parametrize("options", [
+    {"compute_device": "gpu"}, {"resources": {"compute_device": "cuda", "GPU": 1}},
+    {"compute_device": "cuda", "limits": [{"gpu": 0}]}, {"compute_device": "cuda", "gpu": 2},
+])
+def test_direct_device_policy_before_lease(options, monkeypatch, tmp_path, capsys):
+    runner = run_correlation_compute_wsl
+    path = tmp_path / "payload.json"
+    path.write_text(json.dumps(options))
+    monkeypatch.setattr(sys, "argv", [runner.__file__, str(path)])
+    monkeypatch.setattr(runner, "assert_wsl_runtime", lambda _: None)
+    monkeypatch.setattr(scope, "_scope", None)
+    monkeypatch.setattr(scope, "_peak", scope.PEAK)
+    monkeypatch.setattr(scope, "current_group", lambda: "/init.scope")
+    monkeypatch.setattr(scope.guard, "process_start", lambda pid: "42")
+    monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(os, "getpgrp", os.getpid, raising=False)
+    monkeypatch.setattr(os, "getsid", lambda _: os.getpid(), raising=False)
+    monkeypatch.delenv("AISTOCK_CUSTOM_SCOPE", raising=False)
+    lease = Mock(side_effect=RuntimeError("lease boundary"))
+    monkeypatch.setattr(scope, "reserve", lease)
+    assert runner.main() == 1
+    error = json.loads(capsys.readouterr().out.splitlines()[-1])["data"]["error"]
+    if "limits" in options or options.get("gpu") == 2:
+        assert "GPU" in error
+        with pytest.raises(ValueError, match="GPU"):
+            scope.enter(options)
+        lease.assert_not_called()
+    else:
+        assert error == "lease boundary"
+        with pytest.raises(RuntimeError, match="lease boundary"):
+            scope.enter(options)
+        assert [call.args[-1] for call in lease.call_args_list] == ["gpu", "gpu"]
+        assert scope._peak == 32 * G
+
+
+@pytest.fixture
+def headroom(tmp_path, monkeypatch):
+    job = tmp_path / "qe-training.slice" / "qe-job-fixture.scope"
+    job.mkdir(parents=True)
+    monkeypatch.setattr(scope, "ROOT", tmp_path)
+    monkeypatch.setattr(scope, "_scope", job)
+    monkeypatch.setattr(scope, "_peak", scope.PEAK)
+    monkeypatch.setattr(scope, "last_proof", None)
+    monkeypatch.setattr(scope, "current_group", lambda: "/qe-training.slice/qe-job-fixture.scope")
+    host = Mock(return_value={"available": 57 * G})
+    monkeypatch.setattr(scope.guard, "memory_snapshot", host)
+    for path, ram, swap in [(job, 20, 16), (job.parent, 56, 32)]:
+        for field, amount in {"max": ram, "current": 4, "swap.max": swap, "swap.current": 0}.items():
+            (path / ("memory." + field)).write_text(str(amount * G))
+    return job, host
+
+
+@pytest.mark.parametrize("pressure", ["job", "parent", "host"])
+def test_pit_shrinks_headroom_before_load_once(headroom, tmp_path, monkeypatch, pressure):
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    job, host = headroom
+    worker = batch.OfficialFactorBatchComputeService()
+    monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_CHECKPOINT_DIR", tmp_path)
+    monkeypatch.setattr(batch, "assert_wsl_runtime", lambda _: None)
+    monkeypatch.setattr(worker, "_assert_official_cache_root", Mock())
+    worker._eligibility_service = Mock()
+    worker._eligibility_service.list_eligible_factors.return_value = [{"factor_name": "one"}]
+    worker._universe_service = Mock()
+    worker._universe_service.metadata.return_value = {}
+
+    def pit(**kwargs):
+        assert host.call_count == 1
+        if pressure == "parent":
+            (job.parent / "memory.current").write_text(str(48 * G))
+        elif pressure == "job":
+            (job / "memory.current").write_text(str(12 * G))
+        else:
+            host.return_value = {"available": 12 * G}
+
+    worker._universe_service.build_eligible_index.side_effect = pit
+    loader = Mock(side_effect=AssertionError("load after denial"))
+    monkeypatch.setattr(batch.BacktestBaseDataMemoryCache, "load_once", loader)
+    with pytest.raises(RuntimeError, match="insufficient_headroom"):
+        worker.compute(dict(task_id="pit", factor_names=["one"], factor_data_dir="/fixture",
+                            start_date="2026-01-01", end_date="2026-01-02", workers=4))
+    loader.assert_not_called()
+    assert host.call_count == 2
+    assert scope.last_proof["effective_max_workers"] == 0
+    assert scope.last_proof["net_headroom_bytes"] == 3 * G
+    receipt = json.loads(worker._progress_receipt._path.read_bytes())
+    assert receipt["scope"] == scope.last_proof
+    assert receipt["last_event"] == "factor_plan_ready" and receipt["active_factor_names"] == []
+    # load_once already returned in the resident case, so no second base charge.
+    assert scope.capacity(2, base=0, peak=4 * G) == 1
+
+
+def test_shrinking_parent_stops_next_fork_and_preserves_admission_proof(headroom, monkeypatch, tmp_path):
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    job, host = headroom
+    events = []
+    worker = batch.OfficialFactorBatchComputeService(event_emitter=events.append)
+    worker._progress_receipt = batch.OfficialFactorComputeProgressReceipt("test")
+    worker._progress_receipt._path = tmp_path / "proof.json"
+    worker._create_worker_frame_dir = lambda **kwargs: None
+    worker._terminate_running_factors = Mock()
+    monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", "4096")
+    monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_MAX_EFFECTIVE_WORKERS", "2")
+    snap = batch.ResourceSnapshot(100, 80, 0, 70000, 90)
+    monkeypatch.setattr(batch, "_resource_snapshot", lambda **kw: snap)
+    assert worker._select_batch_workers(8, snap) == 2
+    ctx = Mock()
+    ctx.Process.return_value.pid = 100
+    ctx.Process.return_value.start.side_effect = lambda: (job.parent / "memory.current").write_text(str(52 * G))
+    monkeypatch.setattr(batch.multiprocessing, "get_context", lambda method: ctx)
+    with pytest.raises(RuntimeError, match="insufficient_headroom"):
+        worker._compute_batch_frames_with_process_timeouts(
+            Mock(), [dict(factor_name=n, code_text="fixture") for n in ("a", "b")], max_workers=2,
+            timeout_sec=60, task_id="test", batch_id="batch", swap_baseline_mb=0)
+    ctx.Process.return_value.start.assert_called_once()
+    receipt = json.loads((tmp_path / "proof.json").read_bytes())
+    assert events[0]["effective_workers"] == 2
+    assert receipt["scope"] == scope.last_proof
+    assert receipt["last_event"] == "worker_admission_denied"
+    assert receipt["scope"]["effective_max_workers"] == receipt["scope"]["running_workers"] == 1
+    assert events[0]["running_workers"] == len(receipt["active_factor_names"]) == 1
+    assert scope.last_proof["additional_workers"] == 0 and host.call_count == 3
+
+
+def test_live_peak_reservation_exact_boundary_and_unattributed_pages():
+    job = {"max": 20 * G, "current": 4 * G + G // 8}
+    parent = {"max": 56 * G, "current": 43 * G + G // 8}
+    proof = scope.budget(job, parent, 20 * G, 2, 0, 4 * G, running=2, resident_bytes=4 * G)
+    assert proof["pending_running_bytes"] == 8 * G - G // 8
+    assert (proof["additional_workers"], proof["effective_max_workers"]) == (1, 3)
+    parent["current"] += 1
+    assert scope.budget(job, parent, 20 * G, 2, 0, 4 * G, running=2, resident_bytes=4 * G)["additional_workers"] == 0
+    parent["current"] -= 1
+    # After a sibling exits, its retained pages cannot be attributed to live workers.
+    assert scope.budget(job, parent, 20 * G, 2, 0, 4 * G, running=2)["additional_workers"] == 0
+
+
+def test_metric_wave_reserves_live_factor_peak(headroom, monkeypatch, tmp_path):
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    job, _ = headroom
+    (job.parent / "memory.current").write_text(str(45 * G))
+    monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", "4096")
+    monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_METRIC_ESTIMATED_WORKER_MB", "8192")
+    worker = batch.OfficialFactorBatchComputeService()
+    worker._progress_receipt = batch.OfficialFactorComputeProgressReceipt("metrics")
+    worker._progress_receipt._path = tmp_path / "metrics.json"
+    worker._running_factors = {"A": {}}
+    snap = batch.ResourceSnapshot(100, 80, 0, 70000, 90)
+    with pytest.raises(RuntimeError, match="insufficient_headroom"):
+        worker._select_metric_workers(1, snap)
+    receipt = json.loads(worker._progress_receipt._path.read_bytes())
+    assert receipt["active_factor_names"] == ["A"]
+    assert receipt["scope"] == scope.last_proof
+    assert scope.last_proof["pending_running_bytes"] == 4 * G
+    worker._running_factors.clear()
+    assert worker._select_metric_workers(1, snap) == 1
+
+
+@pytest.mark.parametrize("job_max,parent_used,available,peak,tight_parent,tight_host", [
+    (20, 46, 18, 4, 50, 14), (32, 30, 34, 12, 40, 24),
+])
+@pytest.mark.parametrize("mode", ["denied", "concurrent", "released", "recovered", "still_exiting"])
+def test_live_peak_reservation_before_next_fork(headroom, monkeypatch, tmp_path, mode,
+                                               job_max, parent_used, available, peak, tight_parent, tight_host):
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    job, host = headroom
+    monkeypatch.setattr(scope, "_peak", job_max * G)
+    (job / "memory.max").write_text(str(job_max * G))
+    (job.parent / "memory.current").write_text(str(parent_used * G))
+    host.return_value = {"available": available * G}
+    if peak == 4:
+        monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", "4096")
+    else:
+        monkeypatch.delenv("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", raising=False)
+    monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_MAX_EFFECTIVE_WORKERS", "2")
+    snap = batch.ResourceSnapshot(100, 80, 0, 70000, 90)
+    monkeypatch.setattr(batch, "_resource_snapshot", lambda **kw: snap)
+    path = tmp_path / "live.json"
+    observations = []
+
+    def capture(event):
+        receipt = json.loads(path.read_bytes())
+        assert receipt["scope"] == scope.last_proof
+        assert receipt["scope"]["running_workers"] == len(receipt["active_factor_names"]) == event["running_workers"]
+        observations.append(receipt)
+
+    worker = batch.OfficialFactorBatchComputeService(event_emitter=capture)
+    worker._progress_receipt = batch.OfficialFactorComputeProgressReceipt("test")
+    worker._progress_receipt._path = path
+    worker._create_worker_frame_dir = lambda **kwargs: None
+    worker._terminate_running_factors = Mock()
+    worker._check_resource_gate = Mock(return_value=batch.ResourceGateDecision(True, None, {}))
+    assert worker._select_batch_workers(2, snap) == 2
+    ctx = Mock()
+    processes = {name: Mock(pid=pid) for pid, name in enumerate(("A", "B"), 100)}
+    processes["A"].is_alive.return_value = mode != "released"
+    ctx.Process.side_effect = lambda **kw: processes[kw["args"][2]]
+    monkeypatch.setattr(batch.multiprocessing, "get_context", lambda method: ctx)
+    monkeypatch.setattr(batch.time, "sleep", lambda _: None)
+
+    def start_a():
+        (job / "memory.current").write_text(str(4 * G + G // 8))
+        if mode != "concurrent":
+            (job.parent / "memory.current").write_text(str(tight_parent * G))
+            host.return_value = {"available": tight_host * G}
+
+    processes["A"].start.side_effect = start_a
+
+    class StopAtDrain(Exception):
+        pass
+
+    def drain():
+        if mode == "denied" or processes["B"].start.called or len(observations) > 2:
+            raise StopAtDrain
+        assert len(observations) == 2 and observations[-1]["last_event"] == "worker_admission_denied"
+        if mode in ("released", "still_exiting") and not processes["A"].join.called:
+            if mode == "released":
+                (job / "memory.current").write_text(str(4 * G))
+            return "A", batch.FactorExecutionResult(factor_name="A", success=True)
+        if mode == "recovered":
+            (job.parent / "memory.current").write_text(str(parent_used * G))
+            host.return_value = {"available": available * G}
+        raise queue.Empty
+
+    ctx.Queue.return_value.get_nowait.side_effect = drain
+    with pytest.raises(StopAtDrain):
+        worker._compute_batch_frames_with_process_timeouts(
+            Mock(), [dict(factor_name=n, code_text="fixture") for n in ("A", "B")], max_workers=2,
+            timeout_sec=60, task_id="test", batch_id="batch", swap_baseline_mb=0)
+    processes["A"].start.assert_called_once()
+    first = observations[0]["scope"]
+    assert observations[0]["active_factor_names"] == ["A"]
+    assert (first["sampled_running_workers"], first["sampled_additional_workers"]) == (0, 2)
+    assert (first["running_workers"], first["additional_workers"], first["effective_max_workers"]) == (1, 1, 2)
+    assert first["sampled_pending_running_bytes"] == 0 and first["pending_running_bytes"] == peak * G
+    if mode != "concurrent":
+        denied = observations[1]["scope"]
+        assert denied["net_headroom_bytes"] == (5 if peak == 4 else 15) * G
+        assert denied["pending_running_bytes"] == peak * G - G // 8
+        assert (denied["running_workers"], denied["additional_workers"], denied["effective_max_workers"]) == (1, 0, 1)
+    if mode == "still_exiting":
+        processes["B"].start.assert_not_called()
+        assert host.call_count == 4
+        assert observations[-1]["scope"] == scope.last_proof
+        assert scope.last_proof["pending_running_bytes"] == peak * G
+    elif mode == "denied":
+        processes["B"].start.assert_not_called()
+        assert scope.last_proof == denied == json.loads(path.read_bytes())["scope"]
+        assert host.call_count == 3
+    else:
+        processes["B"].start.assert_called_once()
+        names = ["B"] if mode == "released" else ["A", "B"]
+        if mode == "released":
+            assert observations[2]["last_event"] == "factor_workers_released"
+            assert observations[2]["scope"]["running_workers"] == 0
+            assert observations[2]["active_factor_names"] == []
+        assert observations[-1]["active_factor_names"] == names
+        last = observations[-1]["scope"]
+        assert (last["sampled_running_workers"], last["sampled_additional_workers"]) == (len(names) - 1, 1)
+        assert (last["running_workers"], last["additional_workers"], last["effective_max_workers"]) == (
+            len(names), 0, len(names))
+        assert last["pending_running_bytes"] == (peak * G if mode == "released" else 2 * peak * G - G // 8)
+        assert host.call_count == (3 if mode == "concurrent" else 4)
+
+
+def _scheduler_rows(stdout, returncode, remote):
+    """4008ba77 worker_stub and task_service result contract, using in-memory JSONL."""
+    def custom_task_result(line):
+        if not line.lstrip().startswith("{"):
+            return None
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        if parsed.get("type") == "result" and isinstance(parsed.get("data"), dict):
+            return dict(parsed["data"])
+        return parsed if "success" in parsed else None
+
+    data = next((row for line in reversed(stdout.splitlines()) if (row := custom_task_result(line)) is not None), {})
+    success = returncode == 0 and data.get("success") is True
+    result = dict(data, success=success, task_type="official_evaluation", returncode=returncode)
+    rows = [dict(task_id=288, success=False, returncode=-9), {"task_id": remote, **result}]
+    return [row for row in rows if str(row.get("task_id")) == str(remote)]
+
+
+@pytest.mark.parametrize("runner", [run_official_evaluation_wsl, run_official_factor_full_compute_wsl])
+@pytest.mark.parametrize("case", ["structured_failure", "killed", "success", "interrupted"])
+def test_deployed_result_order_and_observer(runner, case, tmp_path, monkeypatch, capsys):
+    from backend.services import dispatch_service as dispatch
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps(dict(task_id="business", handler_task_type="official_factor_full_compute")))
+    monkeypatch.setattr(sys, "argv", [runner.__file__, str(path)])
+    monkeypatch.setattr(runner, "assert_wsl_runtime", lambda _: None)
+    monkeypatch.setattr(scope, "enter", lambda _: None)
+    result = dict(task_id="business", success=case == "success", runtime_validation={"gate_status": "fixture"})
+    monkeypatch.setattr(batch.OfficialFactorBatchComputeService, "compute", lambda self, payload: result)
+    rc = -9 if case == "killed" else runner.main()
+    stdout = capsys.readouterr().out
+    assert rc == (-9 if case == "killed" else 0 if case == "success" else 1)
+    rows = _scheduler_rows(stdout, rc, "287")
+    assert len(rows) == 1 and str(rows[0]["task_id"]) == "287"
+    if case != "killed":
+        assert rows[0]["worker_task_id"] == "business"
+        assert "task_id" not in json.loads(stdout.splitlines()[-1])["data"]
+        assert not scope.failed_exit({"items": rows}, "287", "another-worker")
+    assert scope.failed_exit({"items": rows}, "287", "business") == (case != "success")
+    assert not scope.failed_exit({"items": rows}, "288")
+    service = dispatch.DispatchService()
+    task = dict(task_id="dispatch", remote_task_id="287", node_id="node", status="running",
+                task_type="official_factor_full_compute")
+    snapshot = dict(tasks=[task], nodes=[dict(node_id="node", api_base_url="isolated")])
+    client = Mock()
+    status = "fail" if case == "structured_failure" else "running"
+    client.get_task_progress = AsyncMock(return_value={"status": status})
+    client.get_scheduler_results = AsyncMock(return_value={"items": rows})
+    monkeypatch.setattr(dispatch, "ComputeNodeClient", lambda url: client)
+    monkeypatch.setattr(dispatch, "get_conn", Mock(return_value=MagicMock()))
+    update = Mock(return_value=task)
+    monkeypatch.setattr(service, "_update_observed_task_fields", update)
+    monkeypatch.setattr(service, "_add_event", Mock())
+    asyncio.run(service.sync_running_tasks(snapshot=snapshot))
+    if case == "success":
+        update.assert_not_called()
+    else:
+        assert update.call_args.kwargs["status"] == "failed" and update.call_args.kwargs["finished_at"]
+    if case == "interrupted":
+        assert update.call_args.args[0]["_exit_worker_task_id"] == "business"
+        client.get_scheduler_task = AsyncMock(return_value={"task": dict(id=287, status="running")})
+        prior = {"monthly_binding": {"dataset_binding": {"node_id": "node"}}}
+        with pytest.raises(ValueError, match="native failure"):
+            asyncio.run(recovery.verify_retry(client, task, prior, {}))
+
+
+
+class AdmissionStore:
+    """Two independent checkout sessions using pg_pool's real commit and rollback contexts."""
+
+    def __init__(self, monkeypatch, source):
+        import threading
+        from backend.db import pg_pool
+        from backend.services import dispatch_service as dispatch
+
+        self.lock = threading.Lock()
+        self.barrier = None
+        self.fail_first = False
+        self.source = source
+        self.ancestor = None
+        self.pending = []
+        self.jobs = []
+        self.transactions = []
+        self.rechecks = []
+        self.remote = []
+        self.rollbacks = 0
+        self.original_job = True
+        self.get_conn = pg_pool.get_conn
+        monkeypatch.setattr(pg_pool, "_DB_POOL", None)
+        monkeypatch.setattr(pg_pool, "_db_cfg", lambda: {})
+        monkeypatch.setattr(pg_pool.psycopg2, "connect", lambda: AdmissionConnection(self))
+        monkeypatch.setattr(pg_pool, "_reset_checkout_session", lambda conn: None)
+        monkeypatch.setattr(pg_pool, "_apply_statement_timeout", lambda conn: None)
+        monkeypatch.setattr(dispatch, "get_conn", self.checkout)
+        monkeypatch.setattr(pg_pool, "get_conn", self.checkout)
+
+    def checkout(self, **kwargs):
+        if kwargs:
+            assert kwargs == {"autocommit": False, "manage_transaction": True}
+            self.transactions.append(kwargs)
+        return self.get_conn(**kwargs)
+
+
+class AdmissionConnection:
+    def __init__(self, store):
+        self.store = store
+        self.held = self.closed = False
+        self.dispatch = self.job = None
+
+    def get_transaction_status(self):
+        return 0
+
+    def cursor(self, **kwargs):
+        from contextlib import nullcontext
+
+        return nullcontext(self)
+
+    def close(self):
+        assert not self.held
+        self.closed = True
+
+    def commit(self):
+        assert self.held and not self.autocommit and not self.closed
+        if self.store.fail_first:
+            self.store.fail_first = False
+            raise RuntimeError("commit interrupted")
+        assert self.dispatch
+        self.store.pending.append(self.dispatch)
+        if self.job:
+            self.store.jobs.append(self.job)
+        self.held = False
+        self.store.lock.release()
+
+    def rollback(self):
+        self.store.rollbacks += 1
+        self.dispatch = self.job = None
+        if self.held:
+            self.held = False
+            self.store.lock.release()
+
+    def fetchone(self):
+        return self.row
+
+    def execute(self, sql, args):
+        assert not self.closed
+        db = self.store
+        source = db.source
+        self.row = None
+        if "pg_advisory_xact_lock" in sql:
+            assert not self.autocommit and args == ("official-compute:node",)
+            if db.barrier:
+                db.barrier.wait(timeout=5)
+            assert db.lock.acquire(timeout=5)
+            self.held = True
+        elif "ORDER BY created_at" in sql:
+            assert self.autocommit or self.held
+            assert "status = 'failed'" in sql and "monthly_binding,binding_digest" in sql
+            assert "IS NOT DISTINCT FROM" in sql and "@>" in sql and "<@" in sql
+            node, retry, excluded, binding, version, names, same = args
+            assert names == same and retry == excluded
+            if db.pending:
+                self.row = db.pending[0]
+                return
+            for row in (source, db.ancestor):
+                if not row:
+                    continue
+                prior = row["config"]["payload"]
+                if (row["node_id"] == node and row["task_id"] != excluded
+                        and prior["monthly_binding"]["binding_digest"] == binding
+                        and prior.get("cache_generation") == version
+                        and set(prior["factor_names"]) == set(json.loads(names))):
+                    self.row = row
+                    return
+        elif "FOR UPDATE" in sql:
+            assert self.held and not self.autocommit
+            if "ingestion_jobs" in sql:
+                assert args == ("worker", "dispatch", "a" * 64)
+                db.rechecks.append("job")
+                if db.original_job:
+                    self.row = {"job_id": "worker"}
+            else:
+                db.rechecks.append("source")
+                assert "status = 'failed'" in sql and "config =" in sql
+                if (source["status"] == "failed" and args[:3] == (source["task_id"], "node", "286")
+                        and json.loads(args[3]) == source["config"]):
+                    self.row = source
+        elif "INSERT INTO market.ingestion_jobs" in sql:
+            assert self.held and not self.autocommit
+            self.job = args
+        elif "INSERT INTO infra.dispatch_tasks" in sql:
+            assert self.held and not self.autocommit
+            self.row = self.dispatch = dict(task_id=args[0], status="pending", remote_task_id=None,
+                                            config=json.loads(args[4]))
+        else:
+            assert "UPDATE infra.compute_nodes" in sql and self.autocommit
+
+
+@pytest.fixture
+def admission(incident, monkeypatch):
+    from backend.services import dispatch_service as dispatch
+    from backend.services.quantevolver import monthly_factor_plan as monthly
+
+    root, state, original, task, client = incident
+    original["status"] = "failed"
+    prior = task["payload"]
+    binding = prior["monthly_binding"]["dataset_binding"]
+    original["config"]["dataset_binding"] = binding
+    db = AdmissionStore(monkeypatch, original)
+    service = dispatch.DispatchService()
+    monkeypatch.setattr(service, "get_node", lambda _: {"node_id": "node", "api_base_url": "isolated"})
+    monkeypatch.setattr(service, "get_task", lambda _: original)
+    for method in ("_add_event", "_update_task_fields", "_start_collector", "publish_task_observation"):
+        monkeypatch.setattr(service, method, Mock())
+    monkeypatch.setattr(dispatch, "ComputeNodeClient", lambda url: client)
+    monkeypatch.setattr(dispatch, "_freeze_dispatch_dataset_binding", lambda **kwargs: binding)
+    monkeypatch.setattr(dispatch, "require_frozen_dataset_task_binding", lambda value, **kwargs: value)
+    monkeypatch.setattr(dispatch, "frozen_dataset_environment", lambda value: {
+        "QE_QLIB_DATA_PATH": "/q", "RDAGENT_FACTOR_DATA_WSL": "/f"})
+    monkeypatch.setattr(monthly, "verify_worker", lambda payload: None)
+
+    async def create(request):
+        # The call boundary must see its own durable row, never a tentative insert.
+        assert any(row["config"]["payload"]["task_id"] == request["payload"]["task_id"] for row in db.pending)
+        db.remote.append(request["payload"])
+        return {"task": {"id": 287}}
+
+    client.create_task = AsyncMock(side_effect=create)
+
+    def submit(worker, retry):
+        payload = dict(prior, task_id=worker, resumed_from_task_id="dispatch" if retry else None)
+        return asyncio.run(service.create_and_submit_task(dict(
+            task_name="fixture", task_type="official_factor_full_compute", node_id="node",
+            dataset_binding=binding, payload=payload)))
+
+    return db, service, submit
+
+
+@pytest.mark.parametrize("entry", ["ordinary", "schedule", "force", "retry-failed"])
+@pytest.mark.parametrize("native", ["running", "unknown", "fail"])
+def test_unresolved_full_batch_all_entrypoints(admission, incident, monkeypatch, entry, native):
+    from backend.routers import quantevolver as route
+    from backend.services.quantevolver import factor_compute_preflight as checks
+    from backend.services.quantevolver import factor_metrics_scheduler as scheduler
+    from backend.services.quantevolver import official_factor_full_compute_dispatch_service as full
+
+    root, state, original, task, client = incident
+    db, service, submit = admission
+    prior = task["payload"]
+    task["status"] = native
+    if native == "unknown":
+        client.get_scheduler_task.return_value = {"task": None}
+    if native == "fail":
+        # An API-only fail without the matching disk transition is insufficient.
+        task["updated_at"] = "2026-12-28T15:00:00+08:00"
+    bound = dict(prior, start_date="2026-01-01", backtest_end="2026-01-02", end_date="2026-01-02",
+                 factor_data_dir="/f", qlib_bin_path="/q", universe_key="formal")
+    if entry == "retry-failed":
+        monkeypatch.setattr(route, "_load_factor_cache_dispatch_task_detail", lambda *args, **kw: dict(
+            status="failed", node_id="node", remote_task_id="286", dispatch_payload=bound))
+        monkeypatch.setattr(route, "_retry_factor_names_from_terminal_task", lambda detail: ([], "unavailable"))
+        eligible = MagicMock()
+        eligible.__enter__.return_value.cursor.return_value.__enter__.return_value.fetchall.return_value = [
+            (name,) for name in prior["factor_names"]]
+        monkeypatch.setattr(route, "get_conn", lambda: eligible)
+        monkeypatch.setattr(full, "DispatchService", lambda: service)
+        with pytest.raises(route.HTTPException) as error:
+            route.factor_cache_retry_failed("dispatch", route.FactorCacheRetryFailedRequest(workers=1))
+        assert error.value.status_code == 409 and "dispatch" in error.value.detail
+        client.get_scheduler_task.assert_awaited_once_with("286")
+    else:
+        monkeypatch.setattr(checks, "current_plan", lambda options: prior["monthly_binding"])
+        catalog = [dict(id=i, factor_name=name, code_text_hash=str(i), is_available=True)
+                   for i, name in enumerate(prior["factor_names"])]
+        monkeypatch.setattr(checks.FactorEligibilityService, "list_eligible_factors", lambda *a, **kw: catalog)
+        monkeypatch.setattr(scheduler, "get_conn", lambda: pytest.fail("no separate job insert"))
+        if entry == "schedule":
+            instance = scheduler.FactorMetricsScheduler()
+            instance._dispatch_service = service
+            result = instance._scheduled_run("schedule-1", "factor_metrics_compute", {})
+        else:
+            result = full.OfficialFactorFullComputeDispatchService(service).submit(
+                factor_names=None, factor_data_dir=None, node_id="node", force=entry == "force")
+        assert result["status"] == "busy" and result["task_id"] == "dispatch"
+        assert not result["ok"] and len(result["pending"]) == 606
+        client.get_scheduler_task.assert_not_awaited()
+        # A stale controller preflight cannot bypass the transactional second check.
+        with pytest.raises(checks.ComputeConflict, match="dispatch"):
+            submit("ordinary", False)
+    assert not db.pending and not db.jobs and not db.remote
+    client.create_task.assert_not_awaited()
+    assert list(root.parent.parent.iterdir()) == [root.parent]
+    assert not (root.parent / "recovery.json").exists()
+
+
+@pytest.mark.parametrize("mode", ["retry_retry", "ordinary_retry", "rollback"])
+def test_transactional_submission_race(admission, incident, mode):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from uuid import UUID
+    from backend.services.quantevolver.factor_compute_preflight import ComputeConflict
+
+    root, state, original, task, client = incident
+    db, service, submit = admission
+    asyncio.run(recovery.reconcile_orphan(client, original, state, recovery.runtime_manifest))
+    db.barrier = Barrier(2)
+    db.fail_first = mode == "rollback"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(submit, "A", True), pool.submit(submit, "B", mode != "ordinary_retry")]
+    winners = [future.result() for future in attempts if not future.exception()]
+    errors = [future.exception() for future in attempts if future.exception()]
+    assert len(db.transactions) == 2 and len(winners) == len(errors) == 1
+    assert isinstance(errors[0], RuntimeError if mode == "rollback" else ComputeConflict)
+    if mode == "rollback":
+        assert str(errors[0]) == "commit interrupted"
+    assert db.rollbacks == 1 and not db.lock.locked()
+    assert len(db.pending) == len(db.remote) == 1
+    assert db.rechecks == ["job", "source"] * (2 if mode == "rollback" else 1)
+    assert winners[0]["task_id"] == db.pending[0]["task_id"]
+    assert winners[0]["remote_task_id"] == "287"
+    assert db.remote[0]["zero_base"]["version"] == root.parent.name
+    assert recovery.claim(db.remote[0]) == (root, None)
+    receipt = json.loads((root.parent / "recovery.json").read_bytes())
+    assert receipt["calc_batch_id"] == str(UUID(root.parent.name))
+    assert receipt["worker"] == "worker" and receipt["attempt"] == db.remote[0]["task_id"]
+    assert len(list(root.parent.parent.iterdir())) == 1
+    client.create_task.assert_awaited_once()
+
+
+def test_unpublished_workspace_fences_worker_without_dispatch_row(admission, incident, monkeypatch):
+    from backend.services.quantevolver import factor_compute_preflight as checks
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    db, service, submit = admission
+    root, _, _, task, _ = incident
+    db.source = None
+    prior = task["payload"]
+    monkeypatch.setattr(batch, "assert_wsl_runtime", lambda _: None)
+    monkeypatch.setenv("AISTOCK_DATASET_BINDING_SHA256", "a" * 64)
+    with pytest.raises(checks.ComputeConflict, match="unpublished"):
+        submit("ordinary", False)
+    with pytest.raises(checks.ComputeConflict, match="unpublished"):
+        batch.OfficialFactorBatchComputeService().compute(dict(
+            prior, task_id="ordinary", force=True, factor_names=prior["factor_names"][::-1]))
+    assert not db.pending and not db.remote and list(root.parent.parent.iterdir()) == [root.parent]
+
+
+def test_other_binding_and_delta_are_independent(admission, incident):
+    from backend.services.quantevolver import factor_compute_preflight as checks
+
+    _, _, _, task, _ = incident
+    prior = task["payload"]
+    rotated = dict(prior["monthly_binding"], binding_digest="c" * 64)
+    assert checks.active_compute(rotated, dict(prior, monthly_binding=rotated)) is None
+    delta = dict(prior, factor_names=["f0"], definitions={"0": prior["definitions"]["0"]})
+    assert checks.active_compute(prior["monthly_binding"], delta) is None
+
+
+def test_schedule_delta_commits_job_and_dispatch_together(admission, incident, monkeypatch):
+    from backend.services.quantevolver import factor_compute_preflight as checks
+    from backend.services.quantevolver import factor_metrics_scheduler as scheduler
+
+    db, service, _ = admission
+    prior = incident[3]["payload"]
+    monkeypatch.setattr(checks, "current_plan", lambda options: prior["monthly_binding"])
+    monkeypatch.setattr(checks.FactorEligibilityService, "list_eligible_factors", lambda *a, **kw: [
+        dict(id=0, factor_name="f0", code_text_hash="0", is_available=True)])
+    instance = scheduler.FactorMetricsScheduler()
+    instance._dispatch_service = service
+    instance._executor = Mock()
+    instance._tracker = Mock()
+    instance._update_job_status = Mock()
+    monkeypatch.setattr(scheduler, "get_conn", lambda: pytest.fail("separate job transaction"))
+    options = {"node_id": "node", "factor_names": ["f0"]}
+    db.fail_first = True
+    with pytest.raises(RuntimeError, match="commit interrupted"):
+        instance.submit_job(None, "factor_metrics_compute", options)
+    assert db.rollbacks == 1 and not db.jobs and not db.pending and not db.remote and not db.lock.locked()
+    service.publish_task_observation.assert_not_called()
+    result = instance.submit_job(None, "factor_metrics_compute", options)
+    assert result["ok"] and len(db.jobs) == len(db.pending) == len(db.remote) == 1
+    assert db.jobs[0][0] == db.remote[0]["task_id"] == result["job_id"]
+    assert json.loads(db.jobs[0][2])["dispatch_task_id"] == db.pending[0]["task_id"]
+    assert db.remote[0]["factor_names"] == ["f0"]
+
+
+def test_indexed_subset_still_retries_after_earlier_same_subset_failure(admission, incident, monkeypatch):
+    from backend.services.quantevolver import factor_compute_preflight as checks
+
+    db, service, _ = admission
+    root, _, original, native, client = incident
+    prior = native["payload"]
+    # This indexed attempt and its ancestor are unrelated to the unindexed incident.
+    monkeypatch.setitem(recovery.INCIDENT, "dispatch", "other-dispatch")
+    monkeypatch.setitem(recovery.INCIDENT, "worker", "other-worker")
+    monkeypatch.setitem(recovery.INCIDENT, "binding", "b" * 64)
+    prior["factor_names"] = ["f0"]
+    native["status"] = "fail"
+    marker = checks.attempt_path(prior["monthly_binding"], "worker")
+    checks.write_index(marker, dict(task_id="worker", base=None, version=root.parent.name, failed={"f0": {}}))
+    (root / "_meta.json").write_text("{}")
+    # The failed ancestor is returned only if the failed-batch predicate is enabled.
+    db.ancestor = dict(original, task_id="ancestor")
+    payload = dict(prior, task_id="new-subset", resumed_from_task_id="dispatch")
+    result = asyncio.run(service.create_and_submit_task(dict(
+        task_name="fixture", task_type="official_factor_full_compute", node_id="node",
+        dataset_binding=prior["monthly_binding"]["dataset_binding"], payload=payload)))
+    assert result["remote_task_id"] == "287" and len(db.pending) == len(db.remote) == 1
+    assert db.remote[0]["resume_attempt_id"] == "worker" and "zero_base" not in db.remote[0]
+    client.get_scheduler_results.assert_not_awaited()

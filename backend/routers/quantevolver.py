@@ -4539,9 +4539,18 @@ def factor_cache_retry_failed(task_id: str, req: FactorCacheRetryFailedRequest):
     if str(task_detail.get("status") or "").lower() != "failed":
         raise HTTPException(409, "only terminal failed official factor compute tasks can be retried")
     retry_names, recovery_source = _retry_factor_names_from_terminal_task(task_detail)
+    payload = _json_mapping(task_detail.get("dispatch_payload"))
+    if not retry_names and payload.get("monthly_binding") and task_detail.get("remote_task_id"):
+        from ..services.quantevolver.factor_zero_base import inspect_empty
+
+        try:
+            inspect_empty(payload, payload["task_id"])
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise HTTPException(409, "failed dispatch lacks verified empty staging") from exc
+        retry_names = list(payload["factor_names"])
+        recovery_source = "verified_zero_base"
     if not retry_names:
         raise HTTPException(409, "failed task has no persisted retry_factor_names; manual factor selection is required")
-    payload = _json_mapping(task_detail.get("dispatch_payload"))
     start_date = str(payload.get("window_train_start") or payload.get("start_date") or "").strip()
     end_date = str(payload.get("window_backtest_end") or payload.get("end_date") or "").strip()
     factor_data_dir = str(payload.get("factor_data_dir") or "").strip()
@@ -4580,24 +4589,27 @@ def factor_cache_retry_failed(task_id: str, req: FactorCacheRetryFailedRequest):
 
     worker_task_id = f"official_factor_retry_{int(time.time() * 1000)}_{os.getpid()}"
     timeout_per_factor = int(req.timeout_per_factor or payload.get("timeout_per_factor") or 1800)
-    dispatch_result = OfficialFactorFullComputeDispatchService().submit(
-        factor_names=retry_names,
-        factor_data_dir=factor_data_dir,
-        start_date=start_date,
-        end_date=end_date,
-        include_disabled=include_disabled,
-        batch_size=max(1, min(int(req.workers) * 4, 32)),
-        workers=int(req.workers),
-        timeout_per_factor=timeout_per_factor,
-        force=False,
-        qlib_bin_path=str(qlib_bin_path) if qlib_bin_path else None,
-        node_id=str(task_detail.get("node_id") or "") or None,
-        task_id=worker_task_id,
-        resumed_from_task_id=task_id,
-        resume_payload=payload,
-        dataset_profile_path=payload.get("dataset_profile_path"),
-        expected_profile_sha256=payload.get("dataset_profile_sha256"),
-    )
+    try:
+        dispatch_result = OfficialFactorFullComputeDispatchService().submit(
+            factor_names=retry_names,
+            factor_data_dir=factor_data_dir,
+            start_date=start_date,
+            end_date=end_date,
+            include_disabled=include_disabled,
+            batch_size=max(1, min(int(req.workers) * 4, 32)),
+            workers=int(req.workers),
+            timeout_per_factor=timeout_per_factor,
+            force=False,
+            qlib_bin_path=str(qlib_bin_path) if qlib_bin_path else None,
+            node_id=str(task_detail.get("node_id") or "") or None,
+            task_id=worker_task_id,
+            resumed_from_task_id=task_id,
+            resume_payload=payload,
+            dataset_profile_path=payload.get("dataset_profile_path"),
+            expected_profile_sha256=payload.get("dataset_profile_sha256"),
+        )
+    except ValueError as exc:
+        raise HTTPException(409, f"retry {task_id} rejected: {exc}") from exc
     dispatch_task_id = str(dispatch_result.get("dispatch_task_id") or dispatch_result.get("task_id") or worker_task_id)
     _active_cache_tasks[dispatch_task_id] = {
         "task_id": dispatch_task_id,

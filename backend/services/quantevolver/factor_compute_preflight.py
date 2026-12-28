@@ -52,20 +52,130 @@ def build_official_cache_preflight(
     }
 
 
-def active_compute(plan):
+class ComputeConflict(ValueError):
+    def __init__(self, conflict):
+        self.conflict = conflict
+        super().__init__(f"active or unresolved official compute {conflict['task_id']} "
+                         f"({conflict['job_status']})")
+
+
+def _submission_conflict(cur, node, payload):
+    # Do not infer native death from a failed controller row. Checking both
+    # containments makes force/order changes irrelevant without blocking deltas.
+    plan = payload.get("monthly_binding") or {}
+    roster = json.dumps(payload.get("factor_names") or [])
+    retry = payload.get("resumed_from_task_id")
+    # Indexed retries have already proved the native failure and are re-locked
+    # against that exact source below. Older failed subset ancestors may repeat.
+    indexed = bool(retry and not payload.get("zero_base"))
+    cur.execute("""
+        SELECT task_id, status, remote_task_id FROM infra.dispatch_tasks
+        WHERE node_id = %s AND task_type = 'official_factor_full_compute'
+          AND (status IN ('pending', 'queued', 'running', 'paused')
+               OR (config -> 'payload' ->> 'resumed_from_task_id' = %s
+                   AND config -> 'payload' -> 'zero_base' IS NOT NULL)
+               OR (status = 'failed' AND task_id IS DISTINCT FROM %s
+                   AND config #>> '{payload,monthly_binding,binding_digest}' = %s
+                   AND config #>> '{payload,cache_generation}' IS NOT DISTINCT FROM %s
+                   AND config #> '{payload,factor_names}' @> %s::jsonb
+                   AND config #> '{payload,factor_names}' <@ %s::jsonb))
+        ORDER BY created_at DESC LIMIT 1
+    """, (node, retry, retry, None if indexed else plan.get("binding_digest"),
+          payload.get("cache_generation"), roster, roster))
+    row = cur.fetchone()
+    if row:
+        return dict(status="busy", task_id=str(row["task_id"]), job_status=row["status"],
+                    remote_task_id=row["remote_task_id"])
+    if indexed:
+        marker = attempt_path(plan, payload["resume_attempt_id"])
+        attempt = json.loads(marker.read_bytes())
+        if attempt.get("publish_only"):
+            # A CAS winner may only need publication readback, with a changed current pointer.
+            return None
+    if plan and not payload.get("zero_base"):
+        return staging_conflict(payload)
+    return None
+
+
+def staging_conflict(payload):
+    """Independent worker fence, including pre-contract unindexed incident staging."""
+    from .factor_zero_base import INCIDENT, frozen
+    from .monthly_factor_plan import digest
+
+    plan = payload["monthly_binding"]
+    version = payload.get("cache_generation")
+    current = published_root(plan)
+    if version != (current.parent.name if current else None):
+        raise ValueError("official compute base changed, refresh delta")
+    base = generation_root(plan)
+    if not base.exists():
+        return None
+    roster = digest(sorted(payload["factor_names"]))
+    for folder in base.iterdir():
+        if (plan["binding_digest"] == INCIDENT["binding"] and folder.name == INCIDENT["version"]
+                and version is None and roster == INCIDENT["roster"]):
+            return dict(status="busy", task_id=INCIDENT["dispatch"], job_status="unpublished",
+                        generation=folder.name, worker_task_id=INCIDENT["worker"])
+        if not folder.is_dir() or (folder / "published.json").is_file():
+            continue
+        origin = folder / "base.json"
+        if not origin.is_file() or json.loads(origin.read_bytes()) != version:
+            continue
+        for path in (folder / "factor_values/checkpoints").glob("*.progress.json"):
+            receipt = json.loads(path.read_bytes())
+            worker = receipt["task_id"]
+            if attempt_path(plan, worker).is_file():
+                continue
+            fingerprint = receipt.get("frozen_batch")
+            if (receipt.get("roster_digest") == roster
+                    or (fingerprint and len(payload["definitions"]) == len(payload["factor_names"])
+                        and fingerprint == frozen(payload))):
+                return dict(status="busy", task_id=worker, job_status="unpublished",
+                            generation=folder.name, worker_task_id=worker)
+    return None
+
+
+def lock_compute_submission(cur, node, payload, source=None):
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("official-compute:" + str(node),))
+    conflict = _submission_conflict(cur, node, payload)
+    if conflict:
+        raise ComputeConflict(conflict)
+    if payload.get("zero_base"):
+        from .factor_zero_base import INCIDENT, inspect_empty
+
+        if payload["zero_base"]["worker"] == INCIDENT["worker"]:
+            cur.execute("""
+                SELECT job_id FROM market.ingestion_jobs
+                WHERE job_id = %s AND status = 'failed' AND finished_at IS NOT NULL
+                  AND summary ->> 'dispatch_task_id' = %s
+                  AND summary ->> 'binding_digest' = %s
+                FOR UPDATE
+            """, (INCIDENT["worker"], INCIDENT["dispatch"], INCIDENT["binding"]))
+            if not cur.fetchone():
+                raise ValueError("original business job has not reconciled")
+        if inspect_empty(payload, payload["resume_attempt_id"])[1] != payload["zero_base"]:
+            raise ValueError("empty attempt changed during admission")
+    if payload.get("resumed_from_task_id"):
+        if not source or str(source["task_id"]) != str(payload["resumed_from_task_id"]):
+            raise ValueError("unverified retry source")
+        config = source["config"]
+        cur.execute("""
+            SELECT task_id FROM infra.dispatch_tasks
+            WHERE task_id = %s AND node_id = %s AND remote_task_id = %s
+              AND task_type = 'official_factor_full_compute' AND status = 'failed'
+              AND config = %s::jsonb FOR UPDATE
+        """, (source["task_id"], node, source["remote_task_id"],
+              config if isinstance(config, str) else json.dumps(config)))
+        if not cur.fetchone():
+            raise ValueError("original failed dispatch changed during admission")
+
+
+def active_compute(plan, payload=None):
+    from psycopg2.extras import RealDictCursor
     from ...db.pg_pool import get_conn
 
-    with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("""
-            SELECT task_id, status FROM infra.dispatch_tasks
-            WHERE task_type = 'official_factor_full_compute'
-              AND status IN ('queued', 'running', 'paused')
-              AND node_id = %s ORDER BY created_at DESC LIMIT 1
-        """, (plan["dataset_binding"]["node_id"],))
-        row = cur.fetchone()
-    if row:
-        return dict(status="busy", task_id=str(row[0]), job_status=row[1])
-    return None
+    with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        return _submission_conflict(cur, plan["dataset_binding"]["node_id"], payload or {})
 
 
 def generation_root(plan):
@@ -257,8 +367,11 @@ def publish_generation(plan, root, previous):
 def value_checksum(root, name):
     import hashlib
 
+    digest = hashlib.sha256()
     with (root / "single" / f"{name}.parquet").open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def metric_path(root, name):
