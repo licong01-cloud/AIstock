@@ -268,6 +268,8 @@ DIRECT_BACKEND_PLAN_KEYS_BY_FILE = {
     "backend/tests/test_factor_metrics_h20_contract.py": ("qe_read_backend",),
     "backend/services/quantevolver/monthly_factor_plan.py": ("qlib_data_backend",),
     "backend/tests/test_monthly_factor_plan.py": ("qlib_data_backend",),
+    "backend/tests/test_correlation_chunks.py": ("qlib_data_backend",),
+    "backend/services/quantevolver/correlation_chunks.py": ("qlib_data_backend",),
     "backend/infra/deepseek_config.py": ("platform_api_backend",),
     "backend/infra/deepseek_client.py": ("platform_api_backend",),
     "deepseek_client.py": ("platform_api_backend",),

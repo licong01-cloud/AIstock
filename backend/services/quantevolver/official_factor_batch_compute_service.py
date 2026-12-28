@@ -211,6 +211,42 @@ class OfficialFactorBatchComputeService:
             return self._cache_root / "_meta.json"
         return OFFICIAL_FACTOR_CACHE_META_PATH
 
+    def _recover_metric_publication(self, config, resume):
+        from .factor_compute_preflight import (
+            attempt_path, generation_root, inspect_generation, publish_generation, published_root,
+            valid_metrics, write_index,
+        )
+        from .monthly_factor_plan import preview
+
+        plan = self._monthly
+        attempt = json.loads(attempt_path(plan, resume).read_text(encoding="utf-8"))
+        if not attempt.get("publish_only"):
+            return None
+        names = sorted(config["factor_names"])
+        if attempt["failed"] or names != attempt["publish_only"]:
+            raise ValueError("publication retry differs from completed attempt")
+        root = generation_root(plan) / uuid.UUID(attempt["version"]).hex / "factor_values"
+        current = published_root(plan)
+        if current != root and attempt["base"] != (current.parent.name if current else None):
+            raise ValueError("retry base changed")
+        delta = inspect_generation(plan, root=root)
+        meta = json.loads((root / "_meta.json").read_text(encoding="utf-8"))
+        if (meta.get("frozen_identity") != preview(plan) or meta.get("snapshot_status") != "complete"
+                or delta["pending"] or not delta["ready"]
+                or any(delta["definitions"][key]["digest"] != item["digest"]
+                       for key, item in config["definitions"].items())
+                or any(not valid_metrics(root, name, meta["factors"][name], verify_file=True) for name in names)):
+            raise ValueError("publication retry metric readback failed")
+        task = config["task_id"]
+        if current != root:
+            write_index(attempt_path(plan, task), dict(attempt, task_id=task))
+            publish_generation(plan, root, current)
+        return dict(preview(plan), success=True, status="success", task_id=task,
+                    cache_root=str(root), cache_generation=root.parent.name,
+                    published_generation=root.parent.name, requested_factors=names,
+                    retry_factor_names=[], success_count=len(names), fail_count=0,
+                    total_metrics_inserted=0, recovery="publication_readback_only")
+
     def compute(self, config: BatchComputeConfig | dict[str, Any]) -> dict[str, Any]:
         from .factor_compute_preflight import publish_generation, stage_generation
         from .monthly_factor_plan import preview, verify_worker
@@ -232,6 +268,10 @@ class OfficialFactorBatchComputeService:
                 resume = config.get("resume_attempt_id")
                 if not resume:
                     raise ValueError("monthly retry lacks the failed worker attempt key")
+            if resume:
+                recovered = self._recover_metric_publication(config, resume)
+                if recovered:
+                    return recovered
             self._generation_dir, previous = stage_generation(self._monthly, resume)
             config = {**config, "universe_key": OFFICIAL_FACTOR_UNIVERSE_KEY}
         elif isinstance(config, dict) and config.get("dataset_profile_path"):
@@ -771,6 +811,12 @@ class OfficialFactorBatchComputeService:
         )
         if self._monthly:
             if overall_success and snapshot_promotion["status"] == "promoted":
+                from .factor_compute_preflight import attempt_path, write_index
+
+                marker = attempt_path(self._monthly, task_id)
+                attempt = json.loads(marker.read_text(encoding="utf-8"))
+                attempt["publish_only"] = sorted(requested)
+                write_index(marker, attempt)
                 try:
                     publish_generation(self._monthly, self._cache_root, previous)
                 except (OSError, ValueError) as exc:

@@ -3619,6 +3619,10 @@ def _run_correlation_compute(factor_names: list, as_of_date: str = None, job_id:
 
 
 class CorrelationComputeRequest(BaseModel):
+    compute_device: str | None = None
+    gpu: int | None = None
+    GPU: int | None = None
+    allow_gpu: bool | None = None
     model_config = {"extra": "forbid"}
 
     binding_digest: Optional[str] = None

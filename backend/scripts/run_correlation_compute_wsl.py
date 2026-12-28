@@ -43,6 +43,9 @@ def main() -> int:
 
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
 
+        from backend.services.quantevolver.correlation_chunks import device_route
+        payload.update(device_route(payload))
+
         def _event_emitter(event: dict) -> None:
             _emit(event)
 

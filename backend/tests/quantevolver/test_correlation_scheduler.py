@@ -44,6 +44,9 @@ def test_submit_uses_schema_valid_job_type_and_keeps_dataset_identity(monkeypatc
     assert summary["dataset"] == "correlation_full"
     dispatch_request = dispatch.create_and_submit_task.await_args.args[0]
     assert dispatch_request["task_type"] == "correlation_compute"
+    assert dispatch_request["payload"]["compute_device"] == "cpu"
+    assert dispatch_request["payload"]["gpu"] == 0
+    assert dispatch_request["payload"]["allow_gpu"] is False
     assert dispatch_request["payload"]["factor_names"] == ["factor_a", "factor_b"]
     assert dispatch_request["payload"]["as_of_date"] == dispatch_request["payload"]["data_date"] == "2024-03-28"
     assert dispatch_request["dataset_binding"] == dispatch_request["payload"]["monthly_binding"]["dataset_binding"]

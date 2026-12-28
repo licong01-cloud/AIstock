@@ -303,7 +303,17 @@ class CorrelationEngine:
         min_days: int = 126,
         winsorize_quantile: float = 0.05,
         hdf5_dir: Optional[str] = None,
+        compute_device: Optional[str] = None,
+        gpu=None,
+        GPU=None,
+        allow_gpu=None,
     ):
+        from .correlation_chunks import device_route
+
+        self.compute_device = None
+        options = dict(compute_device=compute_device, gpu=gpu, GPU=GPU, allow_gpu=allow_gpu)
+        if any(value is not None for value in options.values()):
+            self.compute_device = device_route({k: v for k, v in options.items() if v is not None})["compute_device"]
         self._loader = loader
         self._window = window
         self._half_life = half_life
@@ -327,6 +337,8 @@ class CorrelationEngine:
         expected_universe_rule_version: Optional[str] = None,
         expected_universe_fingerprint_sha256: Optional[str] = None,
         expected_index_policy: Optional[str] = None,
+        checkpoint_root=None,
+        frozen_identity=None,
     ) -> CorrelationResult:
         """计算截至 as_of_date 的完整 K×K 相关性矩阵。
 
@@ -420,6 +432,14 @@ class CorrelationEngine:
         stocks_per_day = []
         total_days = len(window_dates)
 
+        chunks = None
+        if checkpoint_root is not None:
+            from .correlation_chunks import DailyChunks
+
+            if not frozen_identity or self.compute_device is None:
+                raise ValueError("checkpoint requires frozen inputs and device")
+            chunks = DailyChunks(checkpoint_root, frozen_identity, factor_names, window_dates, self)
+
         for day_idx, date_str in enumerate(window_dates):
             # 协作式取消检查
             if stop_event is not None and stop_event.is_set():
@@ -439,10 +459,10 @@ class CorrelationEngine:
                 continue
 
             # Winsorize 预处理
-            section_w = self._winsorize_cross_section(section)
-
-            # 5-GEMM Spearman 相关矩阵
-            corr_mat = self._cross_sectional_spearman_gemm(section_w)
+            if chunks is not None:
+                corr_mat = chunks.block(day_idx, section, self)
+            else:
+                corr_mat = self._cross_sectional_spearman_gemm(self._winsorize_cross_section(section))
             if corr_mat is not None:
                 daily_corrs.append(corr_mat)
                 valid_dates.append(date_str)
@@ -479,6 +499,9 @@ class CorrelationEngine:
             },
         )
         # 修正 metadata 中的 high_corr 计数
+        if chunks is not None:
+            result.metadata.update(chunk_identity=chunks.key, recomputed_chunk_count=chunks.computed,
+                                   compute_device=self.compute_device)
         result.metadata["num_high_corr_07"] = len(result.get_high_corr_pairs(0.7))
         result.metadata["num_high_corr_05"] = len(result.get_high_corr_pairs(0.5))
 
@@ -872,7 +895,9 @@ class CorrelationEngine:
         M = (~nan_mask).astype(np.float64)
         X = np.where(nan_mask, 0.0, R)
 
-        torch_module = _resolve_gpu_backend()
+        torch_module = None if self.compute_device == "cpu" else _resolve_gpu_backend()
+        if self.compute_device == "cuda" and torch_module is None:
+            raise RuntimeError("requested CUDA correlation backend unavailable")
         if torch_module is not None:
             sub_mat = self._gemm_pearson_gpu(X, M, torch_module=torch_module)
         else:

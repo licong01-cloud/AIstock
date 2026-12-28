@@ -8,6 +8,7 @@ QE experiment orchestration change.
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
 from contextlib import closing
 import logging
@@ -418,6 +419,8 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
         raise ValueError("correlation request differs from frozen dispatch")
     if os.environ.get("AISTOCK_DATASET_BINDING_SHA256") != payload["monthly_binding"]["dataset_binding"]["binding_sha256"]:
         raise ValueError("worker environment differs from dispatch")
+    from .correlation_chunks import device_route
+    route = device_route(payload)
     mask = verify_worker(payload)
     plan = payload["monthly_binding"]
     version = UUID(payload["cache_generation"]).hex
@@ -439,6 +442,12 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
     universe_metadata = mask.metadata(start_date=plan["start_date"], end_date=plan["backtest_end"])
     universe_metadata.update(binding_digest=plan["binding_digest"], cache_generation=version,
                              catalog_digest=payload["catalog_digest"], matrix_batch=str(UUID(str(job_id))))
+    universe_metadata.update(route)
+    universe_metadata.update(preview(plan))
+    sealed = recover_matrix(cache_root, universe_metadata, factor_names)
+    if sealed:
+        _update_job_status(job_id, "success")
+        return {**preview(plan), **sealed}
     outcome = _compute_verified_matrix(
         factor_names, as_of_date, job_id, data_date, plan, cache_root, universe_metadata,
     )
@@ -448,11 +457,14 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
 
 def require_complete_matrix(result, requested, records, validation):
     count = len(requested)
-    if (count < 2 or len(set(requested)) != count or set(result.factor_names) != set(requested)
+    if (count < 2 or len(set(requested)) != count or len(result.factor_names) != count
+            or set(result.factor_names) != set(requested)
             or result.matrix.shape != (count, count)
             or validation["gate_status"] != "passed"
             or len(records) != count * (count - 1) // 2
-            or not np.isfinite(result.matrix).all()):
+            or not np.isfinite(result.matrix).all()
+            or not np.allclose(result.matrix, result.matrix.T, rtol=0, atol=1e-12)
+            or not np.array_equal(result.matrix.diagonal(), np.ones(count))):
         raise ValueError("partial matrix cannot be published")
 
 
@@ -674,7 +686,8 @@ def _compute_verified_matrix(factor_names, as_of_date, job_id, data_date, plan, 
             _correlation_progress.advance(phase="matrix_compute", phase_label="计算相关性矩阵", done=0, total=1)
             loader = FactorValueLoader(source="single", pipeline_dir=str(cache_root))
             job_key = UUID(str(job_id)).hex
-            engine = CorrelationEngine(loader, hdf5_dir=str(cache_root / "matrices" / job_key))
+            engine = CorrelationEngine(loader, hdf5_dir=str(cache_root / "matrices" / job_key),
+                                       compute_device=universe_metadata.get("compute_device", "cpu"))
             phase2_t0 = time.time()
 
             # 超时保护: 仅保护阶段2矩阵计算（GEMM 应在 2 分钟内完成，30 分钟兜底）
@@ -698,6 +711,8 @@ def _compute_verified_matrix(factor_names, as_of_date, job_id, data_date, plan, 
                 matrix_factors,
                 as_of_date=as_of_date,
                 save_hdf5=False,
+                checkpoint_root=cache_root,
+                frozen_identity={k: v for k, v in universe_metadata.items() if k != "matrix_batch"},
                 on_progress=_matrix_progress,
                 stop_event=_stop_event,
                 expected_as_of_date=_aod_value,
@@ -770,7 +785,8 @@ def _compute_verified_matrix(factor_names, as_of_date, job_id, data_date, plan, 
                                    cache_generation=universe_metadata["cache_generation"],
                                    catalog_digest=universe_metadata["catalog_digest"],
                                    matrix_batch=universe_metadata["matrix_batch"])
-            universe_metadata.update(preview(plan))
+            universe_metadata.update(chunk_identity=result.metadata["chunk_identity"],
+                                     runtime_validation=runtime_validation)
             _persist_correlations_batch(
                 records, universe_metadata=universe_metadata,
                 replace_all=True, correlation_result=result,
@@ -815,6 +831,8 @@ def _compute_verified_matrix(factor_names, as_of_date, job_id, data_date, plan, 
                 },
                 "success_factors": _success_factor_names,
                 "record_count": len(records),
+                "compute_device": universe_metadata.get("compute_device", "cpu"),
+                "recomputed_chunk_count": result.metadata["recomputed_chunk_count"],
                 "calc_elapsed_sec": total_elapsed,
                 "phase1_elapsed_sec": phase1_elapsed,
                 "phase2_elapsed_sec": phase2_elapsed,
@@ -876,9 +894,14 @@ def _persist_correlations_batch(records, universe_metadata=None, *, replace_all=
             or root.parent.name != identity["cache_generation"]
             or root.parent.parent.name != identity["binding_digest"]):
         raise ValueError("matrix path differs from dispatch")
-    job.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        raise ValueError("matrix job already sealed")
+    from uuid import uuid4
+
+    pointer = job.parent / (identity["catalog_digest"] + ".json")
+    prior = json.loads(pointer.read_text(encoding="utf-8"))["job"] if pointer.exists() else None
+    final = job
+    job = job.parent / (".staging-" + uuid4().hex)
+    job.mkdir(parents=True)
+    target = job / target.name
     database = job / "pairs.sqlite"
     with database.open("xb"):
         pass
@@ -886,7 +909,8 @@ def _persist_correlations_batch(records, universe_metadata=None, *, replace_all=
     count = len(names)
     if len(records) != count * (count - 1) // 2 or not records:
         raise ValueError("incomplete pair table")
-    metadata = dict(identity, num_factors=count, pair_count=len(records),
+    metadata = dict(identity, previous_matrix_batch=prior, num_factors=count, pair_count=len(records),
+                    matrix_sha256=hashlib.sha256(correlation_result.matrix.tobytes()).hexdigest(),
                     as_of_date=correlation_result.as_of_date, filename=target.name,
                     created_at=datetime.now().isoformat(), computation_time_sec=correlation_result.computation_time_sec,
                     num_high_corr_pairs=sum(abs(row["correlation"]) > 0.7 for row in records),
@@ -924,8 +948,64 @@ def _persist_correlations_batch(records, universe_metadata=None, *, replace_all=
         if conn.execute("SELECT count(*) FROM pairs").fetchone()[0] != metadata["pair_count"]:
             raise ValueError("pair readback mismatch")
     write_index(job / "complete.json", metadata)
-    write_index(job.parent / (identity["catalog_digest"] + ".json"), {"job": job.name})
+    job.rename(final)
+    _activate_matrix(pointer, final.name, prior)
     return len(records)
+
+
+def _activate_matrix(pointer, version, previous):
+    # The official worker runs in WSL. OS locks are released even on worker death.
+    from .factor_compute_preflight import write_index
+
+    with pointer.with_suffix(".lock").open("a+b") as lock:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        current = json.loads(pointer.read_text(encoding="utf-8"))["job"] if pointer.exists() else None
+        if current == version:
+            return
+        if current != previous:
+            raise ValueError("matrix superseded")
+        write_index(pointer, {"job": version})
+
+
+def recover_matrix(root, identity, factors):
+    """Retry the same immutable job after a lost pointer write or acknowledgement."""
+    version = UUID(identity["matrix_batch"]).hex
+    folder = root / "matrices" / version
+    if not folder.exists():
+        return None
+    catalog = identity["catalog_digest"]
+    meta = _read_matrix(folder, identity, root, catalog, version, len(factors))
+    normalized = json.loads(json.dumps(identity, default=str))
+    if not meta or any(k not in meta or meta[k] != v for k, v in normalized.items()):
+        raise ValueError("sealed job differs from dispatch")
+    result = CorrelationResult.from_hdf5(meta["hdf5_path"])
+    records = result.to_db_records(threshold=-1)
+    require_complete_matrix(result, factors, records, meta["runtime_validation"])
+    if (result.as_of_date != meta["as_of_date"]
+            or hashlib.sha256(result.matrix.tobytes()).hexdigest() != meta["matrix_sha256"]):
+        raise ValueError("sealed matrix content mismatch")
+    if any(result.metadata.get(k) != meta[k] for k in (
+            "binding_digest", "cache_generation", "catalog_digest", "matrix_batch", "chunk_identity")):
+        raise ValueError("sealed HDF5 identity mismatch")
+    with closing(sqlite3.connect((folder / "pairs.sqlite").as_uri() + "?mode=ro", uri=True)) as conn:
+        for row in records:
+            pair = sorted((row["factor_a"], row["factor_b"]))
+            stored = conn.execute("SELECT correlation, method FROM pairs WHERE factor_a=? AND factor_b=?",
+                                  pair).fetchone()
+            if stored != (row["correlation"], row["method"]):
+                raise ValueError("sealed pair mismatch")
+    pointer = folder.parent / (catalog + ".json")
+    if not pointer.exists() or json.loads(pointer.read_text(encoding="utf-8"))["job"] != version:
+        _activate_matrix(pointer, version, meta["previous_matrix_batch"])
+    return dict(meta, success=True, status="success", record_count=len(records),
+                requested_factor_count=len(factors), success_factor_count=len(factors), failed_factor_count=0,
+                success_factors=factors, cache_root=str(root),
+                recomputed_chunk_count=0, recovery="readback")
 
 
 def matrix_snapshot(plan, delta, batch=None):

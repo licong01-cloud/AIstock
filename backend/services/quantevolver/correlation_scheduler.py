@@ -181,7 +181,9 @@ class CorrelationScheduler:
             options = {key: value for key, value in options.items()
                        if key not in frozen_job_identity(options)
                        and key not in ("start_date", "window_train_start", "window_backtest_end")}
-        bound = batch_inputs(options, correlation=True)
+        from .correlation_chunks import device_route
+        route = device_route(options)
+        bound = {**batch_inputs(options, correlation=True), **route}
         if not bound["factor_names"]:
             raise ValueError("correlation requires an eligible pair")
         options = {**options, **bound}
