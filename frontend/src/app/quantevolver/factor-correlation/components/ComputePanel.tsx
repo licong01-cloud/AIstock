@@ -36,6 +36,8 @@ export interface ComputeStatus {
   official_cache?: OfficialCacheStatus;
 }
 
+export type PreviewBinding = { binding_digest: string; release_id: string };
+
 export type ComputeScope = "cache";
 
 export interface OfficialCacheStatus {
@@ -102,7 +104,7 @@ interface Props {
   officialCacheWindow: OfficialCacheWindow | null;
   onScopeChange: (s: ComputeScope) => void;
   onIncludeDisabledChange: (v: boolean) => void;
-  onCompute: () => void;
+  onCompute: (binding: PreviewBinding) => void;
 }
 
 const SCOPE_OPTIONS: { value: ComputeScope; label: string; desc: string }[] = [
@@ -142,41 +144,13 @@ const selectStyle: React.CSSProperties = {
 
 const API = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8001/api/v1";
 const BASE = `${API}/quantevolver/evolution`;
-const OFFICIAL_CACHE_DEFAULT_START = "2018-08-01";
-const OFFICIAL_CACHE_DEFAULT_END = "2026-06-30";
-
-function isIsoDate(value?: string | null): value is string {
-  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
-}
-
-function splitDateRangeEnd(value?: string | null): string | null {
-  if (!value) return null;
-  const end = value.split("~").pop()?.trim();
-  return isIsoDate(end) ? end : null;
-}
-
 function resolveOfficialDisplayWindow(
   officialCacheWindow: OfficialCacheWindow | null,
   singleCache: OfficialCacheStatus | null,
 ): { start: string; end: string } {
-  const startCandidates = [
-    OFFICIAL_CACHE_DEFAULT_START,
-    officialCacheWindow?.start,
-    singleCache?.window_train_start,
-  ].filter(isIsoDate);
-  const endCandidates = [
-    OFFICIAL_CACHE_DEFAULT_END,
-    officialCacheWindow?.end,
-    singleCache?.window_backtest_end,
-    singleCache?.as_of_date,
-    splitDateRangeEnd(singleCache?.date_range),
-  ].filter(isIsoDate);
-
-  const sortedEndCandidates = endCandidates.sort();
-
   return {
-    start: startCandidates.sort()[0] || OFFICIAL_CACHE_DEFAULT_START,
-    end: sortedEndCandidates[sortedEndCandidates.length - 1] || OFFICIAL_CACHE_DEFAULT_END,
+    start: singleCache?.window_train_start || officialCacheWindow?.start || "???",
+    end: singleCache?.window_backtest_end || officialCacheWindow?.end || "???",
   };
 }
 
@@ -205,6 +179,19 @@ export default function ComputePanel({
   onIncludeDisabledChange,
   onCompute,
 }: Props) {
+  const [binding, setBinding] = useState<PreviewBinding | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`${BASE}/correlations/preview`, { signal: controller.signal })
+      .then((response) => response.ok ? response.json() : null)
+      .then((plan) => {
+        if (plan?.binding_digest && plan.release_id) {
+          setBinding({ binding_digest: plan.binding_digest, release_id: plan.release_id });
+        }
+      })
+      .catch(() => setBinding(null));
+    return () => controller.abort();
+  }, []);
   const lc = status?.latest_computation;
   const progress = status?.progress;
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
@@ -302,7 +289,14 @@ export default function ComputePanel({
   };
 
   const handleRunNow = async (id: string) => {
-    await fetch(`${BASE}/correlations/schedules/${id}/run`, { method: "POST" });
+    if (!binding) return;
+    const response = await fetch(`${BASE}/correlations/schedules/${id}/run`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(binding),
+    });
+    if (!response.ok) {
+      setBinding(null);
+      return;
+    }
   };
 
   const handleDelete = async (id: string) => {
@@ -362,7 +356,7 @@ export default function ComputePanel({
           <select
             value={scope}
             onChange={(e) => onScopeChange(e.target.value as ComputeScope)}
-            disabled={isComputing}
+            disabled={isComputing || !binding}
             title="计算范围"
             style={{ ...selectStyle, cursor: isComputing ? "not-allowed" : "pointer" }}
           >
@@ -396,7 +390,7 @@ export default function ComputePanel({
             含禁用因子
           </label>
           <button
-            onClick={onCompute}
+            onClick={() => binding && onCompute(binding)}
             disabled={isComputing}
             style={{
               padding: "10px 24px",
@@ -634,7 +628,7 @@ export default function ComputePanel({
         <strong>计算模式说明：</strong>
         相关性计算只使用 <strong>rdagent_assets/factor_values/single</strong> official factor-value parquet cache，
         与官方独立指标和 QE 回测共用同一份因子值缓存；默认展示全量数据集
-        <strong>2018-08-01 ~ 2026-06-30</strong>，缺缓存的因子不会回退到非官方缓存或旧快照。
+        <strong>{officialDisplayWindow.start} ~ {officialDisplayWindow.end}</strong>???????????
         如需补齐因子值，请在因子库提交官方全量因子计算后再重新计算相关性。
       </div>
 

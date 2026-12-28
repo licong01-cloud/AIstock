@@ -24,9 +24,10 @@ OLD_SPLIT = {
 def test_all_backend_qe_cutoff_defaults_match_latest_dataset() -> None:
     assert QE_DEFAULT_SIGNAL_END == "2026-06-30"
     assert QE_DEFAULT_BACKTEST_END == "2026-06-29"
-    assert official_factor_batch_compute_service.OFFICIAL_FACTOR_WINDOW_END == "2026-06-30"
-    assert factor_metrics_scheduler.OFFICIAL_FACTOR_WINDOW_END == "2026-06-30"
-    assert quantevolver_evolution.OFFICIAL_FACTOR_WINDOW_END == "2026-06-30"
+    for module in (official_factor_batch_compute_service, factor_metrics_scheduler, quantevolver_evolution):
+        assert not hasattr(module, "OFFICIAL_FACTOR_WINDOW_END")
+    request = quantevolver_evolution.FactorMetricsScheduleRequest()
+    assert request.start_date is None and request.end_date is None
 
 
 def test_exact_legacy_default_is_upgraded_without_mutating_input() -> None:

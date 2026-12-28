@@ -296,7 +296,7 @@ def test_explicit_nullable_h20_contract_is_distinct_from_legacy_absence() -> Non
     assert all(field in normalized for field in H20_FIELDS)
 
 
-def test_official_summary_positional_mapping_includes_h20_fields(
+def test_official_summary_pinned_generation_includes_h20_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     h20_values = (
@@ -313,33 +313,21 @@ def test_official_summary_positional_mapping_includes_h20_fields(
         412,
         19,
     )
-    row = (
-        "alpha_h20",
-        0.01,
-        1.2,
-        0.18,
-        0.012,
-        0.1,
-        1.58,
-        1.7,
-        1,
-        20,
-        0.01,
-        "2026-01-02T00:00:00+00:00",
-        "2025-12-31",
-        "batch-h20",
-        *h20_values,
-    )
-    conn = _StaticRowsConnection([row])
-    monkeypatch.setattr(official_service, "get_conn", lambda: conn)
+    from backend.services.quantevolver import factor_compute_preflight as preflight
+    from backend.services.quantevolver import monthly_factor_plan as monthly
+
+    monkeypatch.setattr(monthly, "current_plan", lambda _: {"release_id": "A"})
+    monkeypatch.setattr(preflight, "inspect_generation", lambda plan: {
+        "ready": ["7"], "names": {"7": "alpha_h20"}, "root": "/fixture"})
+    monkeypatch.setattr(preflight, "metric_rows", lambda root, names, window: [
+        dict(zip(H20_FIELDS, h20_values)) | {"factor_name": "alpha_h20"}])
     service = object.__new__(official_service.FactorOfficialEvaluationService)
 
     payload = service.get_summary()
     summary = payload["summary"]["alpha_h20"]
 
     assert tuple(summary[field] for field in H20_FIELDS) == h20_values
-    select_sql = conn.cursor_instance.executed[0][0]
-    assert all(field in select_sql for field in H20_FIELDS)
+    assert payload["release_id"] == "A"
 
 
 def test_factor_metric_facades_expose_h20_fields(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -353,6 +341,17 @@ def test_factor_metric_facades_expose_h20_fields(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(factor_metrics, "_one", lambda *args, **kwargs: {"total": 1})
     monkeypatch.setattr(factor_library, "_rows", _rows)
 
+    from backend.services.quantevolver import factor_compute_preflight
+
+    monkeypatch.setattr(factor_metrics, "current_plan", lambda options: {"release_id": "fixture"})
+    from types import SimpleNamespace
+    frozen = SimpleNamespace(parent=SimpleNamespace(name="0" * 32))
+    monkeypatch.setattr(factor_compute_preflight, "inspect_generation",
+                        lambda *args: {"ready": ["1"], "names": {"1": "alpha_h20"}, "root": "/fixture"})
+    monkeypatch.setattr(factor_compute_preflight, "published_versions", lambda plan: [frozen])
+    monkeypatch.setattr(factor_compute_preflight, "metric_rows",
+                        lambda *args, **kwargs: [dict.fromkeys(H20_FIELDS, None) | {
+                            "factor_name": "alpha_h20", "eval_window": "full"}])
     metrics_payload = factor_metrics.get_result(factor_name="alpha_h20")
     compare_payload = factor_metrics.compare_versions("alpha_h20")
     library_payload = factor_library.get_metric_summary("alpha_h20")
@@ -361,7 +360,7 @@ def test_factor_metric_facades_expose_h20_fields(monkeypatch: pytest.MonkeyPatch
     assert compare_payload["items"][0].keys() >= set(H20_FIELDS)
     assert library_payload["items"][0].keys() >= set(H20_FIELDS)
     for field in H20_FIELDS:
-        assert sum(field in sql for sql in captured_sql) == 3
+        assert sum(field in sql for sql in captured_sql) == 1
         assert field in factor_library.METRIC_FIELDS
 
 
@@ -536,6 +535,9 @@ def test_factor_mcp_plans_report_full_count_and_cache_readiness(
         "blockers": ["official_cache_snapshot_mismatch"],
     }
     for module in (factor_metrics, factor_correlation):
+        monkeypatch.setattr(module, "current_plan", lambda opts: {
+            "target_end": "2026-06-30", "backtest_end": "2026-06-30", "release_id": "isolated",
+        })
         monkeypatch.setattr(module, "_rows", lambda *args, **kwargs: preview)
         monkeypatch.setattr(module, "_one", lambda *args, **kwargs: {"total": 585})
         monkeypatch.setattr(
@@ -579,41 +581,16 @@ def test_factor_mcp_plans_report_full_count_and_cache_readiness(
 def test_official_cache_preflight_reports_compact_full_run_blockers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        factor_compute_preflight,
-        "get_correlation_factor_cache_status",
-        lambda: {
-            "cached_count": 580,
-            "as_of_date": "2026-04-28",
-            "window_backtest_end": "2026-04-28",
-            "generated_at": "2026-07-11T08:40:07Z",
-            "cache_source": "offline_research_backtest_factor_values",
-            "cache_root": "/mnt/f/Dev/AIstock/rdagent_assets/factor_values",
-            "integrity_ok": False,
-            "moneyflow_unit_contract_version": None,
-            "integrity": {
-                "as_of_date_distribution": {
-                    "2026-04-30": 575,
-                    "2026-04-28": 5,
-                }
-            },
-        },
-    )
-
+    # A mixed physical cache from another month is never an input to this generation.
+    monkeypatch.setattr(factor_compute_preflight, "active_compute", lambda plan: None)
+    delta = dict(pending=["new"], ready=["1"], names={"1": "old", "2": "new"},
+                 unknown=[], disabled=[], root=None)
+    monkeypatch.setattr(factor_compute_preflight, "inspect_generation", lambda *args: delta)
     result = factor_compute_preflight.build_official_cache_preflight(
-        target_end="2026-06-30",
-        eligible_factor_count=585,
-    )
-
+        plan={"target_end": "2024-03-28"}, eligible_factor_count=2)
     assert result["ok"] is False
-    assert result["cached_factor_count"] == 580
-    assert result["as_of_date_distribution"] == {
-        "2026-04-30": 575,
-        "2026-04-28": 5,
-    }
-    assert result["blockers"] == [
-        "official_cache_integrity_failed",
-        "official_cache_snapshot_mismatch",
-        "official_cache_moneyflow_contract_mismatch",
-        "official_cache_factor_coverage_incomplete",
-    ]
+    assert result["cached_factor_count"] == 1
+    assert result["pending"] == ["new"]
+    assert "same_version_cache_pending" in result["blockers"]
+    assert len(result["blockers"]) == 3
+    assert result["integrity_ok"] is False

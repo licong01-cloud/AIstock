@@ -101,7 +101,7 @@ class FactorUniverseMetadata:
 
 
 class FactorUniverseMaskService:
-    """Dataset-pinned ST PIT universe service for QE metrics and caches."""
+    """Use frozen canonical membership spans for formal monthly metrics and caches."""
 
     def __init__(
         self,
@@ -117,6 +117,12 @@ class FactorUniverseMaskService:
         self._pit_service = None if formal_binding is not None else (pit_service or StockUniversePitService())
         if formal_binding is not None and frozen_snapshot is not None:
             self._validate_formal_snapshot(formal_binding, frozen_snapshot)
+
+    @property
+    def frozen_spans_digest(self) -> str:
+        if self._frozen_snapshot is None:
+            raise ValueError("expected frozen canonical PIT")
+        return self._frozen_snapshot.spans_sha256
 
     @classmethod
     def from_formal_release(
@@ -503,7 +509,11 @@ class FactorUniverseMaskService:
         universe_key: str = OFFICIAL_FACTOR_UNIVERSE_KEY,
         ensure: bool = True,
     ) -> np.ndarray:
-        universe_key = _require_factor_universe_key(universe_key)
+        if self.is_formal_frozen:
+            if universe_key != OFFICIAL_FACTOR_UNIVERSE_KEY:
+                raise ValueError("formal PIT universe override")
+        else:
+            universe_key = _require_factor_universe_key(universe_key)
         date_index = pd.DatetimeIndex(dates).normalize()
         inst_list = [_normalize_instrument(inst) for inst in instruments]
         mask = np.zeros((len(date_index), len(inst_list)), dtype=bool)

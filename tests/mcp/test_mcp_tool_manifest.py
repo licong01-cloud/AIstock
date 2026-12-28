@@ -18,10 +18,10 @@ from backend.mcp.tool_manifest import (
 
 
 def test_manifest_counts_and_required_metadata() -> None:
-    assert legacy_tool_count() == 379
+    assert legacy_tool_count() == 381
     assert platform_tool_count() == 6
-    assert len(TOOL_MANIFEST) == 385
-    assert len(TOOL_MANIFEST_BY_NAME) == 385
+    assert len(TOOL_MANIFEST) == 387
+    assert len(TOOL_MANIFEST_BY_NAME) == 387
     assert validate_manifest() == []
     for entry in TOOL_MANIFEST:
         assert entry.tool_name

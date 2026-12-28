@@ -29,7 +29,7 @@ from ...ingestion.tdx_scheduler import _build_frequency_job, _FutureTracker
 from ..dispatch_service import DispatchService
 from .factor_universe_mask_service import OFFICIAL_FACTOR_UNIVERSE_KEY
 OFFICIAL_FACTOR_WINDOW_START = "2018-08-01"
-OFFICIAL_FACTOR_WINDOW_END = "2026-06-30"
+
 
 logger = logging.getLogger("aistock.factor_metrics_scheduler")
 
@@ -127,7 +127,7 @@ class FactorMetricsScheduler:
                     options = json.loads(options)
                 snapshot = json.dumps({
                     "frequency": row.get("frequency"),
-                    "options": options,
+                    "options": {k: v for k, v in options.items() if k not in ("monthly_binding", "definitions")},
                     "dataset": row.get("dataset"),
                 }, ensure_ascii=False, default=str)
                 seen.add(schedule_id)
@@ -176,20 +176,51 @@ class FactorMetricsScheduler:
         dataset: str,
         options: Dict[str, Any],
         triggered_by: str = "manual",
-    ) -> uuid.UUID:
+    ) -> dict[str, Any]:
         """创建 ingestion_jobs 记录并提交 dispatch 任务。"""
+        from .factor_compute_preflight import active_compute, batch_inputs
+        from .monthly_factor_plan import preview
+
+        if triggered_by == "schedule":
+            from .monthly_factor_plan import frozen_job_identity
+            options = {key: value for key, value in options.items()
+                       if key not in frozen_job_identity(options)
+                       and key not in ("start_date", "window_train_start", "window_backtest_end")}
+        bound = batch_inputs(options, correlation=False)
+
+        existing = active_compute(bound["monthly_binding"])
+        if not bound["factor_names"]:
+            return dict(ok=True, status="already_current", **preview(bound["monthly_binding"]))
+        if existing:
+            return dict(ok=False, **existing, pending=bound["factor_names"], **preview(bound["monthly_binding"]))
+        options = {**options, **bound}
         job_id = uuid.uuid4()
         node_id = str(options.get("node_id") or _DEFAULT_DISPATCH_NODE_ID)
         max_workers = max(1, min(16, int(options.get("workers") or 4)))
         timeout_per_factor = max(60, min(3600, int(options.get("timeout_per_factor") or 600)))
 
         job_type = "init"
+        raw_factor_names = options.get("factor_names")
+        factor_names = None
+        if isinstance(raw_factor_names, str):
+            factor_names = [name.strip() for name in raw_factor_names.split(",") if name.strip()] or None
+        elif isinstance(raw_factor_names, list):
+            factor_names = [str(name).strip() for name in raw_factor_names if str(name).strip()] or None
+
+        payload = self._build_official_full_compute_payload(
+            factor_names=factor_names,
+            options=options,
+            max_workers=max_workers,
+            timeout_per_factor=timeout_per_factor,
+        )
+
         summary_payload = {
+            **preview(bound["monthly_binding"]),
             "dataset": dataset,
             "job_type": job_type,
             "triggered_by": triggered_by,
             "schedule_id": str(schedule_id) if schedule_id else None,
-            "options": options,
+            "options": {k: v for k, v in options.items() if k not in ("monthly_binding", "definitions")},
             "node_id": node_id,
             "status_source": "dispatch",
             "counters": self._build_counters("queued", 0),
@@ -205,26 +236,14 @@ class FactorMetricsScheduler:
                 )
             conn.commit()
 
-        raw_factor_names = options.get("factor_names")
-        factor_names = None
-        if isinstance(raw_factor_names, str):
-            factor_names = [name.strip() for name in raw_factor_names.split(",") if name.strip()] or None
-        elif isinstance(raw_factor_names, list):
-            factor_names = [str(name).strip() for name in raw_factor_names if str(name).strip()] or None
-
-        payload = self._build_official_full_compute_payload(
-            factor_names=factor_names,
-            options=options,
-            max_workers=max_workers,
-            timeout_per_factor=timeout_per_factor,
-        )
-
+        payload["task_id"] = str(job_id)
         try:
             created = asyncio.run(self._dispatch_service.create_and_submit_task({
                 "task_name": f"official_factor_full_compute_{payload['end_date']}_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}",
                 "task_type": "official_factor_full_compute",
                 "node_id": node_id,
                 "payload": payload,
+                "dataset_binding": bound["monthly_binding"]["dataset_binding"],
                 "all_duration": options.get("all_duration") or "72:00:00",
             }))
         except Exception as exc:
@@ -237,12 +256,13 @@ class FactorMetricsScheduler:
             })
             if schedule_id:
                 self._update_schedule_status(schedule_id, last_status="failed")
-            return job_id
+            raise
 
         dispatch_task_id = str(created["task_id"])
         initial_status = str(created.get("status") or "queued")
         local_status = self._map_dispatch_status(initial_status)
         initial_summary = {
+            **preview(bound["monthly_binding"]),
             "dispatch_task_id": dispatch_task_id,
             "remote_task_id": created.get("remote_task_id"),
             "node_id": node_id,
@@ -256,7 +276,7 @@ class FactorMetricsScheduler:
         if local_status in {"failed", "canceled"}:
             if schedule_id:
                 self._update_schedule_status(schedule_id, last_status=local_status)
-            return job_id
+            return dict(ok=False, status=local_status, job_id=str(job_id), **preview(bound["monthly_binding"]))
 
         key = f"factor_metrics:{schedule_id}" if schedule_id else f"factor_metrics-manual:{job_id}"
         future = self._executor.submit(
@@ -277,7 +297,7 @@ class FactorMetricsScheduler:
             "提交因子指标计算: job=%s, dispatch=%s, dataset=%s, node=%s",
             job_id, dispatch_task_id, dataset, node_id,
         )
-        return job_id
+        return dict(ok=True, status="submitted", job_id=str(job_id), **preview(bound["monthly_binding"]))
 
     def _build_official_full_compute_payload(
         self,
@@ -288,31 +308,27 @@ class FactorMetricsScheduler:
         timeout_per_factor: int,
     ) -> Dict[str, Any]:
         """Build the only supported scheduler payload for official metrics jobs."""
-        from .config_composer import ConfigComposer
+        from .factor_compute_preflight import batch_inputs
 
-        start_date = self._normalize_window_date(
-            options.get("start_date") or options.get("window_train_start") or OFFICIAL_FACTOR_WINDOW_START
-        )
-        end_date = self._normalize_window_date(
-            options.get("end_date")
-            or options.get("window_backtest_end")
-            or options.get("data_date")
-            or OFFICIAL_FACTOR_WINDOW_END
-        )
-        if start_date > end_date:
-            raise ValueError(f"invalid official factor cache window: {start_date} > {end_date}")
+        if "monthly_binding" in options:
+            plan = options["monthly_binding"]
+            from .monthly_factor_plan import preview
 
-        requested_node_id = str(options.get("node_id") or "").strip() or None
-        cfg = ConfigComposer()._fetch_workspace_config(requested_node_id)
-        factor_data_dir = str(options.get("factor_data_dir") or cfg.get("factor_data_dir") or "").strip()
-        if not factor_data_dir:
-            raise ValueError("failed to resolve QE factor_data_dir for official full compute")
-        qlib_bin_path = options.get("qlib_bin_path") or cfg.get("qlib_data_path") or os.getenv("QLIB_BIN_PATH")
-
+            bound = {
+                **preview(plan), "monthly_binding": plan, "factor_names": factor_names,
+                "definitions": options["definitions"], "cache_generation": options.get("cache_generation"),
+            }
+        else:
+            bound = batch_inputs({**options, "factor_names": factor_names})
+        start_date = bound["start_date"]
+        end_date = bound["backtest_end"]
+        factor_data_dir = bound["factor_data_dir"]
+        qlib_bin_path = bound["qlib_bin_path"]
         return {
+            **bound,
             "task_type": "official_factor_full_compute",
             "handler_task_type": "official_factor_full_compute",
-            "factor_names": factor_names or [],
+            "factor_names": bound["factor_names"],
             "factor_data_dir": factor_data_dir,
             "start_date": start_date,
             "end_date": end_date,

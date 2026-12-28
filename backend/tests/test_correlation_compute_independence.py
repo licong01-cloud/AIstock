@@ -2,7 +2,6 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -92,296 +91,31 @@ def test_correlation_wsl_runner_routes_target_only_mode(monkeypatch, tmp_path, c
     )
     monkeypatch.setattr(sys, "argv", [str(RUNNER), str(payload_path)])
 
-    assert runner.main() == 0
-    assert captured["target_factor_name"] == "factor_target"
-    assert json.loads(capsys.readouterr().out.strip())["data"]["success"] is True
+    assert runner.main() != 0
+    assert not captured
+    assert "frozen" in capsys.readouterr().out
 
 
-def test_target_correlation_persistence_replaces_only_target_pairs(monkeypatch) -> None:
+def test_partial_target_write_rejected_before_db(monkeypatch):
     from backend.services.quantevolver import correlation_compute_service as svc
 
-    statements = []
-    inserted = []
-
-    class Cursor:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def execute(self, sql, params=None):
-            statements.append((" ".join(sql.split()), params))
-
-        def fetchall(self):
-            return [(1, 2)]
-
-    class Conn:
-        committed = False
-        rolled_back = False
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def cursor(self):
-            return Cursor()
-
-        def commit(self):
-            self.committed = True
-
-        def rollback(self):
-            self.rolled_back = True
-
-    conn = Conn()
-
-    class Eligibility:
-        def list_eligible_factors(self, **_kwargs):
-            return [
-                {"id": 1, "factor_name": "target"},
-                {"id": 2, "factor_name": "reference"},
-                {"id": 3, "factor_name": "unrelated"},
-            ]
-
-    monkeypatch.setattr(svc, "FactorEligibilityService", Eligibility)
-    monkeypatch.setattr(svc, "get_conn", lambda: conn)
-    monkeypatch.setattr(
-        svc,
-        "execute_values",
-        lambda _cur, _sql, values, **_kwargs: inserted.extend(values),
-    )
-
-    written = svc._persist_target_correlations(
-        target_factor_name="target",
-        records=[
-            {
-                "factor_a": "target",
-                "factor_b": "reference",
-                "correlation": 0.25,
-                "method": "spearman_ewma",
-            }
-        ],
-        as_of_date="2026-08-31",
-        universe_metadata={"universe_key": "aistock_equity_pit_canonical_v2"},
-    )
-
-    assert written == 1
-    assert conn.committed is True
-    assert conn.rolled_back is False
-    assert inserted[0][:2] == (1, 2)
-    assert statements[0][1] == (1, 1)
-    assert all("TRUNCATE" not in sql for sql, _params in statements)
-    assert statements[1][1] == ([2],)
-    assert statements[-1][1] == (1, 1)
+    monkeypatch.setattr(svc, "get_conn", lambda: pytest.fail("shared pair table accessed"))
+    with pytest.raises(ValueError, match="complete frozen"):
+        svc._persist_target_correlations(target_factor_name="x", records=[], as_of_date="2026-08-31",
+                                         universe_metadata={})
+    with pytest.raises(ValueError, match="complete frozen"):
+        svc.run_target_correlation_refresh_local(target_factor_name="x")
 
 
-def test_target_correlation_persistence_rolls_back_before_replacing_state(
-    monkeypatch,
-) -> None:
-    from backend.services.quantevolver import correlation_compute_service as svc
-
-    class Cursor:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def execute(self, _sql, _params=None):
-            return None
-
-        def fetchall(self):
-            return [(1, 2)]
-
-    class Conn:
-        committed = False
-        rolled_back = False
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def cursor(self):
-            return Cursor()
-
-        def commit(self):
-            self.committed = True
-
-        def rollback(self):
-            self.rolled_back = True
-
-    conn = Conn()
-
-    class Eligibility:
-        def list_eligible_factors(self, **_kwargs):
-            return [
-                {"id": 1, "factor_name": "target"},
-                {"id": 2, "factor_name": "reference"},
-            ]
-
-    monkeypatch.setattr(svc, "FactorEligibilityService", Eligibility)
-    monkeypatch.setattr(svc, "get_conn", lambda: conn)
-    monkeypatch.setattr(
-        svc,
-        "execute_values",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("insert failed")),
-    )
-
-    with pytest.raises(RuntimeError, match="insert failed"):
-        svc._persist_target_correlations(
-            target_factor_name="target",
-            records=[
-                {
-                    "factor_a": "target",
-                    "factor_b": "reference",
-                    "correlation": 0.25,
-                }
-            ],
-            as_of_date="2026-08-31",
-            universe_metadata={},
-        )
-
-    assert conn.committed is False
-    assert conn.rolled_back is True
-
-
-def test_target_correlation_route_submits_explicit_profile_without_full_reset(
-    monkeypatch,
-) -> None:
+def test_target_refresh_rebuilds_one_pinned_full_matrix(monkeypatch):
     from backend.routers import quantevolver_evolution as router
 
-    submitted = {}
-
-    class Lock:
-        def locked(self):
-            return False
-
-    class Eligibility:
-        def get_eligible_factor_names(self, **_kwargs):
-            return ["target"]
-
-    class Executor:
-        def submit(self, fn, **kwargs):
-            submitted["fn"] = fn
-            submitted.update(kwargs)
-            return object()
-
-    monkeypatch.setattr(router, "_computing_lock", Lock())
-    monkeypatch.setattr(router, "FactorEligibilityService", Eligibility)
-    monkeypatch.setattr(router, "_compute_executor", Executor())
-    monkeypatch.setattr(
-        router._correlation_compute_service,
-        "get_correlation_factor_cache_status",
-        lambda: {"as_of_date": "2026-08-31"},
-    )
-
-    result = router.refresh_target_correlations(
-        router.CorrelationTargetRefreshRequest(
-            target_factor_name="target",
-            as_of_date="2026-08-31",
-            dataset_profile_path="X:/profiles/r8.json",
-        )
-    )
-
-    assert result["status"] == "accepted"
-    assert result["unrelated_rows_reset"] is False
-    assert submitted["target_factor_name"] == "target"
-    assert submitted["dataset_profile_path"] == "X:/profiles/r8.json"
-
-
-def test_target_correlation_refresh_fails_closed_when_reference_cache_is_missing(
-    monkeypatch,
-) -> None:
-    from backend.services.quantevolver import correlation_compute_service as svc
-
-    class Eligibility:
-        def list_eligible_factors(self, **_kwargs):
-            return [
-                {"id": 1, "factor_name": "target"},
-                {"id": 2, "factor_name": "missing_reference"},
-            ]
-
-    class Pipeline:
-        def get_cached_singles(self):
-            return [{"factor_name": "target"}]
-
-    monkeypatch.setattr(svc, "assert_wsl_runtime", lambda _operation: None)
-    monkeypatch.setattr(svc, "FactorEligibilityService", Eligibility)
-    monkeypatch.setattr(svc, "get_correlation_factor_value_pipeline", Pipeline)
-    monkeypatch.setattr(svc, "_update_job_status", lambda *_args, **_kwargs: None)
-
-    with pytest.raises(ValueError, match="missing from the cache"):
-        svc.run_target_correlation_refresh_local(target_factor_name="target")
-
-
-@pytest.mark.parametrize("bad_target", [False, True, "no_compatible_reference", "missing_fingerprint", "reference_fingerprint", "wrong_rule"])
-def test_target_refresh_uses_per_factor_binding_not_promoted_snapshot(monkeypatch, tmp_path, bad_target):
-    from types import SimpleNamespace
-    from backend.services.quantevolver import correlation_compute_service as svc
-    from backend.services.canonical_equity_pit import CANONICAL_PIT_RULE_VERSION
-    from backend.services.quantevolver.factor_universe_mask_service import OFFICIAL_FACTOR_INDEX_POLICY
-
-    binding = dict(status="ok", as_of_date="2026-08-31", factor_data_dir="/release/new/factors",
-                   moneyflow_unit_contract_version=svc.MONEYFLOW_UNIT_CONTRACT_VERSION,
-                   universe_key="aistock_equity_pit_canonical_v2", universe_rule_version=CANONICAL_PIT_RULE_VERSION,
-                   universe_fingerprint_sha256="pit", index_policy=OFFICIAL_FACTOR_INDEX_POLICY, code_hash="current")
-    factors = {"target": binding, "good": dict(binding),
-               "old": dict(binding, factor_data_dir="/release/old/factors")}
-    if bad_target is True:
-        factors["target"] = dict(binding, code_hash="stale")
-    elif bad_target == "no_compatible_reference":
-        factors["good"] = dict(binding, code_hash="stale")
-    elif bad_target == "missing_fingerprint":
-        factors["target"] = {k: v for k, v in binding.items() if k != "universe_fingerprint_sha256"}
-    elif bad_target == "reference_fingerprint":
-        factors["old"] = dict(binding, universe_fingerprint_sha256="other_pit")
-    elif bad_target == "wrong_rule":
-        factors["target"] = dict(binding, universe_rule_version="wrong")
-    (tmp_path / "_meta.json").write_text(json.dumps({"factor_data_dir": "/release/old/factors", "factors": factors}))
-    (tmp_path / "single").mkdir()
-    dates = pd.bdate_range("2025-08-01", "2026-08-31")
-    index = pd.MultiIndex.from_product([dates, ["000001.SZ", "600000.SH"]], names=["datetime", "instrument"])
-    pd.DataFrame({"target": range(len(index))}, index=index).to_parquet(tmp_path / "single" / "target.parquet")
-    rows = [{"factor_name": name, "code_text_hash": "current"} for name in factors]
-    monkeypatch.setattr(svc, "assert_wsl_runtime", lambda *_: None)
-    monkeypatch.setattr(svc, "_update_job_status", lambda *_: None)
-    monkeypatch.setenv("RDAGENT_FACTOR_DATA_WSL", binding["factor_data_dir"])
-    monkeypatch.setenv("QE_QLIB_DATA_PATH", "/release/new/bin")
-    monkeypatch.setattr(svc, "FactorEligibilityService", lambda: SimpleNamespace(list_eligible_factors=lambda **_: rows))
-    monkeypatch.setattr(svc, "get_correlation_factor_value_pipeline", lambda: SimpleNamespace(_output_dir=tmp_path, get_cached_singles=lambda: rows))
-    # Historical caches remain bound to their recorded PIT, even when today's
-    # rolling state has advanced. This path must never read/bootstrap live PIT.
-    def forbidden_live_pit():
-        raise AssertionError("cached correlation must not consult advancing live PIT")
-    monkeypatch.setattr(svc, "FactorUniverseMaskService", forbidden_live_pit)
-    loaded = []
-    def read(name, *_):
-        loaded.append(name)
-        return pd.DataFrame({name: range(len(index))}, index=index)
-    monkeypatch.setattr(svc, "get_correlation_factor_value_loader", lambda **_: SimpleNamespace(_read_single_filtered=read))
-    monkeypatch.setattr(svc, "CorrelationEngine", lambda _: SimpleNamespace(compute_selected_submatrix=lambda *_a, **_k: SimpleNamespace(records=lambda: [{"candidate": "target", "reference": "good", "status": "available", "correlation": 0.5}])))
-    written = []
-    monkeypatch.setattr(svc, "_persist_target_correlations", lambda **kwargs: written.extend(kwargs["records"]) or len(kwargs["records"]))
-    if bad_target not in (False, "reference_fingerprint"):
-        reason = {True: "cache_code_hash_mismatch", "no_compatible_reference": "no compatible reference caches",
-                  "missing_fingerprint": "cache_universe_fingerprint_sha256_missing",
-                  "wrong_rule": "cache_universe_rule_version_mismatch"}[bad_target]
-        with pytest.raises(ValueError, match=reason):
-            svc.run_target_correlation_refresh_local(target_factor_name="target", as_of_date="2026-08-31")
-        assert not written and not loaded
-        return
-    result = svc.run_target_correlation_refresh_local(target_factor_name="target", as_of_date="2026-08-31")
-    assert loaded == ["target", "good"]
-    assert len(written) == 1
-    assert result["complete"] is False
-    assert result["written_pair_count"] + result["unavailable_pair_count"] == result["eligible_reference_count"] == 2
-    reason = "cache_universe_fingerprint_sha256_mismatch" if bad_target == "reference_fingerprint" else "cache_factor_data_dir_mismatch"
-    assert result["unavailable_pairs"][0]["reason"] == reason
-    assert result["cache_binding"]["universe_fingerprint_sha256"] == "pit"
+    monkeypatch.setattr(router.FactorEligibilityService, "get_eligible_factor_names", lambda *a, **kw: ["target"])
+    monkeypatch.setattr(router, "compute_correlations", lambda req: req)
+    result = router.refresh_target_correlations(router.CorrelationTargetRefreshRequest(
+        target_factor_name="target", release_id="A", binding_digest="x", as_of_date="2026-08-31"))
+    assert result.binding_digest == "x" and result.release_id == "A"
+    assert result.factor_names is None and result.force_recompute
 
 
 @pytest.mark.parametrize("field", ["status", "as_of_date", "factor_data_dir", "moneyflow_unit_contract_version",
@@ -752,7 +486,31 @@ def test_correlation_cache_status_reports_offline_orphan_parquets(monkeypatch, t
     assert status["window_backtest_end"] == "2026-04-30"
 
 
-def test_correlation_infers_missing_meta_from_offline_parquet(monkeypatch, tmp_path) -> None:
+def test_unbound_correlation_cannot_infer_missing_meta(monkeypatch):
+    from backend.services.quantevolver import correlation_compute_service as svc
+
+    monkeypatch.setattr(svc, "assert_wsl_runtime", lambda operation: None)
+    with pytest.raises(ValueError, match="frozen"):
+        svc.run_correlation_compute_local(["factor_a", "factor_b"], data_date="20260410")
+
+
+def _run_frozen_matrix(monkeypatch, root, names):
+    import uuid
+
+    from backend.services.quantevolver import correlation_compute_service as svc
+    from backend.services.quantevolver import factor_value_pipeline
+
+    monkeypatch.setattr(factor_value_pipeline, "FactorValuePipeline",
+                        lambda **kwargs: svc.get_correlation_factor_value_pipeline())
+    fake_engine = svc.CorrelationEngine
+    monkeypatch.setattr(svc, "CorrelationEngine", lambda loader, **kw: fake_engine(loader))
+    return svc._compute_verified_matrix(
+        names, None, str(uuid.uuid4()), None, {"backtest_end": "2026-04-30"}, root, {"universe_key": "frozen", "catalog_digest": "frozen",
+            "matrix_batch": str(uuid.uuid4()), "cache_generation": "fixture"}
+    )
+
+
+def test_monthly_correlation_refuses_unindexed_offline_parquet(monkeypatch, tmp_path) -> None:
     from backend.services.quantevolver import correlation_compute_service as svc
     from backend.services.quantevolver.correlation_engine import CorrelationResult
 
@@ -850,17 +608,15 @@ def test_correlation_infers_missing_meta_from_offline_parquet(monkeypatch, tmp_p
     )
     monkeypatch.setattr(svc, "_update_job_status", lambda *args, **kwargs: None)
     monkeypatch.setattr(svc, "_persist_correlations_batch", lambda records, **kwargs: len(records))
-    monkeypatch.setattr(svc, "_persist_correlation_metadata", lambda result: None)
     monkeypatch.setattr(svc, "CorrelationEngine", FakeCorrelationEngine)
     monkeypatch.setattr(svc.FactorValueLoader, "invalidate_single_cache", lambda factor_name=None: None)
     monkeypatch.setattr(svc.FactorValueLoader, "invalidate_merged_cache", lambda pipeline_dir=None: None)
     monkeypatch.setattr("glob.glob", lambda pattern: [])
 
-    result = svc.run_correlation_compute_local(["factor_a", "factor_b"], data_date="20260410")
+    result = _run_frozen_matrix(monkeypatch, cache_root, ["factor_a", "factor_b"])
 
-    assert result["success"] is True
-    assert result["cache_source"] == "offline_research_backtest_factor_values"
-    assert result["cache_root"].endswith("factor_values")
+    assert result["success"] is False
+    assert "invalid same-version cache index" in result["error"]
 
 
 @pytest.mark.parametrize("failure_stage", [None, "preflight", "matrix"])
@@ -970,12 +726,11 @@ def test_local_correlation_compute_path_is_service_owned_and_db_safe(monkeypatch
     )
     monkeypatch.setattr(svc, "_update_job_status", lambda *args, **kwargs: None)
     monkeypatch.setattr(svc, "_persist_correlations_batch", lambda records, **kwargs: len(records))
-    monkeypatch.setattr(svc, "_persist_correlation_metadata", lambda result: None)
     monkeypatch.setattr(svc, "CorrelationEngine", FakeCorrelationEngine)
     monkeypatch.setattr(svc.FactorValueLoader, "invalidate_single_cache", lambda factor_name=None: None)
     monkeypatch.setattr(svc.FactorValueLoader, "invalidate_merged_cache", lambda pipeline_dir=None: None)
 
-    result = svc.run_correlation_compute_local(["factor_a", "factor_b"])
+    result = _run_frozen_matrix(monkeypatch, tmp_path / "factor_values", ["factor_a", "factor_b"])
 
     assert not statements, "Preflight/computation must not mutate published DB state"
     assert old_snapshot.read_bytes() == b"existing published snapshot"
@@ -989,91 +744,61 @@ def test_local_correlation_compute_path_is_service_owned_and_db_safe(monkeypatch
     assert result["record_count"] == 1
     assert result["as_of_date"] is None
     assert result["cache_source"] == "offline_research_backtest_factor_values"
-    assert result["cache_root"] == str(tmp_path)
+    assert result["cache_root"] == str(tmp_path / "factor_values")
 
 
-@pytest.mark.parametrize("failure_stage", [None, "insert", "catalog", "metadata", "h5", "replace", "commit"])
+@pytest.mark.parametrize("failure_stage", [None, "insert", "h5", "replace"])
 def test_full_correlation_publication_preserves_previous_state_on_failure(monkeypatch, tmp_path, failure_stage):
+    import uuid
     from backend.services.quantevolver import correlation_compute_service as svc
+    from backend.services.quantevolver import factor_compute_preflight as checks
     from backend.services.quantevolver.correlation_engine import CorrelationResult
 
-    target = tmp_path / "corr_20260410.h5"
-    target.write_bytes(b"previous H5")
-    other = tmp_path / "corr_20260409.h5"
-    other.write_bytes(b"other date")
-    result = CorrelationResult(np.array([[1.0, 0.42], [0.42, 1.0]]),
-                               ["factor_a", "factor_b"], "2026-04-10", 252, 0.01,
-                               {"hdf5_path": str(target)})
-    events = []
+    plan = dict(binding_digest="a" * 64, backtest_end="2026-04-10")
+    root = tmp_path / plan["binding_digest"] / uuid.uuid4().hex / "factor_values"
+    delta = dict(root=str(root), pending=[], ready=["1", "2"], names={"1": "x", "2": "y"},
+                 definitions={"1": {"digest": "1"}, "2": {"digest": "2"}}, batches={"1": "a", "2": "b"})
 
-    class Cursor:
-        def __enter__(self):
-            return self
+    def publish(value):
+        job = uuid.uuid4()
+        path = root / "matrices" / job.hex / "corr.h5"
+        result = CorrelationResult(np.array([[1., value], [value, 1.]]), ["x", "y"], plan["backtest_end"],
+                                   252, 0.01, {"hdf5_path": str(path)})
+        meta = dict(**plan, matrix_batch=str(job), catalog_digest=checks.catalog_digest(delta),
+                    cache_generation=root.parent.name)
+        rows = result.to_db_records(threshold=-1)
+        if value and failure_stage == "insert":
+            rows[0]["factor_b"] = "z"
+        svc._persist_correlations_batch(rows, meta, replace_all=True, correlation_result=result)
+        return str(job)
 
-        def __exit__(self, *_args):
-            return False
-
-        def execute(self, sql, *_args):
-            stage = "metadata" if "INSERT INTO qe_correlation_metadata" in sql else "catalog"
-            events.append(sql)
-            if failure_stage == stage:
-                raise RuntimeError(stage)
-
-    class Conn:
-        def cursor(self):
-            return Cursor()
-
-    @contextmanager
-    def connect(**options):
-        assert options == {"autocommit": False, "manage_transaction": True}
-        try:
-            yield Conn()
-            if failure_stage == "commit":
-                raise RuntimeError("commit")
-            events.append("COMMIT")
-        except Exception:
-            events.append("ROLLBACK")
-            raise
-
-    def insert(*_args, **_kwargs):
-        events.append("INSERT PAIRS")
-        if failure_stage == "insert":
-            raise RuntimeError("insert")
-
-    original_replace = os.replace
-
-    def replace(source, destination):
-        if failure_stage == "replace" and Path(source).name.startswith(".corr-stage-"):
-            raise RuntimeError("replace")
-        original_replace(source, destination)
-
-    class Eligibility:
-        def list_eligible_factors(self, **_kwargs):
-            return [{"id": 1, "factor_name": "factor_a"}, {"id": 2, "factor_name": "factor_b"}]
-
-    monkeypatch.setattr(svc, "get_conn", connect)
-    monkeypatch.setattr(svc, "execute_values", insert)
-    monkeypatch.setattr(svc, "FactorEligibilityService", Eligibility)
-    monkeypatch.setattr(svc.os, "replace", replace)
+    original = publish(0.)
     if failure_stage == "h5":
-        monkeypatch.setattr(result, "to_hdf5", lambda _path: (_ for _ in ()).throw(RuntimeError("h5")))
-    records = [{"factor_a": "factor_a", "factor_b": "factor_b", "correlation": 0.42,
-                "method": "spearman_ewma", "data_period": "252d_as_of_2026-04-10"}]
+        monkeypatch.setattr(CorrelationResult, "to_hdf5", lambda *_: (_ for _ in ()).throw(OSError("h5")))
+    if failure_stage == "replace":
+        monkeypatch.setattr(checks.os, "replace", lambda *_: (_ for _ in ()).throw(OSError("replace")))
     if failure_stage:
-        with pytest.raises(RuntimeError, match=failure_stage):
-            svc._persist_correlations_batch(records, replace_all=True, correlation_result=result)
-        assert target.read_bytes() == b"previous H5"
-        assert "COMMIT" not in events
-        if failure_stage != "h5":
-            assert events[-1] == "ROLLBACK"
+        with pytest.raises((ValueError, OSError)):
+            publish(.75)
     else:
-        assert svc._persist_correlations_batch(records, replace_all=True, correlation_result=result) == 1
-        assert events[0] == "TRUNCATE TABLE qe_factor_correlations"
-        assert events[-1] == "COMMIT"
-        assert any("INSERT INTO qe_correlation_metadata" in sql for sql in events)
-        assert np.array_equal(CorrelationResult.from_hdf5(str(target)).matrix, result.matrix)
-    assert other.read_bytes() == b"other date"
-    assert sorted(path.name for path in tmp_path.iterdir()) == [other.name, target.name]
+        publish(.75)
+    before = svc.matrix_snapshot(plan, delta, original)
+    assert svc.query_pairs(before)[0][0]["correlation"] == 0.
+    from backend.routers import factor_correlation as api
+    monkeypatch.setattr(api, "get_matrix_ref", lambda: {"artifact_ref": "previous", "metadata": before})
+    def metric_fixture(root, names, window):
+        assert root == Path(delta["root"])
+        return [dict(factor_name=name, rank_ic_mean=0.5) for name in ("y", "z") if name in names]
+    monkeypatch.setattr(api, "metric_rows", metric_fixture)
+    result = api.suggest_replacements("x", 0.1, 10)
+    assert [row["factor_name"] for row in result["items"]] == ["y"]
+    assert result["items"][0]["abs_corr_to_target"] == 0.
+    assert result["matrix_batch"] == original
+    latest = svc.matrix_snapshot(plan, delta)
+    assert svc.query_pairs(latest)[0][0]["correlation"] == (0. if failure_stage else .75)
+    assert svc.matrix_snapshot(plan, dict(delta, definitions={"1": {"digest": "changed"}})) is None
+    assert svc.matrix_snapshot(plan, dict(delta, pending=["z"])) is None
+    assert svc.matrix_snapshot(plan | {"binding_digest": "b"*64}, delta) is None
 
 
 def test_local_correlation_compute_classifies_matrix_factor_with_no_valid_pairs(monkeypatch, tmp_path) -> None:
@@ -1187,40 +912,16 @@ def test_local_correlation_compute_classifies_matrix_factor_with_no_valid_pairs(
     )
     monkeypatch.setattr(svc, "_update_job_status", lambda *args, **kwargs: None)
     monkeypatch.setattr(svc, "_persist_correlations_batch", fake_persist_records)
-    monkeypatch.setattr(svc, "_persist_correlation_metadata", fake_persist_metadata)
     monkeypatch.setattr(svc, "CorrelationEngine", FakeCorrelationEngine)
     monkeypatch.setattr(svc.FactorValueLoader, "invalidate_single_cache", lambda factor_name=None: None)
     monkeypatch.setattr(svc.FactorValueLoader, "invalidate_merged_cache", lambda pipeline_dir=None: None)
     monkeypatch.setattr("glob.glob", lambda pattern: [])
 
-    result = svc.run_correlation_compute_local(factors)
-
-    assert result["success"] is True
-    assert result["requested_factor_count"] == 3
-    assert result["success_factor_count"] == 2
-    assert result["failed_factor_count"] == 1
-    assert result["record_count"] == 1
-    assert result["success_factors"] == ["factor_a", "factor_b"]
-    assert result["excluded_factors"]["missing_from_cache"] == []
-    assert result["excluded_factors"]["degenerate_nan"] == []
-    assert result["excluded_factors"]["no_valid_pairs"] == ["quality_structure_composite"]
-    assert result["runtime_validation"]["excluded_summary"] == {
-        "missing_from_cache": 0,
-        "degenerate_nan": 0,
-        "no_valid_pairs": 1,
-    }
-    assert result["runtime_validation"]["checks"]["excluded_factors_classified"] is True
-    assert persisted_records == [
-        {
-            "factor_a": "factor_a",
-            "factor_b": "factor_b",
-            "correlation": 0.42,
-            "method": "spearman_ewma",
-            "data_period": "252d_as_of_2026-04-30",
-        }
-    ]
-    assert persisted_metadata[0]["num_pair_valid_factors"] == 2
-    assert persisted_metadata[0]["no_valid_pair_factors"] == ["quality_structure_composite"]
+    result = _run_frozen_matrix(monkeypatch, tmp_path / "factor_values", factors)
+    assert result["success"] is False
+    assert "partial matrix" in result["error"]
+    assert not persisted_records
+    assert not persisted_metadata
 
 
 def test_correlation_engine_excludes_all_nan_factor_without_aborting_matrix(tmp_path) -> None:

@@ -281,6 +281,17 @@ def require_frozen_dataset_task_binding(
     return normalized
 
 
+def require_monthly_task_envelope(payload: Mapping[str, Any], *, node_id: str):
+    """Validate the embedded task scope before selecting any worker paths."""
+    monthly = payload["monthly_binding"]
+    envelope = require_frozen_dataset_task_binding(
+        monthly["dataset_binding"], consumer_id="factor_research", node_id=node_id,
+    )
+    if envelope["release_id"] != monthly["release_id"]:
+        raise FrozenDatasetTaskBindingError("factor release differs from task binding")
+    return envelope
+
+
 def frozen_dataset_environment(value: Mapping[str, Any]) -> dict[str, str]:
     """Derive remote process paths only from the persisted task binding."""
 

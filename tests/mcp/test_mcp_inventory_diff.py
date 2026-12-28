@@ -48,6 +48,8 @@ def test_legacy_qe_inventory_migrated_to_gateway_modules() -> None:
     }
     assert qe_archive < set(MODULE_TOOL_NAMES["qe_archive"])
     assert set(MODULE_TOOL_NAMES["qe_archive"]) - qe_archive == {
+        "qe_archive_check_duplicate",
+        "qe_archive_get_hub_readback",
         "multi_alpha_orthogonality",
         "multi_alpha_combine_preview",
         "multi_alpha_combine_backtest_run_confirmed",

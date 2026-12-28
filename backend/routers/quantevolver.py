@@ -1449,8 +1449,8 @@ class BatchComputeMetricsUnified(BaseModel):
 class OfficialEvaluationComputeRequest(BaseModel):
     factor_names: Optional[List[str]] = Field(None, description="指定因子名列表；为空时计算全部符合 official 准入规则的因子")
     data_date: Optional[str] = Field(None, description="兼容字段：旧快照日期；官方离线链路将其解释为 end_date")
-    start_date: str = Field("2018-08-01", description="官方离线训练/回测起始日期")
-    end_date: Optional[str] = Field(None, description="官方离线训练/回测截止日期；空时使用 data_date 或默认 2026-06-30")
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
     include_disabled: bool = Field(True, description="是否包含 is_available=false 的因子；默认 True 以支持 disabled 因子指标计算")
     max_workers: int = Field(4, ge=1, le=16, description="并行 worker 数")
     timeout_per_factor: int = Field(600, ge=60, le=3600, description="单因子超时秒数")
@@ -4349,151 +4349,19 @@ def _load_failed_tail(path: Path, limit: int = 20) -> List[Dict[str, Any]]:
 
 @router.get("/factor-cache/stats", summary="Factor value cache stats")
 def factor_cache_stats(include_hash: bool = Query(False, description="Default false returns lightweight disk/meta inventory; true also checks code_text hashes")):
-    """Return a lightweight official factor-cache overview.
+    from ..services.quantevolver.factor_compute_preflight import inspect_generation
+    from ..services.quantevolver.monthly_factor_plan import current_plan, preview
 
-    The default path must stay cheap for the factor library UI: it lists disk
-    parquet names, reads _meta.json, and queries factor names only.  It must not
-    read parquet indices or compute DB code hashes unless include_hash=true.
-    """
-    try:
-        include_hash_enabled = include_hash is True
-        cache_key = f"{FACTOR_CACHE_ROOT.resolve()}|include_hash={int(include_hash_enabled)}"
-        now = time.time()
-        active_tasks = sum(1 for t in _active_cache_tasks.values() if t.get("status") == "running")
-        cached_payload = _cache_stats_ttl.get(cache_key)
-        if cached_payload and now - float(cached_payload.get("loaded_at", 0)) < _FACTOR_CACHE_STATS_TTL_SEC:
-            payload = dict(cached_payload.get("payload") or {})
-            payload["active_tasks"] = active_tasks
-            payload["stats_cache_hit"] = True
-            return payload
+    plan = current_plan({})
+    monthly = {**preview(plan), "cache_delta": inspect_generation(plan)}
 
-        inventory = _factor_cache_inventory()
-        meta = _load_cache_meta()
-        factors_meta = meta.get("factors", {}) if isinstance(meta.get("factors"), dict) else {}
-        disk_names = {
-            path.stem
-            for path in FACTOR_CACHE_SINGLE_DIR.glob("*.parquet")
-            if not path.name.startswith("_")
-        } if FACTOR_CACHE_SINGLE_DIR.exists() else set()
-        meta_names = set(factors_meta)
-        error_names = {
-            name
-            for name, entry in factors_meta.items()
-            if isinstance(entry, dict) and str(entry.get("status") or "ok").lower() == "error"
-        }
-
-        db_available_names: set[str] = set()
-        db_disabled_names: set[str] = set()
-        try:
-            with get_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        SELECT factor_name, is_available
-                        FROM aistock_factor_catalog
-                        WHERE code_text IS NOT NULL
-                          AND length(trim(code_text)) > 0
-                    """)
-                    for fn, avail in cur.fetchall():
-                        if avail:
-                            db_available_names.add(fn)
-                        else:
-                            db_disabled_names.add(fn)
-        except Exception as e:
-            logger.error("factor-cache stats DB query failed: %s", e)
-            raise HTTPException(status_code=500, detail=f"factor-cache stats DB query failed: {e}")
-
-        enabled_disk_names = db_available_names & disk_names
-        enabled_error_names = db_available_names & error_names
-        enabled_effective_names = enabled_disk_names - enabled_error_names
-        enabled_meta_valid_names = (enabled_disk_names & meta_names) - enabled_error_names
-        enabled_reconcile_names = enabled_disk_names - meta_names
-        disabled_disk_names = db_disabled_names & disk_names
-        disabled_error_names = db_disabled_names & error_names
-        disabled_effective_names = disabled_disk_names - disabled_error_names
-        disabled_meta_valid_names = (disabled_disk_names & meta_names) - disabled_error_names
-
-        hash_ok = len(enabled_meta_valid_names)
-        hash_mismatch = 0
-        if include_hash_enabled and enabled_meta_valid_names:
-            db_code_hashes = _get_current_factor_code_hashes(sorted(enabled_meta_valid_names))
-            hash_ok = 0
-            for fn in enabled_meta_valid_names:
-                entry = factors_meta.get(fn) or {}
-                cached_hash = entry.get("source_hash_raw") or entry.get("source_hash")
-                current_hash = db_code_hashes.get(fn)
-                if current_hash and cached_hash and cached_hash != current_hash:
-                    hash_mismatch += 1
-                else:
-                    hash_ok += 1
-
-        range_dist: Dict[str, int] = {}
-        by_source: Dict[str, int] = {"backtest": len(enabled_effective_names)}
-        for fn in enabled_meta_valid_names:
-            entry = factors_meta.get(fn) or {}
-            dr = entry.get("date_range") or "unknown"
-            range_dist[dr] = range_dist.get(dr, 0) + 1
-        if enabled_reconcile_names:
-            range_dist["metadata_pending"] = range_dist.get("metadata_pending", 0) + len(enabled_reconcile_names)
-        dominant_range = max(range_dist.items(), key=lambda x: x[1])[0] if range_dist else (inventory.get("date_range") or "unknown")
-
-        total_code_factors = len(db_available_names)
-        effective_cached = len(enabled_effective_names)
-        cache_error = len(enabled_error_names)
-        payload = {
-            "ok": True,
-            "stats_cache_hit": False,
-            "stats_mode": "lightweight_inventory",
-            "hash_check_enabled": include_hash_enabled,
-            "db_hash_check_skipped": not include_hash_enabled,
-            "total_cached": effective_cached,
-            "effective_cached": effective_cached,
-            "meta_valid_cached": len(enabled_meta_valid_names),
-            "disk_cached_enabled": effective_cached,
-            "disk_factor_count": int(inventory.get("disk_factor_count") or len(disk_names)),
-            "factor_parquet_count": int(inventory.get("factor_parquet_count") or len(disk_names)),
-            "all_parquet_count": int(inventory.get("all_parquet_count") or len(disk_names)),
-            "merged_panel_present": bool(inventory.get("merged_panel_present")),
-            "merged_panel_size_mb": float(inventory.get("merged_panel_size_mb") or 0),
-            "meta_factor_count": int(inventory.get("meta_factor_count") or len(meta_names)),
-            "orphan_parquet_count": int(inventory.get("orphan_parquet_count") or len(disk_names - meta_names)),
-            "orphan_meta_count": int(inventory.get("orphan_meta_count") or len(meta_names - disk_names)),
-            "integrity_ok": bool(inventory.get("integrity_ok")),
-            "integrity": inventory.get("integrity"),
-            "reconcile_required": len(enabled_reconcile_names),
-            "reconcile_required_sample": sorted(enabled_reconcile_names)[:20],
-            "total_code_factors": total_code_factors,
-            "coverage_pct": round(effective_cached / total_code_factors * 100, 1) if total_code_factors > 0 else 0,
-            "total_size_mb": float(inventory.get("total_size_mb") or 0),
-            "all_size_mb": float(inventory.get("all_size_mb") or inventory.get("total_size_mb") or 0),
-            "date_range_dominant": dominant_range,
-            "date_range_distribution": dict(sorted(range_dist.items(), key=lambda x: -x[1])[:10]),
-            "hash_ok": hash_ok,
-            "hash_mismatch": hash_mismatch,
-            "cache_error": cache_error,
-            "no_cache": max(total_code_factors - effective_cached - cache_error, 0),
-            "disabled_total": len(db_disabled_names),
-            "disabled_cached": len(disabled_meta_valid_names),
-            "disabled_disk_cached": len(disabled_effective_names),
-            "disabled_cache_error": len(disabled_error_names),
-            "by_source": by_source,
-            "cache_root": str(FACTOR_CACHE_ROOT),
-            "single_dir": str(FACTOR_CACHE_SINGLE_DIR),
-            "meta_path": str(FACTOR_CACHE_META_PATH),
-            "last_generation": inventory.get("generated_at") or meta.get("generated_at"),
-            "as_of_date": inventory.get("as_of_date"),
-            "data_source_mode": inventory.get("data_source_mode"),
-            "data_freshness_profile": inventory.get("data_freshness_profile"),
-            "window_train_start": inventory.get("window_train_start"),
-            "window_backtest_end": inventory.get("window_backtest_end"),
-            "active_tasks": active_tasks,
-        }
-        _cache_stats_ttl[cache_key] = {"loaded_at": now, "payload": dict(payload)}
-        return payload
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("factor-cache stats failed")
-        raise HTTPException(status_code=500, detail=str(e))
+    delta = monthly["cache_delta"]
+    eligible = len(delta["names"]) - len(delta["disabled"])
+    return {**monthly, "ok": True, "cached_count": len(delta["ready"]), "total_computable": eligible,
+            "window_train_start": plan["start_date"], "window_backtest_end": plan["backtest_end"],
+            "cache_source": "official_offline_backtest_factor_data",
+            "cache_root": delta["root"], "as_of_date": plan["backtest_end"],
+            "integrity_ok": not delta["pending"]}
 
 
 class FactorCacheComputeRequest(BaseModel):
@@ -4502,8 +4370,10 @@ class FactorCacheComputeRequest(BaseModel):
     factor_names: Optional[List[str]] = Field(None, description="因子名列表；空/None = 全部可用因子")
     include_disabled: bool = Field(False, description="仅在显式 factor_names 时允许计算 disabled 因子；全量默认只计算启用因子")
     experiment_id: Optional[str] = Field(None, description="实验 ID；仅用于继承节点/数据目录配置，不限制缓存作用域")
-    start_date: str = Field(..., description="起始日期；必须由 UI 显式传入")
-    end_date: str = Field(..., description="结束日期；必须由 UI 显式传入")
+    release_id: Optional[str] = None
+    binding_digest: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
     workers: int = Field(4, description="并行度: 2/4/8/10")
     timeout_per_factor: int = Field(1200, description="单因子超时秒数")
     force: bool = Field(False, description="强制重算（忽略已覆盖的缓存）")
@@ -4545,41 +4415,28 @@ def factor_cache_compute(req: FactorCacheComputeRequest, background_tasks: Backg
     if req.workers < 1 or req.workers > 10:
         raise HTTPException(400, "workers must be 1~10")
 
-    from ..services.quantevolver.config_composer import ConfigComposer
     from ..services.quantevolver.official_factor_full_compute_dispatch_service import (
         OfficialFactorFullComputeDispatchService,
     )
 
-    cc = ConfigComposer()
     node_id = None
-    resolved_start = req.start_date.strip()
-    resolved_end = req.end_date.strip()
+    resolved_start = (req.start_date or "").strip() or None
+    resolved_end = (req.end_date or "").strip() or None
 
     if req.experiment_id:
-        exp_record = cc._get_experiment_record(req.experiment_id)
+        from ..services.quantevolver.config_composer import ConfigComposer
+        exp_record = ConfigComposer()._get_experiment_record(req.experiment_id)
         if not exp_record:
             raise HTTPException(404, f"experiment {req.experiment_id} not found")
         node_id = exp_record.get("node_id") or None
 
-    rdagent_cfg = cc._fetch_workspace_config(node_id)
-    factor_data_dir = None if req.dataset_profile_path else rdagent_cfg.get("factor_data_dir")
-    qlib_bin_path = (
-        None
-        if req.dataset_profile_path
-        else rdagent_cfg.get("qlib_data_path") or os.getenv("QLIB_BIN_PATH")
-    )
-    if req.strict_backtest_data and not factor_data_dir and not req.dataset_profile_path:
-        raise HTTPException(400, "failed to resolve QE factor_data_dir")
-
-    if not resolved_start or not resolved_end:
-        raise HTTPException(400, "start_date/end_date must be provided by UI")
-    try:
-        datetime.strptime(resolved_start, "%Y-%m-%d")
-        datetime.strptime(resolved_end, "%Y-%m-%d")
-    except ValueError as e:
-        raise HTTPException(400, "start_date/end_date must be YYYY-MM-DD") from e
-    if resolved_start > resolved_end:
-        raise HTTPException(400, f"invalid cache window: {resolved_start} > {resolved_end}")
+    factor_data_dir = qlib_bin_path = None
+    if not req.dataset_profile_path and not (req.release_id and req.binding_digest):
+        raise HTTPException(409, "refresh preview: release_id and binding_digest required")
+    if req.dataset_profile_path and not resolved_end:
+        raise HTTPException(400, "historical profile requires an explicit end_date")
+    if req.dataset_profile_path and (req.binding_digest or req.release_id):
+        raise HTTPException(409, "explicit profile and active preview cannot be combined")
     task_id = f"official_factor_full_{int(time.time() * 1000)}_{os.getpid()}"
     try:
         dispatch_result = OfficialFactorFullComputeDispatchService().submit(
@@ -4595,13 +4452,31 @@ def factor_cache_compute(req: FactorCacheComputeRequest, background_tasks: Backg
             qlib_bin_path=qlib_bin_path,
             node_id=node_id,
             task_id=task_id,
+            **({"binding_digest": req.binding_digest} if req.binding_digest else {}),
+            **({"release_id": req.release_id} if req.release_id else {}),
             dataset_profile_path=req.dataset_profile_path,
         )
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
     except Exception as e:
         logger.exception("failed to submit official factor full-compute dispatch")
         raise HTTPException(status_code=500, detail=str(e)) from e
 
+    if not dispatch_result.get("ok", True) and dispatch_result.get("status") != "busy":
+        raise HTTPException(409, "dispatch rejected")
+    if dispatch_result.get("status") == "busy":
+        from ..services.quantevolver.monthly_factor_plan import preview
+        return {"ok": False, "status": "busy", "task_id": dispatch_result["task_id"],
+                "pending": dispatch_result["pending"], "job_status": dispatch_result["job_status"],
+                **preview(dispatch_result["payload"]["monthly_binding"])}
+    if dispatch_result.get("status") == "already_current":
+        from ..services.quantevolver.monthly_factor_plan import preview
+        return {"status": "already_current", **preview(dispatch_result["payload"]["monthly_binding"])}
+    resolved_start = dispatch_result["payload"].get("start_date") or resolved_start
+    resolved_end = dispatch_result["payload"].get("end_date") or resolved_end
     dispatch_task_id = dispatch_result.get("dispatch_task_id") or dispatch_result.get("task_id") or task_id
+    from ..services.quantevolver.monthly_factor_plan import preview
+    monthly = preview(dispatch_result["payload"].get("monthly_binding", {}))
     _active_cache_tasks[str(dispatch_task_id)] = {
         "task_id": str(dispatch_task_id),
         "dispatch_task_id": str(dispatch_task_id),
@@ -4627,10 +4502,11 @@ def factor_cache_compute(req: FactorCacheComputeRequest, background_tasks: Backg
         "window_train_start": resolved_start,
         "window_backtest_end": resolved_end,
         "cache_root": dispatch_result.get("cache_root"),
-        "dispatch_payload": dispatch_result.get("payload"),
+        "dispatch_payload": {k: v for k, v in dispatch_result.get("payload", {}).items() if k != "monthly_binding"},
     }
     _invalidate_cache_meta()
     return {
+        **monthly,
         "ok": bool(dispatch_result.get("ok", True)),
         "task_id": str(dispatch_task_id),
         "dispatch_task_id": str(dispatch_task_id),
@@ -4670,6 +4546,8 @@ def factor_cache_retry_failed(task_id: str, req: FactorCacheRetryFailedRequest):
     end_date = str(payload.get("window_backtest_end") or payload.get("end_date") or "").strip()
     factor_data_dir = str(payload.get("factor_data_dir") or "").strip()
     qlib_bin_path = payload.get("qlib_bin_path")
+    if not payload.get("monthly_binding") and not payload.get("dataset_profile_path"):
+        raise HTTPException(409, "legacy checkpoint lacks frozen dataset identity")
     if not start_date or not end_date or not factor_data_dir:
         raise HTTPException(409, "failed task is missing its authoritative data window or factor_data_dir")
     include_disabled = bool(payload.get("include_disabled", False))
@@ -4716,6 +4594,7 @@ def factor_cache_retry_failed(task_id: str, req: FactorCacheRetryFailedRequest):
         node_id=str(task_detail.get("node_id") or "") or None,
         task_id=worker_task_id,
         resumed_from_task_id=task_id,
+        resume_payload=payload,
         dataset_profile_path=payload.get("dataset_profile_path"),
         expected_profile_sha256=payload.get("dataset_profile_sha256"),
     )
@@ -4740,7 +4619,7 @@ def factor_cache_retry_failed(task_id: str, req: FactorCacheRetryFailedRequest):
         "window_train_start": start_date,
         "window_backtest_end": end_date,
         "cache_root": dispatch_result.get("cache_root"),
-        "dispatch_payload": dispatch_result.get("payload"),
+        "dispatch_payload": {k: v for k, v in dispatch_result.get("payload", {}).items() if k != "monthly_binding"},
         "resumed_from_task_id": task_id,
         "recovery_source": recovery_source,
     }
@@ -5711,7 +5590,7 @@ class FactorTransformRequest(BaseModel):
     llm_model_id: Optional[str] = None
     test_instruments: Optional[list] = None
     test_start_date: str = "2022-01-01"
-    test_end_date: str = "2026-06-30"
+    test_end_date: str = "????????"
 
 
 class BatchTransformRequest(BaseModel):

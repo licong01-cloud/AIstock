@@ -151,10 +151,10 @@ export default function FactorCorrelationPage() {
   }, [includeDisabled]);
 
   // ── 触发计算 ──
-  const handleCompute = useCallback(async () => {
+  const handleCompute = useCallback(async (binding: { binding_digest: string; release_id: string }) => {
     setComputing(true);
     try {
-      const body: Record<string, any> = { force_recompute: true, include_disabled: includeDisabled };
+      const body: Record<string, any> = { ...binding, force_recompute: true, include_disabled: includeDisabled };
 
       const res = await fetch(`${BASE}/correlations/compute`, {
         method: "POST",

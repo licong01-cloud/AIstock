@@ -16,7 +16,18 @@ def _fragment(registry: "ModuleRegistry", value: Any, name: str) -> str:
 
 
 def _body(payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    return dict(payload or {})
+    body = dict(payload or {})
+    options = dict(body.get("options") or {})
+    for key in ("target_end", "end_date", "as_of_date", "start_date", "data_date",
+                "universe_key", "factor_data_dir", "window_backtest_end", "execution"):
+        if key in body:
+            value = body.pop(key)
+            if options.get(key, value) != value:
+                raise ValueError(f"conflicting {key}")
+            options[key] = value
+    if options:
+        body["options"] = options
+    return body
 
 
 def _confirmed_body(registry: "ModuleRegistry", *, confirm: str | None, expected: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

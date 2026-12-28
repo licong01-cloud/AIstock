@@ -1057,6 +1057,7 @@ def qlib_data_backend(session: nox.Session) -> None:
     """Run Qlib exporter and PIT-universe regressions only."""
 
     full_targets = [
+        "backend/tests/test_monthly_factor_plan.py",
         "backend/tests/dataset_release/test_dataset_release_industry_audit.py",
         "backend/tests/qlib_exporter",
         "backend/tests/test_qlib_export_stock_universe_filters.py",
@@ -1181,6 +1182,7 @@ def qlib_data_backend(session: nox.Session) -> None:
             ("backend/services/dataset_release/", "backend/tests/dataset_release/"),
         ),
         test_globs=(
+            "backend/tests/test_monthly_factor_plan.py",
             "backend/tests/qlib_exporter/test_*.py",
             "backend/tests/test_canonical_equity_pit.py",
             "backend/tests/test_canonical_pit_release.py",
@@ -2130,6 +2132,7 @@ def qe_read_backend(session: nox.Session) -> None:
             ("backend/services/unified_engine/", "backend/tests/unified_engine/"),
         ),
         test_globs=(
+            "backend/tests/test_factor_metrics_h20_contract.py",
             "backend/tests/multi_alpha/test_*.py",
             "backend/tests/quantevolver/test_*.py",
             "backend/tests/unified_engine/test_*.py",
