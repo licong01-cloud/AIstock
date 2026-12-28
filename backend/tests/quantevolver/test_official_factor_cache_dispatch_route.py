@@ -425,8 +425,10 @@ def test_official_evaluation_wsl_runner_delegates_full_compute_payload(monkeypat
             raise AssertionError("official_factor_full_compute payload must not use legacy local evaluation")
 
     monkeypatch.setattr(runner, "assert_wsl_runtime", lambda operation: None)
-    monkeypatch.setattr(runner, "OfficialFactorBatchComputeService", lambda: _FakeFullCompute())
-    monkeypatch.setattr(runner, "FactorOfficialEvaluationService", _LegacyEvaluationShouldNotRun)
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    monkeypatch.setattr(runner.wsl_custom_compute, "enter", lambda payload: None)
+    monkeypatch.setattr(batch, "OfficialFactorBatchComputeService", lambda: _FakeFullCompute())
     monkeypatch.setattr(sys, "argv", [str(Path(runner.__file__)), str(payload_path)])
 
     assert runner.main() == 0

@@ -4539,9 +4539,18 @@ def factor_cache_retry_failed(task_id: str, req: FactorCacheRetryFailedRequest):
     if str(task_detail.get("status") or "").lower() != "failed":
         raise HTTPException(409, "only terminal failed official factor compute tasks can be retried")
     retry_names, recovery_source = _retry_factor_names_from_terminal_task(task_detail)
+    payload = _json_mapping(task_detail.get("dispatch_payload"))
+    if not retry_names and payload.get("monthly_binding") and task_detail.get("remote_task_id"):
+        from ..services.quantevolver.factor_zero_base import inspect_empty
+
+        try:
+            inspect_empty(payload, payload["task_id"])
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise HTTPException(409, "failed dispatch lacks verified empty staging") from exc
+        retry_names = list(payload["factor_names"])
+        recovery_source = "verified_zero_base"
     if not retry_names:
         raise HTTPException(409, "failed task has no persisted retry_factor_names; manual factor selection is required")
-    payload = _json_mapping(task_detail.get("dispatch_payload"))
     start_date = str(payload.get("window_train_start") or payload.get("start_date") or "").strip()
     end_date = str(payload.get("window_backtest_end") or payload.get("end_date") or "").strip()
     factor_data_dir = str(payload.get("factor_data_dir") or "").strip()

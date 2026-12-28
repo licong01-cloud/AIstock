@@ -182,6 +182,7 @@ def test_nested_cuda_conflict_at_each_boundary(nested, monkeypatch, tmp_path, ca
     path.write_text(json.dumps(payload), encoding="utf-8")
     monkeypatch.setattr(runner.sys, "argv", ["runner", str(path)])
     monkeypatch.setattr(runner, "assert_wsl_runtime", lambda *_: None)
+    monkeypatch.setattr(runner.wsl_custom_compute, "enter", lambda _: None)
     monkeypatch.setattr(svc, "run_correlation_compute_local", lambda **kw: pytest.fail("compute reached"))
     assert runner.main() == 1
     result = json.loads(capsys.readouterr().out.splitlines()[-1])["data"]

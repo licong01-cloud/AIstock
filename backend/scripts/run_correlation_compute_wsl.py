@@ -23,6 +23,7 @@ load_dotenv(REPO_ROOT / ".env", override=False)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from backend.services.quantevolver import wsl_custom_compute  # noqa: E402
 from backend.services.quantevolver.wsl_runtime_guard import assert_wsl_runtime  # noqa: E402
 
 
@@ -39,9 +40,9 @@ def main() -> int:
     compute_service = None
     try:
         assert_wsl_runtime("run_correlation_compute_wsl")
-        from backend.services.quantevolver import correlation_compute_service as compute_service
-
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
+        wsl_custom_compute.enter(payload)
+        from backend.services.quantevolver import correlation_compute_service as compute_service
 
         from backend.services.quantevolver.correlation_chunks import device_route
         payload.update(device_route(payload))
@@ -64,7 +65,7 @@ def main() -> int:
         else:
             raise ValueError(f"unsupported correlation compute mode: {mode}")
         _emit({"type": "result", "data": result})
-        return 0
+        return 0 if result.get("success") is True else 1
     except Exception as exc:
         logger.error("correlation WSL runner failed: %s", exc, exc_info=True)
         _emit(

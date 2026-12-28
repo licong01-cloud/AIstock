@@ -23,12 +23,7 @@ load_dotenv(REPO_ROOT / ".env", override=False)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend.services.quantevolver.factor_official_evaluation_service import (  # noqa: E402
-    FactorOfficialEvaluationService,
-)
-from backend.services.quantevolver.official_factor_batch_compute_service import (  # noqa: E402
-    OfficialFactorBatchComputeService,
-)
+from backend.services.quantevolver import wsl_custom_compute  # noqa: E402
 from backend.services.quantevolver.wsl_runtime_guard import assert_wsl_runtime  # noqa: E402
 
 
@@ -45,17 +40,25 @@ def main() -> int:
     try:
         assert_wsl_runtime("run_official_evaluation_wsl")
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
-        if payload.get("task_type") == "official_factor_full_compute" or payload.get("handler_task_type") == "official_factor_full_compute":
+        wsl_custom_compute.enter(payload)
+        if (payload.get("task_type") == "official_factor_full_compute"
+                or payload.get("handler_task_type") == "official_factor_full_compute"):
+            from backend.services.quantevolver.official_factor_batch_compute_service import (
+                OfficialFactorBatchComputeService,
+            )
+
             result = OfficialFactorBatchComputeService().compute(payload)
             _emit({"type": "result", "data": result})
             return 0 if result.get("success") else 1
+
+        from backend.services.quantevolver.factor_official_evaluation_service import FactorOfficialEvaluationService
 
         svc = FactorOfficialEvaluationService()
         result = svc._compute_local(
             factor_names=payload.get("factor_names"),
             data_date=payload.get("data_date") or "",
             include_disabled=bool(payload.get("include_disabled", False)),
-            max_workers=int(payload.get("max_workers") or 4),
+            max_workers=wsl_custom_compute.capacity(int(payload.get("max_workers") or 4)),
             timeout_per_factor=int(payload.get("timeout_per_factor") or 600),
         )
         _emit(result)

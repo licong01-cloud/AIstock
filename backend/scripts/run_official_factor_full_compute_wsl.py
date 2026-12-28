@@ -23,9 +23,7 @@ load_dotenv(REPO_ROOT / ".env", override=False)
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend.services.quantevolver.official_factor_batch_compute_service import (  # noqa: E402
-    OfficialFactorBatchComputeService,
-)
+from backend.services.quantevolver import wsl_custom_compute  # noqa: E402
 from backend.services.quantevolver.wsl_runtime_guard import assert_wsl_runtime  # noqa: E402
 
 
@@ -42,6 +40,8 @@ def main() -> int:
     try:
         assert_wsl_runtime("run_official_factor_full_compute_wsl")
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
+        wsl_custom_compute.enter(payload)
+        from backend.services.quantevolver.official_factor_batch_compute_service import OfficialFactorBatchComputeService
         svc = OfficialFactorBatchComputeService(event_emitter=_emit)
         result = svc.compute(payload)
         _emit({"type": "result", "data": result})

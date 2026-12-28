@@ -52,6 +52,35 @@ def build_official_cache_preflight(
     }
 
 
+def lock_compute_submission(cur, node, payload):
+    # Same transaction as INSERT. Previews and two concurrent retry requests
+    # cannot both win after reading the same failed dispatch.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("official-compute:" + str(node),))
+    cur.execute("""
+        SELECT task_id FROM infra.dispatch_tasks
+        WHERE node_id = %s AND task_type = 'official_factor_full_compute'
+          AND (status IN ('pending', 'queued', 'running', 'paused')
+               OR (config::jsonb -> 'payload' ->> 'resumed_from_task_id' = %s
+                   AND config::jsonb -> 'payload' -> 'zero_base' IS NOT NULL))
+        LIMIT 1
+    """, (node, payload.get("resumed_from_task_id")))
+    if cur.fetchone():
+        raise ValueError("active computation or claimed empty attempt, reconcile before retry")
+    if payload.get("zero_base"):
+        from .factor_zero_base import INCIDENT
+
+        if payload["zero_base"]["worker"] == INCIDENT["worker"]:
+            cur.execute("""
+                SELECT job_id FROM market.ingestion_jobs
+                WHERE job_id = %s AND status = 'failed' AND finished_at IS NOT NULL
+                  AND summary ->> 'dispatch_task_id' = %s
+                  AND summary ->> 'binding_digest' = %s
+                FOR UPDATE
+            """, (INCIDENT["worker"], INCIDENT["dispatch"], INCIDENT["binding"]))
+            if not cur.fetchone():
+                raise ValueError("original business job has not reconciled")
+
+
 def active_compute(plan):
     from ...db.pg_pool import get_conn
 
@@ -59,7 +88,7 @@ def active_compute(plan):
         cur.execute("""
             SELECT task_id, status FROM infra.dispatch_tasks
             WHERE task_type = 'official_factor_full_compute'
-              AND status IN ('queued', 'running', 'paused')
+              AND status IN ('pending', 'queued', 'running', 'paused')
               AND node_id = %s ORDER BY created_at DESC LIMIT 1
         """, (plan["dataset_binding"]["node_id"],))
         row = cur.fetchone()

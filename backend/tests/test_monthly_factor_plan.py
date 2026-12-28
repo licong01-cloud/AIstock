@@ -305,7 +305,8 @@ def test_batch_workspace_failed_subset_readback_and_publication(monkeypatch, tmp
     monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", tmp_path)
     plan = monthly_plan(snapshot, {})
     rotated = monthly_plan(snapshot | {"release_id": "B", "pit_version": "same-date-rotation"}, {})
-    plan.update(dataset_binding={"binding_sha256": "a" * 64}, factor_data_dir="/f", qlib_bin_path="/q")
+    plan.update(dataset_binding={"binding_sha256": "a" * 64, "node_id": "fixture"},
+                factor_data_dir="/f", qlib_bin_path="/q")
     records = {}
     requests = []
     svc = dispatch.DispatchService()
@@ -320,6 +321,9 @@ def test_batch_workspace_failed_subset_readback_and_publication(monkeypatch, tmp
     class Client:
         def __init__(self, url):
             assert url == "isolated"
+
+        async def get_scheduler_task(self, remote):
+            return {"task": {"id": remote, "status": "fail", "payload": requests[-1]}}
 
         async def create_task(self, request):
             requests.append(request["payload"])
@@ -433,6 +437,7 @@ def test_batch_workspace_failed_subset_readback_and_publication(monkeypatch, tmp
     pointer = checks.generation_root(rotated) / "current.json"
     before = pointer.read_bytes()
     for again in ([True, False] if fail_again else [False]):
+        records[dispatch_id]["remote_task_id"] = str(len(requests))
         retry = route.factor_cache_retry_failed(dispatch_id, route.FactorCacheRetryFailedRequest(workers=1))
         assert retry["resumed_from_task_id"] == dispatch_id
         assert requests[-1]["resume_attempt_id"] == records[dispatch_id]["config"]["payload"]["task_id"]

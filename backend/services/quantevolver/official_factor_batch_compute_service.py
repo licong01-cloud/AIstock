@@ -23,6 +23,7 @@ import pandas as pd
 from ...db.pg_pool import get_conn
 from ...data_service.moneyflow_contract import MONEYFLOW_UNIT_CONTRACT_VERSION
 from ...infra.wsl_qlib_runner import win_to_wsl_path
+from . import wsl_custom_compute
 from .backtest_base_data_memory_cache import BacktestBaseDataMemoryCache
 from .factor_eligibility_service import FactorEligibilityService
 from .factor_official_evaluation_service import CALC_ENGINE
@@ -112,6 +113,8 @@ class OfficialFactorComputeProgressReceipt:
         failed_count = sum(1 for ok in self._completed.values() if not ok)
         payload = {
             "schema_version": "official_factor_compute_progress_v1",
+            "scope": wsl_custom_compute.last_proof,
+            "frozen_batch": getattr(self, "frozen_batch", None),
             "task_id": self._task_id,
             "status": self._status,
             "total_factors": self._total,
@@ -149,8 +152,10 @@ class FactorResourceLimits:
     @classmethod
     def from_env(cls) -> "FactorResourceLimits":
         return cls(
-            soft_rss_mb=_env_int("AISTOCK_OFFICIAL_FACTOR_SOFT_RSS_MB", DEFAULT_SOFT_RSS_MB),
-            hard_rss_mb=_env_int("AISTOCK_OFFICIAL_FACTOR_HARD_RSS_MB", DEFAULT_HARD_RSS_MB),
+            soft_rss_mb=wsl_custom_compute.limit_mb(
+                _env_int("AISTOCK_OFFICIAL_FACTOR_SOFT_RSS_MB", DEFAULT_SOFT_RSS_MB), 0.85),
+            hard_rss_mb=wsl_custom_compute.limit_mb(
+                _env_int("AISTOCK_OFFICIAL_FACTOR_HARD_RSS_MB", DEFAULT_HARD_RSS_MB), 0.95),
             min_available_mb=_env_int("AISTOCK_OFFICIAL_FACTOR_MIN_AVAILABLE_MB", DEFAULT_MIN_AVAILABLE_MB),
             swap_growth_hard_stop_mb=_env_int(
                 "AISTOCK_OFFICIAL_FACTOR_SWAP_GROWTH_HARD_STOP_MB",
@@ -268,11 +273,18 @@ class OfficialFactorBatchComputeService:
                 resume = config.get("resume_attempt_id")
                 if not resume:
                     raise ValueError("monthly retry lacks the failed worker attempt key")
-            if resume:
-                recovered = self._recover_metric_publication(config, resume)
-                if recovered:
-                    return recovered
-            self._generation_dir, previous = stage_generation(self._monthly, resume)
+            if config.get("zero_base"):
+                if not resume:
+                    raise ValueError("empty staging requires failed dispatch lineage")
+                from .factor_zero_base import claim
+
+                self._generation_dir, previous = claim(config)
+            else:
+                if resume:
+                    recovered = self._recover_metric_publication(config, resume)
+                    if recovered:
+                        return recovered
+                self._generation_dir, previous = stage_generation(self._monthly, resume)
             config = {**config, "universe_key": OFFICIAL_FACTOR_UNIVERSE_KEY}
         elif isinstance(config, dict) and config.get("dataset_profile_path"):
             if not config.get("dataset_profile_sha256"):
@@ -286,6 +298,10 @@ class OfficialFactorBatchComputeService:
         self._progress_receipt = OfficialFactorComputeProgressReceipt(task_id)
         if self._generation_dir:
             self._progress_receipt._path = self._cache_root / "checkpoints" / f"{task_id}.progress.json"
+        if self._monthly and not config.get("resumed_from_task_id") and not config.get("cache_generation"):
+            from .factor_zero_base import frozen
+
+            self._progress_receipt.frozen_batch = frozen(config)
         started = time.time()
         start_date = _normalize_date(cfg.start_date)
         end_date = _normalize_date(cfg.end_date)
@@ -335,6 +351,7 @@ class OfficialFactorBatchComputeService:
         )
         universe_meta.setdefault("universe_key", cfg.universe_key)
         universe_meta.setdefault("index_policy", "st_pit_buy_eligible_reindexed_v1")
+        wsl_custom_compute.capacity(max(1, int(cfg.workers or 1)), base=4 * 1024**3, peak=4 * 1024**3)
         eligible_index = self._universe_service.build_eligible_index(
             start_date=start_date,
             end_date=end_date,
@@ -913,6 +930,11 @@ class OfficialFactorBatchComputeService:
 
     def _select_batch_workers(self, requested_workers: int, snapshot: ResourceSnapshot) -> int:
         requested = max(1, int(requested_workers or 1))
+        estimated_per_worker_mb = max(
+            1,
+            _env_int("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", DEFAULT_FACTOR_WORKER_ESTIMATED_MB),
+        )
+        requested = wsl_custom_compute.capacity(requested, peak=estimated_per_worker_mb * 1024**2)
         available_mb = snapshot.available_mb
         if available_mb is None:
             return min(requested, _env_int("AISTOCK_OFFICIAL_FACTOR_MAX_EFFECTIVE_WORKERS", DEFAULT_MAX_EFFECTIVE_WORKERS))
@@ -924,17 +946,18 @@ class OfficialFactorBatchComputeService:
             requested,
             _env_int("AISTOCK_OFFICIAL_FACTOR_MAX_EFFECTIVE_WORKERS", DEFAULT_MAX_EFFECTIVE_WORKERS),
         )
-        estimated_per_worker_mb = max(
-            1,
-            _env_int("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", DEFAULT_FACTOR_WORKER_ESTIMATED_MB),
-        )
         headroom_mb = max(0.0, float(available_mb) - float(min_available_mb))
         by_headroom = max(1, int(headroom_mb // estimated_per_worker_mb))
-        return max(1, min(max_effective, by_headroom))
+        return min(max_effective, by_headroom)
 
     def _select_metric_workers(self, requested_workers: int, snapshot: ResourceSnapshot | None = None) -> int:
         requested = max(1, int(requested_workers or 1))
         max_effective = min(requested, _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_WORKERS", DEFAULT_METRIC_WORKERS))
+        estimated_per_worker_mb = max(
+            1,
+            _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_ESTIMATED_WORKER_MB", DEFAULT_METRIC_WORKER_ESTIMATED_MB),
+        )
+        max_effective = wsl_custom_compute.capacity(max_effective, peak=estimated_per_worker_mb * 1024**2)
         if snapshot is None:
             snapshot = _resource_snapshot(fast=True)
         available_mb = snapshot.available_mb
@@ -944,13 +967,9 @@ class OfficialFactorBatchComputeService:
         min_available_mb = max(1, int(limits.min_available_mb or DEFAULT_MIN_AVAILABLE_MB))
         if available_mb < min_available_mb:
             return 1
-        estimated_per_worker_mb = max(
-            1,
-            _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_ESTIMATED_WORKER_MB", DEFAULT_METRIC_WORKER_ESTIMATED_MB),
-        )
         headroom_mb = max(0.0, float(available_mb) - float(min_available_mb))
         by_headroom = max(1, int(headroom_mb // estimated_per_worker_mb))
-        return max(1, min(max_effective, by_headroom))
+        return min(max_effective, by_headroom)
 
     def _worker_metric_precompute_enabled(self) -> bool:
         raw = str(os.getenv("AISTOCK_OFFICIAL_FACTOR_WORKER_METRIC_PRECOMPUTE", "")).strip().lower()

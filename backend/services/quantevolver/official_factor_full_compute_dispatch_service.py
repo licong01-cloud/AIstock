@@ -59,6 +59,9 @@ class OfficialFactorFullComputeDispatchService:
             if not factor_names or not set(factor_names) <= set(resume_payload["factor_names"]):
                 raise ValueError("retry subset differs from frozen task")
             monthly = dict(**preview(plan), monthly_binding=plan, definitions=resume_payload["definitions"])
+            for key in ("catalog_digest", "cache_generation"):
+                if key in resume_payload:
+                    monthly[key] = resume_payload[key]
             universe_key = plan["universe_key"]
         elif not dataset_profile_path:
             from .factor_compute_preflight import batch_inputs

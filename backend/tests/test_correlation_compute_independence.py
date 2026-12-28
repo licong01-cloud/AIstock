@@ -79,6 +79,7 @@ def test_correlation_wsl_runner_routes_target_only_mode(monkeypatch, tmp_path, c
     )
     captured = {}
     monkeypatch.setattr(runner, "assert_wsl_runtime", lambda _operation: None)
+    monkeypatch.setattr(runner.wsl_custom_compute, "enter", lambda payload: None)
     monkeypatch.setattr(
         svc,
         "run_target_correlation_refresh_local",
