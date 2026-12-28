@@ -34,6 +34,10 @@ class FactorCorrelationPlanRequest(BaseModel):
     method: str = "spearman_ewma"
     release_id: str | None = None
     binding_digest: str | None = None
+    compute_device: str | None = None
+    gpu: int | None = None
+    GPU: int | None = None
+    allow_gpu: bool | None = None
     options: dict[str, Any] = Field(default_factory=dict)
 
     class Config:
@@ -47,12 +51,17 @@ class FactorCorrelationSubmitRequest(FactorCorrelationPlanRequest):
 
 def request_options(req):
     options = dict(req.options)
-    for key in ("binding_digest", "release_id"):
+    for key in ("binding_digest", "release_id", "gpu", "GPU", "allow_gpu", "compute_device"):
         value = getattr(req, key)
         if value is not None:
             if options.get(key, value) != value:
                 raise HTTPException(409, f"refresh preview: {key}")
             options[key] = value
+    from backend.services.quantevolver.correlation_chunks import device_route
+    try:
+        options.update(device_route(options))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     return options
 
 

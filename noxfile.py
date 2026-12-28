@@ -1058,6 +1058,7 @@ def qlib_data_backend(session: nox.Session) -> None:
 
     full_targets = [
         "backend/tests/test_monthly_factor_plan.py",
+        "backend/tests/test_correlation_chunks.py",
         "backend/tests/dataset_release/test_dataset_release_industry_audit.py",
         "backend/tests/qlib_exporter",
         "backend/tests/test_qlib_export_stock_universe_filters.py",
@@ -1183,6 +1184,7 @@ def qlib_data_backend(session: nox.Session) -> None:
         ),
         test_globs=(
             "backend/tests/test_monthly_factor_plan.py",
+            "backend/tests/test_correlation_chunks.py",
             "backend/tests/qlib_exporter/test_*.py",
             "backend/tests/test_canonical_equity_pit.py",
             "backend/tests/test_canonical_pit_release.py",

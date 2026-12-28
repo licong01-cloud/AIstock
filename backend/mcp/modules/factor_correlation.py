@@ -18,7 +18,7 @@ def _fragment(registry: "ModuleRegistry", value: Any, name: str) -> str:
 def _body(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     body = dict(payload or {})
     options = dict(body.get("options") or {})
-    for key in ("target_end", "end_date", "as_of_date", "start_date", "data_date",
+    for key in ("compute_device", "gpu", "GPU", "allow_gpu", "target_end", "end_date", "as_of_date", "start_date", "data_date",
                 "universe_key", "factor_data_dir", "window_backtest_end", "execution"):
         if key in body:
             value = body.pop(key)

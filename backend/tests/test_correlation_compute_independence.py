@@ -701,6 +701,8 @@ def test_local_correlation_compute_path_is_service_owned_and_db_safe(monkeypatch
                 effective_window=252,
                 computation_time_sec=0.01,
                 metadata={
+                    "chunk_identity": "synthetic",
+                    "recomputed_chunk_count": 2,
                     "num_high_corr_07": 0,
                     "avg_correlation": 0.42,
                     "hdf5_path": str(tmp_path / "corr_20260410.h5"),

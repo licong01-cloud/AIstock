@@ -464,7 +464,16 @@ def test_batch_workspace_failed_subset_readback_and_publication(monkeypatch, tmp
         with pytest.raises(OSError, match="post-write"):
             checks.publish_generation(plan, first, prior)
     assert checks.published_root(plan) == recovery
-    checks.publish_generation(plan, first, prior)
+    attempt = checks.attempt_path(plan, "first")
+    checks.write_index(attempt, dict(json.loads(attempt.read_text()), publish_only=["x"]))
+    service = batch.OfficialFactorBatchComputeService()
+    service._monthly = plan
+    request = dict(task_id="recover", factor_names=["x"], definitions={"1": checks.inspect_generation(
+        plan, root=first, rows=rows)["definitions"]["1"]})
+    monkeypatch.setattr(checks.FactorEligibilityService, "list_eligible_factors", lambda *a, **kw: rows)
+    result = service._recover_metric_publication(request, "first")
+    assert result["total_metrics_inserted"] == 0 and checks.published_root(plan) == first
+    assert service._recover_metric_publication(request, "first")["published_generation"] == first.parent.name
     with pytest.raises(ValueError, match="concurrent"):
         checks.publish_generation(plan, loser, same)
     assert checks.metric_path(recovery, "x").read_bytes() == sibling
