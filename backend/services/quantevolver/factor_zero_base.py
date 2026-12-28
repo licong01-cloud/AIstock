@@ -114,28 +114,6 @@ def incident_task(task, payload):
             and payload.get("binding_digest") == INCIDENT["binding"])
 
 
-def orphan_record(state, incident, payload):
-    """Read both persisted scheduler ledgers. Called only after owner restores the API."""
-    remote = incident["remote"]
-    log = state / "logs" / (remote + ".log")
-    pid = state / "logs" / "_pids" / (remote + ".pid.json")
-    rows = [line for line in (state / "data/tasks.jsonl").read_bytes().splitlines()
-            if str(json.loads(line)["id"]) == remote]
-    if len(rows) != 1 or sha(rows[0]) != incident["native"] or sha(log.read_bytes()) != incident["log"]:
-        raise ValueError("scheduler evidence changed")
-    row = json.loads(rows[0])
-    if row["status"] != "running" or pid.exists() or pid.is_symlink() or not remote.isdecimal():
-        raise ValueError("native attempt may still be live")
-    if any(str(json.loads(line)["task_id"]) == remote
-           for line in (state / "data/results.jsonl").read_bytes().splitlines()):
-        raise ValueError("result exists")
-    native = row["payload"]
-    if (native["task_id"] != payload["task_id"] or frozen(native) != frozen(payload)
-            or native["monthly_binding"] != payload["monthly_binding"]):
-        raise ValueError("scheduler payload changed")
-    return row
-
-
 async def verify_retry(client, original, prior, payload):
     """The controller can time out while the worker continues. Re-read native state."""
     remote = str(original["remote_task_id"])
@@ -162,7 +140,7 @@ async def verify_retry(client, original, prior, payload):
         raise ValueError("unverified full retry")
     results = (await client.get_scheduler_results(remote))["items"]
     if incident_task(original, prior):
-        if results or not restored_and_idle():
+        if results or not runtime_manifest("", "fail"):
             raise ValueError("unexpected incident results")
     elif not failed_exit({"items": results}, remote):
         raise ValueError("native crash result unavailable")
@@ -184,14 +162,16 @@ async def reconcile_orphan(client, original, state, check_runtime):
     if native["status"] not in ("fail", "running") or (await client.get_scheduler_results(remote))["items"] != []:
         raise ValueError("remote task is not orphaned")
     inspect_empty(payload, payload["task_id"])
-    if check_runtime() is not True:
+    proof = check_runtime(state, native["status"])
+    if not isinstance(proof, dict) or proof.get("remote") != remote:
         raise ValueError("live runtime or incomplete liveness scan")
     if (native["status"] == "fail" and str(native["id"]) == remote
             and native["payload"]["task_id"] == payload["task_id"] and frozen(native["payload"]) == frozen(payload)):
         return "already_failed"
-    row = orphan_record(state, INCIDENT, payload)
-    if (native["payload"] != row["payload"] or native["name"] != row["name"]
-            or str(native["id"]) != remote or native["task_type"] != row["task_type"]):
+    native_digest = sha(json.dumps(native["payload"], sort_keys=True, separators=(",", ":")).encode())
+    if (proof.get("native") != INCIDENT["native"] or proof.get("log") != INCIDENT["log"]
+            or native_digest != proof.get("payload") or native["name"] != proof.get("name")
+            or str(native["id"]) != remote or native["task_type"] != proof.get("task_type")):
         raise ValueError("native record changed")
     response = await client.proxy_request(
         "POST", f"scheduler/tasks/{remote}/status", json_body={"status": "fail"})
@@ -202,45 +182,23 @@ async def reconcile_orphan(client, original, state, check_runtime):
     return "reconciled_failed"
 
 
-def restored_and_idle():
-    """Require a new API incarnation after the incident and no surviving custom handler."""
+def runtime_manifest(state, status):
+    """The worker owns /proc, logs and ledgers. Only a fresh manifest crosses the boundary."""
     import subprocess
+    import time
 
-    script = """
-import pathlib, subprocess
-unit = 'rdagent-qe-api.service'
-props = subprocess.check_output(['systemctl', 'show', unit, '-p', 'MainPID,ActiveState,ControlGroup'],text=True)
-values = dict(line.split('=', 1) for line in props.splitlines())
-pid = int(values['MainPID'])
-group = '/qe.slice/qe-control.slice/' + unit
-if pid <= 1 or values['ActiveState'] != 'active' or values['ControlGroup'] != group:
-    raise RuntimeError('API identity unavailable')
-proc = pathlib.Path('/proc')
-start = (proc / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()[19]
-import os
-boot = int(next(row.split()[1] for row in (proc / 'stat').read_text().splitlines() if row.startswith('btime ')))
-if boot + int(start) / os.sysconf('SC_CLK_TCK') <= 1798439970:
-    raise RuntimeError('old API incarnation')
-if (proc / '330208').exists():
-    raise RuntimeError('incident PID still present or reused')
-for item in proc.glob('[0-9]*'):
-    if item.name == str(os.getpid()):
-        continue
-    try:
-        cmd = (item / 'cmdline').read_bytes()
-        group_path = (item / 'cgroup').read_text()
-    except (FileNotFoundError, ProcessLookupError):
-        continue
-    if (b'run_official_' in cmd or b'run_correlation_compute_wsl' in cmd
-            or '/qe-training.slice/qe-job-' in group_path or (group in group_path and item.name != str(pid))):
-        raise RuntimeError('compute state not idle')
-print('verified')
-"""
-    command = ["python3", "-"]
+    probe = Path(__file__).resolve().parents[2] / "scripts" / "inspect_custom_compute_orphan_wsl.py"
+    command = ["python3", "-I", str(probe)]
     if os.name == "nt":
-        command = ["wsl.exe", "-d", "Ubuntu", "--", *command]
-    check = subprocess.run(command, input=script, check=True, timeout=15, text=True, capture_output=True)
-    return check.stdout.strip() == "verified"
+        # Resolve the reviewed source via the worker's normal WSL mapping.
+        command = ["wsl.exe", "-d", "Ubuntu", "--cd", str(probe.parent), "--", "python3", "-I", probe.name]
+    request = json.dumps(dict(state=str(state), incident=INCIDENT, status=status))
+    check = subprocess.run(command, input=request, check=True, timeout=15, text=True, capture_output=True)
+    result = json.loads(check.stdout)
+    if (result.get("remote") != INCIDENT["remote"] or not 0 <= time.time() - result["observed"] <= 15
+            or int(result["restored_pid"]) <= 1):
+        raise ValueError("runtime evidence unavailable")
+    return result
 
 
 if __name__ == "__main__":
@@ -251,11 +209,11 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Owner repair of incident 286 after service restoration")
     parser.add_argument("--mark-orphan-failed", required=True, choices=[INCIDENT["dispatch"]])
+    parser.add_argument("--scheduler-state", required=True, help="absolute scheduler state directory on the worker")
     args = parser.parse_args()
     service = DispatchService()
     original = service.get_task(args.mark_orphan_failed)
     if not original or not original.get("node_id"):
         raise SystemExit("incident controller row unavailable")
     node_client = service.get_node_client(original["node_id"])
-    state_dir = Path("F:/Dev/RD-Agent-state/scheduler" if os.name == "nt" else "/mnt/f/Dev/RD-Agent-state/scheduler")
-    print(asyncio.run(reconcile_orphan(node_client, original, state_dir, restored_and_idle)))
+    print(asyncio.run(reconcile_orphan(node_client, original, args.scheduler_state, runtime_manifest)))

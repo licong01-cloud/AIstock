@@ -62,8 +62,10 @@ job under 56 GiB, swap 16/32 GiB and a three-worker bootstrap ceiling on a 57 Gi
    Verify service health, control 4/4, user bus, training 56/32 and shared staging path.
    Check job and dispatch against native 286 with submissions quiescent.
 2. If 286 remains running after restore, the authorized owner can run
-   `python -m backend.services.quantevolver.factor_zero_base --mark-orphan-failed 4bf1e142-ceab-4d9b-9c21-b791c942cd38`
-   from the deployed controller root. This incident-specific operation checks the new API
+   `python -m backend.services.quantevolver.factor_zero_base --mark-orphan-failed 4bf1e142-ceab-4d9b-9c21-b791c942cd38 --scheduler-state <absolute-worker-scheduler-root>`
+   from the deployed controller root. Use the scheduler root recorded in incident artifact 14.
+   The worker-side inspection script returns a fresh manifest over stdout. Only the scheduler
+   API accepts the status update. The controller never opens worker ledgers. This incident-specific operation checks the new API
    incarnation, process list, task/log hashes, PID absence, zero results and staging before
    posting fail and reading it back. Keep native submissions quiescent during the status
    update because the deployed scheduler rewrites the task ledger. Require controller and business failure readback.

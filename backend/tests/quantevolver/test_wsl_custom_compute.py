@@ -200,16 +200,25 @@ def test_orphan_requires_native_and_runtime_evidence(empty, monkeypatch, tmp_pat
     client.get_scheduler_task = AsyncMock(return_value={"task": task})
     client.get_scheduler_results = AsyncMock(return_value={"items": []})
     client.proxy_request = AsyncMock(return_value=Mock())
+    from backend.scripts import inspect_custom_compute_orphan_wsl as probe
+
+    def evidence(path, status):
+        assert status == "running"
+        row = probe.orphan_record(path, recovery.INCIDENT)
+        return dict(remote="286", native=recovery.sha(raw), log=recovery.sha(b"started"),
+                    payload=recovery.sha(json.dumps(row["payload"], sort_keys=True, separators=(",", ":")).encode()),
+                    name=row["name"], task_type=row["task_type"])
+
     pid = state / "logs/_pids/286.pid.json"
     pid.touch()
     with pytest.raises(ValueError):
-        asyncio.run(recovery.reconcile_orphan(client, original, state, lambda: True))
+        asyncio.run(recovery.reconcile_orphan(client, original, state, evidence))
     pid.unlink()
     with pytest.raises(ValueError):
-        asyncio.run(recovery.reconcile_orphan(client, original, state, lambda: False))
+        asyncio.run(recovery.reconcile_orphan(client, original, state, lambda *_: False))
     client.proxy_request.assert_not_called()
     client.get_scheduler_task.side_effect = [{"task": task}, {"task": dict(task, status="fail")}]
-    assert asyncio.run(recovery.reconcile_orphan(client, original, state, lambda: True)) == "reconciled_failed"
+    assert asyncio.run(recovery.reconcile_orphan(client, original, state, evidence)) == "reconciled_failed"
     client.proxy_request.assert_awaited_once()
 
 
