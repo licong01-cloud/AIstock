@@ -57,9 +57,15 @@ def read_group(path):
             for name in ("max", "current", "swap.max", "swap.current")}
 
 
-def budget(job, parent, available, requested, base, peak):
-    if (min(base, available, job["current"], parent["current"]) < 0
-            or min(peak, requested, job["max"], parent["max"]) <= 0):
+class InsufficientHeadroom(RuntimeError):
+    """The latest verified sample cannot admit another worker."""
+
+
+def budget(job, parent, available, requested, base, peak, *, running=0, resident_bytes=None, running_peak=None):
+    running_peak = peak if running_peak is None else running_peak
+    if (min(base, available, job["current"], parent["current"], running) < 0
+            or min(peak, running_peak, requested, job["max"], parent["max"]) <= 0
+            or (resident_bytes is not None and resident_bytes < 0)):
         raise ValueError("invalid custom compute estimates")
     parent_free = parent["max"] - parent["current"]
     free = min(job["max"] - job["current"], parent_free, available - guard.HOST_RESERVE_BYTES)
@@ -70,13 +76,22 @@ def budget(job, parent, available, requested, base, peak):
         # increases physical concurrency, even if host RAM looks plentiful.
         if group.get("swap.current", 0) and group["swap.current"] >= group["swap.max"]:
             remaining = 0
+    # Only the job delta since the resident, pre-fork sample can pay down the
+    # live cohort's reservation. Parent/sibling growth never earns credit.
+    charged = 0 if resident_bytes is None else max(0, job["current"] - resident_bytes)
+    pending = max(0, running * running_peak - charged)
+    slots = max(0, min(requested, (remaining - pending) // peak))
     return dict(job=job, parent=parent, host_available_bytes=available,
                 effective_cgroup_limit_bytes=min(job["max"], parent["max"]),
                 parent_slice_headroom_bytes=parent_free, estimated_base_bytes=base,
-                estimated_worker_peak_bytes=peak, effective_max_workers=max(0, min(requested, remaining // peak)))
+                estimated_worker_peak_bytes=peak, running_worker_peak_bytes=running_peak,
+                resident_baseline_bytes=resident_bytes, sampled_pending_running_bytes=pending,
+                net_headroom_bytes=remaining, pending_running_bytes=pending,
+                sampled_running_workers=running, sampled_additional_workers=slots,
+                running_workers=running, additional_workers=slots, effective_max_workers=running + slots)
 
 
-def capacity(requested, *, base=0, peak=4 * GIB, running=0):
+def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None, running_peak=None):
     global last_proof
     if _scope is None:
         return requested
@@ -89,14 +104,29 @@ def capacity(requested, *, base=0, peak=4 * GIB, running=0):
     if (job["swap.current"] > job["swap.max"] or parent["swap.current"] > parent["swap.max"]):
         raise RuntimeError("custom_compute_swap_pressure")
     snapshot = guard.memory_snapshot(str(_scope.parent.relative_to(ROOT)))
-    proof = budget(job, parent, snapshot["available"], requested, base, peak)
-    slots = proof["effective_max_workers"]
-    last_proof = {"cgroup": current_group(), **proof, "running_workers": running,
-                  "additional_workers": slots, "effective_max_workers": running + slots}
+    proof = budget(job, parent, snapshot["available"], requested, base, peak,
+                   running=running, resident_bytes=resident_bytes, running_peak=running_peak)
+    last_proof = {"cgroup": current_group(), **proof}
     print(json.dumps({"type": "progress", "phase": "scope_verified", **last_proof}), flush=True)
-    if not proof["effective_max_workers"]:
-        raise RuntimeError("custom_compute_insufficient_headroom")
-    return proof["effective_max_workers"]
+    if not proof["additional_workers"]:
+        raise InsufficientHeadroom("custom_compute_insufficient_headroom")
+    return proof["additional_workers"]
+
+
+def record_running(count):
+    """Consume admitted slots on start. Exits require a fresh sample before reuse."""
+    global last_proof
+    if last_proof is None or count == last_proof["running_workers"]:
+        return
+    change = count - last_proof["running_workers"]
+    peak = last_proof["running_worker_peak_bytes"]
+    if change > 0:
+        additional = max(0, last_proof["additional_workers"] - change)
+        pending = last_proof["pending_running_bytes"] + change * peak
+    else:
+        additional, pending = 0, count * peak
+    last_proof = {**last_proof, "running_workers": count, "pending_running_bytes": pending,
+                  "additional_workers": additional, "effective_max_workers": count + additional}
 
 
 def enter(payload):

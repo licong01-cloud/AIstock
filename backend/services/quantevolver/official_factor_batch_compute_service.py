@@ -73,6 +73,7 @@ class OfficialFactorComputeProgressReceipt:
         self._completed: dict[str, bool] = {}
         self._active: set[str] = set()
         self._status = "running"
+        self._last_event = ""
 
     def observe(self, event: dict[str, Any]) -> None:
         event_type = str(event.get("type") or "")
@@ -105,7 +106,13 @@ class OfficialFactorComputeProgressReceipt:
                 for item in factor_results:
                     if isinstance(item, dict) and item.get("name"):
                         self._completed[str(item["name"])] = bool(item.get("success"))
-        self._write(event_type)
+        if "active_factor_names" in event:
+            self._active = set(event["active_factor_names"])
+        # A pre-load refusal refreshes scope without advancing the zero-output
+        # checkpoint that factor_zero_base verifies before a same-batch retry.
+        if event_type != "worker_admission_denied" or self._last_event != "factor_plan_ready":
+            self._last_event = event_type
+        self._write(self._last_event)
 
     def _write(self, event_type: str) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -361,7 +368,7 @@ class OfficialFactorBatchComputeService:
         )
         universe_meta.setdefault("universe_key", cfg.universe_key)
         universe_meta.setdefault("index_policy", "st_pit_buy_eligible_reindexed_v1")
-        wsl_custom_compute.capacity(max(1, int(cfg.workers or 1)), base=4 * 1024**3, peak=4 * 1024**3)
+        self._capacity(max(1, int(cfg.workers or 1)), base=4 * 1024**3, peak=4 * 1024**3)
         eligible_index = self._universe_service.build_eligible_index(
             start_date=start_date,
             end_date=end_date,
@@ -372,7 +379,7 @@ class OfficialFactorBatchComputeService:
         resource_at_start = _resource_snapshot()
         extra_inputs = {"supplemental_data_dir": cfg.supplemental_data_dir} if cfg.supplemental_data_dir else {}
         # PIT may have consumed either job or parent headroom since the first sample.
-        wsl_custom_compute.capacity(max(1, int(cfg.workers or 1)), base=4 * 1024**3, peak=4 * 1024**3)
+        self._capacity(max(1, int(cfg.workers or 1)), base=4 * 1024**3, peak=4 * 1024**3)
         base_cache = BacktestBaseDataMemoryCache.load_once(cfg.factor_data_dir, start_date, end_date, **extra_inputs)
         base_cache_manifest = base_cache.manifest()
         resource_after_base = _resource_snapshot()
@@ -940,14 +947,24 @@ class OfficialFactorBatchComputeService:
             supplemental_data_dir=str(data["supplemental_data_dir"]) if data.get("supplemental_data_dir") else None,
         )
 
-    def _worker_limit(self, requested, snapshot, *, metric=False, running=0):
+    def _capacity(self, requested, **estimates):
+        try:
+            return wsl_custom_compute.capacity(requested, **estimates)
+        except wsl_custom_compute.InsufficientHeadroom:
+            self._emit("worker_admission_denied", running_workers=estimates.get("running", 0))
+            raise
+
+    def _worker_limit(self, requested, snapshot, *, metric=False, running=0, resident_bytes=None):
         # Only called after load_once has returned. Current usage includes the resident base.
+        factor_peak = max(1, _env_int("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", DEFAULT_FACTOR_WORKER_ESTIMATED_MB))
         if metric:
             maximum = _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_WORKERS", DEFAULT_METRIC_WORKERS)
             peak = _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_ESTIMATED_WORKER_MB", DEFAULT_METRIC_WORKER_ESTIMATED_MB)
+            # Result draining can start a metric wave while sibling factors still run.
+            running = len(getattr(self, "_running_factors", {}))
         else:
             maximum = _env_int("AISTOCK_OFFICIAL_FACTOR_MAX_EFFECTIVE_WORKERS", DEFAULT_MAX_EFFECTIVE_WORKERS)
-            peak = _env_int("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", DEFAULT_FACTOR_WORKER_ESTIMATED_MB)
+            peak = factor_peak
         peak = max(1, peak)
         limit = max(1, min(int(requested or 1), maximum))
         if snapshot.available_mb is not None:
@@ -955,7 +972,8 @@ class OfficialFactorBatchComputeService:
             reserve = max(1, int(limits.min_available_mb or DEFAULT_MIN_AVAILABLE_MB))
             limit = min(limit, max(1, int((snapshot.available_mb - reserve) // peak)))
         # Apply kernel admission last so the persisted proof reflects the actual ceiling.
-        return wsl_custom_compute.capacity(limit, peak=peak * 1024**2, running=running)
+        return self._capacity(limit, peak=peak * 1024**2, running=running,
+                              resident_bytes=resident_bytes, running_peak=factor_peak * 1024**2)
 
     def _select_batch_workers(self, requested_workers: int, snapshot: ResourceSnapshot) -> int:
         return self._worker_limit(requested_workers, snapshot)
@@ -1241,6 +1259,7 @@ class OfficialFactorBatchComputeService:
         worker_frame_dir = self._create_worker_frame_dir(task_id=task_id, batch_id=batch_id)
         pending = list(batch)
         running: dict[str, dict[str, Any]] = {}
+        resident_bytes = None
         results: dict[str, FactorExecutionResult] = {}
         completed_names: set[str] = set()
         last_resource_gate_check = 0.0
@@ -1263,16 +1282,32 @@ class OfficialFactorBatchComputeService:
                 results[name] = result
             completed_names.add(name)
 
+        self._running_factors = running
         try:
             while pending or running:
                 while pending and len(running) < effective_max_workers:
+                    launch_limit = effective_max_workers
                     if wsl_custom_compute.last_proof is not None:
                         # Recheck every fork, including replacements within the same batch.
-                        slots = self._worker_limit(
-                            min(len(pending), effective_max_workers - len(running)), _resource_snapshot(fast=True),
-                            running=len(running),
-                        )
-                        effective_max_workers = min(effective_max_workers, len(running) + slots)
+                        try:
+                            slots = self._worker_limit(
+                                min(len(pending), effective_max_workers - len(running)), _resource_snapshot(fast=True),
+                                running=len(running), resident_bytes=resident_bytes,
+                            )
+                        except wsl_custom_compute.InsufficientHeadroom:
+                            proof = wsl_custom_compute.last_proof
+                            if not running or proof["net_headroom_bytes"] < proof["pending_running_bytes"]:
+                                raise
+                            # Drain admitted workers and recheck before the next launch.
+                            break
+                        proof = wsl_custom_compute.last_proof
+                        if not running:
+                            resident_bytes = proof["job"]["current"]
+                        elif resident_bytes is not None:
+                            # Growth beyond existing peaks cannot prepay the next fork.
+                            resident_bytes = max(resident_bytes, proof["job"]["current"]
+                                                 - len(running) * proof["running_worker_peak_bytes"])
+                        launch_limit = len(running) + slots
                     item = pending.pop(0)
                     name = str(item.get("factor_name") or "").strip() or "<missing>"
                     code_text = str(item.get("code_text") or "")
@@ -1311,11 +1346,13 @@ class OfficialFactorBatchComputeService:
                         batch_id=batch_id,
                         factor_name=name,
                         pid=proc.pid,
-                        effective_workers=effective_max_workers,
+                        effective_workers=launch_limit,
                         running_workers=len(running),
                         timeout_sec=timeout_sec,
                     )
 
+                before_drain = len(running)
+                before_results = len(completed_names)
                 self._drain_factor_results(
                     result_queue,
                     running,
@@ -1336,6 +1373,7 @@ class OfficialFactorBatchComputeService:
                             completed_names=completed_names,
                             result_handler=result_handler,
                         )
+                        running.pop(name, None)
                         if name not in completed_names:
                             result = FactorExecutionResult(
                                 factor_name=name,
@@ -1345,7 +1383,6 @@ class OfficialFactorBatchComputeService:
                                 error_type="factor_process_no_result",
                             )
                             _store_or_handle_result(name, result)
-                        running.pop(name, None)
                         continue
                     if elapsed <= timeout_sec:
                         continue
@@ -1362,6 +1399,7 @@ class OfficialFactorBatchComputeService:
                         error=f"factor execution exceeded timeout_per_factor={timeout_sec}s",
                         error_type=FACTOR_TIMEOUT,
                     )
+                    running.pop(name, None)
                     _store_or_handle_result(name, result)
                     self._emit(
                         "factor_timeout",
@@ -1372,7 +1410,15 @@ class OfficialFactorBatchComputeService:
                         elapsed_sec=round(elapsed, 3),
                         timeout_sec=timeout_sec,
                     )
-                    running.pop(name, None)
+
+                if len(running) != before_drain or len(completed_names) != before_results:
+                    # A finished worker's pages and parent-side result buffers
+                    # cannot offset the remaining workers' future allocations.
+                    resident_bytes = None
+                    proof = wsl_custom_compute.last_proof
+                    if proof is not None and proof["running_workers"] != len(running):
+                        self._emit("factor_workers_released", task_id=task_id, batch_id=batch_id,
+                                   running_workers=len(running))
 
                 if running and now - last_resource_gate_check >= DEFAULT_RESOURCE_POLL_SEC:
                     last_resource_gate_check = now
@@ -1442,6 +1488,7 @@ class OfficialFactorBatchComputeService:
                     result_handler=result_handler,
                 )
         finally:
+            del self._running_factors
             self._terminate_running_factors(running)
             try:
                 if not queue_safe_to_drain and hasattr(result_queue, "cancel_join_thread"):
@@ -1468,6 +1515,13 @@ class OfficialFactorBatchComputeService:
                 name, result = result_queue.get_nowait()
             except (queue.Empty, EOFError, OSError, ValueError):
                 return
+            scoped = wsl_custom_compute.last_proof is not None
+            if scoped and name in running:
+                # A queued result alone does not prove the child has exited.
+                proc = running[name]["process"]
+                proc.join(timeout=1)
+                if not proc.is_alive():
+                    running.pop(name)
             if name not in completed_names:
                 if not isinstance(result, FactorExecutionResult):
                     result = FactorExecutionResult(
@@ -1497,10 +1551,10 @@ class OfficialFactorBatchComputeService:
                 else:
                     results[name] = result
                 completed_names.add(name)
-            state = running.pop(name, None)
-            if state is not None:
-                proc = state["process"]
-                proc.join(timeout=1)
+            if not scoped:
+                state = running.pop(name, None)
+                if state is not None:
+                    state["process"].join(timeout=1)
 
     def _terminate_running_factors(self, running: dict[str, dict[str, Any]]) -> None:
         for state in list(running.values()):
@@ -2081,6 +2135,10 @@ class OfficialFactorBatchComputeService:
 
     def _emit(self, event_type: str, **payload: Any) -> None:
         event = {"type": event_type, "ts": datetime.now(timezone.utc).isoformat(), **payload}
+        running = getattr(self, "_running_factors", None)
+        if running is not None and wsl_custom_compute.last_proof is not None:
+            wsl_custom_compute.record_running(len(running))
+            event["active_factor_names"] = sorted(running)
         progress_receipt = getattr(self, "_progress_receipt", None)
         if progress_receipt is not None:
             try:

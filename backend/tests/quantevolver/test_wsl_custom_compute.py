@@ -1,7 +1,10 @@
 """No node, database, catalog, model or factor execution in these tests."""
 import asyncio
+import hashlib
+import io
 import json
 import os
+import queue
 import sys
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -81,6 +84,27 @@ def test_budget(job_max, used, parent_used, available, expected):
     assert proof["effective_max_workers"] == expected
     assert proof["effective_cgroup_limit_bytes"] == job_max * G
     assert proof["parent_slice_headroom_bytes"] == (56 - parent_used) * G
+    if (job_max, used, parent_used, available) in {(20, 4, 48, 14), (12, 4, 4, 57)}:
+        assert scope.budget(job, parent, available * G, 8, 0, 4 * G)["additional_workers"] == 1
+
+
+@pytest.mark.parametrize("data", [b"", b"abc", b"\x00\xff" * 1048576 + b"tail"], ids=["empty", "abc", "multi"])
+def test_value_checksum_streams_sha256_on_python310(tmp_path, data):
+    from backend.services.quantevolver.factor_compute_preflight import value_checksum
+
+    (tmp_path / "single").mkdir()
+    (tmp_path / "single" / "A.parquet").write_bytes(data)
+    expected = hashlib.sha256(data).hexdigest()
+    assert value_checksum(tmp_path, "A") == expected
+    with pytest.raises(FileNotFoundError):
+        value_checksum(tmp_path, "missing")
+    stream = io.BytesIO(data)
+    stream.read = Mock(wraps=stream.read)
+    root = MagicMock()
+    (root / "single" / "A.parquet").open.return_value.__enter__.return_value = stream
+    assert value_checksum(root, "A") == expected
+    assert stream.read.call_count >= len(data) // (1024 * 1024) + 1
+    assert all(0 < call.args[0] <= 1024 * 1024 for call in stream.read.call_args_list)
 
 
 def test_kernel_readback_and_drift(monkeypatch, tmp_path, capsys):
@@ -363,8 +387,6 @@ def test_timeout_or_missing_pid_never_grants_retry(empty, state):
 
 
 def test_manager_identity_and_session_survive_reexec(monkeypatch, tmp_path, capsys):
-    import hashlib
-
     monkeypatch.setattr(scope, "ROOT", tmp_path)
     monkeypatch.setattr(scope, "_scope", None)
     monkeypatch.setattr(scope, "last_proof", None)
@@ -487,7 +509,8 @@ def headroom(tmp_path, monkeypatch):
     return job, host
 
 
-def test_pit_shrinks_parent_before_load_once(headroom, tmp_path, monkeypatch):
+@pytest.mark.parametrize("pressure", ["job", "parent", "host"])
+def test_pit_shrinks_headroom_before_load_once(headroom, tmp_path, monkeypatch, pressure):
     from backend.services.quantevolver import official_factor_batch_compute_service as batch
 
     job, host = headroom
@@ -502,7 +525,12 @@ def test_pit_shrinks_parent_before_load_once(headroom, tmp_path, monkeypatch):
 
     def pit(**kwargs):
         assert host.call_count == 1
-        (job.parent / "memory.current").write_text(str(48 * G))
+        if pressure == "parent":
+            (job.parent / "memory.current").write_text(str(48 * G))
+        elif pressure == "job":
+            (job / "memory.current").write_text(str(12 * G))
+        else:
+            host.return_value = {"available": 12 * G}
 
     worker._universe_service.build_eligible_index.side_effect = pit
     loader = Mock(side_effect=AssertionError("load after denial"))
@@ -513,7 +541,10 @@ def test_pit_shrinks_parent_before_load_once(headroom, tmp_path, monkeypatch):
     loader.assert_not_called()
     assert host.call_count == 2
     assert scope.last_proof["effective_max_workers"] == 0
-    assert scope.last_proof["parent_slice_headroom_bytes"] == 8 * G
+    assert scope.last_proof["net_headroom_bytes"] == 3 * G
+    receipt = json.loads(worker._progress_receipt._path.read_bytes())
+    assert receipt["scope"] == scope.last_proof
+    assert receipt["last_event"] == "factor_plan_ready" and receipt["active_factor_names"] == []
     # load_once already returned in the resident case, so no second base charge.
     assert scope.capacity(2, base=0, peak=4 * G) == 1
 
@@ -543,9 +574,155 @@ def test_shrinking_parent_stops_next_fork_and_preserves_admission_proof(headroom
             timeout_sec=60, task_id="test", batch_id="batch", swap_baseline_mb=0)
     ctx.Process.return_value.start.assert_called_once()
     receipt = json.loads((tmp_path / "proof.json").read_bytes())
-    assert receipt["scope"]["effective_max_workers"] == events[0]["effective_workers"] == 2
+    assert events[0]["effective_workers"] == 2
+    assert receipt["scope"] == scope.last_proof
+    assert receipt["last_event"] == "worker_admission_denied"
+    assert receipt["scope"]["effective_max_workers"] == receipt["scope"]["running_workers"] == 1
     assert events[0]["running_workers"] == len(receipt["active_factor_names"]) == 1
     assert scope.last_proof["additional_workers"] == 0 and host.call_count == 3
+
+
+def test_live_peak_reservation_exact_boundary_and_unattributed_pages():
+    job = {"max": 20 * G, "current": 4 * G + G // 8}
+    parent = {"max": 56 * G, "current": 43 * G + G // 8}
+    proof = scope.budget(job, parent, 20 * G, 2, 0, 4 * G, running=2, resident_bytes=4 * G)
+    assert proof["pending_running_bytes"] == 8 * G - G // 8
+    assert (proof["additional_workers"], proof["effective_max_workers"]) == (1, 3)
+    parent["current"] += 1
+    assert scope.budget(job, parent, 20 * G, 2, 0, 4 * G, running=2, resident_bytes=4 * G)["additional_workers"] == 0
+    parent["current"] -= 1
+    # After a sibling exits, its retained pages cannot be attributed to live workers.
+    assert scope.budget(job, parent, 20 * G, 2, 0, 4 * G, running=2)["additional_workers"] == 0
+
+
+def test_metric_wave_reserves_live_factor_peak(headroom, monkeypatch, tmp_path):
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    job, _ = headroom
+    (job.parent / "memory.current").write_text(str(45 * G))
+    monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", "4096")
+    monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_METRIC_ESTIMATED_WORKER_MB", "8192")
+    worker = batch.OfficialFactorBatchComputeService()
+    worker._progress_receipt = batch.OfficialFactorComputeProgressReceipt("metrics")
+    worker._progress_receipt._path = tmp_path / "metrics.json"
+    worker._running_factors = {"A": {}}
+    snap = batch.ResourceSnapshot(100, 80, 0, 70000, 90)
+    with pytest.raises(RuntimeError, match="insufficient_headroom"):
+        worker._select_metric_workers(1, snap)
+    receipt = json.loads(worker._progress_receipt._path.read_bytes())
+    assert receipt["active_factor_names"] == ["A"]
+    assert receipt["scope"] == scope.last_proof
+    assert scope.last_proof["pending_running_bytes"] == 4 * G
+    worker._running_factors.clear()
+    assert worker._select_metric_workers(1, snap) == 1
+
+
+@pytest.mark.parametrize("job_max,parent_used,available,peak,tight_parent,tight_host", [
+    (20, 46, 18, 4, 50, 14), (32, 30, 34, 12, 40, 24),
+])
+@pytest.mark.parametrize("mode", ["denied", "concurrent", "released", "recovered", "still_exiting"])
+def test_live_peak_reservation_before_next_fork(headroom, monkeypatch, tmp_path, mode,
+                                               job_max, parent_used, available, peak, tight_parent, tight_host):
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    job, host = headroom
+    monkeypatch.setattr(scope, "_peak", job_max * G)
+    (job / "memory.max").write_text(str(job_max * G))
+    (job.parent / "memory.current").write_text(str(parent_used * G))
+    host.return_value = {"available": available * G}
+    if peak == 4:
+        monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", "4096")
+    else:
+        monkeypatch.delenv("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", raising=False)
+    monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_MAX_EFFECTIVE_WORKERS", "2")
+    snap = batch.ResourceSnapshot(100, 80, 0, 70000, 90)
+    monkeypatch.setattr(batch, "_resource_snapshot", lambda **kw: snap)
+    path = tmp_path / "live.json"
+    observations = []
+
+    def capture(event):
+        receipt = json.loads(path.read_bytes())
+        assert receipt["scope"] == scope.last_proof
+        assert receipt["scope"]["running_workers"] == len(receipt["active_factor_names"]) == event["running_workers"]
+        observations.append(receipt)
+
+    worker = batch.OfficialFactorBatchComputeService(event_emitter=capture)
+    worker._progress_receipt = batch.OfficialFactorComputeProgressReceipt("test")
+    worker._progress_receipt._path = path
+    worker._create_worker_frame_dir = lambda **kwargs: None
+    worker._terminate_running_factors = Mock()
+    worker._check_resource_gate = Mock(return_value=batch.ResourceGateDecision(True, None, {}))
+    assert worker._select_batch_workers(2, snap) == 2
+    ctx = Mock()
+    processes = {name: Mock(pid=pid) for pid, name in enumerate(("A", "B"), 100)}
+    processes["A"].is_alive.return_value = mode != "released"
+    ctx.Process.side_effect = lambda **kw: processes[kw["args"][2]]
+    monkeypatch.setattr(batch.multiprocessing, "get_context", lambda method: ctx)
+    monkeypatch.setattr(batch.time, "sleep", lambda _: None)
+
+    def start_a():
+        (job / "memory.current").write_text(str(4 * G + G // 8))
+        if mode != "concurrent":
+            (job.parent / "memory.current").write_text(str(tight_parent * G))
+            host.return_value = {"available": tight_host * G}
+
+    processes["A"].start.side_effect = start_a
+
+    class StopAtDrain(Exception):
+        pass
+
+    def drain():
+        if mode == "denied" or processes["B"].start.called or len(observations) > 2:
+            raise StopAtDrain
+        assert len(observations) == 2 and observations[-1]["last_event"] == "worker_admission_denied"
+        if mode in ("released", "still_exiting") and not processes["A"].join.called:
+            if mode == "released":
+                (job / "memory.current").write_text(str(4 * G))
+            return "A", batch.FactorExecutionResult(factor_name="A", success=True)
+        if mode == "recovered":
+            (job.parent / "memory.current").write_text(str(parent_used * G))
+            host.return_value = {"available": available * G}
+        raise queue.Empty
+
+    ctx.Queue.return_value.get_nowait.side_effect = drain
+    with pytest.raises(StopAtDrain):
+        worker._compute_batch_frames_with_process_timeouts(
+            Mock(), [dict(factor_name=n, code_text="fixture") for n in ("A", "B")], max_workers=2,
+            timeout_sec=60, task_id="test", batch_id="batch", swap_baseline_mb=0)
+    processes["A"].start.assert_called_once()
+    first = observations[0]["scope"]
+    assert observations[0]["active_factor_names"] == ["A"]
+    assert (first["sampled_running_workers"], first["sampled_additional_workers"]) == (0, 2)
+    assert (first["running_workers"], first["additional_workers"], first["effective_max_workers"]) == (1, 1, 2)
+    assert first["sampled_pending_running_bytes"] == 0 and first["pending_running_bytes"] == peak * G
+    if mode != "concurrent":
+        denied = observations[1]["scope"]
+        assert denied["net_headroom_bytes"] == (5 if peak == 4 else 15) * G
+        assert denied["pending_running_bytes"] == peak * G - G // 8
+        assert (denied["running_workers"], denied["additional_workers"], denied["effective_max_workers"]) == (1, 0, 1)
+    if mode == "still_exiting":
+        processes["B"].start.assert_not_called()
+        assert host.call_count == 4
+        assert observations[-1]["scope"] == scope.last_proof
+        assert scope.last_proof["pending_running_bytes"] == peak * G
+    elif mode == "denied":
+        processes["B"].start.assert_not_called()
+        assert scope.last_proof == denied == json.loads(path.read_bytes())["scope"]
+        assert host.call_count == 3
+    else:
+        processes["B"].start.assert_called_once()
+        names = ["B"] if mode == "released" else ["A", "B"]
+        if mode == "released":
+            assert observations[2]["last_event"] == "factor_workers_released"
+            assert observations[2]["scope"]["running_workers"] == 0
+            assert observations[2]["active_factor_names"] == []
+        assert observations[-1]["active_factor_names"] == names
+        last = observations[-1]["scope"]
+        assert (last["sampled_running_workers"], last["sampled_additional_workers"]) == (len(names) - 1, 1)
+        assert (last["running_workers"], last["additional_workers"], last["effective_max_workers"]) == (
+            len(names), 0, len(names))
+        assert last["pending_running_bytes"] == (peak * G if mode == "released" else 2 * peak * G - G // 8)
+        assert host.call_count == (3 if mode == "concurrent" else 4)
 
 
 def _scheduler_rows(stdout, returncode, remote):

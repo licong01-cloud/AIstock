@@ -367,8 +367,11 @@ def publish_generation(plan, root, previous):
 def value_checksum(root, name):
     import hashlib
 
+    digest = hashlib.sha256()
     with (root / "single" / f"{name}.parquet").open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def metric_path(root, name):
