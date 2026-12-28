@@ -31,7 +31,8 @@ def test_submit_uses_schema_valid_job_type_and_keeps_dataset_identity(monkeypatc
     scheduler.submit_job(
         schedule_id=None,
         dataset="correlation_full",
-        options={"factor_names": ["factor_a"], "node_id": "node-1"},
+        options={"factor_names": ["factor_a"], "node_id": "node-1",
+                 "resources": {"budget": {"GPU": 0}}},
     )
 
     connection.commit.assert_called_once_with()
@@ -45,6 +46,7 @@ def test_submit_uses_schema_valid_job_type_and_keeps_dataset_identity(monkeypatc
     dispatch_request = dispatch.create_and_submit_task.await_args.args[0]
     assert dispatch_request["task_type"] == "correlation_compute"
     assert dispatch_request["payload"]["compute_device"] == "cpu"
+    assert {"GPU": 0} in dispatch_request["payload"]["device_constraints"]
     assert dispatch_request["payload"]["gpu"] == 0
     assert dispatch_request["payload"]["allow_gpu"] is False
     assert dispatch_request["payload"]["factor_names"] == ["factor_a", "factor_b"]

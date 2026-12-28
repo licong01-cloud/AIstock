@@ -9,34 +9,56 @@ from pathlib import Path
 import numpy as np
 
 
-def device_route(options, *contracts):
-    for nested in (*contracts, options.get("options"), options.get("resources"), options.get("budget")):
-        if isinstance(nested, dict):
-            for field in ("gpu", "GPU", "allow_gpu", "compute_device"):
-                if field in nested:
-                    if field in options and options[field] != nested[field]:
-                        raise ValueError("conflicting correlation GPU policy")
-                    options = {**options, field: nested[field]}
-    device = options.get("compute_device")
-    gpu = options.get("gpu", options.get("GPU"))
-    allowed = options.get("allow_gpu")
-    if "GPU" in options and options["GPU"] != gpu:
-        raise ValueError("conflicting correlation GPU counts")
-    if gpu is not None and str(gpu) not in ("0", "1", "True", "False"):
-        raise ValueError("invalid correlation GPU count")
-    if allowed is not None and type(allowed) is not bool:
-        raise ValueError("invalid correlation GPU policy")
-    if device is None:
-        device = "cpu"
-    if device in ("cuda", "gpu"):
-        if allowed is False or gpu in (0, "0", "False"):
-            raise ValueError("CUDA forbidden by correlation GPU budget")
-        device = "cuda"
-    elif device != "cpu":
-        raise ValueError("unsupported correlation compute_device")
-    routed = dict(compute_device=device, allow_gpu=device == "cuda", gpu=int(device == "cuda"))
-    if "GPU" in options:
+def _device_constraints(value):
+    """Read every policy in the JSON tree, including wrapped dispatch payloads."""
+    if isinstance(value, dict):
+        fields = {key: value[key] for key in ("compute_device", "gpu", "GPU", "allow_gpu")
+                  if key in value}
+        if fields:
+            yield fields
+        for child in value.values():
+            yield from _device_constraints(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _device_constraints(child)
+
+
+def device_route(options, *contracts, preserve_constraints=False):
+    constraints = list(_device_constraints((options, *contracts)))
+    device = None
+    forbidden = False
+    for policy in constraints:
+        requested = policy.get("compute_device")
+        if requested is not None:
+            if requested == "gpu":
+                requested = "cuda"
+            if requested not in ("cpu", "cuda"):
+                raise ValueError("unsupported correlation compute_device")
+            if device is not None and device != requested:
+                raise ValueError("conflicting correlation compute_device")
+            device = requested
+        if "gpu" in policy and "GPU" in policy and policy["gpu"] != policy["GPU"]:
+            raise ValueError("conflicting correlation GPU counts")
+        for key in ("gpu", "GPU"):
+            count = policy.get(key)
+            if count is None:
+                continue
+            if str(count) not in ("0", "1", "True", "False"):
+                raise ValueError("invalid correlation GPU count")
+            forbidden |= count in (0, "0", "False")
+        allowed = policy.get("allow_gpu")
+        if allowed is not None and type(allowed) is not bool:
+            raise ValueError("invalid correlation GPU policy")
+        forbidden |= allowed is False
+
+    if device == "cuda" and forbidden:
+        raise ValueError("CUDA forbidden by correlation GPU budget")
+    cuda = device == "cuda"
+    routed = dict(compute_device=device or "cpu", allow_gpu=cuda, gpu=int(cuda))
+    if any("GPU" in policy for policy in constraints):
         routed["GPU"] = routed["gpu"]
+    if preserve_constraints and constraints:
+        routed["device_constraints"] = constraints
     return routed
 
 

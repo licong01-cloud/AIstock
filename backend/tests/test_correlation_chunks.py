@@ -140,3 +140,61 @@ def test_explicit_accelerator_metadata_and_unavailable_backend(monkeypatch):
     assert kernel.call_args.kwargs["torch_module"] is backend
     with pytest.raises(ValueError):
         ce.CorrelationEngine(None, compute_device="cuda", GPU=0)
+
+@pytest.mark.parametrize("nested", [
+    {"options": {"budget": {"gpu": 0}}},
+    {"resources": {"budget": {"gpu": 0}}},
+    {"payload": {"options": {"budget": {"GPU": 0}}}},
+    {"resources": {"limits": [{"allow_gpu": False}]}},
+    {"options": {"compute_device": "cpu"}},
+])
+def test_nested_cuda_conflict_at_each_boundary(nested, monkeypatch, tmp_path, capsys):
+    import asyncio
+    from fastapi import HTTPException
+    from backend.mcp.modules.factor_correlation import _body
+    from backend.routers import factor_correlation as api
+    from backend.scripts import run_correlation_compute_wsl as runner
+    from backend.services.dispatch_service import DispatchService
+    from backend.services.quantevolver import correlation_scheduler as scheduler
+
+    monkeypatch.setattr(ce, "_resolve_gpu_backend", lambda: pytest.fail("CUDA probed"))
+    monkeypatch.setattr(checks, "batch_inputs", lambda *a, **kw: pytest.fail("preflight reached"))
+    monkeypatch.setattr(scheduler, "get_conn", lambda: pytest.fail("DB reached"))
+    payload = dict(nested, compute_device="cuda", gpu=1, allow_gpu=True, monthly_binding={"id": 1})
+    with pytest.raises(ValueError, match="CUDA|conflicting"):
+        device_route(payload)
+    req = api.FactorCorrelationSubmitRequest(
+        compute_device="cuda", options=nested, confirm=api.SUBMIT_FACTOR_CORRELATION_CONFIRM)
+    body = _body({"compute_device": "cuda", "options": nested})
+    with pytest.raises(HTTPException) as mcp_error:
+        api.request_options(api.FactorCorrelationPlanRequest(**body))
+    assert mcp_error.value.status_code == 422
+    with pytest.raises(HTTPException) as error:
+        api.submit_confirmed(req)
+    assert error.value.status_code == 422
+    with pytest.raises(ValueError, match="CUDA|conflicting"):
+        scheduler.CorrelationScheduler().submit_job(None, "correlation_full", payload)
+    task = {"task_type": "correlation_compute", "payload": payload}
+    with pytest.raises(ValueError, match="CUDA|conflicting"):
+        asyncio.run(DispatchService._create_custom_task(Mock(), task, {}))
+
+    path = tmp_path / "payload.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(runner.sys, "argv", ["runner", str(path)])
+    monkeypatch.setattr(runner, "assert_wsl_runtime", lambda *_: None)
+    monkeypatch.setattr(svc, "run_correlation_compute_local", lambda **kw: pytest.fail("compute reached"))
+    assert runner.main() == 1
+    result = json.loads(capsys.readouterr().out.splitlines()[-1])["data"]
+    assert result["success"] is False
+    assert "CUDA" in result["error"] or "conflicting" in result["error"]
+
+
+def test_nested_device_constraints_survive_normalization(monkeypatch):
+    monkeypatch.setattr(ce, "_resolve_gpu_backend", lambda: pytest.fail("CUDA probed"))
+    for device, count in (("cpu", 0), ("cuda", 1)):
+        budget = {"GPU": count, "allow_gpu": bool(count)}
+        options = {"compute_device": device, "resources": {"budget": budget}}
+        payload = device_route(options, preserve_constraints=True)
+        assert budget in payload["device_constraints"]
+        assert device_route({"payload": payload})["compute_device"] == device
+        assert payload["gpu"] == count

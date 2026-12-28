@@ -1153,7 +1153,7 @@ class DispatchService:
 
         if task_type == "correlation_compute":
             from .quantevolver.correlation_chunks import device_route
-            payload = {**payload, **device_route(payload, data, data.get("resources"), data.get("budget"))}
+            payload = {**payload, **device_route(data, preserve_constraints=True)}
         retry_id = payload.get("resumed_from_task_id")
         if task_type == "official_factor_full_compute" and payload.get("monthly_binding"):
             # Persist the worker's attempt key before submission, even for jobless callers.
