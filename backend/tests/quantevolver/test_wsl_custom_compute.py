@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import sys
+from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -923,7 +924,9 @@ class AdmissionStore:
         self.barrier = None
         self.fail_first = False
         self.source = source
-        self.ancestor = None
+        self.ancestors = {}
+        self.before_lock = None
+        self.inserts = []
         self.pending = []
         self.jobs = []
         self.transactions = []
@@ -998,6 +1001,8 @@ class AdmissionConnection:
                 db.barrier.wait(timeout=5)
             assert db.lock.acquire(timeout=5)
             self.held = True
+            if db.before_lock:
+                db.before_lock()
         elif "ORDER BY created_at" in sql:
             assert self.autocommit or self.held
             assert "status = 'failed'" in sql and "monthly_binding,binding_digest" in sql
@@ -1008,7 +1013,7 @@ class AdmissionConnection:
             if db.pending:
                 self.row = db.pending[0]
                 return
-            for row in (source, db.ancestor):
+            for row in (source, *db.ancestors.values()):
                 if not row:
                     continue
                 prior = row["config"]["payload"]
@@ -1025,12 +1030,12 @@ class AdmissionConnection:
                 db.rechecks.append("job")
                 if db.original_job:
                     self.row = {"job_id": "worker"}
-            elif "AS payload" in sql:
+            elif "SELECT remote_task_id, config" in sql:
                 assert "status = 'failed'" in sql and "remote_task_id IS NOT NULL" in sql
                 db.rechecks.append("ancestor")
-                row = db.ancestor
+                row = db.ancestors.get(args[0])
                 if row and row["status"] == "failed" and args == (row["task_id"], row["node_id"]):
-                    self.row = dict(payload=row["config"]["payload"], remote_task_id=row["remote_task_id"])
+                    self.row = dict(config=row["config"], remote_task_id=row["remote_task_id"])
             else:
                 db.rechecks.append("source")
                 assert "status = 'failed'" in sql and "config =" in sql
@@ -1039,9 +1044,11 @@ class AdmissionConnection:
                     self.row = source
         elif "INSERT INTO market.ingestion_jobs" in sql:
             assert self.held and not self.autocommit
+            db.inserts.append("job")
             self.job = args
         elif "INSERT INTO infra.dispatch_tasks" in sql:
             assert self.held and not self.autocommit
+            db.inserts.append("dispatch")
             self.row = self.dispatch = dict(task_id=args[0], status="pending", remote_task_id=None,
                                             config=json.loads(args[4]))
         else:
@@ -1113,18 +1120,23 @@ def failed_second(admission, incident, monkeypatch):
     monkeypatch.setattr(recovery, "LEGACY_RETRY", dict(
         worker="retry-worker", dispatch="second", remote="287", progress=recovery.sha(receipt._path.read_bytes()),
         recovery=recovery.sha((root.parent / "recovery.json").read_bytes())))
-    db.ancestor = original
+    db.ancestors["dispatch"] = deepcopy(original)
     db.source = dict(original, task_id="second", remote_task_id="287", config=dict(original["config"], payload=second))
-    monkeypatch.setattr(service, "get_task", lambda key: db.source if key == "second" else original)
-    native = dict(id=287, status="fail", payload=dict(second, handler_task_type=scope.guard.OFFICIAL))
-    client.get_scheduler_task = AsyncMock(return_value={"task": native})
+    monkeypatch.setattr(service, "get_task", lambda key: deepcopy(
+        db.source if key == db.source["task_id"] else db.ancestors.get(key)))
+    native = dict(id=287, status="fail", payload=dict(deepcopy(second), handler_task_type=scope.guard.OFFICIAL))
     result = dict(task_id="287", worker_task_id="retry-worker", returncode=1, success=False)
-    client.get_scheduler_results = AsyncMock(return_value={"items": [result]})
+    db.native = {"286": task, "287": native}
+    db.results = {"286": [], "287": [result]}
+    client.get_scheduler_task = AsyncMock(side_effect=lambda remote: {"task": db.native[remote]})
+    client.get_scheduler_results = AsyncMock(side_effect=lambda remote: {"items": db.results[remote]})
 
     async def create(request):
         assert len(db.pending) == 1
         db.remote.append(request["payload"])
-        return {"task": {"id": 288}}
+        remote = int(db.source["remote_task_id"]) + 1
+        db.pending[0]["remote_task_id"] = str(remote)
+        return {"task": {"id": remote}}
 
     client.create_task = AsyncMock(side_effect=create)
     return root, db, service, client, second, native, result
@@ -1137,7 +1149,7 @@ def retry_route(failed_second, monkeypatch):
 
     _, db, service, _, second, _, _ = failed_second
     monkeypatch.setattr(route, "_load_factor_cache_dispatch_task_detail", lambda *a, **kw: dict(
-        **db.source, dispatch_payload=second))
+        **db.source, dispatch_payload=db.source["config"]["payload"]))
     monkeypatch.setattr(route, "_retry_factor_names_from_terminal_task", lambda detail: ([], "unavailable"))
     eligible = MagicMock()
     eligible.__enter__.return_value.cursor.return_value.__enter__.return_value.fetchall.return_value = [
@@ -1146,7 +1158,7 @@ def retry_route(failed_second, monkeypatch):
     monkeypatch.setattr(route, "_active_cache_tasks", {})
     monkeypatch.setattr(route, "_invalidate_cache_meta", Mock())
     monkeypatch.setattr(full, "DispatchService", lambda: service)
-    return lambda: route.factor_cache_retry_failed("second", route.FactorCacheRetryFailedRequest(workers=2))
+    return lambda: route.factor_cache_retry_failed(db.source["task_id"], route.FactorCacheRetryFailedRequest(workers=2))
 
 
 @pytest.mark.parametrize("change", [
@@ -1162,7 +1174,7 @@ def test_multi_retry_409(failed_second, retry_route, change):
     elif change == "controller":
         db.source["status"] = "running"
     elif change == "result_missing":
-        client.get_scheduler_results.return_value = {"items": []}
+        db.results["287"] = []
     elif change == "returncode":
         result["returncode"] = 0
     elif change == "native_worker":
@@ -1172,7 +1184,7 @@ def test_multi_retry_409(failed_second, retry_route, change):
     elif change == "lineage":
         native["payload"]["zero_base"] = {}
     elif change == "ancestor":
-        db.ancestor["status"] = "running"
+        db.ancestors["dispatch"]["status"] = "running"
     elif change == "business":
         db.original_job = False
     elif change in ("recovery", "progress", "first"):
@@ -1191,12 +1203,170 @@ def test_multi_retry_409(failed_second, retry_route, change):
     client.create_task.assert_not_awaited()
 
 
+def _next_failed_attempt(failed_second, retry_route):
+    """Run the route and the worker claim, then simulate the next empty failed exit."""
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    root, db, _, client, *_ = failed_second
+    response = retry_route()
+    assert response["ok"] and db.inserts == ["dispatch"]
+    row, = db.pending
+    payload, = db.remote
+    remote = row["remote_task_id"]
+    assert row["task_id"] == response["task_id"]
+    assert recovery.claim(payload) == (root, None)
+    worker = payload["task_id"]
+    receipt = batch.OfficialFactorComputeProgressReceipt(worker)
+    receipt._path = root / "checkpoints" / f"{worker}.progress.json"
+    receipt.frozen_batch = recovery.frozen(payload)
+    receipt.roster_digest = recovery.INCIDENT["roster"]
+    receipt.observe(dict(type="factor_plan_ready", eligible_count=606))
+    db.ancestors[db.source["task_id"]] = db.source
+    db.source = dict(db.source, task_id=row["task_id"], config=row["config"], remote_task_id=remote)
+    db.native[remote] = dict(id=int(remote), status="fail", payload=payload)
+    db.results[remote] = [dict(task_id=remote, worker_task_id=worker, returncode=1, success=False)]
+    for calls in (db.pending, db.remote, db.inserts, db.rechecks):
+        calls.clear()
+    for method in (client.get_scheduler_task, client.get_scheduler_results, client.create_task):
+        method.reset_mock()
+
+
+def _assert_rejected_before_insert(failed_second, retry_route):
+    from fastapi import HTTPException
+
+    root, db, _, client, *_ = failed_second
+    before = {p: p.read_bytes() for p in root.parent.rglob("*") if p.is_file()}
+    with pytest.raises(HTTPException) as error:
+        retry_route()
+    assert error.value.status_code == 409
+    assert not db.inserts and not db.jobs and not db.pending and not db.remote
+    client.create_task.assert_not_awaited()
+    assert before == {p: p.read_bytes() for p in root.parent.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("remote", ["286", "287", "288"])
+@pytest.mark.parametrize("change", ["running", "unknown", "missing", "read_error", "foreign_worker"])
+def test_ancestor_native_evidence_required(failed_second, retry_route, remote, change):
+    _, db, _, client, *_ = failed_second
+    while int(db.source["remote_task_id"]) <= int(remote):
+        _next_failed_attempt(failed_second, retry_route)
+    if change == "read_error":
+        def read(key):
+            if key == remote:
+                raise TimeoutError("unavailable")
+            return {"task": db.native[key]}
+        client.get_scheduler_task.side_effect = read
+    elif change == "foreign_worker":
+        db.native[remote]["payload"]["task_id"] = "other"
+    elif change == "missing":
+        db.native[remote] = None
+    else:
+        db.native[remote]["status"] = change
+    _assert_rejected_before_insert(failed_second, retry_route)
+    client.get_scheduler_task.assert_any_await(remote)
+
+
+@pytest.mark.parametrize("change", ["process", "pid", "log", "ledger", "unexpected_result"])
+def test_286_ancestor_still_requires_idle_and_original_ledger(failed_second, retry_route, incident, change):
+    from backend.scripts import inspect_custom_compute_orphan_wsl as probe
+
+    _, state, _, _, client = incident
+    if change == "process":
+        probe.restored_and_idle.side_effect = RuntimeError("live")
+    elif change == "pid":
+        (state / "logs/_pids/286.pid.json").touch()
+    elif change == "log":
+        (state / "logs/286.log").write_bytes(b"changed")
+    elif change == "ledger":
+        (state / "data/tasks.jsonl").write_bytes(b"")
+    else:
+        failed_second[1].results["286"] = [{"task_id": "286"}]
+    _assert_rejected_before_insert(failed_second, retry_route)
+    client.get_scheduler_results.assert_any_await("286")
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "foreign", "no_worker", "success", "exit", "lineage"])
+def test_fourth_attempt_requires_287_failed_exit(failed_second, retry_route, change):
+    _next_failed_attempt(failed_second, retry_route)
+    _, db, _, client, _, native, result = failed_second
+    if change == "missing":
+        db.results["287"].clear()
+    elif change == "duplicate":
+        db.results["287"].append(result.copy())
+    elif change == "foreign":
+        result["worker_task_id"] = "other"
+    elif change == "no_worker":
+        del result["worker_task_id"]
+    elif change == "success":
+        result["success"] = True
+    elif change == "exit":
+        result["returncode"] = 0
+    else:
+        native["payload"]["zero_base"]["progress"] = "0" * 64
+    _assert_rejected_before_insert(failed_second, retry_route)
+    client.get_scheduler_task.assert_any_await("287")
+    if change != "lineage":
+        client.get_scheduler_results.assert_any_await("287")
+
+
+@pytest.mark.parametrize("change", ["extra_root", "missing", "progress", "version", "previous_recovery", "ancestors",
+                                    "matched_tamper", "locked_progress", "locked_remote", "locked_binding"])
+def test_ancestor_entry_proof_matches_disk_under_lock(failed_second, retry_route, change):
+    _next_failed_attempt(failed_second, retry_route)
+    _, db, _, _, _, native, _ = failed_second
+    prior = db.ancestors["second"]["config"]["payload"]
+    if change == "extra_root":
+        db.ancestors["dispatch"]["config"]["payload"]["zero_base"] = {}
+    elif change == "missing":
+        del prior["zero_base"]
+    elif change == "locked_progress":
+        db.before_lock = lambda: prior["zero_base"].update(progress="0" * 64)
+    elif change == "locked_remote":
+        db.before_lock = lambda: db.ancestors["second"].update(remote_task_id="999")
+    elif change == "locked_binding":
+        db.before_lock = lambda: db.ancestors["second"]["config"].update(dataset_binding={})
+    elif change == "matched_tamper":
+        prior["zero_base"]["progress"] = native["payload"]["zero_base"]["progress"] = "0" * 64
+    else:
+        prior["zero_base"][change] = [] if change == "ancestors" else "0" * 64
+    _assert_rejected_before_insert(failed_second, retry_route)
+    if change.startswith("locked_") or change == "matched_tamper":
+        assert db.rechecks == ["job", "ancestor", "ancestor"] and db.rollbacks == 1
+
+
+@pytest.mark.parametrize("change", ["previous_recovery", "ancestors", "remote", "worker_result"])
+def test_fifth_attempt_checks_nonlegacy_ancestor(failed_second, retry_route, change):
+    _, db, _, _, *_ = failed_second
+    _next_failed_attempt(failed_second, retry_route)
+    third = db.source
+    _next_failed_attempt(failed_second, retry_route)
+    if change == "remote":
+        db.before_lock = lambda: third.update(remote_task_id="999")
+    elif change == "worker_result":
+        del db.results["288"][0]["worker_task_id"]
+    else:
+        proof = third["config"]["payload"]["zero_base"]
+        proof[change] = [] if change == "ancestors" else "0" * 64
+        db.native["288"]["payload"]["zero_base"] = deepcopy(proof)
+    _assert_rejected_before_insert(failed_second, retry_route)
+
+
 def test_286_287_retry_route_and_transaction_race(failed_second, retry_route):
+    _assert_retry_race(failed_second, retry_route, 3)
+
+
+def test_fourth_retry_route_and_transaction_race(failed_second, retry_route):
+    _next_failed_attempt(failed_second, retry_route)
+    _assert_retry_race(failed_second, retry_route, 4)
+
+
+def _assert_retry_race(failed_second, retry_route, attempt):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
     from fastapi import HTTPException
 
     root, db, _, client, second, _, _ = failed_second
+    before = {p: p.read_bytes() for p in root.parent.rglob("*") if p.is_file()}
     db.barrier = Barrier(2)
     with ThreadPoolExecutor(max_workers=2) as pool:
         attempts = [pool.submit(retry_route) for _ in range(2)]
@@ -1204,12 +1374,17 @@ def test_286_287_retry_route_and_transaction_race(failed_second, retry_route):
     conflict, = [f.exception() for f in attempts if f.exception() is not None]
     assert isinstance(conflict, HTTPException) and conflict.status_code == 409
     assert winner["ok"] and winner["retry_factor_count"] == 606 and winner["recovery_source"] == "verified_zero_base"
-    assert db.rechecks == ["job", "ancestor", "source"]
+    assert db.rechecks == ["job"] + ["ancestor"] * (attempt - 2) + ["source"]
+    for method in (client.get_scheduler_task, client.get_scheduler_results):
+        assert sorted(c.args[0] for c in method.await_args_list) == sorted(list(db.native) * 2)
     assert len(db.remote) == len(db.pending) == 1 and db.rollbacks == 1
     assert db.remote[0]["factor_names"] == second["factor_names"]
     client.create_task.assert_awaited_once()
     assert recovery.claim(db.remote[0]) == (root, None)
-    assert json.loads((root.parent / "recovery.2.json").read_bytes())["dispatch"] == "second"
+    claim = json.loads((root.parent / f"recovery.{attempt - 1}.json").read_bytes())
+    assert claim["dispatch"] == db.source["task_id"]
+    assert claim["calc_batch_id"] == json.loads((root.parent / "recovery.json").read_bytes())["calc_batch_id"]
+    assert all(p.read_bytes() == data for p, data in before.items())
 
 
 @pytest.mark.parametrize("entry", ["ordinary", "schedule", "force"])
@@ -1240,9 +1415,9 @@ def test_third_worker_records_bound_progress_before_pit(failed_second, monkeypat
     from backend.services.quantevolver import monthly_factor_plan as monthly
     from backend.services.quantevolver import official_factor_batch_compute_service as batch
 
-    root, db, _, client, second, _, _ = failed_second
+    root, db, service, client, second, _, _ = failed_second
     third = dict(second, task_id="third", resumed_from_task_id="second", resume_attempt_id="retry-worker")
-    asyncio.run(recovery.verify_retry(client, db.source, second, third))
+    asyncio.run(recovery.verify_retry(client, db.source, second, third, get_dispatch=service.get_task))
     monkeypatch.setenv("AISTOCK_DATASET_BINDING_SHA256", "a" * 64)
     monkeypatch.setattr(batch, "assert_wsl_runtime", lambda _: None)
     universe = Mock()
@@ -1266,10 +1441,10 @@ def test_same_generation_atomic_claim_and_fourth_attempt(failed_second, monkeypa
     from uuid import UUID
     from backend.services.quantevolver import official_factor_batch_compute_service as batch
 
-    root, db, _, client, second, native, result = failed_second
+    root, db, service, client, second, _, _ = failed_second
     before = {p: p.read_bytes() for p in [root.parent / "recovery.json", *(root / "checkpoints").iterdir()]}
     third = dict(second, task_id="third", resumed_from_task_id="second", resume_attempt_id="retry-worker")
-    asyncio.run(recovery.verify_retry(client, db.source, second, third))
+    asyncio.run(recovery.verify_retry(client, db.source, second, third, get_dispatch=service.get_task))
     proof = third["zero_base"]
     assert proof["previous_recovery"] == recovery.LEGACY_RETRY["recovery"]
     for duplicate in ("WORKER", "retry-worker"):
@@ -1300,10 +1475,10 @@ def test_same_generation_atomic_claim_and_fourth_attempt(failed_second, monkeypa
     receipt.roster_digest = recovery.INCIDENT["roster"]
     receipt.observe(dict(type="factor_plan_ready", eligible_count=606))
     source = dict(db.source, task_id="third-dispatch", remote_task_id="288")
-    native.update(id=288, payload=third)
-    result.update(task_id="288", worker_task_id=third["task_id"])
+    db.native["288"] = dict(id=288, status="fail", payload=third)
+    db.results["288"] = [dict(task_id="288", worker_task_id=third["task_id"], returncode=1, success=False)]
     fourth = dict(third, task_id="fourth", resumed_from_task_id="third-dispatch", resume_attempt_id=third["task_id"])
-    asyncio.run(recovery.verify_retry(client, source, third, fourth))
+    asyncio.run(recovery.verify_retry(client, source, third, fourth, get_dispatch=service.get_task))
     assert recovery.claim(fourth) == (root, None)
     latest = json.loads((root.parent / "recovery.3.json").read_bytes())
     assert latest["previous_recovery"] == recovery.sha((root.parent / "recovery.2.json").read_bytes())
@@ -1476,7 +1651,7 @@ def test_indexed_subset_still_retries_after_earlier_same_subset_failure(admissio
     checks.write_index(marker, dict(task_id="worker", base=None, version=root.parent.name, failed={"f0": {}}))
     (root / "_meta.json").write_text("{}")
     # The failed ancestor is returned only if the failed-batch predicate is enabled.
-    db.ancestor = dict(original, task_id="ancestor")
+    db.ancestors["ancestor"] = dict(original, task_id="ancestor")
     payload = dict(prior, task_id="new-subset", resumed_from_task_id="dispatch")
     result = asyncio.run(service.create_and_submit_task(dict(
         task_name="fixture", task_type="official_factor_full_compute", node_id="node",

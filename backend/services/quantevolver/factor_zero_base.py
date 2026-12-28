@@ -105,7 +105,12 @@ def _claim_record(proof, dispatch, attempt):
 
 
 def inspect_empty(payload, worker):
-    """Replay the exact contiguous claim chain. Only its tip may be resumed."""
+    root, proofs = inspect_chain(payload, worker)
+    return root, proofs[-1]
+
+
+def inspect_chain(payload, worker):
+    """Reconstruct each worker's proof from disk, in claim order through the tip."""
     plan = payload["monthly_binding"]
     _worker_key(worker)
     if len(plan["binding_digest"]) != 64 or bytes.fromhex(plan["binding_digest"]).hex() != plan["binding_digest"]:
@@ -137,8 +142,9 @@ def inspect_empty(payload, worker):
         claims.append((record, sha(data)))
 
     workers = [_worker_key(r.get("worker")) for r, _ in claims] + [worker]
-    if payload.get("task_id") == worker and not claims and any(
-            payload.get(k) for k in ("zero_base", "resumed_from_task_id", "resume_attempt_id")):
+    if payload.get("task_id") == worker and not claims and (
+            "zero_base" in payload or payload.get("resumed_from_task_id") is not None
+            or payload.get("resume_attempt_id") is not None):
         raise ValueError("missing recovery claim")
     expected = {f"{key}.progress.json" for key in workers}
     files = list((root / "checkpoints").iterdir())
@@ -147,14 +153,16 @@ def inspect_empty(payload, worker):
         raise ValueError("ambiguous attempt progress")
     fingerprint = frozen(payload)
     ancestors = []
+    proofs = []
     previous = None
     for i, key in enumerate(workers):
         checksum = _progress(root, key, payload, fingerprint, previous)
         proof = dict(version=folder.name, worker=key, frozen_batch=fingerprint, progress=checksum)
         if previous:
             proof.update(previous_recovery=previous, ancestors=list(ancestors))
+        proofs.append(proof)
         if i == len(claims):
-            return root, proof
+            return root, proofs
         record, previous = claims[i]
         dispatch = record["dispatch"]
         if (record != _claim_record(proof, dispatch, workers[i + 1])
@@ -219,11 +227,10 @@ async def _verify_incident(client, native, payload, state, check_runtime):
             or native["status"] != proof.get("status") or native["updated_at"] != proof.get("updated_at")
             or native["task_type"] != proof.get("task_type")):
         raise ValueError("native record changed or incomplete liveness evidence")
-    return inspect_empty(payload, payload["task_id"])[1]
 
 
-async def verify_retry(client, original, prior, payload):
-    """The controller can time out while the worker continues. Re-read native state."""
+async def _verify_native_failure(client, original, prior, payload, *, source):
+    """Verify one native exit. Only a direct indexed source may skip empty staging."""
     remote = str(original["remote_task_id"])
     response = await client.get_scheduler_task(remote)
     task = response.get("task") if isinstance(response, dict) else None
@@ -236,7 +243,7 @@ async def verify_retry(client, original, prior, payload):
             or task["payload"]["factor_names"] != prior["factor_names"]):
         raise ValueError("native failure or frozen payload not confirmed")
     plan = prior["monthly_binding"]
-    if str(original["task_id"]) != str(payload["resumed_from_task_id"]):
+    if source and str(original["task_id"]) != str(payload["resumed_from_task_id"]):
         raise ValueError("original dispatch key changed")
     incident = incident_task(original, prior)
     if not incident and (str(original["task_id"]) == INCIDENT["dispatch"] or prior["task_id"] == INCIDENT["worker"]
@@ -248,22 +255,53 @@ async def verify_retry(client, original, prior, payload):
     if legacy or str(original["task_id"]) == LEGACY_RETRY["dispatch"]:
         if not legacy or str(original["task_id"]) != LEGACY_RETRY["dispatch"] or remote != LEGACY_RETRY["remote"]:
             raise ValueError("legacy retry identity changed")
-    if attempt_path(plan, prior["task_id"]).is_file() and not incident and not legacy:
-        return
+    if source and not incident and not legacy and attempt_path(plan, prior["task_id"]).is_file():
+        return False
     if ((not incident and prior.get("compute_isolation") != CONTRACT)
             or frozen(prior) != frozen(payload) or frozen(task["payload"]) != frozen(prior)):
         raise ValueError("unverified full retry")
     if incident:
-        payload["zero_base"] = await _verify_incident(client, task, prior, None, runtime_manifest)
-        return
+        await _verify_incident(client, task, prior, None, runtime_manifest)
+        return True
     if any(task["payload"].get(k) != prior.get(k) for k in (
             "zero_base", "resume_attempt_id", "resumed_from_task_id", "compute_isolation", "cache_generation")):
         raise ValueError("native retry lineage changed")
     results = await client.get_scheduler_results(remote)
     if (not failed_exit(results, remote, prior["task_id"])
-            or (legacy and results["items"][0].get("worker_task_id") != prior["task_id"])):
+            or ((legacy or prior.get("zero_base")) and results["items"][0].get("worker_task_id") != prior["task_id"])):
         raise ValueError("native crash result unavailable")
-    _, payload["zero_base"] = inspect_empty(prior, prior["task_id"])
+    return True
+
+
+async def verify_retry(client, original, prior, payload, *, get_dispatch=None):
+    """Read every native exit before opening the submission transaction."""
+    from .monthly_factor_plan import digest
+
+    if not await _verify_native_failure(client, original, prior, payload, source=True):
+        return {}
+    _, proof = inspect_empty(prior, prior["task_id"])
+    verified = {}
+    remotes = {str(original["remote_task_id"])}
+    # Walk back to 286 last so its fresh worker-wide idle check covers the chain.
+    for ancestor in reversed(proof.get("ancestors", [])):
+        dispatch = ancestor["dispatch"]
+        row = get_dispatch(dispatch) if get_dispatch else None
+        if (not row or str(row["task_id"]) != dispatch or row["status"] != "failed"
+                or row["task_type"] != "official_factor_full_compute"
+                or str(row["node_id"]) != str(original["node_id"]) or not row["remote_task_id"]):
+            raise ValueError("failed ancestor dispatch unavailable")
+        config = row["config"]
+        config = json.loads(config) if isinstance(config, str) else config
+        previous = config["payload"]
+        remote = str(row["remote_task_id"])
+        if (remote in remotes or previous["task_id"] != ancestor["worker"]
+                or config.get("dataset_binding") != prior["monthly_binding"]["dataset_binding"]):
+            raise ValueError("ancestor identity changed")
+        await _verify_native_failure(client, row, previous, payload, source=False)
+        remotes.add(remote)
+        verified[dispatch] = (remote, digest(config))
+    payload["zero_base"] = proof
+    return verified
 
 
 async def reconcile_orphan(client, original, state, check_runtime):
@@ -277,6 +315,7 @@ async def reconcile_orphan(client, original, state, check_runtime):
     remote = INCIDENT["remote"]
     native = (await client.get_scheduler_task(remote))["task"]
     await _verify_incident(client, native, payload, state, check_runtime)
+    inspect_empty(payload, payload["task_id"])
     if native["status"] == "fail":
         return "already_failed"
     response = await client.proxy_request(
@@ -286,6 +325,7 @@ async def reconcile_orphan(client, original, state, check_runtime):
     if final["status"] != "fail" or str(final["id"]) != remote or final["payload"] != native["payload"]:
         raise ValueError("native failure readback missing")
     await _verify_incident(client, final, payload, state, check_runtime)
+    inspect_empty(payload, payload["task_id"])
     return "reconciled_failed"
 
 
