@@ -1,4 +1,4 @@
-.shell { width: 100%; min-width: 0; max-width: calc(100vw - 308px); overflow-wrap: anywhere; min-height: 100vh; padding: 28px; background: #f4f7fb; color: #172033; }
+.shell { width: 100%; min-width: 0; overflow-wrap: anywhere; min-height: 100vh; padding: 28px; background: #f4f7fb; color: #172033; }
 .header { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start; margin-bottom: 22px; }
 .header h1 { margin: 0 0 8px; font-size: 30px; }
 .header p { margin: 0; color: #60708a; }
