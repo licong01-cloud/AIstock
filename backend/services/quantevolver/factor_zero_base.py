@@ -45,68 +45,151 @@ def frozen(payload):
     return digest([plan, names, payload["definitions"]])
 
 
-def validate_empty(root, worker, count):
-    if (root.is_symlink() or root.parent.is_symlink()
-            or {p.name for p in root.parent.iterdir()} != {"base.json", "factor_values"}
-            or json.loads((root.parent / "base.json").read_bytes()) is not None
-            or {p.name for p in root.iterdir()} != {"single", "checkpoints"}
-            or not (root / "single").is_dir() or any((root / "single").iterdir())):
-        raise ValueError("workspace is not empty staging")
-    progress = root / "checkpoints" / f"{worker}.progress.json"
-    if (list(progress.parent.iterdir()) != [progress]
-            or any(p.is_symlink() for p in [root / "single", progress.parent, progress, root.parent / "base.json"])):
-        raise ValueError("unexpected staging artifacts")
-    data = progress.read_bytes()
+# The first deployed retry didn't persist frozen_batch. Only these historical
+# bytes, attached to the original pinned claim, qualify for that exception.
+LEGACY_RETRY = dict(
+    worker="official_factor_retry_1798475239304_80236",
+    dispatch="03db9990-9588-4711-b585-e94666b7b4c0",
+    remote="287",
+    progress="a97455e5763749c6873c1baf3533639d727645a327cd916cd43b86f4e43df5ff",
+    recovery="e06ac5aab84f6d6a160ee4242de79f5f08dfa7e9f951074c5140e5405b4ad5c8",
+)
+
+
+def _worker_key(value):
+    if (not isinstance(value, str) or not value or value.strip(" .") != value or ".." in value
+            or any(c in value for c in "/\\:\0")):
+        raise ValueError("invalid attempt key")
+    return value
+
+
+def _progress(root, worker, payload, fingerprint, previous):
+    from .monthly_factor_plan import digest
+
+    data = (root / "checkpoints" / f"{worker}.progress.json").read_bytes()
     row = json.loads(data)
     required = dict(schema_version="official_factor_compute_progress_v1", task_id=worker,
-                    last_event="factor_plan_ready", status="running", total_factors=count,
+                    status="running", total_factors=len(payload["factor_names"]),
                     active_factor_names=[], completed_count=0, value_ready_count=0,
                     success_count=0, failed_count=0)
-    if any(row.get(k) != v for k, v in required.items()):
+    if not isinstance(row, dict) or any(type(row.get(k)) is not type(v) or row[k] != v for k, v in required.items()):
         raise ValueError("zero progress not proven")
-    return sha(data)
+    if row.get("last_event") == "worker_admission_denied":
+        scope = row.get("scope")
+        if not isinstance(scope, dict) or any(type(scope.get(k)) is not int or scope[k] != 0 for k in (
+                "running_workers", "additional_workers", "effective_max_workers")):
+            raise ValueError("unverified pre-launch denial")
+    elif row.get("last_event") != "factor_plan_ready":
+        raise ValueError("unexpected zero progress event")
+    checksum = sha(data)
+    if worker == INCIDENT["worker"]:
+        if (previous or (payload["binding_digest"], root.parent.name, checksum, fingerprint) != (
+                INCIDENT["binding"], INCIDENT["version"], INCIDENT["progress"], INCIDENT["batch"])):
+            raise ValueError("unbound incident progress")
+    elif worker == LEGACY_RETRY["worker"]:
+        if (previous != LEGACY_RETRY["recovery"] or checksum != LEGACY_RETRY["progress"]
+                or fingerprint != INCIDENT["batch"] or row.get("roster_digest") != INCIDENT["roster"]):
+            raise ValueError("unbound legacy retry")
+    elif (row.get("frozen_batch") != fingerprint
+          or (previous and row.get("roster_digest") != digest(sorted(payload["factor_names"])))):
+        raise ValueError("unbound progress")
+    return checksum
+
+
+def _claim_name(number):
+    return "recovery.json" if number == 1 else f"recovery.{number}.json"
+
+
+def _claim_record(proof, dispatch, attempt):
+    return dict(**proof, dispatch=dispatch, attempt=attempt, calc_batch_id=str(uuid.UUID(proof["version"])))
 
 
 def inspect_empty(payload, worker):
+    """Replay the exact contiguous claim chain. Only its tip may be resumed."""
     plan = payload["monthly_binding"]
-    if (not isinstance(worker, str) or not worker or "/" in worker
-            or "\\" in worker or ".." in worker or ":" in worker):
-        raise ValueError("invalid attempt key")
+    _worker_key(worker)
     if len(plan["binding_digest"]) != 64 or bytes.fromhex(plan["binding_digest"]).hex() != plan["binding_digest"]:
         raise ValueError("invalid monthly digest")
     base = generation_root(plan)
-    if (base.is_symlink() or published_root(plan) or payload.get("cache_generation") is not None
-            or attempt_path(plan, worker).exists()
-            or (base / "incomplete.json").exists() or (base / "publish.lock").exists()):
+    if base.is_symlink() or published_root(plan) or payload.get("cache_generation") is not None:
         raise ValueError("base or persisted attempt exists")
     versions = list(base.iterdir())
     if len(versions) != 1 or uuid.UUID(versions[0].name).hex != versions[0].name:
         raise ValueError("ambiguous unpublished generation")
-    root = versions[0] / "factor_values"
+    folder = versions[0]
+    root = folder / "factor_values"
+    if (folder.is_symlink() or root.is_symlink() or (folder / "base.json").is_symlink()
+            or not (folder / "base.json").is_file()
+            or json.loads((folder / "base.json").read_bytes()) is not None
+            or {p.name for p in root.iterdir()} != {"single", "checkpoints"}
+            or any(p.is_symlink() for p in root.iterdir()) or any((root / "single").iterdir())):
+        raise ValueError("workspace is not empty staging")
+    claims = []
+    paths = {p.name: p for p in folder.iterdir() if p.name not in ("base.json", "factor_values")}
+    for number in range(1, len(paths) + 1):
+        path = paths.get(_claim_name(number))
+        if not path or path.is_symlink() or not path.is_file():
+            raise ValueError("unexpected staging artifacts")
+        data = path.read_bytes()
+        record = json.loads(data)
+        if not isinstance(record, dict) or not isinstance(record.get("dispatch"), str) or not record["dispatch"]:
+            raise ValueError("invalid recovery")
+        claims.append((record, sha(data)))
+
+    workers = [_worker_key(r.get("worker")) for r, _ in claims] + [worker]
+    if payload.get("task_id") == worker and not claims and any(
+            payload.get(k) for k in ("zero_base", "resumed_from_task_id", "resume_attempt_id")):
+        raise ValueError("missing recovery claim")
+    expected = {f"{key}.progress.json" for key in workers}
+    files = list((root / "checkpoints").iterdir())
+    if (len(set(key.casefold() for key in workers)) != len(workers)
+            or {p.name for p in files} != expected or any(p.is_symlink() or not p.is_file() for p in files)):
+        raise ValueError("ambiguous attempt progress")
     fingerprint = frozen(payload)
-    checksum = validate_empty(root, worker, len(payload["factor_names"]))
-    receipt_bytes = (root / "checkpoints" / f"{worker}.progress.json").read_bytes()
-    if sha(receipt_bytes) != checksum:
-        raise ValueError("progress changed during read")
-    receipt = json.loads(receipt_bytes)
-    if receipt.get("frozen_batch") != fingerprint or worker == INCIDENT["worker"]:
-        if (worker, plan["binding_digest"], root.parent.name, checksum, fingerprint) != (
-                INCIDENT["worker"], INCIDENT["binding"], INCIDENT["version"], INCIDENT["progress"], INCIDENT["batch"]):
-            raise ValueError("unbound progress")
-    return root, dict(version=root.parent.name, worker=worker, frozen_batch=fingerprint, progress=checksum)
+    ancestors = []
+    previous = None
+    for i, key in enumerate(workers):
+        checksum = _progress(root, key, payload, fingerprint, previous)
+        proof = dict(version=folder.name, worker=key, frozen_batch=fingerprint, progress=checksum)
+        if previous:
+            proof.update(previous_recovery=previous, ancestors=list(ancestors))
+        if i == len(claims):
+            return root, proof
+        record, previous = claims[i]
+        dispatch = record["dispatch"]
+        if (record != _claim_record(proof, dispatch, workers[i + 1])
+                or any(a["dispatch"] == dispatch for a in ancestors)
+                or (key == INCIDENT["worker"] and dispatch != INCIDENT["dispatch"])
+                or (key == LEGACY_RETRY["worker"] and dispatch != LEGACY_RETRY["dispatch"])):
+            raise ValueError("broken recovery chain")
+        if i + 1 == len(claims) and payload.get("task_id") == worker:
+            if (payload.get("zero_base") != proof or payload.get("resumed_from_task_id") != dispatch
+                    or payload.get("resume_attempt_id") != key):
+                raise ValueError("failed source differs from claim")
+        ancestors.append(dict(dispatch=dispatch, worker=key))
+
+
+def validate_successor(payload, proof):
+    dispatch = payload.get("resumed_from_task_id")
+    attempt = _worker_key(payload["task_id"])
+    ancestors = proof.get("ancestors", [])
+    if (proof["worker"] == INCIDENT["worker"] and dispatch != INCIDENT["dispatch"]
+            or proof["worker"] == LEGACY_RETRY["worker"] and dispatch != LEGACY_RETRY["dispatch"]):
+        raise ValueError("incorrect incident lineage")
+    if (payload["zero_base"] != proof or not isinstance(dispatch, str) or not dispatch
+            or dispatch in {a["dispatch"] for a in ancestors}
+            or attempt.casefold() in {a["worker"].casefold() for a in [*ancestors, proof]}):
+        raise ValueError("retry staging changed")
 
 
 def claim(payload):
     root, proof = inspect_empty(payload, payload["resume_attempt_id"])
-    if proof["worker"] == INCIDENT["worker"] and payload.get("resumed_from_task_id") != INCIDENT["dispatch"]:
-        raise ValueError("incorrect incident lineage")
-    if (payload["zero_base"] != proof or not payload.get("resumed_from_task_id")
-            or payload["task_id"] == proof["worker"]):
-        raise ValueError("retry staging changed")
-    # Atomic exclusive claim on the shared filesystem, including across WSL processes.
-    with (root.parent / "recovery.json").open("x", encoding="utf8") as file:
-        json.dump(dict(**proof, dispatch=payload["resumed_from_task_id"], attempt=payload["task_id"],
-                       calc_batch_id=str(uuid.UUID(proof["version"]))), file)
+    validate_successor(payload, proof)
+    # Contenders for the same parent always race on the same name. A torn
+    # claim, or a claim without its own progress, blocks further recovery.
+    path = root.parent / _claim_name(len(proof.get("ancestors", [])) + 1)
+    with path.open("x", encoding="utf8") as file:
+        json.dump(_claim_record(proof, payload["resumed_from_task_id"], payload["task_id"]), file)
     return root, None
 
 
@@ -161,7 +244,11 @@ async def verify_retry(client, original, prior, payload):
         raise ValueError("incident attempt identity changed")
     if incident and frozen(prior) != INCIDENT["batch"]:
         raise ValueError("incident authority changed")
-    if attempt_path(plan, prior["task_id"]).is_file() and not incident:
+    legacy = prior["task_id"] == LEGACY_RETRY["worker"]
+    if legacy or str(original["task_id"]) == LEGACY_RETRY["dispatch"]:
+        if not legacy or str(original["task_id"]) != LEGACY_RETRY["dispatch"] or remote != LEGACY_RETRY["remote"]:
+            raise ValueError("legacy retry identity changed")
+    if attempt_path(plan, prior["task_id"]).is_file() and not incident and not legacy:
         return
     if ((not incident and prior.get("compute_isolation") != CONTRACT)
             or frozen(prior) != frozen(payload) or frozen(task["payload"]) != frozen(prior)):
@@ -169,7 +256,12 @@ async def verify_retry(client, original, prior, payload):
     if incident:
         payload["zero_base"] = await _verify_incident(client, task, prior, None, runtime_manifest)
         return
-    if not failed_exit(await client.get_scheduler_results(remote), remote, prior["task_id"]):
+    if any(task["payload"].get(k) != prior.get(k) for k in (
+            "zero_base", "resume_attempt_id", "resumed_from_task_id", "compute_isolation", "cache_generation")):
+        raise ValueError("native retry lineage changed")
+    results = await client.get_scheduler_results(remote)
+    if (not failed_exit(results, remote, prior["task_id"])
+            or (legacy and results["items"][0].get("worker_task_id") != prior["task_id"])):
         raise ValueError("native crash result unavailable")
     _, payload["zero_base"] = inspect_empty(prior, prior["task_id"])
 

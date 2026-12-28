@@ -46,8 +46,10 @@ def test_bootstrap_before_any_business_import(monkeypatch, tmp_path, capsys, run
         assert binary == "/usr/bin/systemd-run"
         assert {"--user", "--scope", "--collect", "--slice=qe-training.slice", "--same-dir"} <= set(args)
         assert args[-3:] == [sys.executable, runner.__file__, str(payload)]
-        assert f"--property=MemoryMax={20 * G}" in args
-        assert f"--property=MemorySwapMax={16 * G}" in args
+        official = runner is not run_correlation_compute_wsl
+        assert f"--property=MemoryMax={(40 if official else 20) * G}" in args
+        assert f"--property=MemorySwapMax={(24 if official else 16) * G}" in args
+        assert reservation.call_args.args[-1] == (scope.guard.OFFICIAL if official else "cpu")
         if failure == "launch":
             raise OSError("scope bus unavailable")
         if failure == "oom":
@@ -130,6 +132,112 @@ def test_exit_receipt_must_be_terminal_and_bound():
     assert scope.failed_exit({"items": [row]}, "286")
     for rows in ([], [row, row], [dict(row, success=True)], [dict(row, returncode=0)], [dict(row, task_id="287")]):
         assert not scope.failed_exit({"items": rows}, "286")
+
+
+@pytest.mark.parametrize("kind", ["gpu", "cpu", "replay", "official_factor_full_compute"])
+def test_official_lease_reservations_both_orders(kind):
+    guard = scope.guard
+    sample = dict(available=59_063_205_888, swap_free=36 * G, training_memory=243_040_256, training_swap=0,
+                  memory_full_avg10=0, io_full_avg10=0)
+
+    def policy(name):
+        return dict(kind=name, peak_bytes=guard.PEAK_BYTES[name], schema=guard.SCHEMA,
+                    resident_budget_bytes=56 * G, budget_bytes=88 * G, swap_bytes=32 * G,
+                    job_swap_bytes=guard.job_swap_bytes(name))
+
+    official = policy(guard.OFFICIAL)
+    assert guard.CONTROL_PROFILE_GIB == (4, 4)
+    assert (official["peak_bytes"], official["job_swap_bytes"]) == (40 * G, 24 * G)
+    assert guard.admission_reason({}, official, sample) is None
+    for existing, proposed in ((kind, guard.OFFICIAL), (guard.OFFICIAL, kind)):
+        assert guard.admission_reason({"live": policy(existing)}, policy(proposed), sample) == "official_slice_reservations"
+    for field, value in (("available", 44 * G - 1), ("training_memory", 16 * G + 1),
+                         ("swap_free", 28 * G - 1), ("training_swap", 8 * G + 1)):
+        assert guard.admission_reason({}, official, {**sample, field: value}) == "official_slice_headroom"
+
+
+@pytest.mark.parametrize("pressure", ["none", "job", "parent", "host", "swap", "pending"])
+def test_287_after_shared_context(headroom, monkeypatch, pressure):
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    job, host = headroom
+    host.return_value = {"available": 41_065_058_304}
+    for path, current in ((job, 19_431_854_080), (job.parent, 19_539_365_888)):
+        (path / "memory.current").write_text(str(current))
+        (path / "memory.swap.current").write_text("4681064448")
+        # Synthetic breakdown only. Even the clean candidate must not finance a launch.
+        (path / "memory.stat").write_text("\n".join(f"{k} {v * G}" for k, v in dict(
+            anon=6, file=12, inactive_file=10, active_file=2, file_dirty=1, file_writeback=1,
+            file_mapped=1, shmem=1).items()))
+    with pytest.raises(scope.InsufficientHeadroom):
+        scope.capacity(1, peak=8 * G, running_peak=12 * G)
+    assert scope.last_proof["net_headroom_bytes"] == 969_240_576
+    assert scope.last_proof["parent_slice_headroom_bytes"] == 40_590_176_256
+    assert scope.last_proof["job"]["stat"]["anon"] == 6 * G
+    assert scope.last_proof["job"]["clean_inactive_file_estimate_bytes"] == 6 * G
+    monkeypatch.setattr(scope, "_peak", 40 * G)
+    (job / "memory.max").write_text(str(40 * G))
+    (job / "memory.swap.max").write_text(str(24 * G))
+    worker = batch.OfficialFactorBatchComputeService()
+    snap = batch.ResourceSnapshot(100, 80, 0, 39000, 90)
+    assert scope.load_estimates() == dict(base=24 * G, peak=12 * G)
+    monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", "1")
+    monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_METRIC_ESTIMATED_WORKER_MB", "1")
+    assert worker._select_metric_workers(2, snap) == 1
+    assert scope.last_proof["estimated_worker_peak_bytes"] == 8 * G
+    assert worker._select_batch_workers(2, snap) == 1
+    assert scope.last_proof["estimated_worker_peak_bytes"] == 12 * G
+    assert scope.last_proof["net_headroom_bytes"] == 39 * G - 19_431_854_080 - 4_681_064_448
+    if pressure == "none":
+        (job / "memory.stat").write_text("file invalid")
+        assert worker._select_batch_workers(2, snap) == 1
+        assert scope.last_proof["job"]["stat"] is None
+        (job / "memory.swap.max").write_text(str(25 * G))
+        with pytest.raises(RuntimeError, match="limits_mismatch"):
+            worker._select_batch_workers(2, snap)
+        return
+    if pressure == "job":
+        (job / "memory.current").write_text(str(28 * G))
+    elif pressure == "parent":
+        (job.parent / "memory.current").write_text(str(44 * G))
+    elif pressure == "host":
+        host.return_value = {"available": 16 * G}
+    elif pressure == "swap":
+        (job.parent / "memory.swap.current").write_text(str(32 * G))
+    elif pressure == "pending":
+        worker._running_factors = {"still-running": {}}
+    with pytest.raises(scope.InsufficientHeadroom):
+        worker._select_metric_workers(2, snap)
+    assert scope.last_proof["additional_workers"] == 0
+    with pytest.raises(scope.InsufficientHeadroom):
+        worker._worker_limit(2, snap, running=int(pressure == "pending"), resident_bytes=4 * G)
+    assert scope.last_proof["pending_running_bytes"] == (12 * G if pressure == "pending" else 0)
+
+
+def test_one_shot_close_panel_exact_pit_and_forward_returns(tmp_path):
+    import numpy as np
+    import pandas as pd
+    from backend.services.quantevolver import qe_eval_v2_metric_engine as engine
+    from backend.services.quantevolver import qe_eval_v2_qlib_reader as reader
+
+    for directory in ("calendars", "instruments", "features/sh600000"):
+        (tmp_path / directory).mkdir(parents=True)
+    dates = pd.date_range("2026-01-01", periods=36)
+    (tmp_path / "calendars/day.txt").write_text("\n".join(dates.strftime("%Y-%m-%d")))
+    (tmp_path / "instruments/all.txt").write_text(
+        "SH600000\t2026-01-01\t2026-01-08\nSH600000\t2026-01-10\t2026-02-05\n")
+    values = np.arange(37, dtype="<f")
+    values[5] = 0
+    values.tofile(tmp_path / "features/sh600000/close.day.bin")
+    context = engine.prepare_shared_context(tmp_path, "2026-01-02", "2026-02-04", load_suspend_d=False,
+                                            load_st_pit_mask=False, cache_close_prices=False)
+    assert str(tmp_path) not in reader._close_cache
+    prices = reader.read_close_prices(tmp_path, "2026-01-02", "2026-02-04")["close"].unstack("instrument")
+    assert str(tmp_path) in reader._close_cache and dates[8] not in prices.index and pd.isna(prices.iloc[3, 0])
+    pd.testing.assert_frame_equal(context["close_unstacked"], prices, check_exact=True)
+    for name, shift in engine.HOLDING_PERIODS.items():
+        pd.testing.assert_frame_equal(context["fwd_ret_mats"][name], prices.shift(-shift) / prices.shift(-1) - 1,
+                                      check_exact=True)
 
 
 @pytest.fixture
@@ -386,7 +494,8 @@ def test_timeout_or_missing_pid_never_grants_retry(empty, state):
     assert "zero_base" not in payload
 
 
-def test_manager_identity_and_session_survive_reexec(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("official", [False, True])
+def test_manager_identity_and_session_survive_reexec(monkeypatch, tmp_path, capsys, official):
     monkeypatch.setattr(scope, "ROOT", tmp_path)
     monkeypatch.setattr(scope, "_scope", None)
     monkeypatch.setattr(scope, "last_proof", None)
@@ -403,19 +512,23 @@ def test_manager_identity_and_session_survive_reexec(monkeypatch, tmp_path, caps
     runtime = tmp_path / "runtime"
     leases = runtime / "aistock-qe-memory/leases.json"
     leases.parent.mkdir(parents=True)
-    record = dict(unit=unit, pid=os.getpid(), start="42", peak_bytes=scope.PEAK, kind="cpu")
+    monkeypatch.setattr(scope, "_peak", scope.PEAK)
+    if official:
+        monkeypatch.setattr(sys, "argv", [run_official_evaluation_wsl.__file__])
+    ram_limit, swap_limit, kind = (40, 24, scope.guard.OFFICIAL) if official else (20, 16, "cpu")
+    record = dict(unit=unit, pid=os.getpid(), start="42", peak_bytes=ram_limit * G, kind=kind)
     leases.write_text(json.dumps({identity: record}))
     monkeypatch.setenv("AISTOCK_CUSTOM_SCOPE", identity)
     monkeypatch.setattr(scope, "Path", lambda _: runtime)
     monkeypatch.setattr(scope, "current_group", lambda: group)
-    for path, ram, swap in [(target, 20, 16), (target.parent, 56, 32)]:
+    for path, ram, swap in [(target, ram_limit, swap_limit), (target.parent, 56, 32)]:
         for field, amount in {"max": ram, "current": 0, "swap.max": swap, "swap.current": 0}.items():
             (path / ("memory." + field)).write_text(str(amount * G))
         (path / "memory.high").write_text("max")
     payload = {"workers": 8, "max_workers": 1}
     scope.enter(payload)
     assert json.loads(capsys.readouterr().out)["cgroup"] == group
-    assert payload == {"workers": 3, "max_workers": 1}
+    assert payload == {"workers": 1 if official else 3, "max_workers": 1}
     assert (target / "memory.oom.group").read_text() == "1"
     monkeypatch.setattr(scope, "current_group", lambda: scope.guard.API_GROUP)
     with pytest.raises(RuntimeError, match="identity_mismatch"):
@@ -889,7 +1002,8 @@ class AdmissionConnection:
             assert self.autocommit or self.held
             assert "status = 'failed'" in sql and "monthly_binding,binding_digest" in sql
             assert "IS NOT DISTINCT FROM" in sql and "@>" in sql and "<@" in sql
-            node, retry, excluded, binding, version, names, same = args
+            node, retry, excluded, ancestors, binding, version, names, same = args
+            assert "task_id::text <> ALL" in sql
             assert names == same and retry == excluded
             if db.pending:
                 self.row = db.pending[0]
@@ -898,7 +1012,7 @@ class AdmissionConnection:
                 if not row:
                     continue
                 prior = row["config"]["payload"]
-                if (row["node_id"] == node and row["task_id"] != excluded
+                if (row["node_id"] == node and row["task_id"] != excluded and row["task_id"] not in ancestors
                         and prior["monthly_binding"]["binding_digest"] == binding
                         and prior.get("cache_generation") == version
                         and set(prior["factor_names"]) == set(json.loads(names))):
@@ -911,10 +1025,16 @@ class AdmissionConnection:
                 db.rechecks.append("job")
                 if db.original_job:
                     self.row = {"job_id": "worker"}
+            elif "AS payload" in sql:
+                assert "status = 'failed'" in sql and "remote_task_id IS NOT NULL" in sql
+                db.rechecks.append("ancestor")
+                row = db.ancestor
+                if row and row["status"] == "failed" and args == (row["task_id"], row["node_id"]):
+                    self.row = dict(payload=row["config"]["payload"], remote_task_id=row["remote_task_id"])
             else:
                 db.rechecks.append("source")
                 assert "status = 'failed'" in sql and "config =" in sql
-                if (source["status"] == "failed" and args[:3] == (source["task_id"], "node", "286")
+                if (source["status"] == "failed" and args[:3] == (source["task_id"], "node", source["remote_task_id"])
                         and json.loads(args[3]) == source["config"]):
                     self.row = source
         elif "INSERT INTO market.ingestion_jobs" in sql:
@@ -966,6 +1086,230 @@ def admission(incident, monkeypatch):
             dataset_binding=binding, payload=payload)))
 
     return db, service, submit
+
+
+@pytest.fixture
+def failed_second(admission, incident, monkeypatch):
+    """Reproduce deployed recovery.json and 287's unindexed, unbound progress."""
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    root, state, original, task, client = incident
+    db, service, _ = admission
+    asyncio.run(recovery.reconcile_orphan(client, original, state, recovery.runtime_manifest))
+    prior = task["payload"]
+    second = dict(prior, task_id="retry-worker", resume_attempt_id="worker", resumed_from_task_id="dispatch",
+                  end_date="2026-01-02")
+    asyncio.run(recovery.verify_retry(client, original, prior, second))
+    assert recovery.claim(second) == (root, None)
+    receipt = batch.OfficialFactorComputeProgressReceipt("retry-worker")
+    receipt._path = root / "checkpoints/retry-worker.progress.json"
+    receipt.roster_digest = recovery.INCIDENT["roster"]
+    monkeypatch.setattr(scope, "last_proof", dict(running_workers=0, additional_workers=0, effective_max_workers=0))
+    receipt.observe(dict(type="factor_plan_ready", eligible_count=606))
+    receipt.observe(dict(type="base_cache_loaded"))
+    receipt.observe(dict(type="worker_admission_denied"))
+    monkeypatch.setattr(scope, "last_proof", None)
+    assert json.loads(receipt._path.read_bytes())["frozen_batch"] is None
+    monkeypatch.setattr(recovery, "LEGACY_RETRY", dict(
+        worker="retry-worker", dispatch="second", remote="287", progress=recovery.sha(receipt._path.read_bytes()),
+        recovery=recovery.sha((root.parent / "recovery.json").read_bytes())))
+    db.ancestor = original
+    db.source = dict(original, task_id="second", remote_task_id="287", config=dict(original["config"], payload=second))
+    monkeypatch.setattr(service, "get_task", lambda key: db.source if key == "second" else original)
+    native = dict(id=287, status="fail", payload=dict(second, handler_task_type=scope.guard.OFFICIAL))
+    client.get_scheduler_task = AsyncMock(return_value={"task": native})
+    result = dict(task_id="287", worker_task_id="retry-worker", returncode=1, success=False)
+    client.get_scheduler_results = AsyncMock(return_value={"items": [result]})
+
+    async def create(request):
+        assert len(db.pending) == 1
+        db.remote.append(request["payload"])
+        return {"task": {"id": 288}}
+
+    client.create_task = AsyncMock(side_effect=create)
+    return root, db, service, client, second, native, result
+
+
+@pytest.fixture
+def retry_route(failed_second, monkeypatch):
+    from backend.routers import quantevolver as route
+    from backend.services.quantevolver import official_factor_full_compute_dispatch_service as full
+
+    _, db, service, _, second, _, _ = failed_second
+    monkeypatch.setattr(route, "_load_factor_cache_dispatch_task_detail", lambda *a, **kw: dict(
+        **db.source, dispatch_payload=second))
+    monkeypatch.setattr(route, "_retry_factor_names_from_terminal_task", lambda detail: ([], "unavailable"))
+    eligible = MagicMock()
+    eligible.__enter__.return_value.cursor.return_value.__enter__.return_value.fetchall.return_value = [
+        (name,) for name in second["factor_names"]]
+    monkeypatch.setattr(route, "get_conn", lambda: eligible)
+    monkeypatch.setattr(route, "_active_cache_tasks", {})
+    monkeypatch.setattr(route, "_invalidate_cache_meta", Mock())
+    monkeypatch.setattr(full, "DispatchService", lambda: service)
+    return lambda: route.factor_cache_retry_failed("second", route.FactorCacheRetryFailedRequest(workers=2))
+
+
+@pytest.mark.parametrize("change", [
+    "running", "controller", "result_missing", "returncode", "native_worker", "result_worker", "lineage",
+    "ancestor", "business", "recovery", "progress", "extra", "first", "meta", "single", "published", "gap",
+])
+def test_multi_retry_409(failed_second, retry_route, change):
+    from fastapi import HTTPException
+
+    root, db, _, client, second, native, result = failed_second
+    if change == "running":
+        native["status"] = "running"
+    elif change == "controller":
+        db.source["status"] = "running"
+    elif change == "result_missing":
+        client.get_scheduler_results.return_value = {"items": []}
+    elif change == "returncode":
+        result["returncode"] = 0
+    elif change == "native_worker":
+        native["payload"]["task_id"] = "foreign"
+    elif change == "result_worker":
+        result["worker_task_id"] = "foreign"
+    elif change == "lineage":
+        native["payload"]["zero_base"] = {}
+    elif change == "ancestor":
+        db.ancestor["status"] = "running"
+    elif change == "business":
+        db.original_job = False
+    elif change in ("recovery", "progress", "first"):
+        path = {"recovery": root.parent / "recovery.json", "progress": root / "checkpoints/retry-worker.progress.json",
+                "first": root / "checkpoints/worker.progress.json"}[change]
+        path.write_bytes(path.read_bytes() + b" ")
+    else:
+        path = {"extra": root / "checkpoints/other.progress.json", "meta": root / "_meta.json",
+                "single": root / "single/partial", "published": root.parent / "published.json",
+                "gap": root.parent / "recovery.3.json"}[change]
+        path.write_text("{}")
+    with pytest.raises(HTTPException) as error:
+        retry_route()
+    assert error.value.status_code == 409
+    assert not db.pending and not db.remote and not (root.parent / "recovery.2.json").exists()
+    client.create_task.assert_not_awaited()
+
+
+def test_286_287_retry_route_and_transaction_race(failed_second, retry_route):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from fastapi import HTTPException
+
+    root, db, _, client, second, _, _ = failed_second
+    db.barrier = Barrier(2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(retry_route) for _ in range(2)]
+    winner, = [f.result() for f in attempts if f.exception() is None]
+    conflict, = [f.exception() for f in attempts if f.exception() is not None]
+    assert isinstance(conflict, HTTPException) and conflict.status_code == 409
+    assert winner["ok"] and winner["retry_factor_count"] == 606 and winner["recovery_source"] == "verified_zero_base"
+    assert db.rechecks == ["job", "ancestor", "source"]
+    assert len(db.remote) == len(db.pending) == 1 and db.rollbacks == 1
+    assert db.remote[0]["factor_names"] == second["factor_names"]
+    client.create_task.assert_awaited_once()
+    assert recovery.claim(db.remote[0]) == (root, None)
+    assert json.loads((root.parent / "recovery.2.json").read_bytes())["dispatch"] == "second"
+
+
+@pytest.mark.parametrize("entry", ["ordinary", "schedule", "force"])
+def test_after_287_only_verified_retry_can_continue(failed_second, monkeypatch, entry):
+    from backend.services.quantevolver import factor_compute_preflight as checks
+    from backend.services.quantevolver import factor_metrics_scheduler as scheduler
+    from backend.services.quantevolver import official_factor_full_compute_dispatch_service as full
+
+    root, db, service, client, second, _, _ = failed_second
+    monkeypatch.setattr(checks, "current_plan", lambda options: second["monthly_binding"])
+    catalog = [dict(id=i, factor_name=name, code_text_hash=str(i), is_available=True)
+               for i, name in enumerate(second["factor_names"])]
+    monkeypatch.setattr(checks.FactorEligibilityService, "list_eligible_factors", lambda *a, **kw: catalog)
+    monkeypatch.setattr(scheduler, "get_conn", lambda: pytest.fail("no separate job insert"))
+    if entry == "schedule":
+        instance = scheduler.FactorMetricsScheduler()
+        instance._dispatch_service = service
+        result = instance._scheduled_run("schedule-1", "factor_metrics_compute", {})
+    else:
+        result = full.OfficialFactorFullComputeDispatchService(service).submit(
+            factor_names=None, factor_data_dir=None, node_id="node", force=entry == "force")
+    assert result["status"] == "busy" and result["task_id"] == "second"
+    client.create_task.assert_not_awaited()
+    assert not db.jobs and not db.pending and not (root.parent / "recovery.2.json").exists()
+
+
+def test_third_worker_records_bound_progress_before_pit(failed_second, monkeypatch):
+    from backend.services.quantevolver import monthly_factor_plan as monthly
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    root, db, _, client, second, _, _ = failed_second
+    third = dict(second, task_id="third", resumed_from_task_id="second", resume_attempt_id="retry-worker")
+    asyncio.run(recovery.verify_retry(client, db.source, second, third))
+    monkeypatch.setenv("AISTOCK_DATASET_BINDING_SHA256", "a" * 64)
+    monkeypatch.setattr(batch, "assert_wsl_runtime", lambda _: None)
+    universe = Mock()
+    universe.metadata.side_effect = RuntimeError("stop before PIT")
+    monkeypatch.setattr(monthly, "verify_worker", lambda _: universe)
+    monkeypatch.setattr(batch, "_code_hash", str)
+    worker = batch.OfficialFactorBatchComputeService()
+    worker._eligibility_service = Mock()
+    worker._eligibility_service.list_eligible_factors.return_value = [
+        dict(id=i, factor_name=name, code_text=str(i)) for i, name in enumerate(second["factor_names"])]
+    with pytest.raises(RuntimeError, match="stop before PIT"):
+        worker.compute(third)
+    progress = json.loads((root / "checkpoints/third.progress.json").read_bytes())
+    assert progress["total_factors"] == 606 and progress["frozen_batch"] == recovery.frozen(second)
+    assert recovery.inspect_empty(third, "third")[0] == root
+
+
+def test_same_generation_atomic_claim_and_fourth_attempt(failed_second, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from uuid import UUID
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    root, db, _, client, second, native, result = failed_second
+    before = {p: p.read_bytes() for p in [root.parent / "recovery.json", *(root / "checkpoints").iterdir()]}
+    third = dict(second, task_id="third", resumed_from_task_id="second", resume_attempt_id="retry-worker")
+    asyncio.run(recovery.verify_retry(client, db.source, second, third))
+    proof = third["zero_base"]
+    assert proof["previous_recovery"] == recovery.LEGACY_RETRY["recovery"]
+    for duplicate in ("WORKER", "retry-worker"):
+        with pytest.raises(ValueError):
+            recovery.claim(dict(third, task_id=duplicate))
+    barrier = Barrier(2)
+    inspect = recovery.inspect_empty
+
+    def inspect_together(*args):
+        evidence = inspect(*args)
+        barrier.wait(timeout=5)
+        return evidence
+
+    with monkeypatch.context() as race:
+        race.setattr(recovery, "inspect_empty", inspect_together)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(recovery.claim, dict(third, task_id=key)) for key in ("third", "other")]
+    assert sum(f.exception() is None for f in attempts) == 1
+    assert sum(isinstance(f.exception(), FileExistsError) for f in attempts) == 1
+    record = json.loads((root.parent / "recovery.2.json").read_bytes())
+    assert record["worker"] == "retry-worker" and record["calc_batch_id"] == str(UUID(root.parent.name))
+    third["task_id"] = record["attempt"]
+    with pytest.raises(ValueError):
+        recovery.claim(third)
+    receipt = batch.OfficialFactorComputeProgressReceipt(third["task_id"])
+    receipt._path = root / "checkpoints" / (third["task_id"] + ".progress.json")
+    receipt.frozen_batch = recovery.frozen(third)
+    receipt.roster_digest = recovery.INCIDENT["roster"]
+    receipt.observe(dict(type="factor_plan_ready", eligible_count=606))
+    source = dict(db.source, task_id="third-dispatch", remote_task_id="288")
+    native.update(id=288, payload=third)
+    result.update(task_id="288", worker_task_id=third["task_id"])
+    fourth = dict(third, task_id="fourth", resumed_from_task_id="third-dispatch", resume_attempt_id=third["task_id"])
+    asyncio.run(recovery.verify_retry(client, source, third, fourth))
+    assert recovery.claim(fourth) == (root, None)
+    latest = json.loads((root.parent / "recovery.3.json").read_bytes())
+    assert latest["previous_recovery"] == recovery.sha((root.parent / "recovery.2.json").read_bytes())
+    assert latest["calc_batch_id"] == record["calc_batch_id"] and latest["attempt"] == "fourth"
+    assert all(p.read_bytes() == data for p, data in before.items())
+    assert list(root.parent.parent.iterdir()) == [root.parent]
 
 
 @pytest.mark.parametrize("entry", ["ordinary", "schedule", "force", "retry-failed"])

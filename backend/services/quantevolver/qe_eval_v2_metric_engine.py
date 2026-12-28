@@ -974,6 +974,7 @@ def prepare_shared_context(
     *,
     frozen_universe=None,
     holding_periods: Optional[Sequence[int]] = None,
+    cache_close_prices: bool = True,
 ) -> dict[str, Any]:
     """One-time shared data preparation: load close prices + compute forward returns.
 
@@ -993,6 +994,7 @@ def prepare_shared_context(
     close_df = read_close_prices(
         qlib_bin_path, start_date=start_date, end_date=end_date,
         instrument_filter=instrument_hint,
+        cache=cache_close_prices,
     )
     logger.info(f"Close prices loaded: {len(close_df)} rows, {time.time()-t0:.1f}s")
 
@@ -1018,8 +1020,10 @@ def prepare_shared_context(
         close_unstacked = close_unstacked.reindex(index=calendar)
 
     fwd_ret_mats: dict[str, pd.DataFrame] = {}
+    entry_prices = close_unstacked.shift(-1)
     for period_name, shift_n in computed_periods.items():
-        fwd_ret_mats[period_name] = close_unstacked.shift(-shift_n) / close_unstacked.shift(-1) - 1
+        fwd_ret_mats[period_name] = close_unstacked.shift(-shift_n) / entry_prices - 1
+    del entry_prices
 
     dates = close_unstacked.index
     data_start = start_date or str(dates.min().date())
@@ -1032,9 +1036,6 @@ def prepare_shared_context(
         "universe_key": universe_key,
         "coverage_semantics": OFFICIAL_FACTOR_COVERAGE_SEMANTICS,
     }
-    st_pit_eligible_mask = pd.DataFrame(
-        True, index=dates, columns=close_unstacked.columns, dtype=bool
-    )
     if load_st_pit_mask:
         universe_service = frozen_universe or FactorUniverseMaskService()
         eligible_arr = universe_service.build_eligible_mask(
@@ -1050,6 +1051,8 @@ def prepare_shared_context(
             end_date=data_end,
             universe_key=universe_key,
         )
+    else:
+        st_pit_eligible_mask = pd.DataFrame(True, index=dates, columns=close_unstacked.columns, dtype=bool)
 
     logger.info(f"Shared context ready: {len(dates)} dates  {len(close_unstacked.columns)} instruments, "
                 f"{data_start} ~ {data_end}, {time.time()-t0:.1f}s")

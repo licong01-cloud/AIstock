@@ -26,7 +26,12 @@ JOB_SWAP_BYTES = 16 * GIB
 HOST_RESERVE_BYTES = 4 * GIB
 MAX_JOBS = 4
 MAX_GPU_JOBS = 2
-PEAK_BYTES = {"gpu": 32 * GIB, "cpu": 20 * GIB, "replay": 20 * GIB}
+OFFICIAL = "official_factor_full_compute"
+PEAK_BYTES = {"gpu": 32 * GIB, "cpu": 20 * GIB, "replay": 20 * GIB, OFFICIAL: 40 * GIB}
+
+
+def job_swap_bytes(kind):
+    return 24 * GIB if kind == OFFICIAL else JOB_SWAP_BYTES
 
 
 def show_unit(unit, env):
@@ -105,7 +110,7 @@ def validate_policy(policy):
         "budget_bytes": MEMORY_BYTES + SWAP_BYTES,
         "resident_budget_bytes": MEMORY_BYTES,
         "swap_bytes": SWAP_BYTES,
-        "job_swap_bytes": JOB_SWAP_BYTES,
+        "job_swap_bytes": job_swap_bytes(policy.get("kind")),
     }
     if any(type(policy.get(k)) is not type(v) or policy[k] != v for k, v in expected.items()):
         raise RuntimeError("qe_wsl_unapproved_resource_profile")
@@ -134,6 +139,18 @@ def admission_reason(records, policy, snapshot):
         return "gpu_job_limit"
     if not admits(records, policy["peak_bytes"], policy["budget_bytes"]):
         return "bounded_memory_and_swap_budget"
+    # Official batches cannot borrow swap to finance RAM reservations. Apply
+    # both ceilings in either admission order, even before a lease faults pages.
+    if policy["kind"] == OFFICIAL or any(r["kind"] == OFFICIAL for r in records.values()):
+        swap = sum(job_swap_bytes(r["kind"]) for r in records.values())
+        if (not admits(records, policy["peak_bytes"], MEMORY_BYTES)
+                or swap + policy["job_swap_bytes"] > SWAP_BYTES):
+            return "official_slice_reservations"
+        if (min(snapshot["available"] - HOST_RESERVE_BYTES,
+                MEMORY_BYTES - snapshot["training_memory"]) < policy["peak_bytes"]
+                or min(snapshot["swap_free"] - HOST_RESERVE_BYTES,
+                       SWAP_BYTES - snapshot["training_swap"]) < policy["job_swap_bytes"]):
+            return "official_slice_headroom"
     if snapshot["memory_full_avg10"] >= 10 or snapshot["io_full_avg10"] >= 20:
         return "sustained_memory_or_io_pressure"
     if snapshot["available"] < HOST_RESERVE_BYTES:
@@ -202,7 +219,7 @@ def inside_scope():
     cg = Path("/sys/fs/cgroup") / group.lstrip("/")
     actual = {k: (cg / k).read_text().strip() for k in ["memory.high", "memory.max", "memory.swap.max"]}
     parent = {k: (cg.parent / k).read_text().strip() for k in ["memory.high", "memory.max", "memory.swap.max"]}
-    if actual != {"memory.high": "max", "memory.max": str(policy["peak_bytes"]), "memory.swap.max": str(JOB_SWAP_BYTES)}:
+    if actual != {"memory.high": "max", "memory.max": str(policy["peak_bytes"]), "memory.swap.max": str(policy["job_swap_bytes"])}:
         raise RuntimeError("qe_wsl_scope_kernel_limits_mismatch")
     if parent != {"memory.high": "max", "memory.max": str(MEMORY_BYTES), "memory.swap.max": str(SWAP_BYTES)}:
         raise RuntimeError("qe_wsl_aggregate_kernel_limits_mismatch")
@@ -320,7 +337,7 @@ def main():
         f"--unit={unit}",
         "--property=MemoryHigh=infinity",
         f"--property=MemoryMax={policy['peak_bytes']}",
-        f"--property=MemorySwapMax={JOB_SWAP_BYTES}",
+        f"--property=MemorySwapMax={policy['job_swap_bytes']}",
         "--",
         "/usr/bin/python3",
         str(Path(__file__).resolve()),

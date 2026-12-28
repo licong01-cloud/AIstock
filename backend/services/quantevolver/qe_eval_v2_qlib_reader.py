@@ -82,10 +82,10 @@ def _read_single_bin(bin_path: Path) -> tuple[np.ndarray, int]:
     return all_vals[1:], start_index
 
 
-def _load_all_close_prices(qlib_bin: Path) -> pd.DataFrame:
-    """Load ALL close prices from qlib_bin (no filtering). Result is cached."""
+def _load_all_close_prices(qlib_bin: Path, *, cache: bool = True) -> pd.DataFrame:
+    """Load all close prices. One-shot batch readers need no retained long panel."""
     cache_key = str(qlib_bin)
-    if cache_key in _close_cache:
+    if cache and cache_key in _close_cache:
         logger.info(f"Close price cache HIT ({cache_key})")
         return _close_cache[cache_key]
 
@@ -137,9 +137,11 @@ def _load_all_close_prices(qlib_bin: Path) -> pd.DataFrame:
         )
 
     result = pd.concat(records)
+    records.clear()  # free per-instrument frames before the full-panel sort
     result.sort_index(inplace=True)
-    _close_cache[cache_key] = result
-    logger.info(f"Close prices loaded: {len(result)} rows, {time.time()-t0:.1f}s (cached)")
+    if cache:
+        _close_cache[cache_key] = result
+    logger.info("Close prices loaded: %d rows, %.1fs (cache=%s)", len(result), time.time()-t0, cache)
     return result
 
 
@@ -161,6 +163,8 @@ def read_close_prices(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     instrument_filter: Optional[set[str]] = None,
+    *,
+    cache: bool = True,
 ) -> pd.DataFrame:
     """Read close prices with module-level caching.
 
@@ -169,8 +173,7 @@ def read_close_prices(
     if qlib_bin is None:
         qlib_bin = _default_qlib_bin_path()
 
-    full_df = _load_all_close_prices(qlib_bin)
-    result = full_df
+    result = _load_all_close_prices(qlib_bin, cache=cache)
 
     # Filter instruments
     if instrument_filter:
