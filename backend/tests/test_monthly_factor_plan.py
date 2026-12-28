@@ -284,25 +284,82 @@ def test_frozen_retry_after_another_activation(monkeypatch, snapshot):
     assert result["payload"]["end_date"] == plan["backtest_end"]
 
 
-def test_batch_workspace_failed_subset_readback_and_publication(monkeypatch, tmp_path, snapshot):
-    import uuid
-    import pandas as pd
+@pytest.mark.parametrize("job_id", ["J", None])
+@pytest.mark.parametrize("fail_again", [False, True])
+def test_batch_workspace_failed_subset_readback_and_publication(monkeypatch, tmp_path, snapshot, job_id, fail_again):
+    import asyncio
     import json
+    import uuid
+    from unittest.mock import MagicMock
+
+    import pandas as pd
+
+    from backend.routers import quantevolver as route
+    from backend.services import dispatch_service as dispatch
+    from backend.services.quantevolver import monthly_factor_plan as monthly
+    from backend.services.quantevolver import official_factor_full_compute_dispatch_service as full
     from backend.services.quantevolver import official_factor_batch_compute_service as batch
     from backend.services.quantevolver import factor_compute_preflight as checks
     from backend.services.quantevolver.qe_eval_v2_metric_engine import EVAL_WINDOWS
 
     monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", tmp_path)
     plan = monthly_plan(snapshot, {})
-    rotated = monthly_plan(snapshot | {"pit_version": "same-date-rotation"}, {})
+    rotated = monthly_plan(snapshot | {"release_id": "B", "pit_version": "same-date-rotation"}, {})
+    plan.update(dataset_binding={"binding_sha256": "a" * 64}, factor_data_dir="/f", qlib_bin_path="/q")
+    records = {}
+    requests = []
+    svc = dispatch.DispatchService()
+    node = {"node_id": "fixture", "api_base_url": "isolated"}
+
+    def insert(data):
+        dispatch_id = str(uuid.uuid4())
+        records[dispatch_id] = dict(data, task_id=dispatch_id, status="pending",
+                                    config=json.loads(json.dumps(data["config"])))
+        return records[dispatch_id]
+
+    class Client:
+        def __init__(self, url):
+            assert url == "isolated"
+
+        async def create_task(self, request):
+            requests.append(request["payload"])
+            raise RuntimeError("isolated submission boundary")
+
+    async def submit(data):
+        return await svc._create_custom_task(data, node)
+
+    monkeypatch.setattr(svc, "_insert_task", insert)
+    monkeypatch.setattr(svc, "_add_event", lambda *args: None)
+    monkeypatch.setattr(svc, "_update_task_fields", lambda key, **kw: records[key].update(kw))
+    monkeypatch.setattr(svc, "get_task", records.get)
+    monkeypatch.setattr(svc, "create_and_submit_task", submit)
+    monkeypatch.setattr(dispatch, "ComputeNodeClient", Client)
+    monkeypatch.setattr(dispatch, "_freeze_dispatch_dataset_binding", lambda **kw: plan["dataset_binding"])
+    monkeypatch.setattr(dispatch, "require_frozen_dataset_task_binding", lambda binding, **kw: binding)
+    monkeypatch.setattr(dispatch, "frozen_dataset_environment", lambda binding: {
+        "QE_QLIB_DATA_PATH": "/q", "RDAGENT_FACTOR_DATA_WSL": "/f"})
+    monkeypatch.setattr(full, "DispatchService", lambda: svc)
+    monkeypatch.setattr(monthly, "verify_worker", lambda payload: None)
+    monkeypatch.setattr(route, "_active_cache_tasks", {})
+    monkeypatch.setattr(route, "_invalidate_cache_meta", lambda: None)
+    monkeypatch.setattr(route, "_load_factor_cache_dispatch_task_detail",
+                        lambda key, **kw: route._dispatch_factor_cache_task(records[key]))
+    monkeypatch.setattr(route, "_load_official_factor_checkpoint", lambda task: {"retry_factor_names": ["y"]})
+    connection = MagicMock()
+    connection.__enter__.return_value.cursor.return_value.__enter__.return_value.fetchall.return_value = [("y",)]
+    monkeypatch.setattr(route, "get_conn", lambda: connection)
+    monkeypatch.setattr(batch, "assert_wsl_runtime", lambda *args: None)
+    monkeypatch.setenv("AISTOCK_DATASET_BINDING_SHA256", plan["dataset_binding"]["binding_sha256"])
     rows = [dict(id=i, factor_name=name, code_text=name, code_text_hash=batch._code_hash(name),
                  is_available=True) for i, name in enumerate(("x", "y"), 1)]
     calls = []
 
-    def run(frozen, subset, task, failed=None, resume=None):
-        service = batch.OfficialFactorBatchComputeService()
-        service._monthly = frozen
-        service._generation_dir, previous = checks.stage_generation(frozen, resume)
+    def run(frozen, subset, task, failed=None, staged=None):
+        service = staged or batch.OfficialFactorBatchComputeService()
+        previous = checks.published_root(frozen)
+        if staged is None:
+            service._monthly = frozen
+            service._generation_dir, previous = checks.stage_generation(frozen)
         service._factor_keys = {row["factor_name"]: str(row["id"]) for row in rows}
         root = service._cache_root
         identity = str(uuid.UUID(root.parent.name))
@@ -333,7 +390,37 @@ def test_batch_workspace_failed_subset_readback_and_publication(monkeypatch, tmp
             universe_meta={}, base_cache_manifest={}, qlib_bin_path=None)
         return root, previous, promotion["status"]
 
-    failed, _, status = run(plan, ["x", "y"], "A", "y")
+    def worker(dispatch_id, failed_name=None):
+        payload = requests[-1]
+        service = batch.OfficialFactorBatchComputeService()
+        cfg = service._coerce_config(payload)
+        stored = records[dispatch_id]["config"]["payload"]
+        assert cfg.task_id and cfg.task_id != dispatch_id
+        assert checks.attempt_path(plan, stored["task_id"]) == checks.attempt_path(plan, cfg.task_id)
+        assert payload["monthly_binding"] == plan
+
+        # Stop after real worker staging, before any compute. Feed synthetic outputs below.
+        class Staged(Exception):
+            pass
+
+        def stop_before_compute():
+            raise Staged
+
+        service._assert_official_cache_root = stop_before_compute
+        with pytest.raises(Staged):
+            service.compute(payload)
+        return run(plan, cfg.factor_names, cfg.task_id, failed_name, staged=service)
+
+    initial = asyncio.run(submit(dict(
+        task_type="official_factor_full_compute", task_name="A", dataset_binding=plan["dataset_binding"],
+        payload=dict(task_id=job_id, monthly_binding=plan, definitions={"1": {}, "2": {}},
+                     factor_names=["x", "y"], start_date=plan["start_date"], end_date=plan["backtest_end"],
+                     factor_data_dir="/f", qlib_bin_path="/q"))))
+    dispatch_id = initial["task_id"]
+    assert dispatch_id != job_id
+    if job_id:
+        assert requests[-1]["task_id"] == job_id
+    failed, _, status = worker(dispatch_id, "y")
     assert status == "not_promoted" and not checks.published_root(plan)
     delta = checks.inspect_generation(plan, rows=rows)
     assert delta["failed"] == ["2"] and delta["missing"] == ["1"]
@@ -343,13 +430,24 @@ def test_batch_workspace_failed_subset_readback_and_publication(monkeypatch, tmp
     assert status == "promoted"
     checks.publish_generation(rotated, active, old)
     saved = list(checks.metric_rows(active))
-    recovery, previous, status = run(plan, ["y"], "retry", resume="A")
-    assert status == "promoted"
-    assert [name for task, name in calls if task == "retry"] == ["y"]
+    pointer = checks.generation_root(rotated) / "current.json"
+    before = pointer.read_bytes()
+    for again in ([True, False] if fail_again else [False]):
+        retry = route.factor_cache_retry_failed(dispatch_id, route.FactorCacheRetryFailedRequest(workers=1))
+        assert retry["resumed_from_task_id"] == dispatch_id
+        assert requests[-1]["resume_attempt_id"] == records[dispatch_id]["config"]["payload"]["task_id"]
+        assert retry["task_id"] != dispatch_id
+        dispatch_id = retry["task_id"]
+        recovery, previous, status = worker(dispatch_id, "y" if again else None)
+        assert status == ("not_promoted" if again else "promoted")
+        assert [name for task, name in calls if task == requests[-1]["task_id"]] == ["y"]
     assert (recovery / "single/x.parquet").read_bytes() == first_bytes
     assert checks.metric_path(recovery, "x").read_bytes() == sibling
     checks.publish_generation(plan, recovery, previous)
     assert {row["factor_name"] for row in checks.metric_rows(checks.published_root(plan))} == {"x", "y"}
+    assert pointer.read_bytes() == before
+    assert {(row["factor_name"], row["eval_window"]) for row in checks.metric_rows(recovery)} == {
+        (name, window) for name in ("x", "y") for window in EVAL_WINDOWS}
     assert checks.published_root(rotated) == active
     assert list(checks.metric_rows(active)) == saved
     pinned, receipt = checks.resolve_published_version(plan["binding_digest"], recovery.parent.name)

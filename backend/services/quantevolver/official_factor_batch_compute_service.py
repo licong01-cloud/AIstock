@@ -226,7 +226,13 @@ class OfficialFactorBatchComputeService:
                 raise ValueError("worker environment differs from frozen dispatch")
             if not config.get("factor_names"):
                 raise ValueError("empty monthly delta cannot expand to all factors")
-            self._generation_dir, previous = stage_generation(self._monthly, config.get("resumed_from_task_id"))
+            # The dispatch ID identifies the failed row. Its worker ID indexes staging.
+            resume = None
+            if config.get("resumed_from_task_id"):
+                resume = config.get("resume_attempt_id")
+                if not resume:
+                    raise ValueError("monthly retry lacks the failed worker attempt key")
+            self._generation_dir, previous = stage_generation(self._monthly, resume)
             config = {**config, "universe_key": OFFICIAL_FACTOR_UNIVERSE_KEY}
         elif isinstance(config, dict) and config.get("dataset_profile_path"):
             if not config.get("dataset_profile_sha256"):

@@ -1152,6 +1152,11 @@ class DispatchService:
             raise ValueError("custom task payload 必须为对象")
 
         retry_id = payload.get("resumed_from_task_id")
+        if task_type == "official_factor_full_compute" and payload.get("monthly_binding"):
+            # Persist the worker's attempt key before submission, even for jobless callers.
+            payload = dict(payload)
+            payload["task_id"] = str(payload.get("task_id") or "").strip() or str(uuid.uuid4())
+            payload.pop("resume_attempt_id", None)
         if retry_id and payload.get("monthly_binding"):
             original = self.get_task(str(retry_id)) or {}
             stored = original.get("config") or {}
@@ -1164,6 +1169,11 @@ class DispatchService:
                     or not set(payload.get("factor_names") or ()) <= set(prior.get("factor_names") or ())
                     or stored.get("dataset_binding") != data.get("dataset_binding")):
                 raise ValueError("resume requires the original failed dispatch binding")
+            if task_type == "official_factor_full_compute":
+                attempt_id = str(prior.get("task_id") or "").strip()
+                if not attempt_id or attempt_id == payload["task_id"]:
+                    raise ValueError("resume requires a distinct persisted worker attempt key")
+                payload["resume_attempt_id"] = attempt_id
             frozen_dataset_binding = require_frozen_dataset_task_binding(
                 stored["dataset_binding"], consumer_id="factor_research", node_id=str(node["node_id"]))
         else:
