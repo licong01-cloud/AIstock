@@ -4,6 +4,7 @@ import { PanelLeftClose, PanelLeftOpen, Search, X } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { startDataAlertPolling, type DataAlerts } from "@/lib/navigation/data-alerts";
 import { matchRoute, searchRoutes, sidebarGroups } from "@/lib/navigation/sidebar";
 import styles from "./Sidebar.module.css";
 
@@ -16,32 +17,11 @@ const API_BASE = (
 const COLLAPSED_KEY = "aistock.sidebar.collapsed";
 
 function useDataAlerts() {
-  const [alerts, setAlerts] = useState({ count: 0, unavailable: false });
-  useEffect(() => {
-    let request: AbortController | undefined;
-    async function poll() {
-      request?.abort();
-      request = new AbortController();
-      const { signal } = request;
-      try {
-        const response = await fetch(`${API_BASE}/api/ingestion/alerts/unack-count`, { signal });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const { count } = await response.json();
-        if (!Number.isSafeInteger(count) || count < 0) throw new Error("无效告警数量");
-        if (!signal.aborted) setAlerts({ count, unavailable: false });
-      } catch (error) {
-        if (signal.aborted) return;
-        console.warn("未确认告警数量读取失败", error);
-        setAlerts(previous => ({ ...previous, unavailable: true }));
-      }
-    }
-    void poll();
-    const timer = window.setInterval(poll, 60_000);
-    return () => {
-      window.clearInterval(timer);
-      request?.abort();
-    };
-  }, []);
+  const [alerts, setAlerts] = useState<DataAlerts>({ count: null });
+  useEffect(() => startDataAlertPolling(
+    signal => fetch(`${API_BASE}/api/ingestion/alerts/unack-count`, { signal }),
+    setAlerts,
+  ), []);
   return alerts;
 }
 
@@ -62,9 +42,12 @@ export default function Sidebar() {
   const railButton = useRef<HTMLButtonElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLElement>(null);
-  const { count, unavailable } = useDataAlerts();
-  const alertLabel = unavailable
-    ? (count ? `上次未确认告警 ${count} 条，更新失败` : "未确认告警数量暂不可用")
+  const { count, issue } = useDataAlerts();
+  const unavailable = Boolean(issue);
+  const showCount = Boolean(count) || unavailable;
+  const issueLabel = issue === "delayed" ? "更新延迟" : "更新失败";
+  const alertLabel = issue
+    ? (count ? `上次未确认告警 ${count} 条，${issueLabel}` : "未确认告警数量暂不可用")
     : `未确认告警 ${count} 条`;
 
   // The server and first client render share the same state.
@@ -157,7 +140,7 @@ export default function Sidebar() {
           <nav aria-label="工作区" className={styles.groups}>
             {sidebarGroups.map(({ title, shortLabel, Icon, items }) => {
               const selectedGroup = group.title === title;
-              const showAlert = items.some(item => item.href === "/local-data") && (count > 0 || unavailable);
+              const showAlert = showCount && items.some(item => item.href === "/local-data");
               return (
                 <button type="button" key={title} ref={selectedGroup ? railButton : null}
                   title={title} aria-label={title} aria-pressed={selectedGroup}
@@ -231,7 +214,7 @@ export default function Sidebar() {
                     {label}
                     {searching && <small>{title}</small>}
                   </span>
-                  {href === "/local-data" && (count > 0 || unavailable) && (
+                  {href === "/local-data" && showCount && (
                     <span className={styles.badge} data-stale={unavailable} title={alertLabel} aria-label={alertLabel}>
                       {count || "!"}
                     </span>

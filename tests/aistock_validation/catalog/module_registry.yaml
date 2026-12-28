@@ -420,6 +420,7 @@ modules:
     ui_routes: [/rdagent, /rd-agent, /rdagent/dispatch, /scheduler, /rdagent/tasks-sync, /rdagent/tasks, /rdagent/task-selection, /config/rdagent-llm]
     test_plans:
       required_on_change: [l0]
+      recommended: [frontend_type_lint]
   - module_id: research_pipeline
     display_name: Research Pipeline
     module_type: product_feature

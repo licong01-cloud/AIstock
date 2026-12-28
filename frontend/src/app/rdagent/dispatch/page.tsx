@@ -125,13 +125,13 @@ export default function DispatchPage() {
   const tasksFailed = dashboard?.task_stats?.failed || 0;
 
   return (
-    <div style={{ padding: 24, maxWidth: 1600, margin: "0 auto" }}>
+    <div style={{ padding: "min(24px, 3vw)", maxWidth: 1600, margin: "0 auto" }}>
       {/* 头部 + 统计摘要 */}
       <div style={{
         background: "linear-gradient(135deg, #6366f1 0%, #8b5cf6 50%, #a855f7 100%)",
         borderRadius: 16, padding: "24px 32px", color: "#fff", marginBottom: 24,
       }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", justifyContent: "space-between" }}>
           <div>
             <h1 style={{ fontSize: 24, fontWeight: 700, margin: 0 }}>RDAgent 任务调度中心</h1>
             <p style={{ fontSize: 14, opacity: 0.85, margin: "4px 0 0" }}>
@@ -139,7 +139,7 @@ export default function DispatchPage() {
             </p>
           </div>
           {dashboard && (
-            <div style={{ display: "flex", gap: 24 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 24 }}>
               <DashStat label="节点在线" value={`${nodesOnline}/${nodesTotal}`} />
               <DashStat label="运行中" value={String(tasksRunning)} />
               <DashStat label="已完成" value={String(tasksSuccess)} />
@@ -160,14 +160,14 @@ export default function DispatchPage() {
       )}
 
       {/* 主体: 左栏(节点) + 右栏(创建+活跃任务) */}
-      <div style={{ display: "flex", gap: 24, marginBottom: 24 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 24, marginBottom: 24 }}>
         {/* 左栏: 节点状态 */}
-        <div style={{ width: 320, flexShrink: 0 }}>
+        <div style={{ width: 320, maxWidth: "100%" }}>
           <NodeStatusPanel nodes={nodes} onRefresh={loadNodes} />
         </div>
 
         {/* 右栏 */}
-        <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ flex: "1 1 440px", minWidth: 0 }}>
           {/* 任务创建 */}
           <TaskCreatePanel nodes={nodes} onCreated={handleTaskCreated} />
 

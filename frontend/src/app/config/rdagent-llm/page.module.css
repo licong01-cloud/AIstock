@@ -1,4 +1,3 @@
-/* 紫色渐变背景容器 */
 .container {
   min-height: 100vh;
   padding: 2rem;
@@ -7,19 +6,18 @@
 /* 页面头部 */
 .header {
   text-align: center;
-  color: white;
+  color: #182433;
   margin-bottom: 2rem;
 }
 
 .header h1 {
   font-size: 2rem;
   margin-bottom: 0.5rem;
-  text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.2);
 }
 
 .header p {
   font-size: 0.95rem;
-  opacity: 0.9;
+  color: #475569;
 }
 
 /* 提示消息 */
@@ -33,12 +31,12 @@
 /* 标签页 */
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   margin-bottom: 2rem;
-  background: rgba(255, 255, 255, 0.1);
+  background: #e2e8f0;
   padding: 0.5rem;
   border-radius: 12px;
-  backdrop-filter: blur(10px);
 }
 
 .tab {
@@ -46,7 +44,7 @@
   padding: 0.75rem 1.5rem;
   background: transparent;
   border: none;
-  color: white;
+  color: #334155;
   font-size: 0.9rem;
   font-weight: 500;
   cursor: pointer;
@@ -55,7 +53,7 @@
 }
 
 .tab:hover {
-  background: rgba(255, 255, 255, 0.1);
+  background: #f1f5f9;
 }
 
 .tabActive {
@@ -63,7 +61,7 @@
   padding: 0.75rem 1.5rem;
   background: white;
   border: none;
-  color: #667eea;
+  color: #1d4ed8;
   font-size: 0.9rem;
   font-weight: 600;
   cursor: pointer;
@@ -668,10 +666,6 @@
 
   .header h1 {
     font-size: 1.8rem;
-  }
-
-  .tabs {
-    flex-wrap: wrap;
   }
 
   .providerGrid,

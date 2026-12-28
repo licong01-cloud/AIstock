@@ -363,6 +363,29 @@ function sortItemsPersistent(
   return cloned;
 }
 
+function WatchlistTableViewport({ minHeight, children }: { minHeight: number; children: React.ReactNode }) {
+  const viewport = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const frame = viewport.current;
+    const table = frame?.querySelector("table");
+    if (!frame || !table) return;
+    // Keep the sticky header relative to the page when the table fits.
+    const observer = new ResizeObserver(() => {
+      frame.style.overflowX = table.offsetWidth > frame.clientWidth ? "auto" : "visible";
+    });
+    observer.observe(frame);
+    observer.observe(table);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <div ref={viewport} style={{ overflowX: "auto", borderRadius: 6, border: "1px solid #eee" }}>
+      <div style={{ minHeight }}>{children}</div>
+    </div>
+  );
+}
+
 function WatchlistPage() {
   const [categories, setCategories] = useState<WatchlistCategory[]>([]);
   const [currentCatId, setCurrentCatId] = useState<number | null>(null);
@@ -1217,7 +1240,7 @@ function WatchlistPage() {
             </option>
           </select>
           {!pricesRefreshed && (
-            <span style={{ marginLeft: 6, fontSize: 12, color: "#fff" }}>
+            <span style={{ marginLeft: 6, fontSize: 12, color: "#475569" }}>
               *需先刷新价格
             </span>
           )}
@@ -1337,7 +1360,7 @@ function WatchlistPage() {
           {tdxSyncing ? "同步中..." : "同步通达信"}
         </button>
 
-        <span style={{ color: "#fff" }}>
+        <span style={{ color: "#334155" }}>
           {currentCatName ? `当前分类：${currentCatName}` : "全部分类"}
           {total ? ` · 共 ${total} 条` : ""}
           {totalPages ? ` · 第 ${page}/${totalPages} 页` : ""}
@@ -2133,14 +2156,7 @@ function WatchlistPage() {
           marginTop: 8,
         }}
       >
-        <div
-          style={{
-            minHeight: tableMinHeight,
-            overflow: "visible",
-            borderRadius: 6,
-            border: "1px solid #eee",
-          }}
-        >
+        <WatchlistTableViewport minHeight={tableMinHeight}>
           <table
             data-testid="watchlist-items-table"
             style={{
@@ -2490,7 +2506,7 @@ function WatchlistPage() {
               )}
             </tbody>
           </table>
-        </div>
+        </WatchlistTableViewport>
 
         {/* 批量操作 */}
         <section

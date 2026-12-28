@@ -786,6 +786,17 @@ rules:
     layer: backend_test
     risk_level: high
     ownership_reason: Research Pipeline tests prove workflow, HMM ingestion, artifact, and promotion contracts.
+  - rule_id: rdagent_dispatch_frontend
+    priority: 80
+    include:
+      - frontend/src/app/rdagent/dispatch/page.tsx
+      - frontend/src/app/rdagent/dispatch/components/TaskCreatePanel.tsx
+      - frontend/src/app/rdagent/dispatch/components/TaskHistoryTable.tsx
+    primary_module: rdagent
+    impact_modules: [frontend_common]
+    layer: frontend_ui
+    risk_level: high
+    ownership_reason: RD-Agent dispatch owns the task creation and history panels inside the shared navigation layout.
   - rule_id: research_pipeline_frontend
     priority: 100
     include:
