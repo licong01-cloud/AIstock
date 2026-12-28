@@ -710,7 +710,8 @@ def _compute_verified_matrix(factor_names, as_of_date, job_id, data_date, plan, 
             def _matrix_progress(done: int, total: int):
                 _correlation_progress.advance(done=done, total=total)
 
-            capacity(1)
+            # Matrix input pages have yet to be loaded by the engine.
+            capacity(1, base=4 * 1024**3)
             result = engine.compute_full_matrix(
                 matrix_factors,
                 as_of_date=as_of_date,

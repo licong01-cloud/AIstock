@@ -41,11 +41,11 @@ def main() -> int:
     try:
         assert_wsl_runtime("run_correlation_compute_wsl")
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
+        from backend.services.quantevolver.correlation_chunks import device_route
+
+        payload.update(device_route(payload))
         wsl_custom_compute.enter(payload)
         from backend.services.quantevolver import correlation_compute_service as compute_service
-
-        from backend.services.quantevolver.correlation_chunks import device_route
-        payload.update(device_route(payload))
 
         def _event_emitter(event: dict) -> None:
             _emit(event)
@@ -64,7 +64,7 @@ def main() -> int:
             )
         else:
             raise ValueError(f"unsupported correlation compute mode: {mode}")
-        _emit({"type": "result", "data": result})
+        _emit({"type": "result", "data": wsl_custom_compute.scheduler_result(result, payload)})
         return 0 if result.get("success") is True else 1
     except Exception as exc:
         logger.error("correlation WSL runner failed: %s", exc, exc_info=True)

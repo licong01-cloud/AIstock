@@ -14,9 +14,11 @@ from .wsl_custom_compute import CONTRACT, failed_exit
 # scheduler bytes and progress SHA. Never generalize a missing PID into death.
 INCIDENT = dict(
     batch="8ff1e5b4b1bcfe6e07e5baa75ea95cd344b4c1124089c85dde651f7ffcd33f4e",
+    roster="4369afdc8c86f63483854c2ba29f655f1d1443f2f8178d2006c453ed8250a6b5",
     dispatch="4bf1e142-ceab-4d9b-9c21-b791c942cd38",
     worker="bf3bc102-1192-4563-b63b-08aeca68f8d6",
     remote="286",
+    updated_at="2026-12-28T14:36:31.027526+08:00",
     version="d9c6ad228d63492fa29e52091954e4bd",
     binding="1122f26523b2e5d1229e52093052aca0ae7c07f555e462657cbc643f10962c7e",
     progress="b7858a66d2b8ea52a93e36cf535a88ae398102fe944177b5cc35a579f31f8168",
@@ -103,7 +105,8 @@ def claim(payload):
         raise ValueError("retry staging changed")
     # Atomic exclusive claim on the shared filesystem, including across WSL processes.
     with (root.parent / "recovery.json").open("x", encoding="utf8") as file:
-        json.dump(dict(**proof, dispatch=payload["resumed_from_task_id"], attempt=payload["task_id"]), file)
+        json.dump(dict(**proof, dispatch=payload["resumed_from_task_id"], attempt=payload["task_id"],
+                       calc_batch_id=str(uuid.UUID(proof["version"]))), file)
     return root, None
 
 
@@ -114,13 +117,36 @@ def incident_task(task, payload):
             and payload.get("binding_digest") == INCIDENT["binding"])
 
 
+async def _verify_incident(client, native, payload, state, check_runtime):
+    remote = INCIDENT["remote"]
+    if (frozen(payload) != INCIDENT["batch"] or str(native["id"]) != remote
+            or native["status"] not in ("running", "fail")
+            or native["payload"]["task_id"] != payload["task_id"]
+            or frozen(native["payload"]) != INCIDENT["batch"]):
+        raise ValueError("incident task identity changed")
+    response = await client.get_scheduler_results(remote)
+    items = response.get("items") if isinstance(response, dict) else None
+    if not isinstance(items, list) or len(items) != 0:
+        raise ValueError("unexpected incident results")
+    proof = check_runtime(state, native["status"])
+    native_digest = sha(json.dumps(native["payload"], sort_keys=True, separators=(",", ":")).encode())
+    if (not isinstance(proof, dict) or proof.get("remote") != remote
+            or proof.get("native") != INCIDENT["native"] or proof.get("log") != INCIDENT["log"]
+            or native_digest != proof.get("payload") or native["name"] != proof.get("name")
+            or native["status"] != proof.get("status") or native["updated_at"] != proof.get("updated_at")
+            or native["task_type"] != proof.get("task_type")):
+        raise ValueError("native record changed or incomplete liveness evidence")
+    return inspect_empty(payload, payload["task_id"])[1]
+
+
 async def verify_retry(client, original, prior, payload):
     """The controller can time out while the worker continues. Re-read native state."""
     remote = str(original["remote_task_id"])
-    task = (await client.get_scheduler_task(remote))["task"]
+    response = await client.get_scheduler_task(remote)
+    task = response.get("task") if isinstance(response, dict) else None
     if str(original.get("node_id")) != str(prior["monthly_binding"]["dataset_binding"]["node_id"]):
         raise ValueError("original node differs from frozen binding")
-    if (str(task["id"]) != remote or task["status"] not in ("fail", "failed")
+    if (not isinstance(task, dict) or str(task.get("id")) != remote or task.get("status") not in ("fail", "failed")
             or task["payload"]["task_id"] != prior["task_id"]
             or task["payload"]["monthly_binding"] != prior["monthly_binding"]
             or task["payload"]["definitions"] != prior["definitions"]
@@ -129,20 +155,21 @@ async def verify_retry(client, original, prior, payload):
     plan = prior["monthly_binding"]
     if str(original["task_id"]) != str(payload["resumed_from_task_id"]):
         raise ValueError("original dispatch key changed")
-    if str(original["task_id"]) == INCIDENT["dispatch"] and not incident_task(original, prior):
+    incident = incident_task(original, prior)
+    if not incident and (str(original["task_id"]) == INCIDENT["dispatch"] or prior["task_id"] == INCIDENT["worker"]
+                         or (plan["binding_digest"] == INCIDENT["binding"] and remote == INCIDENT["remote"])):
         raise ValueError("incident attempt identity changed")
-    if incident_task(original, prior) and frozen(prior) != INCIDENT["batch"]:
+    if incident and frozen(prior) != INCIDENT["batch"]:
         raise ValueError("incident authority changed")
-    if attempt_path(plan, prior["task_id"]).is_file() and not incident_task(original, prior):
+    if attempt_path(plan, prior["task_id"]).is_file() and not incident:
         return
-    if ((not incident_task(original, prior) and prior.get("compute_isolation") != CONTRACT)
+    if ((not incident and prior.get("compute_isolation") != CONTRACT)
             or frozen(prior) != frozen(payload) or frozen(task["payload"]) != frozen(prior)):
         raise ValueError("unverified full retry")
-    results = (await client.get_scheduler_results(remote))["items"]
-    if incident_task(original, prior):
-        if results or not runtime_manifest("", "fail"):
-            raise ValueError("unexpected incident results")
-    elif not failed_exit({"items": results}, remote):
+    if incident:
+        payload["zero_base"] = await _verify_incident(client, task, prior, None, runtime_manifest)
+        return
+    if not failed_exit(await client.get_scheduler_results(remote), remote, prior["task_id"]):
         raise ValueError("native crash result unavailable")
     _, payload["zero_base"] = inspect_empty(prior, prior["task_id"])
 
@@ -157,28 +184,16 @@ async def reconcile_orphan(client, original, state, check_runtime):
         raise ValueError("wrong dispatch")
     remote = INCIDENT["remote"]
     native = (await client.get_scheduler_task(remote))["task"]
-    if frozen(payload) != INCIDENT["batch"]:
-        raise ValueError("persisted incident identity changed")
-    if native["status"] not in ("fail", "running") or (await client.get_scheduler_results(remote))["items"] != []:
-        raise ValueError("remote task is not orphaned")
-    inspect_empty(payload, payload["task_id"])
-    proof = check_runtime(state, native["status"])
-    if not isinstance(proof, dict) or proof.get("remote") != remote:
-        raise ValueError("live runtime or incomplete liveness scan")
-    if (native["status"] == "fail" and str(native["id"]) == remote
-            and native["payload"]["task_id"] == payload["task_id"] and frozen(native["payload"]) == frozen(payload)):
+    await _verify_incident(client, native, payload, state, check_runtime)
+    if native["status"] == "fail":
         return "already_failed"
-    native_digest = sha(json.dumps(native["payload"], sort_keys=True, separators=(",", ":")).encode())
-    if (proof.get("native") != INCIDENT["native"] or proof.get("log") != INCIDENT["log"]
-            or native_digest != proof.get("payload") or native["name"] != proof.get("name")
-            or str(native["id"]) != remote or native["task_type"] != proof.get("task_type")):
-        raise ValueError("native record changed")
     response = await client.proxy_request(
         "POST", f"scheduler/tasks/{remote}/status", json_body={"status": "fail"})
     response.raise_for_status()
     final = (await client.get_scheduler_task(remote))["task"]
     if final["status"] != "fail" or str(final["id"]) != remote or final["payload"] != native["payload"]:
         raise ValueError("native failure readback missing")
+    await _verify_incident(client, final, payload, state, check_runtime)
     return "reconciled_failed"
 
 
@@ -192,7 +207,7 @@ def runtime_manifest(state, status):
     if os.name == "nt":
         # Resolve the reviewed source via the worker's normal WSL mapping.
         command = ["wsl.exe", "-d", "Ubuntu", "--cd", str(probe.parent), "--", "python3", "-I", probe.name]
-    request = json.dumps(dict(state=str(state), incident=INCIDENT, status=status))
+    request = json.dumps(dict(state=str(state) if state is not None else None, incident=INCIDENT, status=status))
     check = subprocess.run(command, input=request, check=True, timeout=15, text=True, capture_output=True)
     result = json.loads(check.stdout)
     if (result.get("remote") != INCIDENT["remote"] or not 0 <= time.time() - result["observed"] <= 15

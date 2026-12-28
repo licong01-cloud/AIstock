@@ -101,7 +101,7 @@ def test_official_evaluation_prefers_active_profile_paths(monkeypatch) -> None:
 
 def test_official_full_compute_dispatch_preserves_explicit_universe_key(monkeypatch) -> None:
     from backend.services.quantevolver import factor_compute_preflight
-    monkeypatch.setattr(factor_compute_preflight, "active_compute", lambda plan: None)
+    monkeypatch.setattr(factor_compute_preflight, "active_compute", lambda plan, payload: None)
     monkeypatch.setattr(factor_compute_preflight, "batch_inputs", lambda opts: {
         **opts, "backtest_end": opts["end_date"], "universe_key": "aistock_equity_pit_canonical_v2", "monthly_binding": {"dataset_binding": {}},
     })
@@ -483,7 +483,7 @@ def test_factor_metrics_scheduler_submits_official_full_compute_dispatch(monkeyp
             "factor_data_dir": "/mnt/f/factor_data", "qlib_bin_path": "/mnt/f/qlib_bin",
         },
     })
-    monkeypatch.setattr("backend.services.quantevolver.factor_compute_preflight.active_compute", lambda plan: None)
+    monkeypatch.setattr("backend.services.quantevolver.factor_compute_preflight.active_compute", lambda plan, payload: None)
     scheduler = scheduler_mod.FactorMetricsScheduler()
     try:
         job_id = scheduler.submit_job(

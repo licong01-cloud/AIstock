@@ -63,8 +63,8 @@ def budget(job, parent, available, requested, base, peak):
         raise ValueError("invalid custom compute estimates")
     parent_free = parent["max"] - parent["current"]
     free = min(job["max"] - job["current"], parent_free, available - guard.HOST_RESERVE_BYTES)
-    # Resident base pages already count towards both memory.current readings.
-    remaining = free - max(0, base - job["current"]) - GIB
+    # base is the *pending* allocation. Neither cgroup attributes pages to a dataset.
+    remaining = free - base - GIB
     for group in (job, parent):
         # Swap is a separate stop condition. A saturated allowance never
         # increases physical concurrency, even if host RAM looks plentiful.
@@ -76,7 +76,7 @@ def budget(job, parent, available, requested, base, peak):
                 estimated_worker_peak_bytes=peak, effective_max_workers=max(0, min(requested, remaining // peak)))
 
 
-def capacity(requested, *, base=0, peak=4 * GIB):
+def capacity(requested, *, base=0, peak=4 * GIB, running=0):
     global last_proof
     if _scope is None:
         return requested
@@ -90,7 +90,9 @@ def capacity(requested, *, base=0, peak=4 * GIB):
         raise RuntimeError("custom_compute_swap_pressure")
     snapshot = guard.memory_snapshot(str(_scope.parent.relative_to(ROOT)))
     proof = budget(job, parent, snapshot["available"], requested, base, peak)
-    last_proof = {"cgroup": current_group(), **proof}
+    slots = proof["effective_max_workers"]
+    last_proof = {"cgroup": current_group(), **proof, "running_workers": running,
+                  "additional_workers": slots, "effective_max_workers": running + slots}
     print(json.dumps({"type": "progress", "phase": "scope_verified", **last_proof}), flush=True)
     if not proof["effective_max_workers"]:
         raise RuntimeError("custom_compute_insufficient_headroom")
@@ -99,7 +101,10 @@ def capacity(requested, *, base=0, peak=4 * GIB):
 
 def enter(payload):
     global _scope, last_proof, _peak
-    kind = "gpu" if payload.get("compute_device") == "cuda" else "cpu"
+    from .correlation_chunks import device_route
+
+    route = device_route(payload)
+    kind = "gpu" if route["compute_device"] == "cuda" else "cpu"
     _peak = guard.PEAK_BYTES[kind]
     _scope = last_proof = None
     if payload.get("compute_isolation", CONTRACT) != CONTRACT:
@@ -127,7 +132,7 @@ def enter(payload):
         reserve(runtime, env, identity, unit, kind)
         for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
             env[key] = "1"
-        cmd = ["/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--same-dir",
+        cmd = ["/usr/bin/systemd-run", "--user", "--scope", "--collect", "--quiet", "--same-dir",
                f"--slice={guard.SLICE}", f"--unit={unit}", "--property=MemoryHigh=infinity",
                f"--property=MemoryMax={_peak}", f"--property=MemorySwapMax={guard.JOB_SWAP_BYTES}",
                "--", sys.executable, *sys.argv]
@@ -158,10 +163,21 @@ def limit_mb(configured, fraction):
     return min(configured, int(read_group(_scope)["max"] * fraction / (1024 * 1024)))
 
 
-def failed_exit(results, remote):
+def scheduler_result(result, payload):
+    """record_result expands our fields *after* setting the scheduler's numeric task_id."""
+    data = dict(result)
+    worker = data.pop("task_id", None) or data.get("worker_task_id") or payload.get("task_id")
+    if worker is not None:
+        data["worker_task_id"] = worker
+    return data
+
+
+def failed_exit(results, remote, worker=None):
     rows = results.get("items") if isinstance(results, dict) else None
     if not isinstance(rows, list) or len(rows) != 1:
         return False
     row = rows[0]
-    return (isinstance(row, dict) and str(row.get("task_id")) == str(remote) and row.get("success") is False
+    return (isinstance(row, dict) and remote is not None and str(row.get("task_id")) == str(remote)
+            and (worker is None or "worker_task_id" not in row or row["worker_task_id"] == worker)
+            and row.get("success") is False
             and type(row.get("returncode")) is int and row["returncode"] != 0)

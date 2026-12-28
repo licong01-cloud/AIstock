@@ -115,6 +115,7 @@ class OfficialFactorComputeProgressReceipt:
             "schema_version": "official_factor_compute_progress_v1",
             "scope": wsl_custom_compute.last_proof,
             "frozen_batch": getattr(self, "frozen_batch", None),
+            "roster_digest": getattr(self, "roster_digest", None),
             "task_id": self._task_id,
             "status": self._status,
             "total_factors": self._total,
@@ -284,6 +285,11 @@ class OfficialFactorBatchComputeService:
                     recovered = self._recover_metric_publication(config, resume)
                     if recovered:
                         return recovered
+                from .factor_compute_preflight import ComputeConflict, staging_conflict
+
+                conflict = staging_conflict(config)
+                if conflict:
+                    raise ComputeConflict(conflict)
                 self._generation_dir, previous = stage_generation(self._monthly, resume)
             config = {**config, "universe_key": OFFICIAL_FACTOR_UNIVERSE_KEY}
         elif isinstance(config, dict) and config.get("dataset_profile_path"):
@@ -298,6 +304,10 @@ class OfficialFactorBatchComputeService:
         self._progress_receipt = OfficialFactorComputeProgressReceipt(task_id)
         if self._generation_dir:
             self._progress_receipt._path = self._cache_root / "checkpoints" / f"{task_id}.progress.json"
+        if self._monthly:
+            from .monthly_factor_plan import digest
+
+            self._progress_receipt.roster_digest = digest(sorted(config["factor_names"]))
         if self._monthly and not config.get("resumed_from_task_id") and not config.get("cache_generation"):
             from .factor_zero_base import frozen
 
@@ -361,6 +371,8 @@ class OfficialFactorBatchComputeService:
 
         resource_at_start = _resource_snapshot()
         extra_inputs = {"supplemental_data_dir": cfg.supplemental_data_dir} if cfg.supplemental_data_dir else {}
+        # PIT may have consumed either job or parent headroom since the first sample.
+        wsl_custom_compute.capacity(max(1, int(cfg.workers or 1)), base=4 * 1024**3, peak=4 * 1024**3)
         base_cache = BacktestBaseDataMemoryCache.load_once(cfg.factor_data_dir, start_date, end_date, **extra_inputs)
         base_cache_manifest = base_cache.manifest()
         resource_after_base = _resource_snapshot()
@@ -443,7 +455,10 @@ class OfficialFactorBatchComputeService:
                 break
             resource_before_batch = _resource_snapshot()
             requested_workers = max(1, int(cfg.workers or 1))
-            effective_workers = self._select_batch_workers(cfg.workers, resource_before_batch)
+            parent_metric_workers = self._select_metric_workers(
+                min(len(batch), self._result_drain_chunk_size()), resource_before_batch,
+            )
+            effective_workers = self._select_batch_workers(min(requested_workers, len(batch)), resource_before_batch)
             limits = getattr(self, "_resource_limits", FactorResourceLimits())
             memory_samples.append({
                 "event": "batch_started",
@@ -475,10 +490,7 @@ class OfficialFactorBatchComputeService:
                 batch_id=batch_id,
                 batch_index=batch_index,
                 worker_metric_precompute_enabled=worker_metric_precompute_enabled,
-                parent_metric_workers=self._select_metric_workers(
-                    min(len(batch), self._result_drain_chunk_size()),
-                    resource_before_batch,
-                ),
+                parent_metric_workers=parent_metric_workers,
             )
             self._emit(
                 "batch_started",
@@ -928,48 +940,28 @@ class OfficialFactorBatchComputeService:
             supplemental_data_dir=str(data["supplemental_data_dir"]) if data.get("supplemental_data_dir") else None,
         )
 
+    def _worker_limit(self, requested, snapshot, *, metric=False, running=0):
+        # Only called after load_once has returned. Current usage includes the resident base.
+        if metric:
+            maximum = _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_WORKERS", DEFAULT_METRIC_WORKERS)
+            peak = _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_ESTIMATED_WORKER_MB", DEFAULT_METRIC_WORKER_ESTIMATED_MB)
+        else:
+            maximum = _env_int("AISTOCK_OFFICIAL_FACTOR_MAX_EFFECTIVE_WORKERS", DEFAULT_MAX_EFFECTIVE_WORKERS)
+            peak = _env_int("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", DEFAULT_FACTOR_WORKER_ESTIMATED_MB)
+        peak = max(1, peak)
+        limit = max(1, min(int(requested or 1), maximum))
+        if snapshot.available_mb is not None:
+            limits = getattr(self, "_resource_limits", FactorResourceLimits())
+            reserve = max(1, int(limits.min_available_mb or DEFAULT_MIN_AVAILABLE_MB))
+            limit = min(limit, max(1, int((snapshot.available_mb - reserve) // peak)))
+        # Apply kernel admission last so the persisted proof reflects the actual ceiling.
+        return wsl_custom_compute.capacity(limit, peak=peak * 1024**2, running=running)
+
     def _select_batch_workers(self, requested_workers: int, snapshot: ResourceSnapshot) -> int:
-        requested = max(1, int(requested_workers or 1))
-        estimated_per_worker_mb = max(
-            1,
-            _env_int("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", DEFAULT_FACTOR_WORKER_ESTIMATED_MB),
-        )
-        requested = wsl_custom_compute.capacity(requested, peak=estimated_per_worker_mb * 1024**2)
-        available_mb = snapshot.available_mb
-        if available_mb is None:
-            return min(requested, _env_int("AISTOCK_OFFICIAL_FACTOR_MAX_EFFECTIVE_WORKERS", DEFAULT_MAX_EFFECTIVE_WORKERS))
-        limits = getattr(self, "_resource_limits", FactorResourceLimits())
-        min_available_mb = max(1, int(limits.min_available_mb or DEFAULT_MIN_AVAILABLE_MB))
-        if available_mb < min_available_mb:
-            return 1
-        max_effective = min(
-            requested,
-            _env_int("AISTOCK_OFFICIAL_FACTOR_MAX_EFFECTIVE_WORKERS", DEFAULT_MAX_EFFECTIVE_WORKERS),
-        )
-        headroom_mb = max(0.0, float(available_mb) - float(min_available_mb))
-        by_headroom = max(1, int(headroom_mb // estimated_per_worker_mb))
-        return min(max_effective, by_headroom)
+        return self._worker_limit(requested_workers, snapshot)
 
     def _select_metric_workers(self, requested_workers: int, snapshot: ResourceSnapshot | None = None) -> int:
-        requested = max(1, int(requested_workers or 1))
-        max_effective = min(requested, _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_WORKERS", DEFAULT_METRIC_WORKERS))
-        estimated_per_worker_mb = max(
-            1,
-            _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_ESTIMATED_WORKER_MB", DEFAULT_METRIC_WORKER_ESTIMATED_MB),
-        )
-        max_effective = wsl_custom_compute.capacity(max_effective, peak=estimated_per_worker_mb * 1024**2)
-        if snapshot is None:
-            snapshot = _resource_snapshot(fast=True)
-        available_mb = snapshot.available_mb
-        if available_mb is None:
-            return max(1, max_effective)
-        limits = getattr(self, "_resource_limits", FactorResourceLimits())
-        min_available_mb = max(1, int(limits.min_available_mb or DEFAULT_MIN_AVAILABLE_MB))
-        if available_mb < min_available_mb:
-            return 1
-        headroom_mb = max(0.0, float(available_mb) - float(min_available_mb))
-        by_headroom = max(1, int(headroom_mb // estimated_per_worker_mb))
-        return min(max_effective, by_headroom)
+        return self._worker_limit(requested_workers, snapshot or _resource_snapshot(fast=True), metric=True)
 
     def _worker_metric_precompute_enabled(self) -> bool:
         raw = str(os.getenv("AISTOCK_OFFICIAL_FACTOR_WORKER_METRIC_PRECOMPUTE", "")).strip().lower()
@@ -1121,58 +1113,36 @@ class OfficialFactorBatchComputeService:
         if not missing:
             return {}
 
-        metric_workers = self._select_metric_workers(len(missing))
-        self._emit(
-            "metric_parent_compute_started",
-            batch_id=batch_id,
-            factor_count=len(missing),
-            metric_workers=metric_workers,
-        )
-
-        def _compute_one(item: tuple[str, pd.DataFrame]) -> tuple[str, dict[str, Any]]:
+        def _compute_one(item):
             name, df = item
-            return name, compute_single_factor_metrics(name, df.rename(columns={"value": name}), metrics_ctx)
+            try:
+                return name, compute_single_factor_metrics(name, df.rename(columns={"value": name}), metrics_ctx), None
+            except Exception as exc:
+                return name, None, f"{name}: {type(exc).__name__}: {exc}"
 
         computed: dict[str, dict[str, Any]] = {}
-        if metric_workers <= 1 or len(missing) <= 1:
-            iterator = []
-            for item in missing:
-                name = item[0]
-                try:
-                    iterator.append(_compute_one(item))
-                except Exception as exc:
-                    error = f"{name}: {type(exc).__name__}: {exc}"
+        # Bound each wave. Never queue the rest of the batch against a stale sample.
+        offset = 0
+        while offset < len(missing):
+            width = self._select_metric_workers(len(missing) - offset)
+            wave = missing[offset:offset + width]
+            self._emit("metric_parent_compute_started", batch_id=batch_id,
+                       factor_count=len(wave), metric_workers=width)
+            if width == 1:
+                outcomes = [_compute_one(wave[0])]
+            else:
+                with ThreadPoolExecutor(max_workers=width, thread_name_prefix="official-metric") as pool:
+                    outcomes = list(pool.map(_compute_one, wave))
+            for name, metric_result, error in outcomes:
+                if error:
                     db_result["errors"].append(error)
                     db_result["save_failures"].append(name)
                     db_result["metric_parent_compute_failures"].append(error)
-                    self._emit(
-                        "metric_parent_compute_failed",
-                        batch_id=batch_id,
-                        factor_name=name,
-                        error=error,
-                    )
-        else:
-            with ThreadPoolExecutor(max_workers=metric_workers, thread_name_prefix="official-metric") as pool:
-                futures = {pool.submit(_compute_one, item): item[0] for item in missing}
-                iterator = []
-                for future in as_completed(futures):
-                    try:
-                        iterator.append(future.result())
-                    except Exception as exc:
-                        name = futures[future]
-                        error = f"{name}: {type(exc).__name__}: {exc}"
-                        db_result["errors"].append(error)
-                        db_result["save_failures"].append(name)
-                        db_result["metric_parent_compute_failures"].append(error)
-                        self._emit(
-                            "metric_parent_compute_failed",
-                            batch_id=batch_id,
-                            factor_name=name,
-                            error=error,
-                        )
-        for name, metric_result in iterator:
-            computed[name] = metric_result
-            db_result["metric_parent_computed"] += 1
+                    self._emit("metric_parent_compute_failed", batch_id=batch_id, factor_name=name, error=error)
+                else:
+                    computed[name] = metric_result
+                    db_result["metric_parent_computed"] += 1
+            offset += width
         return computed
 
     def _compute_batch_frames(
@@ -1296,6 +1266,13 @@ class OfficialFactorBatchComputeService:
         try:
             while pending or running:
                 while pending and len(running) < effective_max_workers:
+                    if wsl_custom_compute.last_proof is not None:
+                        # Recheck every fork, including replacements within the same batch.
+                        slots = self._worker_limit(
+                            min(len(pending), effective_max_workers - len(running)), _resource_snapshot(fast=True),
+                            running=len(running),
+                        )
+                        effective_max_workers = min(effective_max_workers, len(running) + slots)
                     item = pending.pop(0)
                     name = str(item.get("factor_name") or "").strip() or "<missing>"
                     code_text = str(item.get("code_text") or "")
@@ -1334,6 +1311,8 @@ class OfficialFactorBatchComputeService:
                         batch_id=batch_id,
                         factor_name=name,
                         pid=proc.pid,
+                        effective_workers=effective_max_workers,
+                        running_workers=len(running),
                         timeout_sec=timeout_sec,
                     )
 

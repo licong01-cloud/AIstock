@@ -75,9 +75,9 @@ class OfficialFactorFullComputeDispatchService:
             factor_names = monthly["factor_names"]
             from .factor_compute_preflight import active_compute
 
-            existing = active_compute(monthly["monthly_binding"])
             if not factor_names:
                 return {"ok": True, "status": "already_current", "payload": monthly}
+            existing = active_compute(monthly["monthly_binding"], monthly)
             if existing:
                 return {"ok": False, **existing, "payload": monthly, "pending": factor_names}
             start_date, end_date = monthly["start_date"], monthly["backtest_end"]

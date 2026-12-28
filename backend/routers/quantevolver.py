@@ -4589,24 +4589,27 @@ def factor_cache_retry_failed(task_id: str, req: FactorCacheRetryFailedRequest):
 
     worker_task_id = f"official_factor_retry_{int(time.time() * 1000)}_{os.getpid()}"
     timeout_per_factor = int(req.timeout_per_factor or payload.get("timeout_per_factor") or 1800)
-    dispatch_result = OfficialFactorFullComputeDispatchService().submit(
-        factor_names=retry_names,
-        factor_data_dir=factor_data_dir,
-        start_date=start_date,
-        end_date=end_date,
-        include_disabled=include_disabled,
-        batch_size=max(1, min(int(req.workers) * 4, 32)),
-        workers=int(req.workers),
-        timeout_per_factor=timeout_per_factor,
-        force=False,
-        qlib_bin_path=str(qlib_bin_path) if qlib_bin_path else None,
-        node_id=str(task_detail.get("node_id") or "") or None,
-        task_id=worker_task_id,
-        resumed_from_task_id=task_id,
-        resume_payload=payload,
-        dataset_profile_path=payload.get("dataset_profile_path"),
-        expected_profile_sha256=payload.get("dataset_profile_sha256"),
-    )
+    try:
+        dispatch_result = OfficialFactorFullComputeDispatchService().submit(
+            factor_names=retry_names,
+            factor_data_dir=factor_data_dir,
+            start_date=start_date,
+            end_date=end_date,
+            include_disabled=include_disabled,
+            batch_size=max(1, min(int(req.workers) * 4, 32)),
+            workers=int(req.workers),
+            timeout_per_factor=timeout_per_factor,
+            force=False,
+            qlib_bin_path=str(qlib_bin_path) if qlib_bin_path else None,
+            node_id=str(task_detail.get("node_id") or "") or None,
+            task_id=worker_task_id,
+            resumed_from_task_id=task_id,
+            resume_payload=payload,
+            dataset_profile_path=payload.get("dataset_profile_path"),
+            expected_profile_sha256=payload.get("dataset_profile_sha256"),
+        )
+    except ValueError as exc:
+        raise HTTPException(409, f"retry {task_id} rejected: {exc}") from exc
     dispatch_task_id = str(dispatch_result.get("dispatch_task_id") or dispatch_result.get("task_id") or worker_task_id)
     _active_cache_tasks[dispatch_task_id] = {
         "task_id": dispatch_task_id,

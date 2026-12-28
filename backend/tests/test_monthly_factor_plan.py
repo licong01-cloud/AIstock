@@ -232,7 +232,7 @@ def test_quota_refusal_has_delta_without_dispatch(monkeypatch, snapshot):
     monkeypatch.setattr(checks, "batch_inputs", lambda *args, **kw: {
         "factor_names": ["pending"], "monthly_binding": plan,
     })
-    monkeypatch.setattr(checks, "active_compute", lambda plan: {"status": "busy", "task_id": "running"})
+    monkeypatch.setattr(checks, "active_compute", lambda plan, payload: {"status": "busy", "task_id": "running"})
     response = FactorMetricsScheduler().submit_job(None, "factor_metrics_compute", {})
     assert response["status"] == "busy" and response["task_id"] == "running"
     assert response["pending"] == ["pending"]
