@@ -12,7 +12,8 @@ from .task_runtime_probe import CUSTOM, code_digest
 
 REMOTE = "rdagent-node1"
 LOCAL = "wsl2-5080"
-RESOURCE_FIELDS = ("required_cpu", "required_memory_mb", "required_vram_mb", "execution_environment_manifest_sha256")
+RESOURCE_FIELDS = ("required_cpu", "required_memory_mb", "required_vram_mb", "compute_device",
+                   "execution_environment_manifest_sha256")
 PROFILES = {REMOTE: {"cpu_count": 24, "gpu_vram_mb": 6144}, LOCAL: {"gpu_vram_mb": 16384}}
 TASKS = set(CUSTOM) | {"fin_factor", "fin_factor_report", "fin_quant", "fin_model", "qe_evolution",
                        "backtest", "prediction_replay", "absolute_target_replay", "model_training",
@@ -21,11 +22,24 @@ TASKS = set(CUSTOM) | {"fin_factor", "fin_factor_report", "fin_quant", "fin_mode
 
 class AdmissionError(ValueError):
     def __init__(self, code, **context):
+        self.error_code = code
         self.detail = dict(error_code=code, **context)
         super().__init__(code)
 
 
-def requirements(task, options):
+def dispatch_payload(task, options, binding):
+    """Materialize the worker options without controller-only fields such as custom_env."""
+    payload = dict(options.get("payload") or {})
+    payload.update({k: v for k, v in binding.items() if k not in ("dataset_binding", "node_id")})
+    if task in CUSTOM:
+        payload.pop("zero_base", None)
+        payload.pop("resume_attempt_id", None)
+        if options.get("compute_device"):
+            payload["compute_device"] = options["compute_device"]
+    return payload
+
+
+def requirements(task, options, *, worker_payload=None):
     if task not in TASKS:
         raise AdmissionError("unsupported_task_type", task_type=task)
     device = options.get("compute_device")
@@ -43,12 +57,43 @@ def requirements(task, options):
         vram = max(8192, vram)
     elif device in ("cuda", "gpu") or task == "light_gpu":
         vram = vram or 4096
+    execution = {}
     if task in CUSTOM:
-        from .qe_wsl_workload_guard import OFFICIAL, PEAK_BYTES, HOST_RESERVE_BYTES
-        kind = "gpu" if vram else ("cpu" if task == "correlation_compute" else OFFICIAL)
-        ram = max(ram, (PEAK_BYTES[kind] + HOST_RESERVE_BYTES) // 1024**2)
+        from .qe_wsl_workload_guard import HOST_RESERVE_BYTES
+        from .wsl_custom_compute import lease_policy, workload_kind
+
+        # Correlation applies device_route to the entire request at dispatch.
+        policies = options if task == "correlation_compute" or worker_payload is None else worker_payload
+        kind = workload_kind(f"run_{CUSTOM[task]}_wsl.py", policies)
+        execution["compute_device"] = "cuda" if kind == "gpu" else "cpu"
+        if kind == "gpu":
+            vram = vram or 4096
+        ram = max(ram, (lease_policy(kind)["peak_bytes"] + HOST_RESERVE_BYTES) // 1024**2)
     return dict(task_type=task, required_cpu=cpu, required_memory_mb=ram or 4096, required_vram_mb=vram,
-                workload="heavy_gpu" if vram > 6144 else "light_gpu" if vram else "cpu")
+                workload="heavy_gpu" if vram > 6144 else "light_gpu" if vram else "cpu", **execution)
+
+
+def require_host_binding(binding, envelope):
+    """Check execution pins against the resolved envelope, never the cache owner."""
+    from ..dataset_release.active_task_binding import frozen_dataset_environment
+
+    host = binding.get("host_runtime_binding")
+    if not host:
+        return
+    if not host.get("binding_sha256"):
+        raise AdmissionError("host_runtime_binding_incomplete")
+    if not envelope or host["binding_sha256"] != envelope.get("binding_sha256"):
+        raise AdmissionError("host_runtime_binding_mismatch", field="binding_sha256")
+    env = frozen_dataset_environment(envelope)
+    expected = {key: envelope[key] for key in (
+        "node_id", "consumer_id", "generation", "profile_sha256", "dataset_manifest_sha256", "release_id", "cutoff")}
+    expected.update(candidate_root=env["AISTOCK_DATASET_ROOT"], factor_data_dir=env["RDAGENT_FACTOR_DATA_WSL"],
+                    qlib_bin_path=env["QE_QLIB_DATA_PATH"])
+    if binding.get("binding_digest"):
+        expected["legacy_binding_digest"] = binding["binding_digest"]
+    for key, value in expected.items():
+        if key in host and host[key] != value:
+            raise AdmissionError("host_runtime_binding_mismatch", field=key)
 
 
 def dispatch_binding(options):
@@ -85,11 +130,8 @@ def dispatch_binding(options):
             resolved[key] = values[0]
     if pins:
         resolved["node_id"] = pins.pop()
-        envelope = resolved.get("dataset_binding") or {}
-        host = resolved.get("host_runtime_binding") or {}
-        if any(host.get(key) and envelope.get(key) and host[key] != envelope[key]
-               for key in ("profile_sha256", "binding_sha256")):
-            raise AdmissionError("host_runtime_binding_mismatch")
+        if "dataset_binding" in resolved:
+            require_host_binding(resolved, resolved["dataset_binding"])
     elif resolved or any(obj.get(key) for obj in scopes for key in (
             "source_binding_digest", "source_cache", "logical_binding_digest", "legacy_binding_digest",
             "remote_task_id", "resume_attempt_id", "zero_base")):
@@ -260,7 +302,8 @@ async def observe_node(node, spec, envelope, options):
     try:
         ref, checksum = cache_reference(options) if task in CUSTOM else (None, None)
         native = await asyncio.to_thread(native_observation, node_id, dict(
-            task_type=task, gpu=bool(spec["required_vram_mb"]), cache_ref=ref, workspace_base=node.get("workspace_base")))
+            task_type=task, gpu=bool(spec["required_vram_mb"]), compute_device=spec.get("compute_device"),
+            cache_ref=ref, workspace_base=node.get("workspace_base")))
         obs.update(native)
         obs["code_match"] = native.get("code_sha256") == code_digest(task)
         handlers = health.get("handlers")

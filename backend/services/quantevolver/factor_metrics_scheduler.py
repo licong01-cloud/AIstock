@@ -193,7 +193,7 @@ class FactorMetricsScheduler:
         triggered_by: str = "manual",
     ) -> dict[str, Any]:
         """创建 ingestion_jobs 记录并提交 dispatch 任务。"""
-        from .factor_compute_preflight import ComputeConflict, active_compute, batch_inputs
+        from .factor_compute_preflight import ComputeConflict, active_compute, batch_inputs, metric_publication_expectation
         from .monthly_factor_plan import preview, publication_address
 
         if triggered_by == "schedule" and not any(options.get(k) for k in (
@@ -257,6 +257,7 @@ class FactorMetricsScheduler:
             )
 
         payload["task_id"] = str(job_id)
+        expected = metric_publication_expectation(payload)
         try:
             created = asyncio.run(self._dispatch_service.create_and_submit_task({
                 "task_name": f"official_factor_full_compute_{payload['end_date']}_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}",
@@ -284,6 +285,9 @@ class FactorMetricsScheduler:
         dispatch_task_id = str(created["task_id"])
         initial_status = str(created.get("status") or "queued")
         local_status = self._map_dispatch_status(initial_status)
+        if local_status == "success":
+            # A fast dispatch still needs the same publication proof as a later completion.
+            local_status = "running"
         initial_summary = {
             **preview(bound["monthly_binding"]), **address,
             "dispatch_task_id": dispatch_task_id,
@@ -309,7 +313,7 @@ class FactorMetricsScheduler:
             dispatch_task_id,
             bool(options.get("one_shot")),
             self._dispatch_summary_fingerprint(local_status, initial_summary),
-            address if bound.get("logical_binding_digest") else None,
+            expected,
         )
         tracker.add(key, future)
         future.add_done_callback(lambda _: tracker.remove(key))

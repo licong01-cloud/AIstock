@@ -215,7 +215,7 @@ def test_semantic_drift_invalidates_identity(isolated):
     assert identity.batch_identity(frozen, roster)["logical_binding_digest"] != original
 
 
-def cache(rows, *, failed=False):
+def cache(rows, *, failed=False, failed_name="factor_2", worker="worker"):
     original = plan(W)
     receipt = identity.batch_identity(original, identity.logical_roster(rows))
     root, previous = checks.stage_generation(original)
@@ -224,7 +224,7 @@ def cache(rows, *, failed=False):
     entries, metrics = {}, []
     for row in rows:
         name = row["factor_name"]
-        if failed and name == "factor_2":
+        if failed and name == failed_name:
             entries[name] = dict(status="error", code_hash=row["code_text_hash"])
             continue
         pd.DataFrame({"x": [1., 2.]}).to_parquet(root / "single" / f"{name}.parquet")
@@ -234,11 +234,11 @@ def cache(rows, *, failed=False):
                              moneyflow_unit_contract_version=checks.MONEYFLOW_UNIT_CONTRACT_VERSION)
         metrics.extend(dict(factor_name=name, eval_window=w) for w in EVAL_WINDOWS)
     checks.write_index(root / "_meta.json", {"factors": entries, "snapshot_status": "pending" if failed else "complete"})
-    checks.stage_metrics(original, root, list(entries), metrics, calc, "worker", identity=receipt)
+    checks.stage_metrics(original, root, list(entries), metrics, calc, worker, identity=receipt)
     options = dict(node_id=R, source_binding_digest=original["binding_digest"], cache_generation=version,
                    logical_binding_digest=receipt["logical_binding_digest"])
     if failed:
-        options.update(resumed_from_task_id="dispatch", source_attempt_id="worker")
+        options.update(resumed_from_task_id="dispatch", source_attempt_id=worker)
     else:
         checks.publish_generation(original, root, previous)
     return root, options
@@ -667,6 +667,175 @@ def test_r1_05_worker_lease_limit_pressure_and_recovery(monkeypatch, tmp_path):
     assert probe.isolation_reason(tmp_path, guard.OFFICIAL) is None
 
 
+@pytest.fixture
+def custom_dispatch(monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from backend.infra import compute_node_client
+    from backend.routers import dispatch
+    from backend.services.dataset_release import active_task_binding
+    from backend.services.quantevolver.qe_workspace_client import QEWorkspaceClient
+
+    def envelope(generation):
+        return active_task_binding.freeze_active_dataset_task_binding(
+            consumer_id="factor_research", node_id=W, resolver=lambda **scope: dict(
+                **scope, schema_version="aistock_active_dataset_consumer_binding_v1", generation=generation,
+                candidate_root="/snapshot/" + generation, release_id="release", cutoff="2026-11-30",
+                resolved_once=True, legacy_fallback=False, profile_sha256=sha256(("profile/" + generation).encode()).hexdigest(),
+                dataset_manifest_sha256=sha256(generation.encode()).hexdigest()))
+
+    state = SimpleNamespace(active=envelope("G-a"), rotated=envelope("G-b"),
+                            insert=Mock(side_effect=RuntimeError("isolated insert")), submit=AsyncMock())
+    monkeypatch.setattr(active_task_binding, "freeze_active_dataset_task_binding", lambda **kw: state.active)
+    monkeypatch.setattr(dispatch_service, "freeze_optional_active_dataset_task_binding", lambda **kw: state.active)
+    monkeypatch.setattr(dispatch._svc, "get_node", lambda n: dict(node_id=n, api_base_url="isolated"))
+    monkeypatch.setattr(dispatch._svc, "_insert_task", state.insert)
+    monkeypatch.setattr(dispatch_service.ComputeNodeClient, "create_task", state.submit)
+    client = Mock(probe_health=AsyncMock(return_value=dict(online=True, handlers=["official_evaluation"])))
+    monkeypatch.setattr(compute_node_client, "ComputeNodeClient", lambda _: client)
+
+    @asynccontextmanager
+    async def workspace(node):
+        data = dict(deployment_snapshot_id="s", dataset_manifest_sha256=state.active["dataset_manifest_sha256"],
+                    cutoff_trade_date="20261130", qlib_calendar_sha256="c"*64, qlib_instruments_sha256="d"*64,
+                    st_pit_snapshot_id="s", st_pit_manifest_sha256="e"*64, resolved_node_id=node,
+                    resolved_data_root_uri=state.active["binding"]["candidate_root"])
+        snapshot = QEWorkspaceClient._parse_dataset_identity(dict(
+            schema_version="qe_dataset_identity_v1", complete=True, missing=[], acquisition_suggestions=[],
+            reason_code=None, dataset=data))
+        yield SimpleNamespace(get_dataset_identity=AsyncMock(return_value=snapshot),
+                              get_execution_environment=AsyncMock(return_value=SimpleNamespace()))
+
+    monkeypatch.setattr(QEWorkspaceClient, "for_node", workspace)
+    cache_dir = tmp_path / "rdagent_assets/factor_values"
+    cache_dir.mkdir(parents=True)
+    monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", cache_dir)
+    monkeypatch.setenv("AISTOCK_COMPUTE_NODE_ID", W)
+    stat = cache_dir.stat()
+    monkeypatch.setattr(admission, "native_observation", lambda node, req: dict(
+        handler_available=True, isolation_verified=True, memory_available_mb=76000, cpu_count=24,
+        storage_writable=True, code_sha256=admission.code_digest(req["task_type"]), cache_path=str(cache_dir),
+        cache_stat=[stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns]))
+    return state
+
+
+@pytest.mark.parametrize("task", ["official_evaluation", "official_factor_full_compute"])
+@pytest.mark.parametrize("location", ["top", "payload"])
+def test_r2_01_host_only_is_checked_after_resolution_and_before_insert(custom_dispatch, monkeypatch, task, location):
+    from backend.routers import dispatch
+    from backend.services.dataset_release.active_task_binding import frozen_dataset_environment
+
+    state = custom_dispatch
+    env = frozen_dataset_environment(state.active)
+    host = identity.host_binding(dict(
+        dataset_binding=state.active, binding_digest="f"*64, profile_sha256=state.active["profile_sha256"],
+        factor_data_dir=env["RDAGENT_FACTOR_DATA_WSL"], qlib_bin_path=env["QE_QLIB_DATA_PATH"]))
+    inputs = dict(task_type=task, task_name="isolated", payload=dict(factor_names=["factor_0"], data_date="2026-11-30"))
+    scope = inputs if location == "top" else inputs["payload"]
+    scope["host_runtime_binding"] = host
+    req = dispatch.TaskCreateRequest(**inputs)
+    matched = asyncio.run(dispatch.preflight_task(req))
+    assert matched["selected_node_id"] == W and matched["dataset_binding"] == state.active
+    with pytest.raises(RuntimeError, match="isolated insert"):
+        asyncio.run(dispatch._svc.create_and_submit_task(req.model_dump(exclude_none=True)))
+    record = state.insert.call_args.args[0]
+    assert record["config"]["payload"]["host_runtime_binding"] == host
+    assert record["config"]["dataset_binding"] == state.active
+    assert env.items() <= record["env_overrides"].items()
+    state.insert.reset_mock()
+    for drift in (dict(candidate_root="/other"), dict(qlib_bin_path="/other"), dict(factor_data_dir="/other"),
+                  dict(profile_sha256="0"*64), dict(generation="G-b"), dict(binding_sha256=None)):
+        scope["host_runtime_binding"] = dict(host, **drift)
+        failed = asyncio.run(dispatch.preflight_task(dispatch.TaskCreateRequest(**inputs)))
+        assert not failed["selected_node_id"] and any(c.startswith("host_runtime_binding_")
+                                                      for c in codes(failed["candidates"][0]))
+    state.active = state.rotated
+    failed = asyncio.run(dispatch.preflight_task(req))
+    assert failed["selected_node_id"] is failed["dataset_binding"] is None
+    assert "host_runtime_binding_mismatch" in codes(failed["candidates"][0])
+    with pytest.raises(HTTPException) as denied:
+        asyncio.run(dispatch.create_task(req))
+    assert denied.value.status_code == 409
+    with pytest.raises(HTTPException) as conflict:
+        asyncio.run(dispatch.preflight_task(req.model_copy(update={"dataset_binding": state.rotated})))
+    assert conflict.value.detail["error_code"] == "host_runtime_binding_mismatch"
+    monkeypatch.setattr(dispatch._svc, "plan_task", AsyncMock(return_value=dict(matched, dataset_binding=state.rotated)))
+    with pytest.raises(HTTPException) as stale:
+        asyncio.run(dispatch.create_task(req))
+    assert stale.value.detail["error_code"] == "host_runtime_binding_mismatch"
+    state.insert.assert_not_called()
+    state.submit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("task", ["official_evaluation", "official_factor_full_compute"])
+@pytest.mark.parametrize("device,peak", [(None, 40), ("cuda", 32)])
+def test_r2_05_vram_floor_and_worker_use_same_lease(custom_dispatch, monkeypatch, tmp_path, task, device, peak):
+    import sys
+    from types import SimpleNamespace
+    from backend.routers import dispatch
+    from backend.services.quantevolver import qe_wsl_workload_guard as guard, task_runtime_probe as probe
+    from backend.services.quantevolver import wsl_custom_compute as scope, wsl_runtime_guard
+
+    handler = tmp_path / "backend/scripts/run_official_evaluation_wsl.py"
+    handler.parent.mkdir(parents=True)
+    handler.touch()
+    code = probe.code_digest(task)
+    monkeypatch.setattr(probe, "ROOT", tmp_path)
+    monkeypatch.setattr(probe, "code_digest", lambda _: code)
+    monkeypatch.setattr(admission, "code_digest", lambda _: code)
+    monkeypatch.setattr(admission, "native_observation", lambda node, req: probe.observe(req))
+    monkeypatch.setattr(wsl_runtime_guard, "is_wsl_runtime", lambda: True)
+    monkeypatch.setattr(probe.shutil, "which", lambda _: "isolated")
+    monkeypatch.setattr(probe.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="16384, 14000"))
+    monkeypatch.setattr(probe.os, "sched_getaffinity", lambda _: range(24), raising=False)
+    monkeypatch.setattr(probe.os, "getuid", lambda: tmp_path.stat().st_uid, raising=False)
+    mem = tmp_path / "meminfo"
+    mem.write_text(f"MemAvailable: {56*1024**2} kB\nMemTotal: {64*1024**2} kB")
+    monkeypatch.setattr(probe, "Path", lambda path: mem if path == "/proc/meminfo" else tmp_path)
+    leases = tmp_path / "aistock-qe-memory/leases.json"
+    leases.parent.mkdir()
+    unit = dict(ActiveState="active", LoadState="loaded", MemoryHigh="infinity",
+                ControlGroup="/user.slice/test/qe-training.slice",
+                MemoryMax=str(guard.MEMORY_BYTES), MemorySwapMax=str(guard.SWAP_BYTES))
+    monkeypatch.setattr(guard, "show_unit", lambda *a: unit)
+    monkeypatch.setattr(guard, "memory_snapshot", lambda _: dict(
+        available=56*guard.GIB, swap_free=64*guard.GIB, training_memory=0, training_swap=0,
+        memory_full_avg10=0, io_full_avg10=0))
+    req = dispatch.TaskCreateRequest(task_type=task, task_name="isolated", node_id=W, required_vram_mb=4096,
+                                     compute_device=device, payload=dict(factor_names=["factor_0"]))
+    state = custom_dispatch
+    with pytest.raises(RuntimeError, match="isolated insert"):
+        asyncio.run(dispatch._svc.create_and_submit_task(req.model_dump(exclude_none=True)))
+    payload = state.insert.call_args.args[0]["config"]["payload"]
+    state.insert.reset_mock()
+    checks.write_index(leases, {"running": dict(pid=900000, start="0", unit="job", kind="cpu",
+                                              peak_bytes=guard.PEAK_BYTES["cpu"])})
+    before = leases.read_bytes()
+    candidate = asyncio.run(dispatch.preflight_task(req))["candidates"][0]
+    assert candidate["required_memory_mb"] == (peak + 4)*1024
+    assert candidate["required_vram_mb"] == 4096
+    if not device:
+        env_only = req.model_copy(update={"custom_env": {"compute_device": "cuda"}})
+        assert "official_slice_reservations" in codes(asyncio.run(dispatch.preflight_task(env_only))["candidates"][0])
+    monkeypatch.setattr(sys, "argv", [str(handler)])
+    monkeypatch.setattr(scope, "_peak", scope.PEAK)
+    monkeypatch.setattr(scope, "current_group", Mock(side_effect=RuntimeError("stop before cgroup")))
+    with pytest.raises(RuntimeError, match="stop before cgroup"):
+        scope.enter(payload)
+    assert scope._peak == peak*guard.GIB
+    reason = probe.isolation_reason(tmp_path, "gpu" if device else guard.OFFICIAL)
+    assert candidate["admitted"] is (reason is None)
+    if not device:
+        assert reason == "official_slice_reservations" and reason in codes(candidate)
+        with pytest.raises(HTTPException):
+            asyncio.run(dispatch.create_task(req))
+    else:
+        assert candidate["admitted"]
+    assert leases.read_bytes() == before
+    state.insert.assert_not_called()
+    state.submit.assert_not_awaited()
+
+
 @pytest.mark.parametrize("change", ["groups", "engine"])
 def test_r1_02_producer_contract_cannot_be_relabelled(isolated, tmp_path, monkeypatch, change):
     from backend.services.quantevolver import factor_official_evaluation_service, qe_eval_v2_metric_engine
@@ -811,6 +980,125 @@ def test_r1_07_submit_terminal_and_default_consumers_share_published_address(iso
     assert factor_metrics.get_result(limit=50, offset=0)["total"] == 15
 
 
+@pytest.mark.parametrize("cross_host", [True, False], ids=["resume_NEW_4", "subset_refresh"])
+def test_r2_07_monitor_requires_this_attempt_and_its_published_delta(isolated, monkeypatch, cross_host):
+    from types import SimpleNamespace
+    from backend.services.quantevolver.factor_metrics_scheduler import FactorMetricsScheduler
+    from backend.services.quantevolver.wsl_custom_compute import scheduler_result
+
+    isolated[:] = catalog(4)
+    old, _ = cache(isolated, worker="old")
+    if cross_host:
+        row = dict(catalog(5)[-1], factor_name="NEW_4")
+        isolated.append(row)
+        _, options = cache(isolated, failed=True, failed_name="NEW_4")
+    else:
+        row = isolated[0]
+        options = dict(node_id=W, force=True, factor_names=[row["factor_name"]])
+        monkeypatch.setattr(checks.FactorEligibilityService, "list_eligible_factors",
+                            lambda *a, **kw: [row] if kw.get("factor_names") else isolated)
+    name = row["factor_name"]
+    scheduler = FactorMetricsScheduler()
+    scheduler._executor = scheduler._tracker = Mock()
+    scheduler._update_job_status = Mock()
+    terminal = dict(task_id="dispatch-new", remote_task_id="42", node_id=options["node_id"], status="success")
+    dispatch = scheduler._dispatch_service = Mock(create_and_submit_task=AsyncMock(return_value=terminal),
+                                                  wait_for_task_observation=Mock(return_value=(1, terminal)))
+    job = scheduler.submit_job(None, "metrics", options)
+    assert scheduler._update_job_status.call_args.args[1] == "running"
+    monitor, *args = scheduler._executor.submit.call_args.args
+    payload = dispatch.create_and_submit_task.await_args.args[0]["payload"]
+    worker = payload["task_id"]
+    assert job["job_id"] == worker and payload["factor_names"] == [name]
+    frozen = identity.cache_plan(payload)
+    source = payload.get("source_cache")
+    root, base = checks.stage_generation(frozen, source and source["source_attempt_id"], frozen_source=source)
+    assert base == old
+    version = root.parent.name
+    calc = str(UUID(version))
+    pd.DataFrame({"x": [3., 4.]}).to_parquet(root / "single" / f"{name}.parquet")
+    service = batch.OfficialFactorBatchComputeService()
+    service._monthly, service._generation_dir = frozen, root
+    entry = dict(factor_id=str(row["id"]), code_hash=row["code_text_hash"], status="ok",
+                 binding_digest=frozen["binding_digest"], calc_batch_id=calc,
+                 window_train_start=frozen["start_date"], window_backtest_end=frozen["backtest_end"],
+                 moneyflow_unit_contract_version=checks.MONEYFLOW_UNIT_CONTRACT_VERSION)
+    service._update_meta_atomic({name: entry}, data_start=frozen["start_date"], data_end=frozen["backtest_end"],
+                                factor_data_dir=frozen["factor_data_dir"], qlib_bin_path=None, universe_meta={},
+                                base_cache_manifest={}, task_id=worker)
+    scope = {k: payload[k] for k in ("logical_binding_digest", "logical_roster", "host_runtime_binding")}
+    assert checks.stage_metrics(frozen, root, [name], [dict(factor_name=name, eval_window=w) for w in EVAL_WINDOWS],
+                                calc, worker, identity=scope) == (5, [])
+    outcome = service._promote_snapshot_if_ready(
+        overall_success=True, cfg=SimpleNamespace(task_id=worker, factor_data_dir=frozen["factor_data_dir"]),
+        eligible_names=[name], start_date=frozen["start_date"], end_date=frozen["backtest_end"],
+        universe_meta={}, base_cache_manifest={}, qlib_bin_path=None)
+    assert outcome["status"] == "promoted"
+    marker_path = checks.attempt_path(frozen, worker)
+    marker = dict(json.loads(marker_path.read_bytes()), publish_only=[name],
+                  publication_meta_sha256=identity.digest(service._load_meta()))
+    checks.write_index(marker_path, marker)
+    checks.publish_generation(frozen, root, base)
+    if not cross_host:
+        assert marker["logical_binding_digest"] != service._load_meta()["logical_binding_digest"]
+    result = scheduler_result(dict(
+        success=True, task_id=worker, requested_factors=[name], calc_batch_id=calc,
+        logical_binding_digest=payload["logical_binding_digest"], binding_digest=frozen["binding_digest"],
+        execution_binding_digest=payload["monthly_binding"]["binding_digest"],
+        cache_generation=version, published_generation=version), payload)
+
+    def observe(status, **changes):
+        dispatch.get_task_results = AsyncMock(return_value=dict(latest_result=dict(result, **changes)))
+        scheduler._update_job_status.reset_mock()
+        monitor(*args)
+        scheduler._update_job_status.assert_called_once()
+        task, observed, summary = scheduler._update_job_status.call_args.args
+        assert (task, observed) == (worker, status), summary
+        monkeypatch.setattr(factor_metrics, "_job", lambda *_: dict(summary=summary))
+        readback = factor_metrics.get_job(worker)
+        if status == "failed":
+            assert summary["error"] and "publication" not in readback
+        else:
+            address = readback["publication"]
+            assert address == dict(binding_digest=plan(W)["binding_digest"], cache_generation=version)
+            assert factor_metrics.get_result(**address, factor_name=name, limit=50, offset=0)["total"] == 5
+            assert factor_metrics.get_result(**address, limit=50, offset=0)["total"] == 5*len(isolated)
+
+    observe("success")
+    stale = dict(cache_generation=old.parent.name, published_generation=old.parent.name)
+    observe("failed", **stale)
+    observe("failed", **stale, calc_batch_id=str(UUID(old.parent.name)))
+    observe("failed", **stale, calc_batch_id=str(UUID(old.parent.name)), worker_task_id="old")
+    observe("failed", worker_task_id="other")
+    observe("failed", requested_factors=[])
+    observe("failed", host_runtime_binding=identity.host_binding(plan(W if cross_host else R)))
+    observe("failed", logical_binding_digest="a"*64)
+    observe("failed", recovery="publication_readback_only")
+    for drift in (dict(publish_only=[]), dict(task_id="old"), dict(publication_meta_sha256="a"*64)):
+        checks.write_index(marker_path, dict(marker, **drift))
+        observe("failed")
+    # An internally consistent publication seal still has to belong to this job.
+    meta = service._load_meta()
+    receipt_path = root.parent / "published.json"
+    receipt = json.loads(receipt_path.read_bytes())
+    for drift in (dict(producer_attempt="old"), dict(producer_generation=old.parent.name)):
+        changed = dict(meta, **drift)
+        seal = identity.digest(changed)
+        checks.write_index(root / "_meta.json", changed)
+        checks.write_index(receipt_path, dict(receipt, meta_sha256=seal))
+        checks.write_index(marker_path, dict(marker, publication_meta_sha256=seal))
+        observe("failed")
+        assert scheduler._update_job_status.call_args.args[2]["error"] == "metric_producer_mismatch"
+    checks.write_index(root / "_meta.json", meta)
+    checks.write_index(receipt_path, receipt)
+    checks.write_index(marker_path, marker)
+    cache(isolated, worker="later")
+    observe("success")
+    historical = factor_metrics.get_result(binding_digest=frozen["binding_digest"], cache_generation=old.parent.name,
+                                           limit=50, offset=0)
+    assert historical["total"] == 20
+
+
 def test_r1_08_same_host_resume_rejects_full_set_and_rechecks_marker(isolated, monkeypatch):
     from backend.services.quantevolver import monthly_factor_plan
     from backend.services.quantevolver.official_factor_full_compute_dispatch_service import (
@@ -929,6 +1217,12 @@ def test_r1_08_publication_ack_only_cannot_be_used_to_recompute(isolated):
     result = service._recover_metric_publication(payload, "worker")
     assert result["published_generation"] == root.parent.name and result["total_metrics_inserted"] == 0
     assert result["recovery"] == "publication_readback_only"
+    from backend.services.quantevolver.wsl_custom_compute import scheduler_result
+    expected = checks.metric_publication_expectation(payload)
+    acknowledgment = scheduler_result(result, payload)
+    checks.verify_terminal_publication(expected, acknowledgment)
+    with pytest.raises(identity.BindingConflict, match="publication_retry_mismatch"):
+        checks.verify_terminal_publication(dict(expected, resume_proof=None), acknowledgment)
     with pytest.raises(identity.BindingConflict, match="publication_retry_mismatch"):
         identity.cache_plan(dict(payload, factor_names=payload["factor_names"][:1]))
 

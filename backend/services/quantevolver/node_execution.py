@@ -246,15 +246,18 @@ async def preflight_task_candidates(task_type, options, *, get_node=None):
     from ..dataset_release.active_task_binding import freeze_active_dataset_task_binding
     from ..dispatch_service import DispatchService, _TASK_TYPE_DATASET_CONSUMER
     from ..dataset_release.active_task_binding import require_frozen_dataset_task_binding
-    from .task_admission import candidate_nodes, dispatch_binding, evaluate_candidate, observe_node, requirements
+    from .task_admission import (
+        candidate_nodes, dispatch_binding, dispatch_payload, evaluate_candidate, observe_node, require_host_binding,
+        requirements,
+    )
 
     lookup = get_node or DispatchService().get_node
     payload = options.get("payload") or {}
     request = {**payload, **{k: v for k, v in options.items() if v is not None}}
-    spec = requirements(task_type, request)
-    nodes = candidate_nodes(spec, options)
     binding = dispatch_binding(options)
     request.update(binding)
+    spec = requirements(task_type, request, worker_payload=dispatch_payload(task_type, options, binding))
+    nodes = candidate_nodes(spec, options)
     candidates = []
     selected_binding = None
     consumer = _TASK_TYPE_DATASET_CONSUMER.get(task_type, "qe_single")
@@ -270,6 +273,7 @@ async def preflight_task_candidates(task_type, options, *, get_node=None):
                 envelope = freeze_active_dataset_task_binding(consumer_id=consumer, node_id=node_id)
             if envelope["node_id"] != node_id:
                 raise ValueError("node binding differs")
+            require_host_binding(binding, envelope)
             evidence = await observe_node(node, spec, envelope, request)
         except Exception as exc:
             code = getattr(exc, "reason_code", None) or getattr(exc, "error_code", None)

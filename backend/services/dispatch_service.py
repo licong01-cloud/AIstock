@@ -1100,7 +1100,7 @@ class DispatchService:
 
     async def create_and_submit_task(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Persist only the envelope observed by the selected candidate."""
-        from .quantevolver.task_admission import AdmissionError, dispatch_binding
+        from .quantevolver.task_admission import AdmissionError, dispatch_binding, dispatch_payload, require_host_binding
 
         task_type = data["task_type"]
         data = copy.deepcopy(data)
@@ -1109,10 +1109,9 @@ class DispatchService:
         node_id = admission["selected_node_id"]
         if not node_id:
             raise AdmissionError("no_verified_execution_node", **admission)
-        payload = dict(data.get("payload") or {})
-        payload.update({k: v for k, v in binding.items() if k not in ("dataset_binding", "node_id")})
-        if task_type in _CUSTOM_TASK_TYPES and data.get("compute_device"):
-            payload["compute_device"] = data["compute_device"]
+        # Reconcile the selected envelope with all caller pins before building any task config.
+        require_host_binding(binding, admission["dataset_binding"])
+        payload = dispatch_payload(task_type, data, binding)
         data.update(node_id=node_id, dataset_binding=admission["dataset_binding"], payload=payload)
         data.pop("dataset_profile_path", None)
 

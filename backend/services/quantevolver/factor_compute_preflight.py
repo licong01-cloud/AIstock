@@ -836,6 +836,66 @@ def resolve_published_version(binding_digest, version):
 
 
 
+def metric_publication_expectation(payload):
+    """Freeze the submitted attempt independently of the worker's eventual output UUID."""
+    from .monthly_factor_plan import publication_address
+
+    return dict(publication_address(payload), worker_task_id=payload["task_id"],
+                requested_factors=sorted(payload["factor_names"]), base=payload.get("cache_generation"),
+                logical_binding_digest=payload.get("logical_binding_digest"),
+                host_runtime_binding=payload.get("host_runtime_binding"),
+                resume_proof=payload.get("resume_proof"))
+
+
+def _verify_metric_attempt(expected, result, root, receipt, plan):
+    from .monthly_factor_plan import digest
+
+    worker = expected.get("worker_task_id")
+    version = root.parent.name
+    logical = expected["logical_binding_digest"]
+    names = expected["requested_factors"]
+    if (not worker or result.get("worker_task_id") != worker
+            or result.get("execution_binding_digest") != expected["execution_binding_digest"]
+            or result.get("host_runtime_binding", expected["host_runtime_binding"]) != expected["host_runtime_binding"]
+            or result.get("logical_binding_digest") != logical
+            or version_hex(result.get("calc_batch_id")) != version
+            or ("requested_factors" in result and sorted(result["requested_factors"]) != names)):
+        raise BindingConflict("metric_result_identity_mismatch")
+
+    # Only a controller-verified pointer retry can acknowledge another producer.
+    producer = worker
+    proof = None
+    if result.get("recovery") == "publication_readback_only":
+        proof = expected.get("resume_proof")
+        if (not proof or proof["cache_generation"] != version
+                or proof["source_binding_digest"] != plan["binding_digest"]):
+            raise BindingConflict("publication_retry_mismatch")
+        producer = proof["source_attempt_id"]
+    marker = json.loads(attempt_path(plan, producer).read_bytes())
+    roster = marker.get("logical_roster")
+    if (marker["task_id"] != producer or marker["version"] != version or marker["failed"]
+            or marker["base"] != expected["base"] or receipt["previous"] != expected["base"]
+            or marker.get("publish_only") != names or marker.get("publication_meta_sha256") != receipt["meta_sha256"]
+            or marker.get("host_runtime_binding") != expected["host_runtime_binding"]
+            or marker.get("logical_binding_digest") != logical
+            or (logical and (not roster or digest([logical_inputs(plan), roster]) != logical))
+            or (proof and digest(marker) != proof["marker_digest"])):
+        raise BindingConflict("metric_attempt_mismatch")
+
+    # The attempt roster may be a subset of the promoted catalog. Verify the latter
+    # under its own seal, then prove coverage and batch ownership of the delta.
+    meta = verify_publication(plan, root, requested=roster)
+    if (meta.get("producer_attempt") != producer or meta.get("producer_generation") != version
+            or meta.get("host_runtime_binding") != expected["host_runtime_binding"]
+            or any(meta.get("logical_roster", {}).get(k) != v for k, v in (roster or {}).items())):
+        raise BindingConflict("metric_producer_mismatch")
+    batch = str(uuid.UUID(version))
+    for name in names:
+        entry = meta["factors"].get(name)
+        if not entry or entry.get("calc_batch_id") != batch:
+            raise BindingConflict("metric_publication_coverage_mismatch", factor=name)
+
+
 def verify_terminal_publication(expected, result):
     """Only acknowledge an address that the controller can actually read."""
     from .monthly_factor_plan import terminal_publication
@@ -856,6 +916,17 @@ def verify_terminal_publication(expected, result):
     else:
         if ref["cache_generation"] != result.get("published_generation"):
             raise BindingConflict("metric_publication_unavailable")
-        root, _ = resolve_published_version(ref["binding_digest"], ref["cache_generation"])
-        plan = json.loads((root / "_meta.json").read_bytes())["frozen_identity"]
-        verify_publication(plan, root)
+        try:
+            root, receipt = resolve_published_version(ref["binding_digest"], ref["cache_generation"])
+            plan = json.loads((root / "_meta.json").read_bytes())["frozen_identity"]
+            if expected.get("worker_task_id"):
+                _verify_metric_attempt(expected, result, root, receipt, plan)
+            elif expected.get("publication") == ref:
+                # already_current pins a previously published UUID, with no new worker.
+                verify_publication(plan, root)
+            else:
+                raise BindingConflict("metric_publication_unbound")
+        except BindingConflict:
+            raise
+        except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise BindingConflict("metric_publication_unavailable") from exc

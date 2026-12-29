@@ -73,6 +73,7 @@ def verify_replica(cache, relative):
 def isolation_reason(runtime, kind):
     """Take a read-only snapshot. reserve() still checks and claims under its own lock."""
     from . import qe_wsl_workload_guard as guard
+    from .wsl_custom_compute import lease_policy
 
     env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus")
     state = runtime / "aistock-qe-memory"
@@ -90,11 +91,7 @@ def isolation_reason(runtime, kind):
     if not parent.get("ControlGroup"):
         raise RuntimeError("unknown slice control group")
     snapshot = guard.memory_snapshot(parent["ControlGroup"])
-    policy = dict(schema=guard.SCHEMA, kind=kind, peak_bytes=guard.PEAK_BYTES[kind],
-                  budget_bytes=guard.MEMORY_BYTES + guard.SWAP_BYTES,
-                  resident_budget_bytes=guard.MEMORY_BYTES, swap_bytes=guard.SWAP_BYTES,
-                  job_swap_bytes=guard.job_swap_bytes(kind))
-    return guard.admission_reason(records, policy, snapshot)
+    return guard.admission_reason(records, lease_policy(kind), snapshot)
 
 
 def observe(request):
@@ -114,7 +111,7 @@ def observe(request):
             result["gpu_probe_error"] = "gpu_telemetry_unavailable"
     if task in CUSTOM:
         from .wsl_runtime_guard import is_wsl_runtime
-        from . import qe_wsl_workload_guard as guard
+        from .wsl_custom_compute import workload_kind
 
         handler = ROOT / "backend/scripts" / f"run_{CUSTOM[task]}_wsl.py"
         result["handler_available"] = handler.is_file() and os.access(handler, os.R_OK)
@@ -124,7 +121,8 @@ def observe(request):
             result["worker_error"] = "isolation_runner_unavailable"
         else:
             try:
-                kind = "gpu" if request.get("gpu") else ("cpu" if task == "correlation_compute" else guard.OFFICIAL)
+                # The GPU probe may only be checking a VRAM floor. It does not select CUDA.
+                kind = workload_kind(handler.name, {"compute_device": request["compute_device"]})
                 reason = isolation_reason(Path(f"/run/user/{os.getuid()}"), kind)
                 if reason:
                     result["worker_error"] = reason

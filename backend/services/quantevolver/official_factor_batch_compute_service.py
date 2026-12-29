@@ -255,6 +255,9 @@ class OfficialFactorBatchComputeService:
             write_index(attempt_path(plan, task), dict(attempt, task_id=task))
             publish_generation(plan, root, current)
         return dict(preview(plan), success=True, status="success", task_id=task,
+                    execution_binding_digest=config.get("monthly_binding", plan)["binding_digest"],
+                    logical_binding_digest=config.get("logical_binding_digest"),
+                    calc_batch_id=str(uuid.UUID(root.parent.name)),
                     cache_root=str(root), cache_generation=root.parent.name,
                     published_generation=root.parent.name, requested_factors=names,
                     retry_factor_names=[], success_count=len(names), fail_count=0,
