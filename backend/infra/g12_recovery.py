@@ -82,7 +82,7 @@ class Event(BaseModel):
 
 
 class Ledger:
-    """One bounded, process-shared journal. Admission is sticky, even across 8001 restarts."""
+    """A bounded journal shared by backend processes. Restarting the observer never releases a hold."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -168,7 +168,7 @@ class Ledger:
                 item = dict(event_id=digest([NODE, incident, "UNREACHABLE"]), incident_id=incident,
                             node_id=NODE, observed_at=now, seq=0, reason=reason, admission="HELD",
                             event_type="UNREACHABLE" if reason in {"UNREACHABLE", "HEALTH_TIMEOUT"} else "DEGRADED",
-                            severity="ERROR", source="8001", identity=identity)
+                            severity="ERROR", source="dispatch_observer", identity=identity)
                 state.update(reason=reason, latest=item)
                 state["events"].append(item)
                 logger.error("G12 RECOVERY_HELD incident=%s reason=%s", incident, reason)
