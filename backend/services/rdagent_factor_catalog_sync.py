@@ -11,7 +11,6 @@
 """
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import logging
@@ -20,7 +19,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import requests
 
@@ -650,6 +649,7 @@ def sync_factors_from_loop(
     updated = 0
     dedup_skipped = 0
     source_loop_tag = f"loop_{loop_id}_manual_sync"
+    perf_metrics_json = None
 
     for i, fname in enumerate(factor_names):
         try:
@@ -706,7 +706,10 @@ def sync_factors_from_loop(
                     asset_path_value = str(factor_file)
                 logger.info(f"[{task_id}] Loop {loop_id} 因子 {fname} 代码已保存: {factor_file}")
 
-            perf_metrics_json = json.dumps(loop_metrics, ensure_ascii=False) if loop_metrics else None
+            # Cache only a successful encoding. Errors still belong to each
+            # individual factor, after its own code/asset processing.
+            if perf_metrics_json is None and loop_metrics:
+                perf_metrics_json = json.dumps(loop_metrics, ensure_ascii=False)
 
             # UPSERT 到 aistock_factor_catalog
             sql = """

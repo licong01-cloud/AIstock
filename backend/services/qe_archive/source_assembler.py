@@ -843,7 +843,7 @@ class QEArchiveSourceAssembler:
         grouped: dict[str, list[dict[str, Any]]] = {task_id: [] for task_id in task_ids}
         for row in rows:
             row_run_ids = [str(item) for item in (row.get("run_ids") or [])]
-            status = _loop_row_archive_status(
+            status, metrics = _loop_status_and_metrics(
                 row,
                 run_ids=row_run_ids,
                 persisted_lifecycle=_first_lifecycle(row_run_ids, lifecycle_by_run),
@@ -875,7 +875,6 @@ class QEArchiveSourceAssembler:
                 "created_at": _jsonable(row.get("created_at")),
                 "updated_at": _jsonable(row.get("updated_at")),
             }
-            metrics = _ensure_mapping(row.get("metrics_json"))
             for key in ("IC", "ic", "Rank_IC", "rank_ic", "annualized_return", "max_drawdown", "information_ratio"):
                 if key in metrics:
                     item[key] = metrics.get(key)
@@ -1534,9 +1533,20 @@ def _loop_row_archive_status(
     run_ids: Sequence[str],
     persisted_lifecycle: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    status, _ = _loop_status_and_metrics(row, run_ids=run_ids, persisted_lifecycle=persisted_lifecycle)
+    return status
+
+
+def _loop_status_and_metrics(
+    row: Mapping[str, Any],
+    *,
+    run_ids: Sequence[str],
+    persisted_lifecycle: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     task_id = str(row.get("task_id") or "")
     loop_id = str(row.get("loop_id") or "")
     config = _ensure_mapping(row.get("config_json"))
+    metrics = _ensure_mapping(row.get("metrics_json"))
     payload = {
         "source_system": "qe_evolution",
         "source_id": task_id,
@@ -1547,9 +1557,9 @@ def _loop_row_archive_status(
         "status": row.get("status"),
         "config": config,
         "raw_config": {"loop_config_json": config},
-        "metrics": _ensure_mapping(row.get("metrics_json")),
+        "metrics": metrics,
     }
-    return _archive_status_from_policy(
+    status = _archive_status_from_policy(
         source_type="loop",
         source_id=task_id or loop_id,
         source_sub_id=loop_id or None,
@@ -1558,16 +1568,22 @@ def _loop_row_archive_status(
         run_ids=run_ids,
         persisted_lifecycle=persisted_lifecycle,
     )
+    return status, metrics
 
 
 def _first_lifecycle(
     run_ids: Sequence[str],
     lifecycle_by_run: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any] | None:
-    available = [lifecycle_by_run[str(run_id)] for run_id in run_ids if lifecycle_by_run.get(str(run_id))]
-    if not available:
-        return None
-    return dict(next((item for item in available if item.get("readback_pending")), available[0]))
+    first = None
+    for run_id in run_ids:
+        item = lifecycle_by_run.get(str(run_id))
+        if item:
+            if item.get("readback_pending"):
+                return dict(item)
+            if first is None:
+                first = item
+    return dict(first) if first is not None else None
 
 
 def _ensure_mapping(value: Any) -> dict[str, Any]:

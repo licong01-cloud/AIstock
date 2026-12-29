@@ -36,7 +36,9 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -3892,8 +3894,7 @@ def _load_factor_cache_memory_task_detail(task: Mapping[str, Any]) -> Dict[str, 
         if log_path.exists() and log_path.is_file():
             try:
                 with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                    lines = f.readlines()
-                    recent_log = "".join(lines[-50:])
+                    recent_log = "".join(deque(f, maxlen=50))
             except Exception as e:
                 logger.warning("read factor-cache task log failed %s: %s", log_path, e)
 
@@ -4340,8 +4341,9 @@ def _load_failed_tail(path: Path, limit: int = 20) -> List[Dict[str, Any]]:
         return []
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            lines = [ln.strip() for ln in f.readlines() if ln.strip()]
-        return [json.loads(line) for line in lines[-limit:]]
+            nonblank = filter(None, map(str.strip, f))
+            lines = deque(nonblank, maxlen=min(limit, sys.maxsize)) if limit > 0 else list(nonblank)[-limit:]
+        return [json.loads(line) for line in lines]
     except Exception as e:
         logger.warning(f"读取失败日志失败 {path}: {e}")
         return []

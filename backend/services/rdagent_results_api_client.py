@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -30,6 +31,18 @@ except Exception:
     pass
 
 logger = logging.getLogger("aistock.rdagent_client")
+
+
+@contextmanager
+def _download_stream(response: requests.Response):
+    """Release even a partially consumed body without masking the download result."""
+    try:
+        yield response
+    finally:
+        try:
+            response.close()
+        except Exception as exc:
+            logger.warning("RD-Agent stream close failed (%s)", type(exc).__name__)
 
 
 @dataclass(frozen=True)
@@ -87,7 +100,7 @@ class RDAgentResultsApiClient:
                         raise ValueError(f"节点不存在: {node_id}")
                     return cls(base_url=row["api_base_url"], timeout_s=timeout_s)
         except ImportError:
-            raise ValueError(f"无法加载数据库模块，for_node 仅在 AIstock 后端中可用")
+            raise ValueError("无法加载数据库模块，for_node 仅在 AIstock 后端中可用")
 
     def _task_get_json(self, path: str, params: dict | None = None, *, timeout: float | None = None) -> dict:
         """直接请求 RDAgent task API（根路径，无前缀）"""
@@ -227,14 +240,14 @@ class RDAgentResultsApiClient:
     def _download_file(self, path: str, *, params: Optional[Dict[str, Any]] = None, target_path: str) -> bool:
         url = f"{self.cfg.base_url}{path}"
         try:
-            resp = requests.get(url, params=params, stream=True, timeout=self.cfg.timeout_seconds)
-            resp.raise_for_status()
-            p = Path(target_path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with open(p, "wb") as f:
-                for chunk in resp.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
+            with _download_stream(requests.get(url, params=params, stream=True, timeout=self.cfg.timeout_seconds)) as resp:
+                resp.raise_for_status()
+                p = Path(target_path)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with open(p, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
             return True
         except requests.exceptions.ConnectionError:
             logger.error(f"RD-Agent 结果服务器连接失败 (ConnectionError): {url}")
@@ -267,11 +280,11 @@ class RDAgentResultsApiClient:
         url = f"{self.cfg.base_url}/artifacts/bundle/{asset_bundle_id}"
         logger.info(f"正在下载资产包: {asset_bundle_id} -> {target_path}")
         try:
-            resp = requests.get(url, stream=True, timeout=60.0)
-            resp.raise_for_status()
-            with open(target_path, "wb") as f:
-                for chunk in resp.iter_content(chunk_size=8192):
-                    f.write(chunk)
+            with _download_stream(requests.get(url, stream=True, timeout=60.0)) as resp:
+                resp.raise_for_status()
+                with open(target_path, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        f.write(chunk)
             return True
         except Exception as e:
             logger.error(f"下载资产包失败: {e}")

@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from ...db.pg_pool import get_conn
 from ..dispatch_service import DispatchService
+from .dispatch_progress import build_counters, map_dispatch_status
 from .factor_universe_mask_service import OFFICIAL_FACTOR_UNIVERSE_KEY
 OFFICIAL_FACTOR_WINDOW_START = "2018-08-01"
 
@@ -542,36 +543,8 @@ class FactorMetricsScheduler:
             return 0
         return max(0, min(100, int(numeric)))
 
-    @staticmethod
-    def _build_counters(status: str, progress: int) -> Dict[str, int]:
-        base = {
-            "total": 1,
-            "done": 0,
-            "running": 0,
-            "pending": 0,
-            "failed": 0,
-            "success": 0,
-            "progress": max(0, min(100, int(progress))),
-        }
-        if status == "queued":
-            base["pending"] = 1
-        elif status == "running":
-            base["running"] = 1
-        elif status == "success":
-            base.update({"done": 1, "success": 1, "progress": 100})
-        elif status in {"failed", "canceled"}:
-            base.update({"done": 1, "failed": 1})
-        return base
-
-    @staticmethod
-    def _map_dispatch_status(status: str) -> str:
-        if status in {"pending", "queued"}:
-            return "queued"
-        if status in {"running", "paused"}:
-            return "running"
-        if status in {"success", "failed", "canceled"}:
-            return status
-        return "running"
+    _build_counters = staticmethod(build_counters)
+    _map_dispatch_status = staticmethod(map_dispatch_status)
 
     # ── 辅助方法 ──
 
