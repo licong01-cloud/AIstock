@@ -62,6 +62,10 @@ def protocol(tmp_path, monkeypatch):
     monkeypatch.setenv("AISTOCK_COMPUTE_NODE_ID", W)
     monkeypatch.setattr(service.DispatchService, "get_node", lambda self, node_id: state.nodes[node_id])
     monkeypatch.setattr(service.DispatchService, "_insert_task", lambda *a: pytest.fail("preflight inserted a task"))
+    # Earlier suites may have restored bound methods on the router singleton.
+    # A fresh instance keeps both lookup and insert behind the offline guards.
+    monkeypatch.setattr(dispatch, "_svc", service.DispatchService())
+    monkeypatch.setattr(service, "get_conn", lambda: pytest.fail("unexpected dispatch database access"))
     original = active_task_binding.freeze_active_dataset_task_binding
 
     def freeze(consumer_id, node_id):
