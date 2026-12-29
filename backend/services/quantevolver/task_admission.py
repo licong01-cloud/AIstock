@@ -207,15 +207,20 @@ def evaluate_candidate(node, spec, evidence):
                 blockers=blockers, admitted=not blockers)
 
 
-def native_observation(node_id, request):
-    """Use only the operator's existing node endpoints and fixed module, never request-supplied paths."""
+def node_runtime_settings():
     from ..dataset_release.monthly_worker_nodes import MonthlyNodeRuntimeSettings
-    from ..dataset_release.monthly_subprocess import run_headless
 
     try:
-        settings = MonthlyNodeRuntimeSettings.from_env()
+        return MonthlyNodeRuntimeSettings.from_env()
     except RuntimeError as exc:
         raise AdmissionError("node_probe_configuration_missing") from exc
+
+
+def native_observation(node_id, request):
+    """Use only the operator's existing node endpoints and fixed module, never request-supplied paths."""
+    from ..dataset_release.monthly_subprocess import run_headless
+
+    settings = node_runtime_settings()
     module = "backend.services.quantevolver.task_runtime_probe"
     if node_id == LOCAL:
         if request["task_type"] in CUSTOM:
@@ -343,17 +348,20 @@ def registered_handler(task, health, paths, versions, manifest, native, obs):
 
 def launch_environment(task, node, options, paths):
     """Bind scheduler defaults to the observed worker. Never send the caller's environment."""
-    from ..dispatch_service import _default_rdagent_conda_path, _normalize_env_overrides
+    from ..dispatch_service import _apply_rdagent_conda_defaults, _custom_worker_env, _normalize_env_overrides
 
     if task not in COMMANDS and task not in CUSTOM:
         return {}, None
-    overrides = _normalize_env_overrides(options.get("custom_env"))
+    normalize = _custom_worker_env if task in CUSTOM else _normalize_env_overrides
+    overrides = normalize(options.get("custom_env"))
     launch = {"RDAGENT_STATE_ROOT": posixpath.dirname(paths["log_root"])}
-    search = overrides.get("PATH")
+    if "PATH" in overrides:
+        launch["PATH"] = overrides["PATH"]
     if task in COMMANDS:
-        default_path = _default_rdagent_conda_path(node)
-        if search is None:
-            search = launch["PATH"] = default_path
+        if "QLIB_WSL_CONDA_SH" in overrides:
+            launch["QLIB_WSL_CONDA_SH"] = overrides["QLIB_WSL_CONDA_SH"]
+        _apply_rdagent_conda_defaults(launch, node)
+    search = launch.get("PATH")
     if (any(overrides.get(key, value) != value for key, value in launch.items())
             or any(key in overrides for key in ("PYTHONHOME", "PYTHONPATH"))
             or (search is not None and any(not p.startswith("/") or "\x00" in p for p in search.split(":")))):

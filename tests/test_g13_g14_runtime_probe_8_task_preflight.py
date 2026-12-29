@@ -149,6 +149,7 @@ def protocol(tmp_path, monkeypatch):
             result["cli_path"] = "/home/test/miniconda3/envs/rdagent-gpu/bin/rdagent"
         return dict(result, **state.native)
 
+    state.transport = admission.native_observation
     monkeypatch.setattr(admission, "native_observation", native)
     return state
 
@@ -259,7 +260,7 @@ def test_launch_defaults_are_the_submitted_identity(protocol, monkeypatch, task)
         assert observed["runner_root"] == env["AISTOCK_REPO_ROOT"] == "/project"
         assert observed["interpreter"] == env["AISTOCK_SCHEDULER_PYTHON"] == "/env/bin/python"
     else:
-        assert observed["search_path"] == env["PATH"] == service._default_rdagent_conda_path(protocol.nodes[W])
+        assert observed["search_path"] == env["PATH"] == service._default_rdagent_conda_path("/home/test")
 
 
 def test_empty_path_directory_cannot_use_sibling_cli(protocol, monkeypatch):
@@ -275,6 +276,100 @@ def test_empty_path_directory_cannot_use_sibling_cli(protocol, monkeypatch):
     assert run("fin_quant", node_id=R, custom_env=env)["selected_node_id"] is None
     which.assert_called_once_with("rdagent", path="/empty-dir")
     assert "not-for-probe" not in str(protocol.probes)
+
+
+@pytest.fixture
+def mounted_wsl(protocol, storage, monkeypatch):
+    node = protocol.nodes[W]
+    node.pop("linux_home")
+    node.update(qlib_rdagent_root="/mnt/f/Dev/RD-Agent-main", workspace_base="/mnt/f/Dev/RD-Agent-main/workspace",
+                qlib_data_path="/mnt/wsl/data/day", qlib_minute_path="/mnt/wsl/data/minute",
+                factor_data_dir="/mnt/wsl/data/factors")
+    protocol.bin = "/home/worker-a/miniconda3/envs/rdagent-gpu/bin"
+    protocol.settings.wsl_python = protocol.bin + "/python"
+    native = admission.native_observation
+
+    def execute(command, *, input, **kwargs):
+        assert command[command.index("--") + 1] == protocol.settings.wsl_python
+        request = json.loads(input)
+        result = native(W, request)
+        # Map only the configured interpreter's bin directory to the fixture CLI.
+        # Exercise the real shebang, entry point and executable checks.
+        search = request["search_path"].split(":")
+        cli = probe.resolve_cli(storage[1]["search_path"]) if protocol.bin in search else None
+        result.update(handler_available=bool(cli), cli_path=protocol.bin + "/rdagent" if cli else None)
+        return SimpleNamespace(stdout=json.dumps(result).encode())
+
+    monkeypatch.setattr(monthly_subprocess, "run_headless", execute)
+    monkeypatch.setattr(admission, "native_observation", protocol.transport)
+    return protocol
+
+
+@pytest.mark.parametrize("task", probe.COMMANDS)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_mounted_wsl_launch_identity(mounted_wsl, monkeypatch, task, explicit):
+    state = mounted_wsl
+    env = {"API_TOKEN": "private-example"}
+    if explicit:
+        env["PATH"] = "/opt/other:" + state.bin + ":/usr/bin"
+    kwargs = dict(node_id=W, custom_env=env)
+    preview = run(task, **kwargs)
+    assert preview["selected_node_id"] == W and preview["candidates"][0]["readback_source"] == "result_directory"
+    insert = Mock(side_effect=RuntimeError("isolated insert"))
+    monkeypatch.setattr(dispatch._svc, "_insert_task", insert)
+    with pytest.raises(RuntimeError, match="isolated insert"):
+        asyncio.run(dispatch._svc.create_and_submit_task(dict(task_type=task, task_name="offline", **kwargs)))
+    submitted = insert.call_args.args[0]["env_overrides"]
+    first, second = state.probes
+    assert first == second and "private-example" not in str(first)
+    assert first["search_path"] == submitted["PATH"]
+    if explicit:
+        assert submitted["PATH"] == env["PATH"]
+    else:
+        assert submitted["PATH"].split(":")[0] == state.bin
+    assert submitted["QLIB_WSL_CONDA_SH"] == "/home/worker-a/miniconda3/etc/profile.d/conda.sh"
+    assert first["paths"]["log_root"] == submitted["RDAGENT_STATE_ROOT"] + "/log"
+
+
+def test_explicit_search_does_not_require_a_conda_home(mounted_wsl, monkeypatch):
+    mounted_wsl.bin = "/opt/worker/bin"
+    mounted_wsl.settings.wsl_python = mounted_wsl.bin + "/python"
+    kwargs = dict(node_id=W, custom_env={"PATH": mounted_wsl.bin})
+    assert run("fin_quant", **kwargs)["selected_node_id"] == W
+    insert = Mock(side_effect=RuntimeError("isolated insert"))
+    monkeypatch.setattr(dispatch._svc, "_insert_task", insert)
+    with pytest.raises(RuntimeError, match="isolated insert"):
+        asyncio.run(dispatch._svc.create_and_submit_task(dict(task_type="fin_quant", task_name="offline", **kwargs)))
+    env = insert.call_args.args[0]["env_overrides"]
+    assert env["PATH"] == mounted_wsl.bin and "QLIB_WSL_CONDA_SH" not in env
+
+
+@pytest.mark.parametrize("env", [{"PATH": ""}, {"PATH": "/empty"}, {"RDAGENT_STATE_ROOT": "/stale"}])
+def test_mounted_wsl_invalid_launch_before_insert(mounted_wsl, env):
+    kwargs = dict(node_id=W, custom_env=env)
+    result = run("fin_quant", **kwargs)
+    assert result["selected_node_id"] is None
+    assert codes(result["candidates"][0]) & {"worker_environment_mismatch", "handler_unavailable"}
+    with pytest.raises(admission.AdmissionError, match="no_verified_execution_node"):
+        asyncio.run(dispatch._svc.create_and_submit_task(dict(task_type="fin_quant", task_name="offline", **kwargs)))
+
+
+@pytest.mark.parametrize("task", probe.CUSTOM)
+@pytest.mark.parametrize("key", ["AISTOCK_CUSTOM_SCOPE", " AISTOCK_CUSTOM_SCOPE_ID ", "XDG_RUNTIME_DIR",
+                                 "DBUS_SESSION_BUS_ADDRESS"])
+def test_custom_scope_rejected_before_insert(protocol, task, key):
+    kwargs = dict(node_id=W, custom_env={key: "stale"})
+    if task == CORR:
+        _, options = cache(catalog(3))
+        kwargs.update(binding_digest=options["source_binding_digest"], cache_generation=options["cache_generation"])
+    result = run(task, **kwargs)
+    assert result["selected_node_id"] is None and "worker_environment_mismatch" in codes(result["candidates"][0])
+    request = dict(task_type=task, task_name="offline", **kwargs)
+    with pytest.raises(admission.AdmissionError, match="no_verified_execution_node"):
+        asyncio.run(dispatch._svc.create_and_submit_task(request))
+    with pytest.raises(admission.AdmissionError, match="worker_environment_mismatch"):
+        asyncio.run(dispatch._svc._create_custom_task(request, protocol.nodes[W]))
+    assert not protocol.probes
 
 
 @pytest.mark.parametrize("typed", [False, True])
@@ -436,6 +531,17 @@ def test_287_pinned_preflight_no_claim_no_submit(protocol, monkeypatch):
     protocol.native.update(handler_available=True)
     conflict.return_value = {"status": "busy"}
     assert "legacy_retry_conflict" in codes(run(FULL, payload=payload)["candidates"][0])
+    verify.reset_mock()
+    conflict.reset_mock()
+    stale = dict(payload=payload, custom_env={"AISTOCK_CUSTOM_SCOPE": "stale"})
+    rejected = run(FULL, **stale)
+    assert rejected["legacy_monthly"] and rejected["pinned"] and rejected["selected_node_id"] is None
+    assert {"worker_environment_mismatch", "legacy_retry_conflict"} <= codes(rejected["candidates"][0])
+    verify.assert_awaited_once()
+    conflict.assert_called_once()
+    conflict.return_value = None
+    with pytest.raises(admission.AdmissionError, match="no_verified_execution_node"):
+        asyncio.run(dispatch._svc.create_and_submit_task(dict(task_type=FULL, task_name="offline", **stale)))
     verify.side_effect = ValueError("missing native receipt")
     assert run(FULL, payload=payload)["selected_node_id"] is None
     assert payload == before and not list(protocol.cache.iterdir())

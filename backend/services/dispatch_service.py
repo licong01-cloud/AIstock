@@ -98,7 +98,18 @@ def _normalize_env_overrides(value: Any) -> Dict[str, str]:
     return env
 
 
-def _derive_linux_home_from_node(node: Dict[str, Any]) -> str:
+def _custom_worker_env(value: Any) -> Dict[str, str]:
+    """Only wsl_custom_compute.enter may establish the new worker's scope and session."""
+    from .quantevolver.task_admission import AdmissionError
+
+    env = _normalize_env_overrides(value)
+    if any(key.startswith("AISTOCK_CUSTOM_") or key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+           for key in env):
+        raise AdmissionError("worker_environment_mismatch")
+    return env
+
+
+def _derive_linux_home_from_node(node: Dict[str, Any]) -> str | None:
     """Infer the Linux home directory used by RD-Agent worker nodes."""
     for key in (
         "qlib_rdagent_root",
@@ -116,14 +127,10 @@ def _derive_linux_home_from_node(node: Dict[str, Any]) -> str:
     explicit_home = str(node.get("linux_home") or node.get("ssh_home") or "").strip()
     if explicit_home:
         return explicit_home.rstrip("/")
-    raise RuntimeError(
-        "compute node must provide a Linux home path or one of qlib_rdagent_root/"
-        "qlib_data_path/qlib_minute_path/workspace_base/factor_data_dir under /home/<user>"
-    )
+    return None
 
 
-def _default_rdagent_conda_path(node: Dict[str, Any]) -> str:
-    home = _derive_linux_home_from_node(node)
+def _default_rdagent_conda_path(home: str) -> str:
     return ":".join(
         [
             f"{home}/miniconda3/envs/{_REMOTE_CONDA_ENV}/bin",
@@ -137,6 +144,29 @@ def _default_rdagent_conda_path(node: Dict[str, Any]) -> str:
             "/bin",
         ]
     )
+
+
+def _apply_rdagent_conda_defaults(env: Dict[str, str], node: Dict[str, Any]) -> None:
+    if "PATH" in env and "QLIB_WSL_CONDA_SH" in env:
+        return
+    home = _derive_linux_home_from_node(node)
+    if not home:
+        from .quantevolver.task_admission import LOCAL, node_runtime_settings
+
+        # Mounted WSL data roots do not identify the Linux account. Only use
+        # the operator's probe interpreter, never a caller-supplied search path.
+        if node.get("node_id") == LOCAL:
+            prefix, marker, _ = node_runtime_settings().wsl_python.partition("/miniconda3/")
+            if marker and prefix.startswith("/"):
+                home = prefix
+    if home:
+        if "PATH" not in env:
+            env["PATH"] = _default_rdagent_conda_path(home)
+        env.setdefault("QLIB_WSL_CONDA_SH", f"{home}/miniconda3/etc/profile.d/conda.sh")
+    elif "PATH" not in env:
+        from .quantevolver.task_admission import AdmissionError
+
+        raise AdmissionError("worker_environment_mismatch")
 
 
 def _redact_env_for_log(env: Dict[str, Any]) -> Dict[str, Any]:
@@ -271,11 +301,9 @@ def build_rdagent_env_overrides(
 
     # Scheduler services are often launched without interactive shell startup files.
     # RD-Agent's QlibCondaEnv then cannot find `conda`/`python` unless PATH is explicit.
-    home = _derive_linux_home_from_node(node)
-    env.setdefault("PATH", _default_rdagent_conda_path(node))
+    _apply_rdagent_conda_defaults(env, node)
     env.setdefault("CONDA_DEFAULT_ENV", _REMOTE_CONDA_ENV)
     env.setdefault("QLIB_WSL_CONDA_ENV", _REMOTE_CONDA_ENV)
-    env.setdefault("QLIB_WSL_CONDA_SH", f"{home}/miniconda3/etc/profile.d/conda.sh")
     env.setdefault("QLIB_SCRIPTS_SUBDIR", "scripts")
 
     return env
@@ -1325,6 +1353,7 @@ class DispatchService:
         node: Dict[str, Any],
     ) -> Dict[str, Any]:
         task_type = data["task_type"]
+        env_overrides = _custom_worker_env(data.get("custom_env"))
         payload = data.get("payload") or {}
         if not isinstance(payload, dict):
             raise ValueError("custom task payload 必须为对象")
@@ -1432,7 +1461,6 @@ class DispatchService:
         }
         if frozen_dataset_binding is not None:
             config["dataset_binding"] = frozen_dataset_binding
-        env_overrides = _normalize_env_overrides(data.get("custom_env"))
         if frozen_dataset_binding is not None:
             dataset_env = frozen_dataset_environment(frozen_dataset_binding)
             _require_active_dispatch_payload(payload, dataset_env)

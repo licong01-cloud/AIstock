@@ -220,7 +220,8 @@
     "database_readback_ref": "not_required",
     "fresh_process_evidence": [
       "Fresh WSL rdagent-gpu Python 3.10.19 -I -B with network disabled compiled 21 and imported 19 modules from the isolated checkout. Standalone node1 probe smoke with simulated resources rejected WSL-only tasks. Windows direct GET parsed both live node identities and inventories. No service control, database writes or task creation.",
-      "R2: Offline WSL Python 3.10.19 -I -B compiled 22 files and imported 21 modules from the isolated checkout. Checked both RD-Agent Git releases (8/8 each), real CLI resolution and temporary scheduler ledgers as uid 1000. Windows-only monthly_worker_nodes transport imports monthly_runtime, whose datetime.UTC is unavailable on Python 3.10."
+      "R2: Offline WSL Python 3.10.19 -I -B compiled 22 files and imported 21 modules from the isolated checkout. Checked both RD-Agent Git releases (8/8 each), real CLI resolution and temporary scheduler ledgers as uid 1000. Windows-only monthly_worker_nodes transport imports monthly_runtime, whose datetime.UTC is unavailable on Python 3.10.",
+      "R1-02 microfix: WSL 3.10.19 -I -B compiled and imported 22/22 worktree modules. Offline controller replay against the WSL release verified 16/16 native probes and 8/8 launch envelopes intercepted before insert. No activation or live task."
     ],
     "health_ref": "http://127.0.0.1:8001/api/v1/health",
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
@@ -245,7 +246,8 @@
     "Eight typed dispatch branches, worker/storage/isolation failures, pinned retry and 606 factors with 3030 metric rows validated offline. Operational regression suite 531 passed, one platform skip.",
     "Additional static file scan: 14 passed, two existing failures at 22c3ffe6d (13 unchanged production files and missing MultiAlphaGroupEditor.tsx). No exemptions added.",
     "Live GET only. No SSH invocation on node1, deployment, runtime activation, business submission, retry, slot change, systemd change, production database or cache writes.",
-    "PR 7697 frozen R1-01..05: status and serving evidence, effective launch paths, scheduler UID and both ledgers, source-bound 287 identity, finite loop metrics. Isolated 15-file pytest matrix: 654 passed, one Linux-only timeout skipped on Windows. No online dispatch, activation, retry, slot or memory policy changes."
+    "PR 7697 frozen R1-01..05: status and serving evidence, effective launch paths, scheduler UID and both ledgers, source-bound 287 identity, finite loop metrics. Isolated 15-file pytest matrix: 654 passed, one Linux-only timeout skipped on Windows. No online dispatch, activation, retry, slot or memory policy changes.",
+    "R1-02 only: 15-file isolated pytest -p no:cacheprovider, 678 passed, 1 Windows platform skip. Four mounted WSL commands with default and explicit PATH, protected custom scope and 287 conflict checks passed. No DB writes, retry, release of slots or memory threshold changes."
   ],
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P0",
