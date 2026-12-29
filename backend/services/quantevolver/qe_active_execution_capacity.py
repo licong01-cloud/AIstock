@@ -1557,16 +1557,20 @@ class QEWorkspaceSubmissionCoordinator:
                 postprocess_descriptor=dict(payload.postprocess_descriptor) if payload.postprocess_descriptor else None,
             )
         except QEWorkspaceSubmissionRejected as exc:
+            if g12.target(source.node_id):
+                g12.check_protection({"reason_code": exc.reason_code, "detail": exc.context.get("response_detail")},
+                                     g12.ledger.view(limit=0)["identity"])
             g12.require(source.node_id)
             if exc.status_code < 500:
-                self._repository.transition_execution_reservation(
-                    spec.reservation_id,
-                    token=token,
-                    expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
-                    next_status="failed",
-                    remote_status=f"rejected_http_{exc.status_code}",
-                    release_reason_code=exc.reason_code,
-                )
+                with g12.ledger.fence(source.node_id):
+                    self._repository.transition_execution_reservation(
+                        spec.reservation_id,
+                        token=token,
+                        expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
+                        next_status="failed",
+                        remote_status=f"rejected_http_{exc.status_code}",
+                        release_reason_code=exc.reason_code,
+                    )
                 raise
             failure: Exception = exc
         except (QEWorkspaceSubmissionTransportError, QEWorkspaceSubmissionContractError) as exc:

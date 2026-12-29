@@ -504,7 +504,7 @@ class QEReconciliationCoordinator:
             from .qe_resource_phase_service import QEResourcePhaseService
 
             resource_service = QEResourcePhaseService()
-            self._resource_scanner = resource_service.reconcile_terminal_sessions
+            self._resource_scanner = resource_service.reconcile_automatic_terminal_sessions
         self._initialized = True
 
     async def run(self, stop_event: asyncio.Event) -> None:

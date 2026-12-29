@@ -3452,9 +3452,22 @@ class AutoEvolutionScheduler:
                     """, (_QE_RETRY_SUBMISSION_KEY,))
                     pending_custom_evo_capacity_loops = cur.fetchall()
 
+            from .qe_workspace_client import require_qe_admission
+
+            async def unavailable(row):
+                node_id = row.get("node_id") or g12.NODE
+                try:
+                    await require_qe_admission(node_id)
+                    if not row.get("task_id") or not row.get("node_id"):
+                        raise g12.Held("MISSING_EVOLUTION_MAPPING")
+                    return False
+                except g12.Held as exc:
+                    logger.warning("QE evolution UNKNOWN task=%s reason=%s", row.get("task_id"), exc.reason)
+                    return True
+
             # F4: 处理 processing 超时
             for row in stuck_processing:
-                if g12.blocked(row.get("node_id") or g12.NODE):
+                if await unavailable(row):
                     continue
                 logger.error(f"Loop {row['loop_id']} stuck in processing for >30min, marking as failed")
                 try:
@@ -3467,7 +3480,7 @@ class AutoEvolutionScheduler:
 
             # F5: 处理僵尸 task — 尝试提交下一轮
             for row in zombie_tasks:
-                if g12.blocked(row.get("node_id") or g12.NODE):
+                if await unavailable(row):
                     continue
                 task_id = str(row["task_id"])
                 if self._schedule_zombie_recovery(task_id):
@@ -3483,7 +3496,7 @@ class AutoEvolutionScheduler:
 
             self._ensure_retry_resume_state()
             for row in pending_retry_loops:
-                if g12.blocked(row.get("node_id") or g12.NODE):
+                if await unavailable(row):
                     continue
                 loop_db_id = str(row["loop_id"])
                 active = self._retry_resume_tasks.get(loop_db_id)
@@ -3498,7 +3511,7 @@ class AutoEvolutionScheduler:
                 self._track_retry_resume_task(loop_db_id, task)
 
             for row in pending_custom_evo_capacity_loops:
-                if g12.blocked(row.get("node_id") or g12.NODE):
+                if await unavailable(row):
                     continue
                 loop_db_id = str(row["loop_id"])
                 if self._schedule_custom_evo_capacity_recovery(
@@ -3516,7 +3529,7 @@ class AutoEvolutionScheduler:
 
             # 原有逻辑：检查 running 的 loop 在 RDAgent 侧的状态
             for loop_row in running_loops:
-                if g12.blocked(loop_row.get("node_id") or g12.NODE):
+                if await unavailable(loop_row):
                     continue
                 task_id = loop_row['task_id']
                 loop_index = loop_row['loop_index']

@@ -410,7 +410,7 @@ class QELongTrendEvaluationControlRepository:
             conn.commit()
         return dict(recovered)
 
-    def list_nonterminal(self, *, limit: int = 100) -> list[dict[str, Any]]:
+    def list_nonterminal(self, *, limit: int = 100, after=None) -> list[dict[str, Any]]:
         bounded = max(1, min(int(limit), 500))
         self.ensure_schema_ready()
         with self._connection() as conn:
@@ -420,15 +420,16 @@ class QELongTrendEvaluationControlRepository:
                     SELECT * FROM {TABLE_NAME}
                     WHERE status <> ALL(%s)
                       AND (owner_id IS NULL OR lease_expires_at < clock_timestamp())
+                      {"AND (updated_at, evaluation_id) > (%s, %s)" if after else ""}
                     ORDER BY updated_at, evaluation_id
                     LIMIT %s
                     """,
-                    (list(TERMINAL_STATUSES), bounded),
+                    (list(TERMINAL_STATUSES), *(after or ()), bounded),
                 )
                 rows = cur.fetchall()
         return [dict(row) for row in rows]
 
-    def bind_archive_run(self, *, evaluation_id: str, run_id: str) -> dict[str, Any]:
+    def bind_archive_run(self, *, evaluation_id: str, run_id: str, expected=None) -> dict[str, Any]:
         """Bind the completion-time archive run exactly once after normal registration."""
 
         with self._connection(transactional=True) as conn:
@@ -437,6 +438,8 @@ class QELongTrendEvaluationControlRepository:
                 row = cur.fetchone()
                 if row is None:
                     raise QELongTrendControlRepositoryError(f"evaluation control row does not exist: {evaluation_id}")
+                if expected is not None:
+                    validate_observation(expected, row)
                 if row.get("run_id"):
                     if str(row["run_id"]) != str(run_id):
                         raise QELongTrendControlRepositoryError("evaluation is already bound to a different archive run")
@@ -476,10 +479,12 @@ class QELongTrendEvaluationControlRepository:
             conn.commit()
         return dict(bound)
 
-    def bind_available_archive_run(self, evaluation_id: str) -> dict[str, Any]:
+    def bind_available_archive_run(self, evaluation_id: str, *, expected=None) -> dict[str, Any]:
         row = self.get(evaluation_id)
         if row is None:
             raise QELongTrendControlRepositoryError(f"evaluation control row does not exist: {evaluation_id}")
+        if expected is not None:
+            validate_observation(expected, row)
         if row.get("run_id"):
             return row
         with self._connection() as conn:
@@ -503,7 +508,7 @@ class QELongTrendEvaluationControlRepository:
             raise QELongTrendControlRepositoryError(
                 f"multiple QE archive runs match one F-014 task/Loop parent: {matches}"
             )
-        return self.bind_archive_run(evaluation_id=evaluation_id, run_id=matches[0])
+        return self.bind_archive_run(evaluation_id=evaluation_id, run_id=matches[0], expected=expected)
 
     def claim_next(
         self,
@@ -597,6 +602,7 @@ class QELongTrendEvaluationControlRepository:
         owner_id: str,
         lease_seconds: int = MAX_RESTART_SAFE_LEASE_SECONDS,
         expected_row_version: int | None = None,
+        expected=None,
     ) -> dict[str, Any] | None:
         if (
             not str(owner_id or "").strip()
@@ -609,11 +615,14 @@ class QELongTrendEvaluationControlRepository:
         with self._connection(transactional=True) as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 if expected_row_version is not None:
+                    projection = "*" if expected is not None else "row_version"
                     cur.execute(
-                        f"SELECT row_version FROM {TABLE_NAME} WHERE evaluation_id = %s FOR UPDATE",
+                        f"SELECT {projection} FROM {TABLE_NAME} WHERE evaluation_id = %s FOR UPDATE",
                         (evaluation_id,),
                     )
                     observed = cur.fetchone()
+                    if expected is not None:
+                        validate_observation(expected, observed)
                     if (
                         observed is None
                         or int(observed.get("row_version") or 0)
@@ -733,3 +742,17 @@ class QELongTrendEvaluationControlRepository:
             raise QELongTrendControlRepositoryError(
                 f"evaluation identity already exists with different immutable content: {mismatches}"
             )
+
+
+def validate_observation(expected, actual, *, increment=0, allow_submitting=False):
+    """Do not transfer a caller's authorization to a newer observation or another intent."""
+    from backend.infra import g12_recovery as g12
+
+    if not allow_submitting and actual and not actual.get("job_id") and actual.get("status") in {"submitting", "remote_state_unknown"}:
+        g12.hold("LONG_TREND_UNCONFIRMED")
+    if (not actual or expected.get("row_version") is None
+            or int(actual.get("row_version") or 0) != int(expected["row_version"]) + increment
+            or any(expected.get(k) != actual.get(k) for k in
+                   ("evaluation_id", "node_id", "parent_task_id", "parent_loop_index", "job_id",
+                    "status", "request_sha", "resource_session_id", "request_json"))):
+        raise g12.Held("STALE_LONG_TREND_OBSERVATION")

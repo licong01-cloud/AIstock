@@ -274,6 +274,8 @@ async def get_task(task_id: str):
 async def pause_task(task_id: str):
     try:
         return await _svc.pause_task(task_id)
+    except recovery.Held as exc:
+        raise HTTPException(409, exc.detail) from exc
     except ValueError as e:
         raise HTTPException(400, str(e))
     except RuntimeError as e:
@@ -284,6 +286,8 @@ async def pause_task(task_id: str):
 async def resume_task(task_id: str):
     try:
         return await _svc.resume_task(task_id)
+    except recovery.Held as exc:
+        raise HTTPException(409, exc.detail) from exc
     except ValueError as e:
         raise HTTPException(400, str(e))
     except RuntimeError as e:
@@ -294,6 +298,8 @@ async def resume_task(task_id: str):
 async def cancel_task(task_id: str):
     try:
         return await _svc.cancel_task(task_id)
+    except recovery.Held as exc:
+        raise HTTPException(409, exc.detail) from exc
     except ValueError as e:
         raise HTTPException(400, str(e))
     except RuntimeError as e:
@@ -304,6 +310,8 @@ async def cancel_task(task_id: str):
 async def delete_task(task_id: str):
     try:
         return await _svc.delete_task(task_id)
+    except recovery.Held as exc:
+        raise HTTPException(409, exc.detail) from exc
     except ValueError as e:
         raise HTTPException(404, str(e))
 
@@ -312,6 +320,8 @@ async def delete_task(task_id: str):
 async def get_task_results(task_id: str):
     try:
         return await _svc.get_task_results(task_id)
+    except recovery.Held as exc:
+        raise HTTPException(409, exc.detail) from exc
     except ValueError as e:
         raise HTTPException(404, str(e))
 

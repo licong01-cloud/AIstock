@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
 import aiofiles
-import httpx
 
 from psycopg2.extras import RealDictCursor
 
@@ -47,7 +46,6 @@ from .dataset_release.active_task_binding import (
 logger = logging.getLogger("aistock.dispatch_service")
 
 # 日志存储根目录
-_OBSERVER_STARTED = datetime.now(timezone.utc)
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DISPATCH_LOGS_DIR = _PROJECT_ROOT / "dispatch_logs"
 
@@ -652,6 +650,10 @@ class DispatchService:
         node = self.get_node(node_id)
         if not node:
             raise ValueError(f"节点不存在: {node_id}")
+        if recovery.target(node_id, node["api_base_url"]):
+            snapshot = await asyncio.to_thread(self.load_observer_snapshot)
+            if self._check_unconfirmed(snapshot):
+                raise recovery.Held("DISPATCH_UNCONFIRMED")
         client = ComputeNodeClient(node["api_base_url"])
         result = await client.probe_health(node_id=node_id)
         if recovery.target(node_id, node["api_base_url"]) and result["admission_held"]:
@@ -676,7 +678,12 @@ class DispatchService:
         node = self.get_node(node_id)
         if not node:
             raise ValueError(f"节点不存在: {node_id}")
-        return ComputeNodeClient(node["api_base_url"])
+        if recovery.target(node_id, node["api_base_url"]) and (
+                node.get("status") == "offline" or node.get("admission_held")):
+            recovery.hold("NODE_OFFLINE")
+        client = ComputeNodeClient(node["api_base_url"])
+        client.node_id = node_id
+        return client
 
     def load_observer_snapshot(self) -> Dict[str, List[Dict[str, Any]]]:
         """Read nodes and active tasks with one aggregate PostgreSQL statement."""
@@ -720,16 +727,34 @@ class DispatchService:
                         )
                         FROM infra.dispatch_tasks AS task
                         WHERE task.status IN ('running', 'queued', 'paused')
-                           OR (task.node_id = %s AND task.status = 'pending'
-                               AND task.created_at < %s AND task.remote_task_id IS NULL
+                           OR (task.status = 'pending' AND NULLIF(BTRIM(task.remote_task_id), '') IS NULL
                                AND task.task_type <> 'qe_evolution')
                       ), '[]'::jsonb) AS tasks
-                """, (recovery.NODE, _OBSERVER_STARTED))
+                """)
                 row = dict(cur.fetchone() or {})
         return {
             "nodes": [dict(item) for item in (row.get("nodes") or [])],
             "tasks": [dict(item) for item in (row.get("tasks") or [])],
         }
+
+    @staticmethod
+    def _check_unconfirmed(snapshot, *, admitting=False):
+        urls = {n["node_id"]: n.get("api_base_url") for n in snapshot["nodes"]}
+        for task in snapshot["tasks"]:
+            node = task.get("node_id")
+            if (recovery.target(node, urls.get(node)) and task.get("task_type") != "qe_evolution"
+                    and task.get("status") in {"pending", "running", "queued", "paused"}
+                    and not str(task.get("remote_task_id") or "").strip()):
+                if not admitting and task["status"] == "pending":
+                    try:
+                        with recovery.ledger.dispatch_slot():
+                            pass
+                    except recovery.Held:
+                        # The submitter still owns the pending row. Skip the entire local cycle.
+                        return True
+                recovery.ledger.observe(reason="MISSING_REMOTE_ID")
+                return True
+        return False
 
     async def observe_node_health(
         self,
@@ -843,7 +868,7 @@ class DispatchService:
         monthly = (data["task_type"] == "official_factor_full_compute"
                    and bool(config.get("payload", {}).get("monthly_binding")))
         transaction = {"autocommit": False, "manage_transaction": True} if monthly or data.get("_insert_metrics_job") else {}
-        with recovery.ledger.fence(data["node_id"]), get_conn(**transaction) as conn:
+        with recovery.ledger.fence(data["node_id"], data.get("_node_url")), get_conn(**transaction) as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 if monthly:
                     if conn.autocommit:
@@ -874,7 +899,7 @@ class DispatchService:
                     ),
                 )
                 row = dict(cur.fetchone())
-        self.publish_task_observation(row)
+        self.publish_task_observation(dict(row, _node_url=data.get("_node_url")))
         return row
 
     def _update_task_fields(self, task_id: str, *, _submitted=None, **fields: Any) -> None:
@@ -890,6 +915,7 @@ class DispatchService:
                 vals.append(v)
         vals.append(task_id)
         predicate = ""
+        pointer_conflict = False
         transaction = {}
         if _submitted:
             task, node = _submitted
@@ -917,10 +943,21 @@ class DispatchService:
                            AND current_task_id IS NOT DISTINCT FROM %s AND api_base_url = %s""",
                         (task_id, node["node_id"], node.get("current_task_id"), node["api_base_url"]),
                     )
+                    pointer_conflict = cur.rowcount != 1
+        if pointer_conflict:
+            # The accepted remote ID has committed. Never discard it or start a second collector.
+            task.update(dict(row))
+            reason = recovery.ledger.observe(reason="SUBMISSION_POINTER_CONFLICT")
+            conflict = recovery.Held(reason or "SUBMISSION_POINTER_CONFLICT")
+            conflict.detail.update(task_id=task_id, remote_task_id=task["remote_task_id"], pointer_bound=False)
+            raise conflict
         if row:
             if _submitted and predicate:
                 task.update(dict(row))
-            self.publish_task_observation(dict(row))
+            observation = dict(row)
+            if _submitted and predicate:
+                observation["_node_url"] = node["api_base_url"]
+            self.publish_task_observation(observation)
 
     def _update_observed_task_fields(
         self,
@@ -945,6 +982,12 @@ class DispatchService:
         expected_remote_task_id = task.get("remote_task_id")
         protected = recovery.target(task.get("node_id"), task.get("_node_url"))
         version_clause = "AND node_id = %s AND updated_at IS NOT DISTINCT FROM %s" if protected else ""
+        if protected:
+            version_clause += """ AND EXISTS (SELECT 1 FROM infra.compute_nodes
+                WHERE node_id = %s AND api_base_url = %s"""
+            if task.get("_control"):
+                version_clause += " AND current_task_id = %s"
+            version_clause += " FOR UPDATE)"
         # The compact observation snapshot intentionally omits the payload.
         # Fence a structured exit against its worker key at the existing CAS write.
         exit_worker = task.get("_exit_worker_task_id")
@@ -954,7 +997,8 @@ class DispatchService:
             task_id,
             expected_status,
             expected_remote_task_id,
-            *([task["node_id"], task["updated_at"]] if protected else []),
+            *([task["node_id"], task["updated_at"], task["node_id"], task["_node_url"]] if protected else []),
+            *([task_id] if protected and task.get("_control") else []),
             *([str(exit_worker)] if exit_worker is not None else []),
             *difference_values,
         ]
@@ -982,10 +1026,15 @@ class DispatchService:
                            WHERE node_id = %s AND current_task_id = %s AND api_base_url = %s""",
                         (task["node_id"], task_id, task["_node_url"]),
                     )
+                    if task.get("_control") and cur.rowcount != 1:
+                        recovery.hold("CONTROL_POINTER_CONFLICT")
+                if row and protected and task.get("_control"):
+                    cur.execute("INSERT INTO infra.dispatch_task_events (task_id, event_type) VALUES (%s, %s)",
+                                (task_id, task["_control"]))
         if not row:
             return None
         result = dict(row)
-        self.publish_task_observation(result)
+        self.publish_task_observation(dict(result, _node_url=task["_node_url"]) if protected else result)
         return result
 
     def _add_event(self, task_id: str, event_type: str, event_data: Any = None) -> None:
@@ -1089,7 +1138,6 @@ class DispatchService:
 
     async def create_and_submit_task(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """创建调度任务并提交到目标节点。"""
-        task_type = data["task_type"]
         node_id = data["node_id"]
 
         # 验证节点存在
@@ -1100,8 +1148,20 @@ class DispatchService:
         if recovery.target(node_id, node["api_base_url"]):
             if node.get("status") == "offline" or node.get("admission_held"):
                 recovery.hold("NODE_OFFLINE")
-            await ComputeNodeClient(node["api_base_url"]).require_admission(node_id)
+            recovery.require(node_id, node["api_base_url"])
+            with recovery.ledger.dispatch_slot():
+                snapshot = await asyncio.to_thread(self.load_observer_snapshot)
+                if self._check_unconfirmed(snapshot, admitting=True):
+                    raise recovery.Held("MISSING_REMOTE_ID")
+                if not any(n["node_id"] == node_id and n.get("api_base_url") == node["api_base_url"]
+                           for n in snapshot["nodes"]):
+                    raise recovery.Held("NODE_BINDING_CHANGED")
+                await ComputeNodeClient(node["api_base_url"]).require_admission(node_id)
+                return await self._submit_to_node(data, node)
+        return await self._submit_to_node(data, node)
 
+    async def _submit_to_node(self, data, node):
+        task_type = data["task_type"]
         # QE 演进走单独路径
         if task_type == "qe_evolution":
             return await self._create_qe_task(data, node)
@@ -1168,6 +1228,7 @@ class DispatchService:
                 "task_name": data["task_name"],
                 "task_type": task_type,
                 "node_id": node["node_id"],
+                "_node_url": node["api_base_url"],
                 "config": config,
                 "env_overrides": env_overrides,
                 "total_loops": config["evolving_n"],
@@ -1226,6 +1287,8 @@ class DispatchService:
         except asyncio.CancelledError:
             if recovery.target(node["node_id"], node["api_base_url"]):
                 recovery.ledger.observe(reason="SUBMISSION_UNCONFIRMED")
+            raise
+        except recovery.Held:
             raise
         except Exception as e:
             if recovery.target(node["node_id"], node["api_base_url"]):
@@ -1323,6 +1386,7 @@ class DispatchService:
                 "task_name": data["task_name"],
                 "task_type": task_type,
                 "node_id": node["node_id"],
+                "_node_url": node["api_base_url"],
                 "config": config,
                 "retry_source": original,
                 "verified_ancestors": verified_ancestors,
@@ -1370,6 +1434,8 @@ class DispatchService:
             if recovery.target(node["node_id"], node["api_base_url"]):
                 recovery.ledger.observe(reason="SUBMISSION_UNCONFIRMED")
             raise
+        except recovery.Held:
+            raise
         except Exception as e:
             if recovery.target(node["node_id"], node["api_base_url"]):
                 logger.warning("G12 UNKNOWN submission task=%s error_type=%s", task_id, type(e).__name__)
@@ -1406,6 +1472,7 @@ class DispatchService:
                 "task_name": data["task_name"],
                 "task_type": "qe_evolution",
                 "node_id": node["node_id"],
+                "_node_url": node["api_base_url"],
                 "config": config,
                 "env_overrides": data.get("custom_env", {}),
                 "total_loops": config["max_loops"],
@@ -1459,116 +1526,119 @@ class DispatchService:
     # ── 任务控制 ──
 
     async def pause_task(self, task_id: str) -> Dict[str, Any]:
-        task = self.get_task(task_id)
-        if not task:
-            raise ValueError(f"任务不存在: {task_id}")
-        if task["status"] != "running":
-            raise ValueError(f"只能暂停运行中的任务，当前状态: {task['status']}")
-        if not task.get("remote_task_id"):
-            raise ValueError(f"任务无远程关联，无法暂停: {task_id}")
-
-        client = self.get_node_client(task["node_id"])
-        await client.require_admission(task["node_id"])
-        resp = await client.pause_task(task["remote_task_id"])
-        await client.require_admission(task["node_id"])
-        if resp.get("error"):
-            raise RuntimeError(f"节点暂停失败: {resp['error']}")
-        self._update_task_fields(task_id, status="paused")
-        self._add_event(task_id, "paused")
-        return {"task_id": task_id, "status": "paused"}
+        return await self._control_task(task_id, "pause", ("running",), "paused", "paused")
 
     async def resume_task(self, task_id: str) -> Dict[str, Any]:
-        task = self.get_task(task_id)
-        if not task:
-            raise ValueError(f"任务不存在: {task_id}")
-        if task["status"] != "paused":
-            raise ValueError(f"只能恢复暂停的任务，当前状态: {task['status']}")
-        if not task.get("remote_task_id"):
-            raise ValueError(f"任务无远程关联，无法恢复: {task_id}")
-
-        client = self.get_node_client(task["node_id"])
-        await client.require_admission(task["node_id"])
-        resp = await client.resume_task(task["remote_task_id"])
-        await client.require_admission(task["node_id"])
-        if resp.get("error"):
-            raise RuntimeError(f"节点恢复失败: {resp['error']}")
-        self._update_task_fields(task_id, status="running")
-        self._add_event(task_id, "resumed")
-        return {"task_id": task_id, "status": "running"}
+        return await self._control_task(task_id, "resume", ("paused",), "resumed", "running")
 
     async def cancel_task(self, task_id: str) -> Dict[str, Any]:
+        return await self._control_task(task_id, "cancel", ("running", "paused", "queued"), "canceled", "canceled")
+
+    async def _control_task(self, task_id, command, allowed, action, status):
         task = self.get_task(task_id)
-        if not task:
-            raise ValueError(f"任务不存在: {task_id}")
-        if task["status"] not in ("running", "paused", "queued"):
-            raise ValueError(f"无法取消状态为 {task['status']} 的任务")
-
-        recovery.require(task.get("node_id"))
-        if recovery.target(task.get("node_id")) and not task.get("remote_task_id"):
+        if not task or task["status"] not in allowed:
+            raise ValueError(f"任务不存在或状态不允许 {command}: {task_id}")
+        node_id = task["node_id"]
+        client = self.get_node_client(node_id)
+        url = client.base_url
+        protected = recovery.target(node_id, url)
+        remote = task.get("remote_task_id")
+        if not remote and protected:
             recovery.hold("MISSING_REMOTE_ID")
-        if task.get("remote_task_id"):
-            client = self.get_node_client(task["node_id"])
-            await client.require_admission(task["node_id"])
-            resp = await client.cancel_task(task["remote_task_id"])
-            await client.require_admission(task["node_id"])
-            if resp.get("error"):
-                raise RuntimeError(f"节点取消失败: {resp['error']}")
-        self._update_task_fields(
-            task_id,
-            status="canceled",
-            finished_at=datetime.now(timezone.utc).isoformat(),
-        )
-        self._add_event(task_id, "canceled")
-        # 清空节点当前任务
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE infra.compute_nodes SET current_task_id = NULL WHERE current_task_id = %s",
-                    (task_id,),
-                )
-        return {"task_id": task_id, "status": "canceled"}
-
-    # ── 任务删除（含清理） ──
+        if not remote and command != "cancel":
+            raise ValueError(f"任务无远程关联: {task_id}")
+        if remote:
+            await client.require_admission(node_id)
+            try:
+                reply = await getattr(client, command + "_task")(remote)
+                await client.require_admission(node_id)
+                if protected:
+                    recovery.check_response(reply, remote_id=remote, identity=recovery.ledger.view(limit=0)["identity"])
+                    if reply.get("ok") is not True or not reply.get("task_id") or reply.get("action") != action:
+                        recovery.hold("CONTROL_CONFLICT")
+            except Exception:
+                if protected:
+                    recovery.hold("CONTROL_UNCONFIRMED")
+                raise
+            if reply.get("error"):
+                raise RuntimeError(f"节点 {command} 失败: {reply['error']}")
+        fields = {"status": status}
+        if command == "cancel":
+            fields["finished_at"] = datetime.now(timezone.utc).isoformat()
+        if protected:
+            with recovery.ledger.fence(node_id, url):
+                row = self._update_observed_task_fields(dict(task, _node_url=url, _control=action), **fields)
+                if not row:
+                    recovery.hold("STALE_CONTROL")
+        else:
+            self._update_task_fields(task_id, **fields)
+            self._add_event(task_id, action)
+            if command == "cancel":
+                with get_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("UPDATE infra.compute_nodes SET current_task_id = NULL WHERE current_task_id = %s",
+                                    (task_id,))
+        return {"task_id": task_id, "status": status}
 
     async def delete_task(self, task_id: str) -> Dict[str, Any]:
-        """删除任务记录 + 本地日志 + 所有节点的 workspace。"""
         task = self.get_task(task_id)
         if not task:
             raise ValueError(f"任务不存在: {task_id}")
-
-        recovery.require(task.get("node_id"))
-        # 如果仍在运行，先取消
+        node_id = task.get("node_id")
+        node = self.get_node(node_id) if node_id else None
+        url = (node or {}).get("api_base_url")
+        protected = recovery.target(node_id, url)
+        if node_id and not url:
+            raise recovery.Held("MISSING_NODE_BINDING")
+        if protected:
+            if node.get("status") == "offline" or node.get("admission_held"):
+                recovery.hold("NODE_OFFLINE")
+            await ComputeNodeClient(url).require_admission(node_id)
         if task["status"] in ("running", "paused", "queued"):
             try:
                 await self.cancel_task(task_id)
-            except Exception as e:
-                if recovery.target(task.get("node_id")):
+            except Exception as exc:
+                if protected or isinstance(exc, recovery.Held):
                     raise
-                logger.warning("取消任务失败 (task=%s): %s", task_id, e)
-
-        # 1. 删除本地日志
-        log_dir = DISPATCH_LOGS_DIR / task_id
-        if log_dir.exists():
-            shutil.rmtree(log_dir, ignore_errors=True)
-            logger.info("已删除日志目录: %s", log_dir)
-
-        # 2. 删除任务所在节点的 workspace（仅当有 remote_task_id 时）
+                logger.warning("取消任务失败 (task=%s): %s", task_id, exc)
+            if protected:
+                current = self.get_task(task_id)
+                if (not current or current["status"] != "canceled" or current["node_id"] != node_id
+                        or current["remote_task_id"] != task["remote_task_id"]):
+                    raise recovery.Held("STALE_DELETE")
+                task = current
         remote_id = task.get("remote_task_id")
-        if remote_id and task.get("node_id"):
-            node = self.get_node(task["node_id"])
-            if node and node["status"] != "offline":
-                try:
-                    client = ComputeNodeClient(node["api_base_url"])
-                    await client.delete_workspace(remote_id)
-                except Exception as e:
-                    logger.warning("删除 workspace 失败 (node=%s): %s", node["node_id"], e)
-
-        # 3. 删除 DB 记录（events 级联删除）
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("DELETE FROM infra.dispatch_tasks WHERE task_id = %s", (task_id,))
-        self.forget_task_observation(task_id)
-
+        if remote_id and node and node["status"] != "offline":
+            try:
+                recovery.require(node_id, url)
+                client = ComputeNodeClient(url)
+                client.node_id = node_id
+                if not await client.delete_workspace(remote_id) and protected:
+                    recovery.hold("DELETE_UNCONFIRMED")
+            except Exception as exc:
+                if protected or isinstance(exc, recovery.Held):
+                    raise
+                logger.warning("删除 workspace 失败 (node=%s): %s", node_id, exc)
+        if protected:
+            await ComputeNodeClient(url).require_admission(node_id)
+        with recovery.ledger.fence(node_id, url):
+            with get_conn() as conn:
+                with conn.cursor() as cur:
+                    if protected:
+                        cur.execute("""DELETE FROM infra.dispatch_tasks WHERE task_id = %s AND node_id = %s
+                                       AND remote_task_id IS NOT DISTINCT FROM %s AND status = %s
+                                       AND updated_at = %s AND EXISTS (SELECT 1 FROM infra.compute_nodes
+                                           WHERE node_id = %s AND api_base_url = %s)""",
+                                    (task_id, node_id, remote_id, task["status"], task["updated_at"], node_id, url))
+                        if cur.rowcount != 1:
+                            raise recovery.Held("STALE_DELETE")
+                    else:
+                        cur.execute("DELETE FROM infra.dispatch_tasks WHERE task_id = %s", (task_id,))
+            self.forget_task_observation(task_id)
+            recovery.require(node_id, url)
+            log_dir = DISPATCH_LOGS_DIR / task_id
+            if log_dir.exists():
+                shutil.rmtree(log_dir, ignore_errors=not protected)
         return {"task_id": task_id, "deleted": True}
 
     async def batch_delete_tasks(self, task_ids: List[str]) -> Dict[str, Any]:
@@ -1625,16 +1695,23 @@ class DispatchService:
             raise ValueError(f"任务不存在: {task_id}")
 
         node_results: List[Dict[str, Any]] = []
+        node_url = None
         if task.get("remote_task_id") and task.get("node_id"):
             try:
                 client = self.get_node_client(task["node_id"])
+                node_url = client.base_url
                 await client.require_admission(task["node_id"])
-                async with httpx.AsyncClient(timeout=30.0, proxy=None, trust_env=False) as c:
-                    resp = await c.get(f"{client.base_url}/scheduler/tasks/{task['remote_task_id']}/results")
-                    if resp.status_code < 400:
-                        node_results = resp.json().get("items", [])
+                body = await client.get_scheduler_results(task["remote_task_id"])
                 await client.require_admission(task["node_id"])
+                if recovery.target(task["node_id"], node_url):
+                    node_results = recovery.check_results(body, task)
+                else:
+                    node_results = body.get("items", [])
+            except recovery.Held:
+                raise
             except Exception as e:
+                if recovery.target(task["node_id"], node_url):
+                    recovery.hold("RESULT_UNAVAILABLE")
                 logger.warning("读取节点任务结果失败 (task=%s): %s", task_id, e)
 
         latest_result = node_results[-1] if node_results else None
@@ -1648,6 +1725,10 @@ class DispatchService:
             "sota_factors": task.get("sota_factors", 0),
             "sota_models": task.get("sota_models", 0),
             "node_results": node_results,
+            "node_id": task.get("node_id"),
+            "remote_task_id": task.get("remote_task_id"),
+            "updated_at": task.get("updated_at"),
+            "_node_url": node_url,
             "latest_result": latest_result,
         }
 
@@ -1706,6 +1787,10 @@ class DispatchService:
         try:
             scheduler_resp = await client.get_scheduler_task(str(task["remote_task_id"]))
             scheduler_task = scheduler_resp.get("task") or scheduler_resp
+            if recovery.target(task.get("node_id"), task.get("_node_url")):
+                for part in (scheduler_resp, scheduler_task):
+                    recovery.check_response(part, remote_id=task["remote_task_id"],
+                                            identity=recovery.ledger.view(limit=0)["identity"])
             if isinstance(scheduler_task, dict):
                 meta["rdagent_log_dir"] = scheduler_task.get("rdagent_log_dir")
                 meta["scheduler_status"] = scheduler_task.get("status")
@@ -1723,6 +1808,9 @@ class DispatchService:
         try:
             loops_resp = await client.get_rdagent_loops(str(log_dir))
             loops = loops_resp.get("loops") or []
+            if recovery.target(task.get("node_id"), task.get("_node_url")):
+                for part in (loops_resp, *loops):
+                    recovery.check_response(part, identity=recovery.ledger.view(limit=0)["identity"])
         except Exception as exc:
             if recovery.target(task.get("node_id"), task.get("_node_url")):
                 recovery.hold("VALIDATION_UNAVAILABLE")
@@ -1756,11 +1844,7 @@ class DispatchService:
             str(node["node_id"]): node for node in (observer_snapshot.get("nodes") or []) if node.get("node_id")
         }
         synced = 0
-        # Check the entire snapshot before the first progress GET (which can write on legacy 9000).
-        if any(recovery.target(t.get("node_id")) and t.get("status") in {"pending", "running", "queued", "paused"}
-               and t.get("task_type") != "qe_evolution" and not str(t.get("remote_task_id") or "").strip()
-               for t in tasks):
-            recovery.ledger.observe(reason="MISSING_REMOTE_ID")
+        skip_local = self._check_unconfirmed(observer_snapshot)
         for task in tasks:
             node = node_by_id.get(str(task.get("node_id")))
             url = (node or {}).get("api_base_url")
@@ -1770,7 +1854,7 @@ class DispatchService:
             if not str(task.get("remote_task_id") or "").strip() or not task.get("node_id"):
                 continue
             if protected:
-                if recovery.blocked(task["node_id"], url):
+                if skip_local or recovery.blocked(task["node_id"], url):
                     continue
                 if not node or not task.get("updated_at") or node.get("admission_held"):
                     recovery.ledger.observe(reason="INCOMPLETE_SNAPSHOT")
@@ -1783,7 +1867,7 @@ class DispatchService:
                     raise RuntimeError(f"dispatch node missing from observer snapshot: {task['node_id']}")
                 client = ComputeNodeClient(str(node["api_base_url"]))
                 if protected:
-                    await client.require_admission(task["node_id"])
+                    client.node_id = task["node_id"]
                 started = time.monotonic()
                 progress = await client.get_task_progress(task["remote_task_id"])
                 if protected:
@@ -1813,7 +1897,11 @@ class DispatchService:
 
                         try:
                             results = await client.get_scheduler_results(task["remote_task_id"])
+                            if protected:
+                                recovery.check_results(results, task)
                         except Exception as error:
+                            if protected:
+                                recovery.hold("RESULT_UNAVAILABLE")
                             # Progress is authoritative for reachability. An optional
                             # result probe must never consume the sync failure budget.
                             logger.warning("custom result read failed for %s: %s", task["task_id"], type(error).__name__)
@@ -1822,6 +1910,8 @@ class DispatchService:
                         if isinstance(config, str):
                             config = json.loads(config)
                         worker = task.get("worker_task_id") or (config.get("payload") or {}).get("task_id")
+                        if protected and worker is not None:
+                            recovery.check_results(results, dict(task, worker_task_id=worker))
                         if failed_exit(results, task["remote_task_id"], worker):
                             receipt_worker = results["items"][0].get("worker_task_id")
                             if receipt_worker is not None and task["task_type"] == "official_factor_full_compute":
@@ -1973,24 +2063,26 @@ class DispatchService:
         """Run one bounded observer cycle from one aggregate database snapshot."""
         snapshot = await asyncio.to_thread(self.load_observer_snapshot)
         tasks = list(snapshot.get("tasks") or [])
+        skip_local = self._check_unconfirmed(snapshot)
         busy_node_ids = {
             str(task["node_id"])
             for task in tasks
             if task.get("node_id") and str(task.get("status")) in {"running", "queued"}
         }
+        # A failed progress or results probe invalidates node writes for the same cycle.
+        task_changes = await self.sync_running_tasks(snapshot)
         node_changes = 0
         for node in snapshot.get("nodes") or []:
+            protected = recovery.target(node.get("node_id"), node.get("api_base_url"))
+            if protected and (skip_local or recovery.blocked(node["node_id"], node.get("api_base_url"))):
+                continue
             try:
-                changed = await self.observe_node_health(
-                    node,
-                    busy=str(node.get("node_id")) in busy_node_ids,
-                )
+                changed = await self.observe_node_health(node, busy=str(node.get("node_id")) in busy_node_ids)
                 node_changes += int(changed)
             except Exception as exc:
-                if recovery.target(node.get("node_id"), node.get("api_base_url")):
+                if protected:
                     recovery.ledger.observe(reason="OBSERVATION_FAILED")
                 logger.warning("dispatch node observation failed (node=%s): %s", node.get("node_id"), exc)
-        task_changes = await self.sync_running_tasks(snapshot)
         return {
             "nodes_observed": len(snapshot.get("nodes") or []),
             "tasks_observed": len(tasks),
@@ -2000,9 +2092,11 @@ class DispatchService:
 
     async def resume_log_collectors(self) -> int:
         """为所有活跃任务恢复缺失的日志采集器。后端重启后调用。"""
-        running = self.list_tasks(status="running")
-        paused = self.list_tasks(status="paused")
-        tasks = running + paused
+        snapshot = await asyncio.to_thread(self.load_observer_snapshot)
+        skip_local = self._check_unconfirmed(snapshot)
+        urls = {n["node_id"]: n.get("api_base_url") for n in snapshot["nodes"]}
+        tasks = [t for t in snapshot["tasks"] if t["status"] in ("running", "paused")
+                 and not (skip_local and recovery.target(t["node_id"], urls.get(t["node_id"])))]
         resumed = 0
         for task in tasks:
             task_id = task["task_id"]

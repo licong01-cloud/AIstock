@@ -35,6 +35,7 @@ from backend.services.quantevolver.long_trend_evaluation_contract import (
     typed_null,
 )
 from backend.services.quantevolver.long_trend_evaluation_control_repository import (
+    validate_observation,
     MAX_RESTART_SAFE_LEASE_SECONDS,
     QELongTrendControlLease,
     QELongTrendEvaluationControlRepository,
@@ -43,6 +44,7 @@ from backend.services.quantevolver.long_trend_evaluation_control_repository impo
 from backend.services.quantevolver.qe_dataset_contract import QE_DATASET_CONTRACT_ID
 from backend.services.quantevolver.qe_resource_phase_service import QEResourcePhaseService
 from backend.services.quantevolver.qe_workspace_client import (
+    require_qe_admission,
     QELongTrendJobInspection,
     QELongTrendJobReceipt,
     QELongTrendWorkspaceError,
@@ -301,7 +303,7 @@ class QELongTrendPhase2Service:
         expected_recorder_ref: Mapping[str, Any] | None,
     ) -> PreparedLongTrendEvaluation:
         loop_id = f"Loop{int(loop_index)}"
-        g12.require(node_id)
+        await require_qe_admission(node_id, client)
         identity_incomplete_before_node = _known_dataset_identity_incomplete(resolved_request)
         environment = None
         bundle: QELongTrendEvaluatorBundle | None = None
@@ -607,7 +609,8 @@ class QELongTrendPhase2Service:
         if not prepared.ready_for_node or prepared.request_payload is None:
             return None
         row = dict(_claimed_row or prepared.control_row)
-        g12.require(row.get("node_id"))
+        self._check_intent(row)
+        await require_qe_admission(row.get("node_id"), client)
         if row["status"] in {"submitted", "running", "collecting", "succeeded", "partial", "failed", "cancelled"} and row.get("job_id"):
             inspection = await client.inspect_long_trend_evaluation(
                 task_id=task_id,
@@ -637,18 +640,39 @@ class QELongTrendPhase2Service:
                     "reason_code": row.get("reason_code"),
                 },
             )
-        claimed = (
-            dict(_claimed_row)
-            if _claimed_row is not None
-            else self.control_repository.claim(prepared.evaluation_id, owner_id=self.owner_id)
-        )
+        protected = g12.target(row.get("node_id"))
+        if protected:
+            validate_observation(prepared.control_row, row)
+            if (_request_sha(prepared.request_payload) != row.get("request_sha")
+                    or prepared.request_payload.get("evaluation_id") != row["evaluation_id"]):
+                raise g12.Held("STALE_LONG_TREND_INTENT")
+        with g12.ledger.fence(row.get("node_id")):
+            claimed = (
+                dict(_claimed_row)
+                if _claimed_row is not None
+                else self.control_repository.claim(prepared.evaluation_id, owner_id=self.owner_id,
+                                                   **self._expected_claim(row))
+            )
+        if protected:
+            validate_observation(row, claimed, increment=int(_claimed_row is None))
+            if (claimed.get("status") != "queued" or claimed.get("job_id")
+                    or claimed.get("evaluation_id") != prepared.evaluation_id
+                    or claimed.get("parent_task_id") != task_id or claimed.get("parent_loop_index") != loop_index
+                    or claimed.get("owner_id") != self.owner_id):
+                raise g12.Held("STALE_LONG_TREND_INTENT")
         lease = self.control_repository.lease_from(claimed)
-        submitting = self.control_repository.transition(
-            lease,
-            expected_statuses=("queued", "remote_state_unknown"),
-            updates={"status": "submitting"},
-        )
+        with g12.ledger.fence(row.get("node_id")):
+            submitting = self.control_repository.transition(
+                lease,
+                expected_statuses=("queued",) if protected else ("queued", "remote_state_unknown"),
+                updates={"status": "submitting"},
+            )
         lease = self.control_repository.lease_from(submitting)
+        if protected:
+            if submitting.get("status") != "submitting" or submitting.get("owner_id") != self.owner_id:
+                raise g12.Held("STALE_LONG_TREND_INTENT")
+            validate_observation(dict(claimed, status="submitting"), submitting, increment=1, allow_submitting=True)
+            g12.require(row["node_id"])
         try:
             receipt = await client.submit_long_trend_evaluation(
                 task_id=task_id,
@@ -657,8 +681,11 @@ class QELongTrendPhase2Service:
                 request_payload=prepared.request_payload,
             )
         except QELongTrendWorkspaceError as exc:
-            if g12.target(row.get("node_id")) and exc.reason_code == "QELT_NODE_STATE_UNKNOWN":
-                g12.hold("LONG_TREND_UNCONFIRMED")
+            if protected:
+                g12.check_protection({"reason_code": exc.reason_code, "detail": exc.context.get("body")},
+                                     g12.ledger.view(limit=0)["identity"])
+                if not 400 <= int(exc.context.get("status_code") or 0) < 500:
+                    g12.hold("LONG_TREND_UNCONFIRMED")
             g12.require(row.get("node_id"))
             next_status = "remote_state_unknown" if exc.reason_code == "QELT_NODE_STATE_UNKNOWN" else "failed"
             delivery_status = (
@@ -666,25 +693,32 @@ class QELongTrendPhase2Service:
                 if next_status == "remote_state_unknown"
                 else {"worker": "rejected", "cas": "not_started"}
             )
-            self.control_repository.transition(
-                lease,
-                expected_statuses=("submitting",),
-                updates={
-                    "status": next_status,
-                    "reason_code": exc.reason_code,
-                    "reason_json": {"message": str(exc), "context": exc.context},
-                    "platform_delivery_status_json": delivery_status,
-                },
-                release_owner=True,
-            )
-            if next_status == "failed":
-                self.resource_service.mark_session_terminal(
-                    str(submitting["resource_session_id"]),
-                    status="failed",
-                    reason_code=exc.reason_code,
+            with g12.ledger.fence(row.get("node_id")):
+                self.control_repository.transition(
+                    lease,
+                    expected_statuses=("submitting",),
+                    updates={
+                        "status": next_status,
+                        "reason_code": exc.reason_code,
+                        "reason_json": {"message": str(exc), "context": exc.context},
+                        "platform_delivery_status_json": delivery_status,
+                    },
+                    release_owner=True,
                 )
+                if next_status == "failed":
+                    self.resource_service.mark_session_terminal(
+                        str(submitting["resource_session_id"]),
+                        status="failed",
+                        reason_code=exc.reason_code,
+                    )
             raise
         g12.require(row.get("node_id"))
+        if protected and (not getattr(receipt, "job_id", None) or receipt.task_id != task_id
+                          or receipt.loop_id != f"Loop{int(loop_index)}"
+                          or receipt.evaluation_id != prepared.evaluation_id
+                          or receipt.execution_environment_snapshot_id != submitting["execution_environment_snapshot_id"]
+                          or receipt.execution_environment_manifest_sha256 != submitting["execution_environment_manifest_sha256"]):
+            g12.hold("LONG_TREND_IDENTITY_CONFLICT")
         if receipt.request_sha != str(submitting["request_sha"]):
             if g12.target(row.get("node_id")):
                 g12.hold("LONG_TREND_IDENTITY_CONFLICT")
@@ -708,18 +742,19 @@ class QELongTrendPhase2Service:
                 "RD job receipt request hash differs from durable control row",
                 reason_code=QELongTrendReason.NODE_JOB_IDENTITY_CONFLICT.value,
             )
-        self.resource_service.mark_session_submitted(str(submitting["resource_session_id"]))
-        self.control_repository.transition(
-            lease,
-            expected_statuses=("submitting",),
-            updates={
-                "status": "submitted",
-                "job_id": receipt.job_id,
-                "current_attempt_id": receipt.current_attempt_id,
-                "platform_delivery_status_json": {"worker": receipt.status, "cas": "awaiting_worker"},
-            },
-            release_owner=True,
-        )
+        with g12.ledger.fence(row.get("node_id")):
+            self.resource_service.mark_session_submitted(str(submitting["resource_session_id"]))
+            self.control_repository.transition(
+                lease,
+                expected_statuses=("submitting",),
+                updates={
+                    "status": "submitted",
+                    "job_id": receipt.job_id,
+                    "current_attempt_id": receipt.current_attempt_id,
+                    "platform_delivery_status_json": {"worker": receipt.status, "cas": "awaiting_worker"},
+                },
+                release_owner=True,
+            )
         return receipt
 
     async def inspect(
@@ -748,7 +783,7 @@ class QELongTrendPhase2Service:
         _inspection: QELongTrendJobInspection | None = None,
     ) -> dict[str, Any]:
         node_id = (_claimed_row or {}).get("node_id") or getattr(client, "node_id", None)
-        g12.require(node_id)
+        await require_qe_admission(node_id, client)
         inspection = _inspection
         if inspection is None:
             inspection = await self.inspect(
@@ -785,6 +820,7 @@ class QELongTrendPhase2Service:
                     loop_index=loop_index,
                     client=client,
                     artifact_store=artifact_store,
+                    node_id=node_id,
                 ),
             )
             g12.require(node_id)
@@ -826,13 +862,14 @@ class QELongTrendPhase2Service:
         persistence_error: QELongTrendResultRepositoryError | None = None
         if self.result_repository is not None:
             try:
-                persisted = self.result_repository.persist_published_receipt(
-                    evaluation_id=evaluation_id,
-                    worker_terminal=worker_terminal,
-                    manifest=manifest,
-                    published_meta=published_meta,
-                    lease=lease,
-                )
+                with g12.ledger.fence(node_id):
+                    persisted = self.result_repository.persist_published_receipt(
+                        evaluation_id=evaluation_id,
+                        worker_terminal=worker_terminal,
+                        manifest=manifest,
+                        published_meta=published_meta,
+                        lease=lease,
+                    )
                 lease = self.control_repository.lease_from(persisted.control_row)
                 delivery_status = dict(persisted.control_row.get("platform_delivery_status_json") or {})
             except QELongTrendResultSchemaNotReady as exc:
@@ -881,26 +918,27 @@ class QELongTrendPhase2Service:
         terminal_status = str(worker_terminal.get("status") or "failed")
         if terminal_status not in {"succeeded", "partial", "failed", "cancelled"}:
             terminal_status = "failed"
-        updated = self.control_repository.transition(
-            lease,
-            expected_statuses=("collecting",),
-            updates={
-                "status": terminal_status,
-                "worker_terminal_sha256": by_type["worker_terminal_receipt"]["sha256"],
-                "artifact_store_run_key": evaluation_id,
-                "artifact_manifest_sha256": manifest["artifact_manifest_sha256"],
-                "family_status_json": worker_terminal.get("family_status") or {},
-                "platform_delivery_status_json": delivery_status,
-                "data_action_plan_json": data_action_plan,
-                "stats_json": {
-                    **dict(worker_terminal.get("stats") or {}),
-                    "published_compact_receipt": _public_artifact_metadata(published_meta),
+        with g12.ledger.fence(node_id):
+            updated = self.control_repository.transition(
+                lease,
+                expected_statuses=("collecting",),
+                updates={
+                    "status": terminal_status,
+                    "worker_terminal_sha256": by_type["worker_terminal_receipt"]["sha256"],
+                    "artifact_store_run_key": evaluation_id,
+                    "artifact_manifest_sha256": manifest["artifact_manifest_sha256"],
+                    "family_status_json": worker_terminal.get("family_status") or {},
+                    "platform_delivery_status_json": delivery_status,
+                    "data_action_plan_json": data_action_plan,
+                    "stats_json": {
+                        **dict(worker_terminal.get("stats") or {}),
+                        "published_compact_receipt": _public_artifact_metadata(published_meta),
+                    },
+                    "reason_code": worker_terminal.get("reason_code"),
+                    "reason_json": worker_terminal.get("reason_json") or {},
                 },
-                "reason_code": worker_terminal.get("reason_code"),
-                "reason_json": worker_terminal.get("reason_json") or {},
-            },
-            release_owner=True,
-        )
+                release_owner=True,
+            )
         if persistence_error is not None:
             raise persistence_error
         return {
@@ -939,7 +977,16 @@ class QELongTrendPhase2Service:
         loop_index: int,
         client: QEWorkspaceClient,
         artifact_store: QELongTrendArtifactStore | None,
+        node_id=None,
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, dict[str, Any]]]:
+        node_id = node_id or getattr(client, "node_id", None)
+        url = getattr(client, "base_url", None)
+
+        def publish(method, **kwargs):
+            # Acquire inside the worker thread after executor queueing.
+            with g12.ledger.fence(node_id, url):
+                return method(**kwargs)
+
         catalog = await client.list_long_trend_artifacts(
             task_id=task_id,
             loop_id=f"Loop{int(loop_index)}",
@@ -965,10 +1012,12 @@ class QELongTrendPhase2Service:
                     expected_sha256=str(item["sha256"]),
                     expected_size_bytes=int(item["size_bytes"]),
                 )
+                g12.require(node_id, url)
                 files[artifact_type] = target
             worker_terminal = _read_json(files["worker_terminal_receipt"])
+            await require_qe_admission(node_id, client)
             manifest = await asyncio.to_thread(
-                store.publish,
+                publish, store.publish,
                 evaluation_id=evaluation_id,
                 worker_terminal=worker_terminal,
                 artifact_files=files,
@@ -987,11 +1036,13 @@ class QELongTrendPhase2Service:
                     "cas": "published",
                 },
             }
+            await require_qe_admission(node_id, client)
             published_meta = await asyncio.to_thread(
-                store.publish_compact_receipt,
+                publish, store.publish_compact_receipt,
                 evaluation_id=evaluation_id,
                 receipt=published,
             )
+        await require_qe_admission(node_id, client)
         return worker_terminal, manifest, published, published_meta, by_type
 
     async def cancel_attempt(
@@ -1024,15 +1075,41 @@ class QELongTrendPhase2Service:
             expected_request_sha=inspection.request_sha,
         )
 
+    @staticmethod
+    def _check_intent(row):
+        if g12.target(row.get("node_id")):
+            g12.require(row["node_id"])
+            if not row.get("job_id") and row.get("status") != "queued":
+                g12.hold("LONG_TREND_UNCONFIRMED")
+            if not row.get("parent_task_id") or not row.get("parent_loop_index") or not row.get("row_version"):
+                raise g12.Held("MISSING_LONG_TREND_MAPPING")
+
+    @staticmethod
+    def _expected_claim(row):
+        if not g12.target(row.get("node_id")):
+            return {}
+        return {"expected": row, "expected_row_version": int(row["row_version"])}
+
+    def _refresh(self, row):
+        protected = g12.target(row.get("node_id"))
+        kwargs = {"expected": row} if protected else {}
+        with g12.ledger.fence(row.get("node_id")):
+            bound = self.control_repository.bind_available_archive_run(str(row["evaluation_id"]), **kwargs)
+            if protected:
+                validate_observation(row, bound, increment=int(not row.get("run_id") and bool(bound.get("run_id"))))
+            return bound
+
     async def reconcile(self, *, row: Mapping[str, Any], client: QEWorkspaceClient) -> dict[str, Any]:
-        g12.require(row.get("node_id"))
-        evaluation_id = str(row["evaluation_id"])
-        row = self.control_repository.bind_available_archive_run(evaluation_id)
-        claimed = self.control_repository.claim(
-            evaluation_id,
-            owner_id=self.owner_id,
-            lease_seconds=COLLECT_LEASE_SECONDS,
-        )
+        self._check_intent(row)
+        await require_qe_admission(row.get("node_id"), client)
+        bound = self._refresh(row)
+        with g12.ledger.fence(row.get("node_id")):
+            claimed = self.control_repository.claim(
+                str(row["evaluation_id"]), owner_id=self.owner_id, lease_seconds=COLLECT_LEASE_SECONDS,
+                **self._expected_claim(bound),
+            )
+        if g12.target(row.get("node_id")):
+            validate_observation(bound, claimed, increment=1)
         return await self._reconcile_claimed(row=claimed, client=client)
 
     async def _reconcile_claimed(
@@ -1043,7 +1120,7 @@ class QELongTrendPhase2Service:
         inspection: QELongTrendJobInspection | None = None,
     ) -> dict[str, Any]:
         evaluation_id = str(row["evaluation_id"])
-        g12.require(row.get("node_id"))
+        self._check_intent(row)
         task_id = str(row["parent_task_id"])
         loop_index = int(row["parent_loop_index"])
         if not row.get("job_id") and row.get("status") in {"queued", "submitting", "remote_state_unknown"}:
@@ -1120,16 +1197,37 @@ class QELongTrendPhase2Service:
         )
         return {"status": inspection.status, "evaluation_id": evaluation_id}
 
+    def _nonterminal_rows(self, limit):
+        limit = max(1, min(int(limit), 500))
+        page = self.control_repository.list_nonterminal(limit=limit)
+        remaining = limit
+        seen = set()
+        while page:
+            last = page[-1]
+            for row in page:
+                if row["evaluation_id"] in seen:
+                    continue
+                seen.add(row["evaluation_id"])
+                yield row
+                if not g12.blocked(row.get("node_id")):
+                    remaining -= 1
+                    if remaining == 0:
+                        return
+            if len(page) < limit:
+                return
+            page = self.control_repository.list_nonterminal(limit=limit, after=(last["updated_at"], last["evaluation_id"]))
+            if all(row["evaluation_id"] in seen for row in page):
+                return
+
     async def reconcile_nonterminal(self, *, limit: int = 100) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
-        for row in self.control_repository.list_nonterminal(limit=limit):
+        for row in self._nonterminal_rows(limit):
             try:
-                g12.require(row.get("node_id"))
+                self._check_intent(row)
+                await require_qe_admission(row.get("node_id"))
                 evaluation_id = str(row["evaluation_id"])
                 if not row.get("job_id"):
-                    if g12.target(row.get("node_id")) and row.get("status") in {"submitting", "remote_state_unknown"}:
-                        g12.hold("LONG_TREND_UNCONFIRMED")
-                    bound = self.control_repository.bind_available_archive_run(evaluation_id)
+                    bound = self._refresh(row)
                     if self._long_trend_prejob_observation_unchanged(bound):
                         results.append(
                             {
@@ -1139,12 +1237,16 @@ class QELongTrendPhase2Service:
                             }
                         )
                         continue
-                    claimed = self.control_repository.claim(
-                        evaluation_id,
-                        owner_id=self.owner_id,
-                        lease_seconds=COLLECT_LEASE_SECONDS,
-                        expected_row_version=int(bound["row_version"]),
-                    )
+                    with g12.ledger.fence(row.get("node_id")):
+                        claimed = self.control_repository.claim(
+                            evaluation_id,
+                            owner_id=self.owner_id,
+                            lease_seconds=COLLECT_LEASE_SECONDS,
+                            expected_row_version=int(bound["row_version"]),
+                            **({"expected": bound} if g12.target(row.get("node_id")) else {}),
+                        )
+                    if claimed is not None and g12.target(row.get("node_id")):
+                        validate_observation(bound, claimed, increment=1)
                     if claimed is None:
                         results.append(
                             {
@@ -1177,13 +1279,17 @@ class QELongTrendPhase2Service:
                             }
                         )
                         continue
-                    bound = self.control_repository.bind_available_archive_run(evaluation_id)
-                    claimed = self.control_repository.claim(
-                        str(bound["evaluation_id"]),
-                        owner_id=self.owner_id,
-                        lease_seconds=COLLECT_LEASE_SECONDS,
-                        expected_row_version=int(bound["row_version"]),
-                    )
+                    bound = self._refresh(row)
+                    with g12.ledger.fence(row.get("node_id")):
+                        claimed = self.control_repository.claim(
+                            str(bound["evaluation_id"]),
+                            owner_id=self.owner_id,
+                            lease_seconds=COLLECT_LEASE_SECONDS,
+                            expected_row_version=int(bound["row_version"]),
+                            **({"expected": bound} if g12.target(row.get("node_id")) else {}),
+                        )
+                    if claimed is not None and g12.target(row.get("node_id")):
+                        validate_observation(bound, claimed, increment=1)
                     if claimed is None:
                         results.append(
                             {

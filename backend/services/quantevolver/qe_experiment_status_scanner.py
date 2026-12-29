@@ -48,13 +48,13 @@ class QEExperimentStatusScanner:
                 )
             conn.commit()
 
-    def _load_running_experiments(self) -> list[dict[str, Any]]:
+    def _load_running_experiments(self, offset=0) -> list[dict[str, Any]]:
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     SELECT e.experiment_id, e.qe_task_id, e.qe_loop_id,
-                           COALESCE(e.custom_params->>'execution_node_id', e.custom_params->>'node_id') AS node_id,
+                           COALESCE(e.custom_params->>'execution_node_id', e.custom_params->>'node_id', 'wsl2-5080') AS node_id,
                            ARRAY(SELECT DISTINCT a.assigned_node_id FROM qe_multi_alpha_groups a
                                  WHERE a.parent_experiment_id = e.experiment_id
                                    AND a.assigned_node_id IS NOT NULL) AS assigned_nodes,
@@ -69,21 +69,21 @@ class QEExperimentStatusScanner:
                            ) AS has_pending_capacity_groups
                     FROM qe_experiments e
                     WHERE e.status = 'running'
-                    ORDER BY e.started_at NULLS FIRST, e.created_at NULLS FIRST
-                    LIMIT %s
+                    ORDER BY e.started_at NULLS FIRST, e.created_at NULLS FIRST, e.experiment_id
+                    LIMIT %s OFFSET %s
                     """,
-                    (self.batch_size,),
+                    (self.batch_size, offset),
                 )
                 cols = [d[0] for d in cur.description]
                 return [dict(zip(cols, row)) for row in cur.fetchall()]
 
-    def _load_pending_capacity_experiments(self) -> list[dict[str, Any]]:
+    def _load_pending_capacity_experiments(self, offset=0) -> list[dict[str, Any]]:
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     SELECT e.experiment_id, e.qe_task_id, e.qe_loop_id,
-                           COALESCE(e.custom_params->>'execution_node_id', e.custom_params->>'node_id') AS node_id,
+                           COALESCE(e.custom_params->>'execution_node_id', e.custom_params->>'node_id', 'wsl2-5080') AS node_id,
                            ARRAY(SELECT DISTINCT a.assigned_node_id FROM qe_multi_alpha_groups a
                                  WHERE a.parent_experiment_id = e.experiment_id
                                    AND a.assigned_node_id IS NOT NULL) AS assigned_nodes,
@@ -103,13 +103,48 @@ class QEExperimentStatusScanner:
                                 AND g.qe_loop_id IS NOT NULL
                           )
                       )
-                    ORDER BY e.updated_at NULLS FIRST, e.created_at NULLS FIRST
-                    LIMIT %s
+                    ORDER BY e.updated_at NULLS FIRST, e.created_at NULLS FIRST, e.experiment_id
+                    LIMIT %s OFFSET %s
                     """,
-                    (self.batch_size,),
+                    (self.batch_size, offset),
                 )
                 cols = [d[0] for d in cur.description]
                 return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    async def _eligible(self, load, page, stats):
+        from .qe_workspace_client import require_qe_admission
+
+        # Gather before writing: mutations of the selected statuses must not shift page offsets.
+        selected = []
+        offset = 0
+        seen = set()
+        while page:
+            for row in page:
+                if row["experiment_id"] in seen:
+                    continue
+                seen.add(row["experiment_id"])
+                nodes = row.get("assigned_nodes") or [row.get("node_id")]
+                try:
+                    for node in nodes:
+                        await require_qe_admission(node)
+                    if any(g12.target(node) for node in nodes) and (
+                        not row.get("qe_task_id") or (row.get("alpha_mode") != "multi" and not row.get("qe_loop_id"))
+                    ):
+                        raise g12.Held("MISSING_EXPERIMENT_MAPPING")
+                except g12.Held as exc:
+                    stats["recovery_held"] = stats.get("recovery_held", 0) + 1
+                    logger.warning("QE UNKNOWN experiment=%s reason=%s", row["experiment_id"], exc.reason)
+                    continue
+                selected.append(row)
+                if len(selected) == self.batch_size:
+                    return selected
+            if len(page) < self.batch_size:
+                break
+            offset += len(page)
+            page = load(offset=offset)
+            if all(r["experiment_id"] in seen for r in page):
+                break
+        return selected
 
     async def scan_once(self) -> dict[str, int]:
         """Run one reconciliation pass.
@@ -138,6 +173,8 @@ class QEExperimentStatusScanner:
             reconcile_experiment_run_status,
         )
 
+        pending_rows = await self._eligible(self._load_pending_capacity_experiments, pending_rows, stats)
+        rows = await self._eligible(self._load_running_experiments, rows, stats)
         for row in pending_rows:
             nodes = row.get("assigned_nodes") or [row.get("node_id") or g12.NODE]
             if any(g12.blocked(node) for node in nodes):

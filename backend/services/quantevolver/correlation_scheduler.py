@@ -337,11 +337,12 @@ class CorrelationScheduler:
                 if not task:
                     raise RuntimeError(f"dispatch task 不存在: {dispatch_task_id}")
 
-                if (task.get("task_id") != dispatch_task_id or not task.get("node_id")
+                if (not task.get("node_id") or recovery.target(task.get("node_id"), task.get("_node_url"))) and (
+                        task.get("task_id") != dispatch_task_id or not task.get("node_id")
                         or not task.get("remote_task_id") or not task.get("status")):
                     logger.warning("G12 UNKNOWN incomplete factor observation dispatch=%s", dispatch_task_id)
                     return
-                recovery.require(task["node_id"])
+                recovery.require(task["node_id"], task.get("_node_url"))
                 dispatch_status = str(task["status"])
                 progress = self._coerce_progress(task.get("progress_pct"))
                 local_status = self._map_dispatch_status(dispatch_status)
@@ -367,15 +368,18 @@ class CorrelationScheduler:
 
                 result_bundle = asyncio.run(self._dispatch_service.get_task_results(dispatch_task_id))
                 latest_result = result_bundle.get("latest_result") or {}
-                if recovery.target(task["node_id"]):
-                    recovery.require(task["node_id"])
-                    if (type(latest_result.get("success")) is not bool
-                            or str(latest_result.get("task_id")) != str(task["remote_task_id"])):
-                        recovery.hold("RESULT_EVIDENCE_UNKNOWN")
+                if result_bundle.get("_node_url"):
+                    original = task.get("_node_url")
+                    if original and recovery.target(task["node_id"], original) and original.rstrip("/") != result_bundle["_node_url"]:
+                        recovery.hold("NODE_BINDING_CHANGED")
+                    task = dict(task, _node_url=result_bundle["_node_url"])
+                if recovery.target(task["node_id"], task.get("_node_url")):
+                    recovery.require(task["node_id"], task.get("_node_url"))
+                    recovery.check_mirror(result_bundle, task, job_id)
                 if dispatch_status == "success" and latest_result.get("success") is False:
                     local_status = "failed"
                 final_summary = self._build_terminal_summary(task, latest_result, factor_count, local_status)
-                with recovery.ledger.fence(task["node_id"]):
+                with recovery.ledger.fence(task["node_id"], task.get("_node_url")):
                     self._mirror(job_id, local_status, final_summary, task)
                     if schedule_id:
                         self._update_schedule_status(schedule_id, last_status=local_status)
@@ -383,17 +387,25 @@ class CorrelationScheduler:
         except Exception as exc:
             logger.error("G12 UNKNOWN correlation observation job=%s dispatch=%s error=%s",
                          job_id, dispatch_task_id, type(exc).__name__, exc_info=True)
-            if task and recovery.target(task.get("node_id")) and not isinstance(exc, recovery.Held):
+            if task and recovery.target(task.get("node_id"), task.get("_node_url")) and not isinstance(exc, recovery.Held):
                 recovery.ledger.observe(reason="CORRELATION_OBSERVATION_UNKNOWN")
 
+            elif task and task.get("node_id") and not isinstance(exc, recovery.Held):
+                self._update_job_status(job_id, "failed", {
+                    "dispatch_task_id": dispatch_task_id, "error": str(exc),
+                    "counters": self._build_counters("failed", 0), "progress": 0,
+                })
+                if schedule_id:
+                    self._update_schedule_status(schedule_id, last_status="failed")
+
     def _mirror(self, job_id, status, summary, task):
-        if not recovery.target(task.get("node_id")):
+        if not recovery.target(task.get("node_id"), task.get("_node_url")):
             return self._update_job_status(job_id, status, summary)
         from .factor_metrics_scheduler import FactorMetricsScheduler
 
         if not task.get("updated_at"):
             raise recovery.Held("MISSING_ROW_VERSION")
-        with recovery.ledger.fence(task["node_id"]):
+        with recovery.ledger.fence(task["node_id"], task.get("_node_url")):
             return FactorMetricsScheduler._update_job_status(job_id, status, summary, observed=task)
 
     @staticmethod

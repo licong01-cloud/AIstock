@@ -509,11 +509,34 @@ class QEResourcePhaseService:
                 )
                 return cur.fetchone() is not None
 
-    def reconcile_terminal_sessions(self) -> int:
+    def reconcile_automatic_terminal_sessions(self) -> int:
+        """Called on the coordinator's worker thread. Verify before the first local release."""
+        import asyncio
+        from .qe_workspace_client import require_qe_admission
+
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT 1 FROM qe_archive.run_resource_session s
+                    JOIN qe_evolution_loops l ON l.task_id = s.task_id AND l.loop_index = s.loop_index
+                    WHERE s.node_id = %s AND s.status IN ('reserved', 'running')
+                      AND s.source_run_key NOT LIKE 'qelt:%%'
+                      AND l.status IN ('completed','failed','cancelled','canceled','interrupted','timeout','stopped')
+                    LIMIT 1
+                """, (g12.NODE,))
+                local_due = bool(cur.fetchone())
+        if local_due:
+            try:
+                asyncio.run(require_qe_admission(g12.NODE))
+            except g12.Held:
+                local_due = False
+        return self.reconcile_terminal_sessions(include_local=local_due)
+
+    def reconcile_terminal_sessions(self, *, include_local=True) -> int:
         """Converge session state from durable loop terminal state after callbacks/restarts."""
 
         self.ensure_schema_ready()
-        held = g12.blocked(g12.NODE)
+        held = not include_local or g12.blocked(g12.NODE)
         predicate = "AND s.node_id <> 'wsl2-5080'" if held else ""
         with g12.ledger.fence(None if held else g12.NODE), self._connection(transactional=True) as conn:
             with conn.cursor() as cur:
@@ -634,7 +657,7 @@ class QEResourcePhaseService:
         if phase not in _PHASE_TRANSITIONS:
             raise QEResourcePhaseError(PHASE_INVALID_REASON, f"unknown phase {phase!r}")
 
-        with self._connection(transactional=True) as conn:
+        with g12.ledger.fence(event["node_id"]), self._connection(transactional=True) as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(
                     "SELECT * FROM qe_archive.run_resource_session WHERE session_id = %s FOR UPDATE",
@@ -696,6 +719,8 @@ class QEResourcePhaseService:
                         PHASE_INVALID_REASON,
                         "qelt resource sessions must enter long_trend_eval before a terminal phase",
                     )
+                if g12.target(session["node_id"]):
+                    g12.check_protection(event, g12.ledger.view(limit=0)["identity"])
                 validate_phase_transition(current_phase, event)
 
                 cur.execute(

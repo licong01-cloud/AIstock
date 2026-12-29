@@ -38,6 +38,7 @@ class ComputeNodeClient:
     def __init__(self, api_base_url: str, timeout: float = _DEFAULT_TIMEOUT) -> None:
         self.base_url = api_base_url.rstrip("/")
         self.timeout = timeout
+        self.node_id = None
 
     # ── 系统指标 ──
 
@@ -56,6 +57,8 @@ class ComputeNodeClient:
                 resp = await c.get(f"{self.base_url}/health")
                 resp.raise_for_status()
                 data = resp.json()
+                if not protected:
+                    return {"online": True, "latency_ms": round((time.monotonic() - t0) * 1000, 1), **data}
                 if resp.status_code != 200 or not isinstance(data, dict) or data.get("status") != "ok":
                     raise ValueError("INVALID_HEALTH")
                 parts = [data]
@@ -97,7 +100,10 @@ class ComputeNodeClient:
                     raise TimeoutError("HEALTH_TIMEOUT")
                 reason = "READ_ONLY" if read_only else None
                 if protected:
-                    reason = recovery.ledger.observe(identity, reason)
+                    capabilities = {key for part in parts for key in recovery.FLAGS if key in part}
+                    if len(parts) > 1:
+                        capabilities.add("recovery/status")
+                    reason = recovery.ledger.observe(identity, reason, capabilities=capabilities)
                 return {**data, **identity, "online": True, "latency_ms": round(latency * 1000, 1),
                         "recovery_read_only": read_only, "admission_held": bool(reason),
                         "observation": "RECOVERY_HELD" if reason else "HEALTHY", "reason": reason}
@@ -109,7 +115,8 @@ class ComputeNodeClient:
             if protected:
                 reason = recovery.ledger.observe(reason=reason)
             return {
-                "online": False, "admission_held": True, "observation": "UNKNOWN", "reason": reason,
+                "online": False,
+                **({"admission_held": True, "observation": "UNKNOWN", "reason": reason} if protected else {}),
                 "latency_ms": round((time.monotonic() - t0) * 1000, 1),
                 "error": str(e) or type(e).__name__,
                 "error_type": type(e).__name__,
@@ -135,10 +142,18 @@ class ComputeNodeClient:
             return resp.json()
 
     async def get_task_progress(self, remote_task_id: str) -> Dict[str, Any]:
+        # Legacy scheduler GET may repair a terminal row. All consumers need the same admission.
+        await self.require_admission(self.node_id)
         async with httpx.AsyncClient(timeout=self.timeout, proxy=None, trust_env=False) as c:
             resp = await c.get(f"{self.base_url}/scheduler/tasks/{remote_task_id}/progress")
             resp.raise_for_status()
-            return resp.json()
+            body = resp.json()
+        if recovery.target(self.node_id, self.base_url):
+            await self.require_admission(self.node_id)
+            recovery.check_response(body, remote_id=remote_task_id, identity=recovery.ledger.view(limit=0)["identity"])
+            if not body.get("task_id") or not body.get("status"):
+                recovery.hold("INCOMPLETE_PROGRESS")
+        return body
 
     async def get_scheduler_task(self, remote_task_id: str) -> Dict[str, Any]:
         task_id = quote(str(remote_task_id), safe="")
@@ -245,7 +260,11 @@ class ComputeNodeClient:
         try:
             async with httpx.AsyncClient(timeout=self.timeout, proxy=None, trust_env=False) as c:
                 resp = await c.delete(f"{self.base_url}/api/v1/qe_workspace/tasks/{task_id}")
+                if recovery.target(self.node_id, self.base_url) and resp.content:
+                    recovery.check_response(resp.json(), identity=recovery.ledger.view(limit=0)["identity"])
                 return resp.status_code < 400
+        except recovery.Held:
+            raise
         except Exception as e:
             logger.warning("删除 workspace 失败 (node=%s, task=%s): %s", self.base_url, task_id, e)
             return False
