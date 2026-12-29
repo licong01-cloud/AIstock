@@ -23,6 +23,7 @@ from backend.services.advisory_forward.repository import (
     RETRYABLE_MODEL_OBSERVATION_REASON_CODES,
     AdvisoryForwardPGRepository,
     is_retryable_model_observation,
+    publication_timing,
 )
 from backend.services.advisory_model_first.model_binding_resolution import (
     META_LABEL_MODEL_ROLE,
@@ -178,7 +179,8 @@ class AdvisoryForwardService:
                 )
                 continue
             try:
-                results.append(self._publish(program.program_id, decision_date=decision_date, target_date=target_date))
+                results.append(self._publish(program.program_id, decision_date=decision_date, target_date=target_date,
+                                             require_before_open=True))
             except Exception as exc:
                 placeholder = {
                     "program_id": program.program_id,
@@ -244,6 +246,14 @@ class AdvisoryForwardService:
                                 "status": "SKIPPED_SUPERSEDED_BY_PUBLISHED", "stage": "CROSS_DAY_RECOVERY",
                                 "decision_as_of_trade_date": decision.isoformat()})
                 continue
+            # Only an explicitly bounded historical reconstruction may produce
+            # a late NOT_ENTERED list. Expired live work must not block today.
+            if through is None and not publication_timing(now, pending["target_trade_date"])["execution_eligible"]:
+                results.append({"program_id": pid, "forward_run_id": pending["forward_run_id"],
+                                "status": "SKIPPED_TARGET_OPEN_PASSED", "stage": "CROSS_DAY_RECOVERY",
+                                "decision_as_of_trade_date": decision.isoformat(),
+                                "target_trade_date": pending["target_trade_date"].isoformat()})
+                continue
             if pid in blocked:
                 results.append({"program_id": pid, "forward_run_id": pending["forward_run_id"],
                                 "status": "SKIPPED_PREVIOUS_PUBLICATION_PENDING", "stage": "CROSS_DAY_RECOVERY"})
@@ -259,7 +269,10 @@ class AdvisoryForwardService:
                 target = self.calendar.next_trading_day(decision, inclusive=False)
                 if target != pending["target_trade_date"]:
                     raise DataUnavailableError("historical pending target date differs from the trading calendar")
-                result = self._publish(pid, decision_date=decision, target_date=target)
+                result = self._publish(
+                    pid, decision_date=decision, target_date=target,
+                    require_before_open=through is None or publication_timing(now, target)["execution_eligible"],
+                )
                 results.append({**result, "stage": "CROSS_DAY_RECOVERY", "decision_as_of_trade_date": decision.isoformat()})
                 if result.get("status") not in {"PUBLISHED", "IDEMPOTENT_REPLAY"}:
                     blocked.add(pid)
@@ -533,7 +546,10 @@ class AdvisoryForwardService:
                 continue
             results.append({**retry_result, "stage": "MODEL_OBSERVATION_RETRY"})
 
-    def _publish(self, program_id: str, *, decision_date: date, target_date: date) -> dict[str, Any]:
+    def _publish(self, program_id: str, *, decision_date: date, target_date: date,
+                 require_before_open: bool = False) -> dict[str, Any]:
+        from backend.services.data_integrity.inputs import InputReadinessError
+
         initial_program = self.program_service.get_program(program_id)
         initial_binding = self.program_service.active_binding(program_id)
         run = AdvisoryForwardRunV1(
@@ -543,36 +559,54 @@ class AdvisoryForwardService:
             decision_as_of_trade_date=decision_date,
             target_trade_date=target_date,
         )
-        persisted = self.repository.begin_attempt(run)
+        persisted = self.repository.publication_for_target(run)
         stable_identity = {
             "program_id": run.program_id,
             "decision_as_of_trade_date": run.decision_as_of_trade_date,
             "target_trade_date": run.target_trade_date,
         }
-        if {key: persisted.get(key) for key in stable_identity} != stable_identity:
+        if persisted and {key: persisted.get(key) for key in stable_identity} != stable_identity:
             raise RuntimeError(
                 "advisory forward attempt identity differs from the current Program/date context"
             )
-        if persisted["publication_status"] == "PUBLISHED":
+        if persisted and persisted["publication_status"] == "PUBLISHED":
             return self._resume_published_observation(persisted)
         expected_attempt_identity = {
             **stable_identity,
             "program_version": run.program_version,
             "binding_version_id": run.binding_version_id,
         }
-        actual_attempt_identity = {key: persisted.get(key) for key in expected_attempt_identity}
-        if actual_attempt_identity != expected_attempt_identity:
-            raise RuntimeError(
+        if persisted and any(persisted.get(k) != v for k, v in expected_attempt_identity.items()):
+            raise DataUnavailableError(
                 "unpublished advisory forward attempt identity differs from the current Program binding"
             )
-        publication_payload: dict[str, Any] | None = None
-        input_bindings = None
         try:
             input_bindings = self.input_readiness.prepare(initial_binding["package_ids"], decision_date)
+            if not input_bindings or set(input_bindings) != set(initial_binding["package_ids"]):
+                raise InputReadinessError("策略包输入绑定不完整")
+        except InputReadinessError as exc:
+            error = {"message": str(exc), "context": exc.context}
+            if (not persisted or persisted["publication_status"] != "WAITING_DATA"
+                    or persisted.get("last_reason_code") != exc.error_code or persisted.get("last_error_json") != error):
+                persisted = self.repository.wait_for_inputs(run, reason_code=exc.error_code, error=error)
+            return {"program_id": program_id, "forward_run_id": persisted["forward_run_id"],
+                    "status": "WAITING_DATA", "stage": "INPUT_READINESS", "reason_code": exc.error_code,
+                    "decision_as_of_trade_date": decision_date.isoformat(), "target_trade_date": target_date.isoformat(),
+                    **error}
+        if require_before_open and not publication_timing(self.now_provider(), target_date)["execution_eligible"]:
+            return {"program_id": program_id, "status": "SKIPPED_TARGET_OPEN_PASSED",
+                    "target_trade_date": target_date.isoformat(), "decision_as_of_trade_date": decision_date.isoformat()}
+        persisted = self.repository.begin_attempt(run)
+        if any(persisted.get(k) != v for k, v in expected_attempt_identity.items()):
+            raise RuntimeError("advisory forward attempt identity differs from the gated Program/date context")
+        publication_payload: dict[str, Any] | None = None
+        try:
             program, binding, selection_run, runtime_config = self.program_service.prepare_forward_selection(
                 program_id,
                 decision_as_of_trade_date=decision_date,
                 target_trade_date=target_date,
+                expected_program_version=run.program_version,
+                expected_binding_version_id=run.binding_version_id,
                 input_bindings=input_bindings,
             )
             if (
@@ -712,10 +746,10 @@ class AdvisoryForwardService:
                 items=items,
                 model_resolution=model_resolution,
                 publication_payload=publication_payload,
+                require_before_open=require_before_open,
             )
         except Exception as exc:
             if input_bindings and not isinstance(exc, DataUnavailableError):
-                from backend.services.data_integrity.inputs import InputReadinessError
                 try:
                     self.input_readiness.recheck(input_bindings)
                 except InputReadinessError as changed:

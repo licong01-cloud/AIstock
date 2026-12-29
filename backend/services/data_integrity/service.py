@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 import calendar as month_calendar
 from datetime import date, datetime, timedelta
@@ -159,7 +159,19 @@ class DailyIntegrityService:
             result = self._day(fact_date, *self._read(conn, fact_date, fact_date), datetime.now(CN))
         return self._release_view([result])[0]
 
-    def readiness(self, *, data_date: str, consumer: str, binding_id: str):
+    @contextmanager
+    def advisory_snapshot(self, decision_date: date):
+        """One source-only snapshot for the daily gate and all packages of a program."""
+        with self.repository.transaction(readonly=True) as conn:
+            daily = self._day(decision_date, *self._read(conn, decision_date, decision_date), datetime.now(CN))
+
+            def read_package(package_id):
+                return self.readiness(data_date=decision_date.isoformat(), consumer="ADVISORY",
+                                      binding_id=package_id, _snapshot=(conn, daily))
+
+            yield daily, read_package
+
+    def readiness(self, *, data_date: str, consumer: str, binding_id: str, _snapshot=None):
         from backend.services.canonical_equity_pit import (
             CanonicalPitAuthorityResolver, CanonicalPitContractError, require_canonical_consumer_binding,
         )
@@ -179,8 +191,8 @@ class DailyIntegrityService:
         base = {"schema_version": CONTRACT_VERSION, "fact_date": data_date, "data_date": data_date,
                 "decision_at": now.isoformat(), "as_of": now.isoformat(), "consumer": consumer.upper(),
                 "binding_id": binding_id, "source_kind": "DATABASE_CURRENT"}
-        with self.repository.transaction(readonly=True) as conn:
-            ledger_available = schema_installed(conn)
+        with (nullcontext(_snapshot[0]) if _snapshot else self.repository.transaction(readonly=True)) as conn:
+            ledger_available = _snapshot is not None or schema_installed(conn)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("SELECT manifest_json,manifest_sha256,package_status FROM strategy_pkg.package WHERE package_id=%s", (binding_id,))
                 record = cur.fetchone()
@@ -228,8 +240,11 @@ class DailyIntegrityService:
                 scope_options = {"input_scope": scope, "members": members}
             result = project_readiness(dependencies, dates, {(r["trade_date"], r["dataset"]): r for r in rows},
                                        pit_binding=asdict(pit), **scope_options)
-            daily = (self._day(day, *self._read(conn, day, day), now) if ledger_available else
-                     {"all_sync_complete": False, "daily_integrity_id": None, "revision": None})
+            if _snapshot:
+                daily = _snapshot[1]
+            else:
+                daily = (self._day(day, *self._read(conn, day, day), now) if ledger_available else
+                         {"all_sync_complete": False, "daily_integrity_id": None, "revision": None})
             return {**base, **result, "all_sync_complete": daily["all_sync_complete"],
                     "manifest_sha256": manifest.manifest_sha256,
                     "daily_integrity_id": daily["daily_integrity_id"], "revision": daily["revision"]}

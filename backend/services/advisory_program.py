@@ -13,7 +13,7 @@ import logging
 import os
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from math import isfinite
 from typing import Any, Callable, Iterable, Mapping, Protocol
 from uuid import uuid4
@@ -220,7 +220,7 @@ def normalize_advisory_review_policy(
 
 
 def _utcnow() -> datetime:
-    return datetime.now(UTC)
+    return datetime.now(timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -2394,11 +2394,17 @@ class AdvisoryProgramService:
         *,
         decision_as_of_trade_date: date,
         target_trade_date: date,
+        expected_program_version: int,
+        expected_binding_version_id: str,
+        input_bindings: dict[str, Any],
         data_source: str = "DB_HISTORICAL",
-        input_bindings: dict[str, Any] | None = None,
     ) -> tuple[AdvisoryProgram, AdvisoryStrategyBindingVersion, SelectionRun, dict[str, Any]]:
         program = self.repository.get_program(program_id)
         binding = self._ensure_active_binding(program)
+        if (program.status != PROGRAM_STATUS_ENABLED or program.version != expected_program_version
+                or binding.binding_version_id != expected_binding_version_id):
+            raise DataUnavailableError("Advisory Program or binding changed before forward Selection",
+                                       context={"program_id": program_id, "target_trade_date": target_trade_date.isoformat()})
         bound_program = _program_with_binding(program, binding)
         self._require_native_package_config(
             package_mode=bound_program.package_mode,
@@ -2413,20 +2419,19 @@ class AdvisoryProgramService:
         # This receipt is an output of the native account adapter, never a
         # caller-supplied selection override for a weighted strategy package.
         config.pop("advisory_account_decision_receipt", None)
-        if input_bindings is not None:
-            if set(input_bindings) != set(bound_program.package_ids):
-                raise RuntimeConfigInvalidError("forward input bindings differ from active packages")
-            config["selection_artifact_config"]["input_readiness_by_package"] = deepcopy(input_bindings)
-            # Selection overlays per-package settings on the program config.
-            # A legacy package override must not erase the new mandatory pin.
-            for package_id in bound_program.package_ids:
-                if isinstance(config.get(package_id), dict):
-                    per_artifact = deepcopy(config[package_id].get("selection_artifact_config") or
-                                            config[package_id].get("selection_artifact") or config["selection_artifact_config"])
-                    per_artifact.update(input_readiness_by_package=deepcopy(input_bindings),
-                                        cutoff_date=decision_as_of_trade_date.isoformat(),
-                                        cutoff_policy="FIXED_CUTOFF", fixed_cutoff=True)
-                    config[package_id]["selection_artifact_config"] = per_artifact
+        if not input_bindings or set(input_bindings) != set(bound_program.package_ids):
+            raise RuntimeConfigInvalidError("forward input bindings differ from active packages")
+        config["selection_artifact_config"]["input_readiness_by_package"] = deepcopy(input_bindings)
+        # Selection overlays per-package settings on the program config.
+        # A legacy package override must not erase the new mandatory pin.
+        for package_id in bound_program.package_ids:
+            if isinstance(config.get(package_id), dict):
+                per_artifact = deepcopy(config[package_id].get("selection_artifact_config") or
+                                        config[package_id].get("selection_artifact") or config["selection_artifact_config"])
+                per_artifact.update(input_readiness_by_package=deepcopy(input_bindings),
+                                    cutoff_date=decision_as_of_trade_date.isoformat(),
+                                    cutoff_policy="FIXED_CUTOFF", fixed_cutoff=True)
+                config[package_id]["selection_artifact_config"] = per_artifact
         run = self._selection_run_for_review(
             program=bound_program,
             trade_date=target_trade_date,
