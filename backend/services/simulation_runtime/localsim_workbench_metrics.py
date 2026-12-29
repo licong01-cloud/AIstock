@@ -103,9 +103,9 @@ def apply_valuation_metrics(data: dict, result: WorkbenchSummary, *, positions: 
         result.cumulative_note = "正式初始资金至本账户估值时点；已核对资金和持仓，实际费用已计入"
     else:
         result.cumulative_note = reason+"；累计盈亏待核验"
-    previous = [s for s in snaps if _day(s["trade_date"]) < finish]
-    opening = previous[-1] if previous else None
+    opening = next((s for s in reversed(snaps) if _day(s["trade_date"]) < finish), None)
     before, opening_valid = positions(data, opening)
+    change, gap = None, ""
     if opening and opening_valid:
         change, _, gap = _bridge(data, snap, ps, opening=opening, before=before)
         if change is not None:
@@ -114,11 +114,13 @@ def apply_valuation_metrics(data: dict, result: WorkbenchSummary, *, positions: 
             result.change_note = "两次实际估值之间的净变化；包含隔夜或跨日变化，不能代替日盈亏"
         else:
             result.change_note = gap
-    calendar = sorted(_day(r["cal_date"]) for r in data["calendar"] if _day(r["cal_date"]) < finish)
-    adjacent = bool(opening and calendar and _day(opening["trade_date"]) == calendar[-1])
+    calendar = (_day(r["cal_date"]) for r in data["calendar"])
+    prior_day = max((d for d in calendar if d < finish), default=None)
+    adjacent = opening is not None and _day(opening["trade_date"]) == prior_day
     if opening and opening_valid and adjacent and is_close(opening):
-        daily, _, reason = _bridge(data, snap, ps, opening=opening, before=before)
-    elif not previous and data["native"] and pnl is not None and all(_day(r["trade_date"]) >= finish for r in data["runs"]):
+        # Only an adjacent authoritative close gives the same bridge daily semantics.
+        daily, reason = change, gap
+    elif opening is None and data["native"] and pnl is not None and all(_day(r["trade_date"]) >= finish for r in data["runs"]):
         daily, reason = pnl, ""
     else:
         daily, reason = None, "缺少前一交易日的权威收盘估值"
