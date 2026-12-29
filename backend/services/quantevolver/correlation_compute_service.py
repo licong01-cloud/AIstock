@@ -425,7 +425,10 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
     from .correlation_chunks import device_route
     route = device_route(payload)
     mask = verify_worker(payload)
-    plan = payload["monthly_binding"]
+    from .factor_identity import cache_plan
+    from .factor_compute_preflight import require_cache_bytes
+
+    plan = cache_plan(payload)
     version = UUID(payload["cache_generation"]).hex
     cache_root = generation_root(plan) / version / "factor_values"
     from .factor_compute_preflight import resolve_published_version
@@ -434,6 +437,10 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
     if pinned != cache_root or receipt["backtest_end"] != plan["backtest_end"]:
         raise ValueError("unpublished matrix inputs")
     delta = inspect_generation(plan, root=cache_root)
+    if payload.get("logical_binding_digest"):
+        if payload["logical_roster"] != delta["logical_roster"]:
+            raise ValueError("logical correlation roster changed")
+        require_cache_bytes(cache_root, delta)
     if catalog_digest(delta) != payload["catalog_digest"]:
         raise ValueError("frozen correlation catalog changed")
     if (delta["pending"] or len(delta["ready"]) != len(factor_names)
@@ -445,6 +452,7 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
     universe_metadata = mask.metadata(start_date=plan["start_date"], end_date=plan["backtest_end"])
     universe_metadata.update(binding_digest=plan["binding_digest"], cache_generation=version,
                              catalog_digest=payload["catalog_digest"], matrix_batch=str(UUID(str(job_id))))
+    universe_metadata.update({k: payload[k] for k in ("host_runtime_binding", "logical_binding_digest") if k in payload})
     universe_metadata.update(route)
     universe_metadata.update(preview(plan))
     sealed = recover_matrix(cache_root, universe_metadata, factor_names)
@@ -954,11 +962,11 @@ def _persist_correlations_batch(records, universe_metadata=None, *, replace_all=
             raise ValueError("pair readback mismatch")
     write_index(job / "complete.json", metadata)
     job.rename(final)
-    _activate_matrix(pointer, final.name, prior)
+    _activate_matrix(pointer, final.name, prior, frozen=bool(identity.get("logical_binding_digest")))
     return len(records)
 
 
-def _activate_matrix(pointer, version, previous):
+def _activate_matrix(pointer, version, previous, *, frozen=False):
     # The official worker runs in WSL. OS locks are released even on worker death.
     from .factor_compute_preflight import write_index
 
@@ -972,6 +980,14 @@ def _activate_matrix(pointer, version, previous):
         current = json.loads(pointer.read_text(encoding="utf-8"))["job"] if pointer.exists() else None
         if current == version:
             return
+        if frozen:
+            from .factor_identity import BindingConflict
+            root = pointer.parent.parent
+            active = json.loads((root.parent.parent / "current.json").read_bytes())
+            if active["version"] != root.parent.name:
+                raise BindingConflict("cache_generation_mismatch")
+            if current:
+                raise BindingConflict("matrix_already_published")
         if current != previous:
             raise ValueError("matrix superseded")
         write_index(pointer, {"job": version})
@@ -1006,7 +1022,8 @@ def recover_matrix(root, identity, factors):
                 raise ValueError("sealed pair mismatch")
     pointer = folder.parent / (catalog + ".json")
     if not pointer.exists() or json.loads(pointer.read_text(encoding="utf-8"))["job"] != version:
-        _activate_matrix(pointer, version, meta["previous_matrix_batch"])
+        _activate_matrix(pointer, version, meta["previous_matrix_batch"],
+                         frozen=bool(identity.get("logical_binding_digest")))
     return dict(meta, success=True, status="success", record_count=len(records),
                 requested_factor_count=len(factors), success_factor_count=len(factors), failed_factor_count=0,
                 success_factors=factors, cache_root=str(root),

@@ -269,8 +269,10 @@ class OfficialFactorBatchComputeService:
             raise RuntimeError("compute service is scoped to a single generation")
         if isinstance(config, dict) and "monthly_binding" in config:
             self._universe_service = verify_worker(config)
-            self._monthly = config["monthly_binding"]
-            if self._monthly["dataset_binding"]["binding_sha256"] != os.environ.get(
+            from .factor_identity import cache_plan
+
+            self._monthly = cache_plan(config)
+            if config["monthly_binding"]["dataset_binding"]["binding_sha256"] != os.environ.get(
                     "AISTOCK_DATASET_BINDING_SHA256"):
                 raise ValueError("worker environment differs from frozen dispatch")
             if not config.get("factor_names"):
@@ -294,10 +296,13 @@ class OfficialFactorBatchComputeService:
                         return recovered
                 from .factor_compute_preflight import ComputeConflict, staging_conflict
 
-                conflict = staging_conflict(config)
+                conflict = staging_conflict(dict(config, monthly_binding=self._monthly))
                 if conflict:
                     raise ComputeConflict(conflict)
-                self._generation_dir, previous = stage_generation(self._monthly, resume)
+                self._generation_dir, previous = stage_generation(
+                    self._monthly, resume, frozen_source=config.get("source_cache"))
+                if config.get("cache_generation") != (previous.parent.name if previous else None):
+                    raise ValueError("official compute base changed during staging")
             config = {**config, "universe_key": OFFICIAL_FACTOR_UNIVERSE_KEY}
         elif isinstance(config, dict) and config.get("dataset_profile_path"):
             if not config.get("dataset_profile_sha256"):
@@ -338,6 +343,10 @@ class OfficialFactorBatchComputeService:
             for row in eligible:
                 self._factor_keys[row["factor_name"]] = str(row["id"])
                 definition = config["definitions"][str(row["id"])]
+                if config.get("logical_roster"):
+                    expected = config["logical_roster"][str(row["id"])]
+                    if expected != [row["factor_name"], hashlib.sha256(row["code_text"].encode()).hexdigest()]:
+                        raise ValueError("logical factor code changed after submission")
                 if definition["digest"] != _code_hash(row["code_text"]):
                     raise ValueError("catalog changed after submission")
         requested = list(cfg.factor_names or [row["factor_name"] for row in eligible])
@@ -826,7 +835,9 @@ class OfficialFactorBatchComputeService:
                 if row["factor_name"] not in successful_metrics:
                     self._record_error_meta(row["factor_name"], row["code_text"], "metric or cache failure")
             inserted, failures = stage_metrics(self._monthly, self._cache_root, requested,
-                                               self._pending_metrics, calc_batch_id, task_id)
+                                               self._pending_metrics, calc_batch_id, task_id,
+                                               identity={k: config[k] for k in (
+                                                   "logical_binding_digest", "host_runtime_binding") if k in config})
             db_result["staged_rows"] = inserted
             retry_factor_names = sorted(set(retry_factor_names + failures))
             if failures:
@@ -855,6 +866,8 @@ class OfficialFactorBatchComputeService:
             if overall_success and snapshot_promotion["status"] == "promoted":
                 from .factor_compute_preflight import attempt_path, write_index
 
+                if config.get("source_cache"):
+                    cache_plan(config)
                 marker = attempt_path(self._monthly, task_id)
                 attempt = json.loads(marker.read_text(encoding="utf-8"))
                 attempt["publish_only"] = sorted(requested)
@@ -911,6 +924,7 @@ class OfficialFactorBatchComputeService:
             "snapshot_promotion": snapshot_promotion,
         }
         if self._monthly:
+            result.update({k: config[k] for k in ("host_runtime_binding", "logical_binding_digest") if k in config})
             result.update(preview(self._monthly), calc_batch_id=calc_batch_id,
                           cache_generation=self._cache_root.parent.name)
             if overall_success:

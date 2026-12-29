@@ -96,6 +96,9 @@ def monthly_plan(snapshot, params):
         raise ValueError("static pool override")
     for key, expected in identity.items():
         if key in params and params[key] is not None and params[key] != expected:
+            if key == "binding_digest":
+                from .factor_identity import BindingConflict
+                raise BindingConflict("legacy_binding_mismatch", reason="refresh preview: binding_digest")
             raise ValueError(f"refresh preview: {key}")
     return identity
 

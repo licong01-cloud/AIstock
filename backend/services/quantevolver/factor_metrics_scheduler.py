@@ -14,7 +14,6 @@ import datetime as dt
 import json
 import logging
 import math
-import os
 import re
 import threading
 import time
@@ -33,7 +32,6 @@ OFFICIAL_FACTOR_WINDOW_START = "2018-08-01"
 
 logger = logging.getLogger("aistock.factor_metrics_scheduler")
 
-_DEFAULT_DISPATCH_NODE_ID = os.getenv("AISTOCK_DEFAULT_GPU_NODE_ID", "wsl2-5080")
 _TERMINAL_DISPATCH_STATUSES = {"success", "failed", "canceled"}
 _NUMERIC_TEXT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
 
@@ -127,7 +125,7 @@ class FactorMetricsScheduler:
                     options = json.loads(options)
                 snapshot = json.dumps({
                     "frequency": row.get("frequency"),
-                    "options": {k: v for k, v in options.items() if k not in ("monthly_binding", "definitions")},
+                    "options": {k: v for k, v in options.items() if k not in ("monthly_binding", "definitions", "logical_roster")},
                     "dataset": row.get("dataset"),
                 }, ensure_ascii=False, default=str)
                 seen.add(schedule_id)
@@ -185,7 +183,8 @@ class FactorMetricsScheduler:
         from .factor_compute_preflight import ComputeConflict, active_compute, batch_inputs
         from .monthly_factor_plan import preview
 
-        if triggered_by == "schedule":
+        if triggered_by == "schedule" and not any(options.get(k) for k in (
+                "cache_generation", "source_binding_digest", "resumed_from_task_id", "logical_binding_digest")):
             from .monthly_factor_plan import frozen_job_identity
             options = {key: value for key, value in options.items()
                        if key not in frozen_job_identity(options)
@@ -199,7 +198,7 @@ class FactorMetricsScheduler:
             return dict(ok=False, **existing, pending=bound["factor_names"], **preview(bound["monthly_binding"]))
         options = {**options, **bound}
         job_id = uuid.uuid4()
-        node_id = str(options.get("node_id") or _DEFAULT_DISPATCH_NODE_ID)
+        node_id = str(bound["monthly_binding"]["dataset_binding"].get("node_id") or options["node_id"])
         max_workers = max(1, min(16, int(options.get("workers") or 4)))
         timeout_per_factor = max(60, min(3600, int(options.get("timeout_per_factor") or 600)))
 
@@ -220,11 +219,12 @@ class FactorMetricsScheduler:
 
         summary_payload = {
             **preview(bound["monthly_binding"]),
+            **{k: bound[k] for k in ("logical_binding_digest", "host_runtime_binding") if k in bound},
             "dataset": dataset,
             "job_type": job_type,
             "triggered_by": triggered_by,
             "schedule_id": str(schedule_id) if schedule_id else None,
-            "options": {k: v for k, v in options.items() if k not in ("monthly_binding", "definitions")},
+            "options": {k: v for k, v in options.items() if k not in ("monthly_binding", "definitions", "logical_roster")},
             "node_id": node_id,
             "status_source": "dispatch",
             "counters": self._build_counters("queued", 0),
@@ -321,8 +321,10 @@ class FactorMetricsScheduler:
         if "monthly_binding" in options:
             plan = options["monthly_binding"]
             from .monthly_factor_plan import preview
+            from .factor_identity import BINDING_FIELDS
 
             bound = {
+                **{k: options[k] for k in BINDING_FIELDS if k in options},
                 **preview(plan), "monthly_binding": plan, "factor_names": factor_names,
                 "definitions": options["definitions"], "cache_generation": options.get("cache_generation"),
             }

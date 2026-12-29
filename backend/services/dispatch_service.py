@@ -812,7 +812,7 @@ class DispatchService:
     def _insert_task(self, data: Dict[str, Any]) -> Dict[str, Any]:
         task_id = data.get("task_id") or str(uuid.uuid4())
         config = data.get("config", {})
-        monthly = (data["task_type"] == "official_factor_full_compute"
+        monthly = (data["task_type"] in ("official_factor_full_compute", "correlation_compute")
                    and bool(config.get("payload", {}).get("monthly_binding")))
         transaction = {"autocommit": False, "manage_transaction": True} if monthly else {}
         with get_conn(**transaction) as conn:
@@ -823,7 +823,7 @@ class DispatchService:
                     from .quantevolver.factor_compute_preflight import lock_compute_submission
 
                     lock_compute_submission(cur, data["node_id"], config["payload"], data.get("retry_source"),
-                                            data.get("verified_ancestors"))
+                                            data.get("verified_ancestors"), task_type=data["task_type"])
                     if data.get("_insert_metrics_job") is not None:
                         data["_insert_metrics_job"](cur, task_id)
                 cur.execute(
@@ -1021,13 +1021,37 @@ class DispatchService:
 
     # ── 创建并提交任务 ──
 
+    async def plan_task(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        from .quantevolver.node_execution import preflight_task_candidates
+
+        return await preflight_task_candidates(data["task_type"], data, get_node=self.get_node)
+
     async def create_and_submit_task(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """创建调度任务并提交到目标节点。"""
         task_type = data["task_type"]
-        node_id = data["node_id"]
+        from .quantevolver.task_admission import AdmissionError, candidate_nodes, requirements
+
+        payload = data.get("payload") or {}
+        spec = requirements(task_type, {**payload, **{k: v for k, v in data.items() if v is not None}})
+        nodes = candidate_nodes(spec, data)
+        node_id = nodes[0]
+        # Preserve already frozen legacy dispatch/recovery. A new admission never rebinds one.
+        legacy = payload.get("monthly_binding") and not payload.get("logical_binding_digest")
+        if legacy and not payload.get("resumed_from_task_id") and (
+                payload["monthly_binding"].get("dataset_binding") or {}).get("schema_version"):
+            raise AdmissionError("logical_binding_required")
+        historical = payload.get("dataset_profile_path") and not payload.get("monthly_binding")
+        if not legacy and not historical:
+            admission = await self.plan_task(data)
+            if not admission["selected_node_id"]:
+                raise AdmissionError("no_verified_execution_node", **admission)
+            node_id = admission["selected_node_id"]
+            data = dict(data, node_id=node_id)
 
         # 验证节点存在
         node = self.get_node(node_id)
+        if node and node["node_id"] != node_id:
+            raise AdmissionError("bound_node_mismatch")
         if not node:
             raise ValueError(f"节点不存在: {node_id}")
 
@@ -1193,30 +1217,50 @@ class DispatchService:
             if isinstance(stored, str):
                 stored = json.loads(stored)
             prior = stored.get("payload", {})
+            cross = payload.get("source_cache")
+            if cross:
+                from .quantevolver.factor_identity import BindingConflict, cache_plan
+
+                pinned = cache_plan(payload)
+                if (task_type != "official_factor_full_compute" or not cross["failed"]
+                        or prior.get("task_id") != cross["source_attempt_id"]
+                        or prior.get("logical_binding_digest") != payload["logical_binding_digest"]
+                        or prior.get("logical_roster") != payload["logical_roster"]
+                        or prior.get("cache_generation") != payload.get("cache_generation")
+                        or prior.get("monthly_binding", {}).get("binding_digest") != pinned["binding_digest"]
+                        or prior.get("monthly_binding", {}).get("dataset_binding") != stored.get("dataset_binding")
+                        or not set(cross["failed"]) <= set(prior["factor_names"])):
+                    raise BindingConflict("resume_source_mismatch")
             if (original.get("status") != "failed" or original.get("task_type") != task_type
-                    or prior.get("monthly_binding") != payload["monthly_binding"]
-                    or prior.get("definitions") != payload.get("definitions")
+                    or (not cross and (prior.get("monthly_binding") != payload["monthly_binding"]
+                                       or prior.get("definitions") != payload.get("definitions")))
                     or not set(payload.get("factor_names") or ()) <= set(prior.get("factor_names") or ())
-                    or stored.get("dataset_binding") != data.get("dataset_binding")):
+                    or (not cross and stored.get("dataset_binding") != data.get("dataset_binding"))):
                 raise ValueError("resume requires the original failed dispatch binding")
             if task_type == "official_factor_full_compute":
                 attempt_id = str(prior.get("task_id") or "").strip()
                 if not attempt_id or attempt_id == payload["task_id"]:
                     raise ValueError("resume requires a distinct persisted worker attempt key")
                 payload["resume_attempt_id"] = attempt_id
-                if (str(original.get("node_id")) != str(node["node_id"]) or not original.get("remote_task_id")
+                if ((not cross and str(original.get("node_id")) != str(node["node_id"]))
+                        or not original.get("remote_task_id")
                         or str(original.get("task_id")) != str(retry_id)):
                     raise ValueError("failed dispatch has no native worker identity")
                 from .quantevolver.factor_zero_base import verify_retry
 
                 try:
                     verified_ancestors = await verify_retry(
-                        ComputeNodeClient(node["api_base_url"]), original, prior, payload, get_dispatch=self.get_task)
+                        self.get_node_client(original["node_id"]) if cross else ComputeNodeClient(node["api_base_url"]),
+                        original, prior, payload, get_dispatch=self.get_task)
                 except Exception as exc:
                     raise ValueError(f"unverified native failure for dispatch {retry_id}, "
                                      f"remote {original['remote_task_id']} ({type(exc).__name__})") from exc
-            frozen_dataset_binding = require_frozen_dataset_task_binding(
-                stored["dataset_binding"], consumer_id="factor_research", node_id=str(node["node_id"]))
+            if cross:
+                frozen_dataset_binding = _freeze_dispatch_dataset_binding(
+                    task_type=task_type, node_id=str(node["node_id"]), frozen_binding=data["dataset_binding"])
+            else:
+                frozen_dataset_binding = require_frozen_dataset_task_binding(
+                    stored["dataset_binding"], consumer_id="factor_research", node_id=str(node["node_id"]))
         else:
             frozen_dataset_binding = _freeze_dispatch_dataset_binding(
                 task_type=task_type,
@@ -1224,6 +1268,9 @@ class DispatchService:
                 explicit_profile_path=str(data.get("dataset_profile_path") or "").strip() or None,
                 frozen_binding=data.get("dataset_binding"),
             )
+        if payload.get("logical_binding_digest"):
+            from .quantevolver.factor_identity import cache_plan
+            cache_plan(payload)
         if payload.get("monthly_binding") and payload["monthly_binding"]["dataset_binding"] != frozen_dataset_binding:
             raise ValueError("monthly input differs from dispatch envelope")
         config = {

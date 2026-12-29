@@ -13,7 +13,6 @@ import asyncio
 import datetime as dt
 import json
 import logging
-import os
 import threading
 import time
 import uuid
@@ -29,7 +28,6 @@ from .factor_eligibility_service import FactorEligibilityService
 
 logger = logging.getLogger("aistock.correlation_scheduler")
 
-_DEFAULT_DISPATCH_NODE_ID = os.getenv("AISTOCK_DEFAULT_GPU_NODE_ID", "wsl2-5080")
 _TERMINAL_DISPATCH_STATUSES = {"success", "failed", "canceled"}
 
 
@@ -122,7 +120,7 @@ class CorrelationScheduler:
                     options = json.loads(options)
                 snapshot = json.dumps({
                     "frequency": row.get("frequency"),
-                    "options": {k: v for k, v in options.items() if k not in ("monthly_binding", "definitions")},
+                    "options": {k: v for k, v in options.items() if k not in ("monthly_binding", "definitions", "logical_roster")},
                     "dataset": row.get("dataset"),
                 }, ensure_ascii=False, default=str)
                 seen.add(schedule_id)
@@ -176,7 +174,8 @@ class CorrelationScheduler:
         from .factor_compute_preflight import batch_inputs
         from .monthly_factor_plan import preview
 
-        if triggered_by == "schedule":
+        if triggered_by == "schedule" and not any(options.get(k) for k in (
+                "cache_generation", "source_binding_digest", "resumed_from_task_id", "logical_binding_digest")):
             from .monthly_factor_plan import frozen_job_identity
             options = {key: value for key, value in options.items()
                        if key not in frozen_job_identity(options)
@@ -190,17 +189,18 @@ class CorrelationScheduler:
         job_id = uuid.uuid4()
         factor_names = bound["factor_names"]
         factor_count = len(factor_names)
-        node_id = str(options.get("node_id") or _DEFAULT_DISPATCH_NODE_ID)
+        node_id = str(bound["monthly_binding"]["dataset_binding"].get("node_id") or options["node_id"])
         job_type = "init"
 
         summary_payload = {
             **preview(bound["monthly_binding"]),
+            **{k: bound[k] for k in ("logical_binding_digest", "host_runtime_binding") if k in bound},
             "cache_generation": bound["cache_generation"], "catalog_digest": bound["catalog_digest"],
             "dataset": dataset,
             "job_type": job_type,
             "triggered_by": triggered_by,
             "schedule_id": str(schedule_id) if schedule_id else None,
-            "options": {k: v for k, v in options.items() if k not in ("monthly_binding", "definitions")},
+            "options": {k: v for k, v in options.items() if k not in ("monthly_binding", "definitions", "logical_roster")},
             "node_id": node_id,
             "requested_factor_count": len(options.get("factor_names") or factor_names),
             "eligible_factor_count": factor_count,

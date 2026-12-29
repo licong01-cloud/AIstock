@@ -10,9 +10,52 @@ from typing import Any
 
 from .monthly_factor_plan import cache_delta, current_plan, preview
 from .factor_eligibility_service import FactorEligibilityService
+from .factor_identity import (
+    BindingConflict, batch_identity, cache_plan, check_request, inspect_source, logical_roster, version_hex,
+)
 
 from ...data_service.moneyflow_contract import MONEYFLOW_UNIT_CONTRACT_VERSION
 
+
+
+def factor_route(plan, options, *, correlation, resolver, submit=False):
+    """Plan only new work. A legacy digest or an existing generation always pins its owner."""
+    import asyncio
+    from .node_execution import preflight_task_candidates
+    from .task_admission import AdmissionError
+    from .factor_identity import logical_inputs
+
+    envelope = plan.get("dataset_binding") or {}
+    if not envelope.get("node_id"):
+        return plan, {}
+    task = "correlation_compute" if correlation else "official_factor_full_compute"
+    request = dict(options)
+    source = options.get("source_binding_digest")
+    if source:
+        request["source_cache"] = {k: options.get(k) for k in (
+            "source_binding_digest", "source_attempt_id", "cache_generation")}
+    # Never reinterpret a pre-existing local generation as a cold start on another host.
+    pinned = (options.get("node_id") or options.get("binding_digest") or options.get("cache_generation")
+              or options.get("resumed_from_task_id") or options.get("factor_data_dir")
+              or options.get("qlib_bin_path") or generation_root(plan).exists())
+    if pinned:
+        request.update(node_id=envelope["node_id"], dataset_binding=envelope, binding_digest=plan["binding_digest"])
+        if not source and not options.get("cache_generation"):
+            current = published_root(plan)
+            if current:
+                request["cache_generation"] = current.parent.name
+    if submit and pinned:
+        return plan, {}  # Dispatch rechecks this exact envelope immediately before insertion.
+    admission = asyncio.run(preflight_task_candidates(task, request))
+    selected = admission["selected_node_id"]
+    if not selected and submit:
+        raise AdmissionError("no_verified_execution_node", **admission)
+    if selected and selected != envelope["node_id"]:
+        candidate = resolver(dict(options, node_id=selected))
+        if logical_inputs(candidate) != logical_inputs(plan):
+            raise BindingConflict("route_snapshot_changed")
+        plan = candidate
+    return plan, admission
 
 
 def build_official_cache_preflight(
@@ -20,22 +63,49 @@ def build_official_cache_preflight(
     plan: dict,
     factor_names=None,
     eligible_factor_count: int,
+    options=None,
+    correlation=False,
 ) -> dict[str, Any]:
     """Describe whether the existing official cache can feed correlation safely."""
     target_end = plan["target_end"]
-    delta = inspect_generation(plan, factor_names)
+    delta = input_delta(plan, factor_names, options or {}, correlation)
+    roster = delta.pop("logical_roster", {})
+    identity = batch_identity(plan, roster) if roster else {}
+    source = delta.get("source_cache")
+    generation = Path(delta["root"]).parent.name if delta["root"] else None
     authoritative_count = len(delta["names"]) - len(delta["disabled"])
     blockers = []
     if delta["unknown"]:
         blockers.append("requested_factors_unknown")
+    if correlation and factor_names:
+        enabled = {delta["names"][k] for k, v in delta["definitions"].items() if v["state"] != "disabled"}
+        if set(factor_names) != enabled:
+            blockers.append("full_matrix_roster_required")
     if delta["pending"]:
         blockers.append("official_cache_factor_coverage_incomplete")
     if len(delta["ready"]) < 2:
         blockers.append("at_least_two_ready_factors_required")
     if not delta["root"]:
         blockers.append("same_version_cache_pending")
+    existing = None
+    if not correlation:
+        if identity:
+            payload = dict(**preview(plan), monthly_binding=plan, **identity,
+                           factor_names=list(delta["names"].values()),
+                           cache_generation=source["base"] if source else generation, source_cache=source,
+                           resumed_from_task_id=(options or {}).get("resumed_from_task_id"),
+                           resume_attempt_id=(options or {}).get("source_attempt_id"),
+                           definitions=delta["definitions"])
+            existing = active_compute(plan, payload)
+        else:
+            existing = active_compute(plan)
+    if correlation and generation and identity and not delta["pending"]:
+        pointer = Path(delta["root"]) / "matrices" / (catalog_digest(delta) + ".json")
+        if pointer.exists():
+            blockers.append("matrix_already_published")
     return {
-        **delta,
+        **delta, **identity, "cache_generation": generation,
+        "cache_binding_digest": source["source_binding_digest"] if source else plan.get("binding_digest"),
         "ok": not blockers,
         "target_end": target_end,
         "eligible_factor_count": authoritative_count,
@@ -48,15 +118,52 @@ def build_official_cache_preflight(
         "integrity_ok": not blockers,
         "expected_moneyflow_unit_contract_version": MONEYFLOW_UNIT_CONTRACT_VERSION,
         "blockers": blockers,
-        "existing_job": active_compute(plan),
+        "existing_job": existing,
     }
 
 
 class ComputeConflict(ValueError):
     def __init__(self, conflict):
         self.conflict = conflict
+        self.detail = {"error_code": "compute_busy", **conflict}
         super().__init__(f"active or unresolved official compute {conflict['task_id']} "
                          f"({conflict['job_status']})")
+
+
+def logical_conflict(cur, payload, task_type, *, lock=False):
+    """Serialize new claims even when neither host can see the other's staging directory."""
+    from .monthly_factor_plan import digest
+
+    plan = payload["monthly_binding"]
+    domain = [task_type, plan["release_id"], plan["manifest_sha256"], plan.get("pit_digest"),
+              plan["backtest_end"]]
+    if lock:
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("factor-batch:" + digest(domain),))
+    cur.execute("""
+        SELECT task_id, status, remote_task_id, node_id FROM infra.dispatch_tasks
+        WHERE task_type = %s
+          AND config #>> '{payload,monthly_binding,release_id}' = %s
+          AND config #>> '{payload,monthly_binding,manifest_sha256}' = %s
+          AND config #>> '{payload,monthly_binding,pit_digest}' IS NOT DISTINCT FROM %s
+          AND config #>> '{payload,monthly_binding,backtest_end}' = %s
+          AND (config #> '{payload,factor_names}') ?| %s::text[]
+          AND (status IN ('pending','queued','running','paused')
+               OR (config #>> '{payload,resumed_from_task_id}' = %s)
+               OR (config #>> '{payload,cache_generation}' IS NOT DISTINCT FROM %s
+                   AND (config #>> '{payload,logical_binding_digest}' = %s
+                        OR config #>> '{payload,logical_binding_digest}' IS NULL)
+                   AND (status IN ('success','completed')
+                        OR (status = 'failed' AND %s AND node_id <> %s))))
+        ORDER BY created_at DESC LIMIT 1
+    """, (*domain, payload["factor_names"], payload.get("resumed_from_task_id"),
+          payload.get("cache_generation"), payload.get("logical_binding_digest"),
+          not payload.get("resumed_from_task_id") and task_type == "official_factor_full_compute",
+          plan["dataset_binding"]["node_id"]))
+    row = cur.fetchone()
+    if row:
+        return dict(status="busy", error_code="logical_batch_already_submitted", task_id=str(row["task_id"]),
+                    node_id=row["node_id"], job_status=row["status"], remote_task_id=row["remote_task_id"])
+    return None
 
 
 def _submission_conflict(cur, node, payload):
@@ -89,12 +196,14 @@ def _submission_conflict(cur, node, payload):
         return dict(status="busy", task_id=str(row["task_id"]), job_status=row["status"],
                     remote_task_id=row["remote_task_id"])
     if indexed:
-        marker = attempt_path(plan, payload["resume_attempt_id"])
+        proof = payload.get("source_cache")
+        owner = {"binding_digest": proof["source_binding_digest"]} if proof else plan
+        marker = attempt_path(owner, proof["source_attempt_id"] if proof else payload["resume_attempt_id"])
         attempt = json.loads(marker.read_bytes())
         if attempt.get("publish_only"):
             # A CAS winner may only need publication readback, with a changed current pointer.
             return None
-    if plan and not payload.get("zero_base"):
+    if plan and not payload.get("zero_base") and not payload.get("source_cache"):
         return staging_conflict(payload)
     return None
 
@@ -137,7 +246,23 @@ def staging_conflict(payload):
     return None
 
 
-def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=None):
+def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=None, *,
+                            task_type="official_factor_full_compute"):
+    if payload.get("logical_binding_digest"):
+        conflict = logical_conflict(cur, payload, task_type, lock=True)
+        if conflict:
+            raise ComputeConflict(conflict)
+        pinned = cache_plan(payload)
+        if task_type == "correlation_compute":
+            current = published_root(pinned)
+            if not current or current.parent.name != payload["cache_generation"]:
+                raise BindingConflict("cache_generation_mismatch")
+            pointer = current / "matrices" / (payload["catalog_digest"] + ".json")
+            if pointer.exists():
+                raise BindingConflict("matrix_already_published")
+            return
+    elif task_type == "correlation_compute":
+        return
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("official-compute:" + str(node),))
     conflict = _submission_conflict(cur, node, payload)
     if conflict:
@@ -194,7 +319,7 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
             WHERE task_id = %s AND node_id = %s AND remote_task_id = %s
               AND task_type = 'official_factor_full_compute' AND status = 'failed'
               AND config = %s::jsonb FOR UPDATE
-        """, (source["task_id"], node, source["remote_task_id"],
+        """, (source["task_id"], source["node_id"] if payload.get("source_cache") else node, source["remote_task_id"],
               config if isinstance(config, str) else json.dumps(config)))
         if not cur.fetchone():
             raise ValueError("original failed dispatch changed during admission")
@@ -205,6 +330,10 @@ def active_compute(plan, payload=None):
     from ...db.pg_pool import get_conn
 
     with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        if payload and payload.get("logical_binding_digest"):
+            conflict = logical_conflict(cur, payload, "official_factor_full_compute")
+            if conflict:
+                return conflict
         return _submission_conflict(cur, plan["dataset_binding"]["node_id"], payload or {})
 
 
@@ -227,6 +356,7 @@ def inspect_generation(plan, names=None, *, root=None, rows=None):
     if rows is None:
         rows = FactorEligibilityService().list_eligible_factors(
             factor_names=names, include_disabled=True, source_mode="official_offline")
+    roster = logical_roster(rows) if all("code_text" in r for r in rows) else {}
     explicit = root is not None
     active = root if explicit else published_root(plan)
     root = active
@@ -286,15 +416,63 @@ def inspect_generation(plan, names=None, *, root=None, rows=None):
     pending = [by_id[k] for k in delta["missing"] + delta["failed"]]
     unknown = sorted(set(names or []) - set(by_id.values()))
     return dict(**delta, batches=batches, names=by_id, pending=pending + unknown, unknown=unknown,
-                root=str(root) if root else None, definitions=definitions)
+                root=str(root) if root else None, definitions=definitions, logical_roster=roster)
+
+
+def input_delta(plan, names, options, correlation):
+    if options.get("source_binding_digest") is not None:
+        if correlation and (options.get("resumed_from_task_id") or options.get("source_attempt_id")):
+            raise BindingConflict("correlation_requires_publication")
+        rows = FactorEligibilityService().list_eligible_factors(
+            factor_names=None if correlation else names, include_disabled=True, source_mode="official_offline")
+        proof, source, root = inspect_source(plan, options, logical_roster(rows))
+        delta = inspect_generation(source, names, root=root, rows=rows)
+        if sorted(delta["pending"]) != proof["failed"] or delta["unknown"]:
+            raise BindingConflict("cache_coverage_mismatch")
+        delta["source_cache"] = proof
+        return delta
+    try:
+        delta = inspect_generation(plan, None if correlation else names)
+    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise BindingConflict("cache_not_readable") from exc
+    check_request(plan, options, delta.get("logical_roster", {}))
+    if options.get("cache_generation") is not None:
+        if not delta["root"]:
+            raise BindingConflict("cache_not_synchronized")
+        root = Path(delta["root"])
+        if version_hex(options["cache_generation"]) != root.parent.name:
+            raise BindingConflict("cache_generation_mismatch")
+        if delta["pending"] or delta["unknown"]:
+            raise BindingConflict("cache_coverage_mismatch")
+        require_cache_bytes(root, delta)
+    return delta
+
+
+def require_cache_bytes(root, delta):
+    try:
+        entries = json.loads((root / "_meta.json").read_bytes())["factors"]
+        for key, item in delta["definitions"].items():
+            name = delta["names"][key]
+            if item["state"] != "disabled" and not valid_metrics(root, name, entries[name], verify_file=True):
+                raise BindingConflict("cache_readback_failed", factor=name)
+    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise BindingConflict("cache_not_readable") from exc
 
 
 def batch_inputs(options, *, correlation=False):
-    plan = current_plan(options)
+    plan, _ = factor_route(current_plan(options), options, correlation=correlation, resolver=current_plan, submit=True)
     requested = options.get("factor_names")
     if isinstance(requested, str):
         requested = [name.strip() for name in requested.split(",") if name.strip()]
-    delta = inspect_generation(plan, None if correlation else requested)
+    delta = input_delta(plan, requested, options, correlation)
+    source = delta.get("source_cache")
+    roster = delta.get("logical_roster")
+    from .task_admission import RESOURCE_FIELDS
+
+    identity = dict(batch_identity(plan, roster), logical_roster=roster) if roster else {}
+    identity.update({k: options[k] for k in RESOURCE_FIELDS if options.get(k) is not None})
+    if source:
+        identity.update(source_cache=source, resumed_from_task_id=source["resumed_from_task_id"])
     if not requested and not correlation and options.get("include_disabled"):
         raise ValueError("disabled factors require explicit selection")
     if not delta["definitions"]:
@@ -318,10 +496,11 @@ def batch_inputs(options, *, correlation=False):
         raise ValueError(f"same-version cache pending: {delta['pending']}")
     names = ([delta["names"][key] for key in delta["ready"]] if correlation
              else delta["pending"])
-    return dict(**preview(plan), monthly_binding=plan, factor_names=names,
+    return dict(**preview(plan), **identity, monthly_binding=plan, factor_names=names,
                 catalog_digest=catalog_digest(delta),
                 definitions={k: v for k, v in delta["definitions"].items() if delta["names"][k] in names},
-                cache_generation=Path(delta["root"]).parent.name if delta["root"] else None)
+                cache_generation=source["base"] if source else (
+                    Path(delta["root"]).parent.name if delta["root"] else None))
 
 
 def attempt_path(plan, task):
@@ -335,22 +514,31 @@ def write_index(path, value):
     os.replace(temp, path)
 
 
-def stage_generation(plan, resume=None):
+def stage_generation(plan, resume=None, *, frozen_source=None):
     version = uuid.uuid4().hex
     root = generation_root(plan) / version / "factor_values"
     previous = published_root(plan)
     source = previous
     if resume:
         attempt = json.loads(attempt_path(plan, resume).read_text(encoding="utf-8"))
+        if frozen_source:
+            from .monthly_factor_plan import digest
+            if (digest(attempt) != frozen_source["marker_digest"]
+                    or attempt["version"] != frozen_source["cache_generation"]):
+                raise BindingConflict("resume_generation_mismatch")
         if attempt["base"] != (previous.parent.name if previous else None):
             raise ValueError("retry base changed")
         source = generation_root(plan) / uuid.UUID(attempt["version"]).hex / "factor_values"
         if not (source / "_meta.json").is_file():
             raise ValueError("retry workspace unavailable")
+    if frozen_source and not (source / "single").is_dir():
+        raise BindingConflict("cache_not_synchronized")
     if source and (source / "single").is_dir() and (source / "_meta.json").is_file():
         try:
             json.loads((source / "_meta.json").read_text(encoding="utf-8"))
         except json.JSONDecodeError:
+            if frozen_source:
+                raise BindingConflict("cache_not_readable")
             (root / "single").mkdir(parents=True)
         else:
             shutil.copytree(source / "single", root / "single")
@@ -359,11 +547,19 @@ def stage_generation(plan, resume=None):
             shutil.copyfile(source / "_meta.json", root / "_meta.json")
     else:
         (root / "single").mkdir(parents=True)
+    if frozen_source:
+        meta = json.loads((root / "_meta.json").read_bytes())
+        if digest(meta) != attempt["meta_sha256"]:
+            raise BindingConflict("frozen_cache_changed")
+        for name, entry in meta["factors"].items():
+            if entry.get("status") == "ok" and not valid_metrics(root, name, entry, verify_file=True):
+                raise BindingConflict("cache_readback_failed", factor=name)
     write_index(root.parent / "base.json", previous.parent.name if previous else None)
     return root, previous
 
 
 def publish_generation(plan, root, previous):
+    from .monthly_factor_plan import digest
     base = generation_root(plan)
     lock = base / "publish.lock"
     try:
@@ -382,11 +578,23 @@ def publish_generation(plan, root, previous):
         for name, entry in manifest["factors"].items():
             if entry.get("status") == "ok" and not valid_metrics(root, name, entry, verify_file=True):
                 raise ValueError(f"metric readback failed: {name}")
+        if json.loads(
+                (root.parent / "base.json").read_bytes()) != (previous.parent.name if previous else None):
+            raise BindingConflict("publication_generation_mismatch")
         pointer = root.parent / "current.json"
-        write_index(root.parent / "published.json", {
-            **preview(plan), "version": root.parent.name,
+        receipt = root.parent / "published.json"
+        expected = {
+            **preview(plan), "version": root.parent.name, "meta_sha256": digest(manifest),
+            **{k: manifest[k] for k in ("logical_binding_digest", "host_runtime_binding") if k in manifest},
             "previous": previous.parent.name if previous else None,
-        })
+        }
+        if receipt.exists():
+            actual = json.loads(receipt.read_bytes())
+            if actual != expected and (manifest.get("logical_binding_digest") or
+                                       actual != {k: v for k, v in expected.items() if k != "meta_sha256"}):
+                raise BindingConflict("publication_receipt_mismatch")
+        else:
+            write_index(receipt, expected)
         pointer.write_text(json.dumps({"version": root.parent.name}), encoding="utf-8")
         os.replace(pointer, base / "current.json")
     finally:
@@ -429,13 +637,17 @@ def valid_metrics(root, name, entry, *, verify_file=False):
         return False
 
 
-def stage_metrics(plan, root, requested, metrics, batch, task):
+def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None):
     from .monthly_factor_plan import digest
     from .factor_official_evaluation_service import CALC_ENGINE, _metric_enrichment
     from datetime import datetime, timezone
 
     meta_path = root / "_meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {"factors": {}}
+    for field in ("logical_binding_digest", "host_runtime_binding"):
+        meta.pop(field, None)
+    if identity:
+        meta.update(identity)
     meta["metric_contract"] = 1
     meta["frozen_identity"] = preview(plan)
     (root / "metrics").mkdir(exist_ok=True)
@@ -468,6 +680,8 @@ def stage_metrics(plan, root, requested, metrics, batch, task):
     write_index(meta_path, meta)
     attempt = dict(version=root.parent.name, base=json.loads((root.parent / "base.json").read_text()),
                    failed=failed, task_id=str(task))
+    if identity:
+        attempt.update(identity, meta_sha256=digest(meta))
     write_index(attempt_path(plan, task), attempt)
     write_index(generation_root(plan) / "incomplete.json", attempt)
     return inserted, list(failed)

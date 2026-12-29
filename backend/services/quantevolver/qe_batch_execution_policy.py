@@ -81,6 +81,7 @@ def loop_compute_kind(loop: Mapping[str, Any], model_info: Mapping[str, Any] | N
 def bind_batch_model_nodes(
     loops: Sequence[Mapping[str, Any]], *, available_nodes: Sequence[str],
     balanced: bool, preferred_node: str | None = None, model_lookup: Any = None,
+    explicit_nodes: bool = False,
 ) -> list[dict[str, Any]]:
     """Place CPU models on either capable node; GPU execution requires WSL.
 
@@ -99,7 +100,9 @@ def bind_batch_model_nodes(
         kind = loop_compute_kind(loop, cache.get(model_id))
         required = GPU_NODE if kind == "gpu" else None
         requested = loop.get("node_id") or preferred_node
-        if balanced:
+        pinned = (explicit_nodes or loop.get(MODEL_BINDING_KEY) or loop.get(POLICY_KEY)
+                  or loop.get("dataset_binding") or loop.get("cache_generation"))
+        if balanced and not (pinned and requested):
             loop["node_id"] = required
         elif required and requested != required:
             raise ValueError(f"QE_BATCH_MODEL_NODE_MISMATCH: {model_id} requires {required}, got {requested}")
@@ -180,7 +183,11 @@ def place_batch_loops(
     A loop-level node is an explicit pin. A task-level node is a preference for
     automatic placement. Caller must validate all selected nodes before saving.
     """
-    nodes = sorted({str(node).strip() for node in available_nodes if str(node).strip()})
+    from .task_admission import candidate_nodes, requirements
+
+    order = candidate_nodes(requirements("backtest", {}), {})
+    nodes = sorted({str(node).strip() for node in available_nodes if str(node).strip()},
+                   key=lambda node: (order.index(node) if node in order else len(order), node))
     if preferred_node:
         if preferred_node not in nodes:
             raise ValueError("QE_BATCH_PREFERRED_NODE_NOT_BOUND: " + preferred_node)
@@ -195,7 +202,9 @@ def place_batch_loops(
             raise ValueError("QE_BATCH_PINNED_NODE_NOT_BOUND: " + pin)
         loop["node_id"] = pin or None
     pins = {loop["node_id"] for loop in result if loop["node_id"]}
-    if rebalance_single_node and len(result) > 1 and len(nodes) > 1 and len(pins) == 1:
+    if (rebalance_single_node and len(result) > 1 and len(nodes) > 1 and len(pins) == 1
+            and not any(loop.get(key) for loop in result for key in (
+                POLICY_KEY, MODEL_BINDING_KEY, "dataset_binding", "cache_generation"))):
         # Older UI/templates fill every Loop with the same default node. In
         # balanced mode those defaults must not silently disable distribution.
         if not preferred_node:

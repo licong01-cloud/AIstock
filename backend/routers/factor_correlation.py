@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from psycopg2.extras import RealDictCursor
 
 from backend.db.pg_pool import get_conn
+from backend.services.quantevolver.factor_compute_preflight import factor_route
 from backend.services.mcp_payload_budget import artifact_ref, clamp_limit, clamp_offset, strip_forbidden_fields, summary_envelope
 from backend.services.quantevolver.correlation_scheduler import correlation_scheduler
 from backend.services.quantevolver.factor_compute_preflight import build_official_cache_preflight
@@ -34,6 +35,12 @@ class FactorCorrelationPlanRequest(BaseModel):
     method: str = "spearman_ewma"
     release_id: str | None = None
     binding_digest: str | None = None
+    logical_binding_digest: str | None = None
+    source_binding_digest: str | None = None
+    cache_generation: str | None = None
+    node_id: str | None = None
+    source_attempt_id: str | None = None
+    resumed_from_task_id: str | None = None
     compute_device: str | None = None
     gpu: int | None = None
     GPU: int | None = None
@@ -51,7 +58,8 @@ class FactorCorrelationSubmitRequest(FactorCorrelationPlanRequest):
 
 def request_options(req):
     options = dict(req.options)
-    for key in ("binding_digest", "release_id", "gpu", "GPU", "allow_gpu", "compute_device"):
+    for key in ("logical_binding_digest", "source_binding_digest", "cache_generation", "node_id",
+                "source_attempt_id", "resumed_from_task_id", "binding_digest", "release_id", "gpu", "GPU", "allow_gpu", "compute_device"):
         value = getattr(req, key)
         if value is not None:
             if options.get(key, value) != value:
@@ -88,13 +96,13 @@ def plan_correlation(req: FactorCorrelationPlanRequest) -> dict[str, Any]:
         count_row = _one("SELECT COUNT(*) AS total FROM aistock_factor_catalog WHERE is_available = TRUE") or {}
         count = int(count_row.get("total") or 0)
     try:
-        plan = current_plan(request_options(req))
+        options = request_options(req)
+        plan, admission = factor_route(current_plan(options), options, correlation=True, resolver=current_plan)
+        cache_preflight = build_official_cache_preflight(
+            plan=plan, factor_names=names, eligible_factor_count=count, options=options, correlation=True,
+        )
     except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-    cache_preflight = build_official_cache_preflight(
-        plan=plan, factor_names=names,
-        eligible_factor_count=count,
-    )
+        raise HTTPException(409, getattr(exc, "detail", str(exc))) from exc
     return {
         "ok": True,
         "domain": "factor_correlation",
@@ -107,6 +115,10 @@ def plan_correlation(req: FactorCorrelationPlanRequest) -> dict[str, Any]:
         "estimated_pair_count": max(0, count * (count - 1) // 2),
         **preview(plan),
         "cache_preflight": cache_preflight,
+        "task_admission": admission,
+        "node_id": (plan.get("dataset_binding") or {}).get("node_id"),
+        **{k: cache_preflight[k] for k in ("logical_binding_digest", "legacy_binding_digest",
+                                          "host_runtime_binding", "cache_generation") if k in cache_preflight},
         "required_confirmation": SUBMIT_FACTOR_CORRELATION_CONFIRM,
         "async_job": True,
         "matrix_inline_allowed": False,
@@ -118,6 +130,11 @@ def plan_correlation(req: FactorCorrelationPlanRequest) -> dict[str, Any]:
 def validate_inputs(req: FactorCorrelationPlanRequest) -> dict[str, Any]:
     plan = plan_correlation(req)
     blockers: list[str] = []
+    admission = plan.get("task_admission")
+    if admission and not admission["selected_node_id"]:
+        blockers.append("no_verified_execution_node")
+    if plan["cache_preflight"].get("existing_job"):
+        blockers.append("logical_batch_already_submitted")
     if int(plan["eligible_factor_count"] or 0) < 2:
         blockers.append("at_least_two_factors_required")
     blockers.extend(plan["cache_preflight"].get("blockers") or [])
@@ -135,7 +152,7 @@ def submit_confirmed(req: FactorCorrelationSubmitRequest) -> dict[str, Any]:
         require_preview(options)
         current_plan(options)
     except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
+        raise HTTPException(409, getattr(exc, "detail", str(exc))) from exc
     if req.factor_names is not None:
         options["factor_names"] = [str(name).strip() for name in req.factor_names if str(name).strip()]
     options["method"] = req.method
@@ -143,7 +160,7 @@ def submit_confirmed(req: FactorCorrelationSubmitRequest) -> dict[str, Any]:
     try:
         job_id = correlation_scheduler.submit_job(req.schedule_id, req.dataset, options, triggered_by="mcp")
     except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
+        raise HTTPException(409, getattr(exc, "detail", str(exc))) from exc
     if isinstance(job_id, dict):
         return job_id
     return {"ok": True, "domain": "factor_correlation", "job_id": str(job_id), "status": "submitted", "confirmation": SUBMIT_FACTOR_CORRELATION_CONFIRM, "detail_tool": "aistock-factor-correlation/factor_corr_get_job"}
