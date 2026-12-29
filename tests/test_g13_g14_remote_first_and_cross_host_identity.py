@@ -25,6 +25,24 @@ from backend.services.quantevolver.qe_eval_v2_metric_engine import EVAL_WINDOWS
 R, W = admission.REMOTE, admission.LOCAL
 
 
+def serving_worker(client):
+    from types import SimpleNamespace
+
+    client.get_system_metrics = AsyncMock(return_value=dict(
+        versions=dict(rdagent_commit="a"*7, python_version="3.10"), running_tasks=[]))
+    response = Mock()
+    response.json.return_value = dict(ok=True, repo_root="/release/" + "a"*40,
+                                      log_root="/state/log", workspace_root="/state/workspace")
+    client.proxy_request = AsyncMock(return_value=response)
+    return SimpleNamespace(execution_environment_manifest_sha256="b"*64,
+                           manifest=dict(os=dict(release="kernel"), python=dict(version="3.10")))
+
+
+def release_proof(kind):
+    return dict(release="a"*40, kernel="kernel", python="3.10", release_sha256=admission.WORKER_DIGESTS[kind],
+                runner_root="/project", interpreter="/bin/python")
+
+
 def evidence():
     return dict(online=True, handler_available=True, code_match=True, manifest_match=True, dataset_readable=True,
                 memory_available_mb=76 * 1024, vram_free_mb=5500, cpu_count=24,
@@ -422,12 +440,12 @@ def test_live_adapter_reads_registered_node_dataset_and_actual_result_contract(m
             get_dataset_identity=AsyncMock(return_value=SimpleNamespace(complete=True, dataset={
                 "resolved_node_id": node, "cutoff_trade_date": "20261130", "resolved_data_root_uri": "/snapshot",
                 "dataset_manifest_sha256": "a" * 64})),
-            get_execution_environment=AsyncMock(return_value=SimpleNamespace(
-                execution_environment_manifest_sha256="b" * 64)))
+            get_execution_environment=AsyncMock(return_value=environment))
 
     monkeypatch.setattr(qe_workspace_client.QEWorkspaceClient, "for_node", workspace)
     client = Mock()
-    client.probe_health = AsyncMock(return_value={"online": True, "handlers": ["fin_quant"]})
+    environment = serving_worker(client)
+    client.probe_health = AsyncMock(return_value={"online": True, "status": "ok", "handlers": ["fin_quant"]})
     client.list_scheduler_tasks = AsyncMock(return_value={"items": [
         dict(task_type="fin_quant", id=7, status="success", rdagent_log_dir="workspace")]})
     client.get_scheduler_task = AsyncMock(return_value={"task": dict(rdagent_log_dir="workspace")})
@@ -435,8 +453,9 @@ def test_live_adapter_reads_registered_node_dataset_and_actual_result_contract(m
     monkeypatch.setattr(compute_node_client, "ComputeNodeClient", lambda _: client)
     monkeypatch.setattr(admission, "native_observation", lambda *_: dict(
         code_sha256=admission.code_digest("fin_quant"), memory_available_mb=76000, cpu_count=24,
-        handler_available=True, storage_writable=True))
-    node = dict(node_id=R, api_base_url="isolated", capabilities=["fin_quant"])
+        handler_available=True, storage_writable=True, cli_path="/home/worker/miniconda3/envs/rdagent-gpu/bin/rdagent",
+        **release_proof("fin_quant")))
+    node = dict(node_id=R, api_base_url="isolated", capabilities=["fin_quant"], linux_home="/home/worker")
     spec = admission.requirements("fin_quant", {})
     envelope = dict(binding=dict(candidate_root="/snapshot"), cutoff="2026-11-30", dataset_manifest_sha256="a" * 64)
     obs = asyncio.run(admission.observe_node(node, spec, envelope, {}))
@@ -590,6 +609,7 @@ def test_r1_04_05_live_handler_and_normalized_cutoff(monkeypatch, tmp_path):
                 resolved_data_root_uri="/snapshot")
     client = Mock()
     health = dict(online=True, handlers=["official_evaluation"])
+    environment = serving_worker(client)
     client.probe_health = AsyncMock(return_value=health)
     client.list_scheduler_tasks = AsyncMock(return_value=dict(items=[dict(task_type="official_evaluation",
                                                                          status="success")]))
@@ -603,14 +623,14 @@ def test_r1_04_05_live_handler_and_normalized_cutoff(monkeypatch, tmp_path):
             schema_version="qe_dataset_identity_v1", complete=True, missing=[], acquisition_suggestions=[],
             reason_code=None, dataset=data))
         yield SimpleNamespace(get_dataset_identity=AsyncMock(return_value=snapshot),
-                              get_execution_environment=AsyncMock(return_value=SimpleNamespace(
-                                  execution_environment_manifest_sha256="b"*64)))
+                              get_execution_environment=AsyncMock(return_value=environment))
 
     monkeypatch.setattr(qe_workspace_client.QEWorkspaceClient, "for_node", workspace)
     task = "official_factor_full_compute"
     stat = tmp_path.stat()
     native = dict(handler_available=True, isolation_verified=True, memory_available_mb=76000, cpu_count=24,
                   storage_writable=True, code_sha256=admission.code_digest(task), cache_path=str(tmp_path),
+                  **release_proof("custom"),
                   cache_stat=[stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns])
     monkeypatch.setattr(admission, "native_observation", lambda *_: native)
     node = dict(node_id=W, api_base_url="isolated")
@@ -619,6 +639,9 @@ def test_r1_04_05_live_handler_and_normalized_cutoff(monkeypatch, tmp_path):
     def check(**options):
         return admission.evaluate_candidate(node, spec, asyncio.run(admission.observe_node(node, spec, envelope, options)))
 
+    assert "scheduler_unreachable" in codes(check())
+    client.list_scheduler_tasks.assert_not_awaited()
+    health["status"] = "ok"
     assert check()["admitted"]
     data["cutoff_trade_date"] = "2026-10-30"
     assert "dataset_cutoff_mismatch" in codes(check())
@@ -629,8 +652,9 @@ def test_r1_04_05_live_handler_and_normalized_cutoff(monkeypatch, tmp_path):
     data["cutoff_trade_date"] = "2026-11-30"
     assert "execution_environment_mismatch" in codes(check(execution_environment_manifest_sha256="0"*64))
     health.pop("handlers")
-    assert "handler_registration_unverified" in codes(check())
-    client.list_scheduler_tasks.assert_not_awaited()
+    assert check()["admitted"]
+    client.list_scheduler_tasks.assert_awaited()
+    client.proxy_request.assert_awaited()
     health["handlers"] = []
     assert "handler_unavailable" in codes(check())
     health["handlers"] = ["official_evaluation"]
@@ -691,7 +715,9 @@ def custom_dispatch(monkeypatch, tmp_path):
     monkeypatch.setattr(dispatch._svc, "get_node", lambda n: dict(node_id=n, api_base_url="isolated"))
     monkeypatch.setattr(dispatch._svc, "_insert_task", state.insert)
     monkeypatch.setattr(dispatch_service.ComputeNodeClient, "create_task", state.submit)
-    client = Mock(probe_health=AsyncMock(return_value=dict(online=True, handlers=["official_evaluation"])))
+    client = Mock(probe_health=AsyncMock(return_value=dict(online=True, status="ok", handlers=["official_evaluation"])),
+                  list_scheduler_tasks=AsyncMock(return_value={"items": []}))
+    environment = serving_worker(client)
     monkeypatch.setattr(compute_node_client, "ComputeNodeClient", lambda _: client)
 
     @asynccontextmanager
@@ -704,7 +730,7 @@ def custom_dispatch(monkeypatch, tmp_path):
             schema_version="qe_dataset_identity_v1", complete=True, missing=[], acquisition_suggestions=[],
             reason_code=None, dataset=data))
         yield SimpleNamespace(get_dataset_identity=AsyncMock(return_value=snapshot),
-                              get_execution_environment=AsyncMock(return_value=SimpleNamespace()))
+                              get_execution_environment=AsyncMock(return_value=environment))
 
     monkeypatch.setattr(QEWorkspaceClient, "for_node", workspace)
     cache_dir = tmp_path / "rdagent_assets/factor_values"
@@ -715,6 +741,7 @@ def custom_dispatch(monkeypatch, tmp_path):
     monkeypatch.setattr(admission, "native_observation", lambda node, req: dict(
         handler_available=True, isolation_verified=True, memory_available_mb=76000, cpu_count=24,
         storage_writable=True, code_sha256=admission.code_digest(req["task_type"]), cache_path=str(cache_dir),
+        **release_proof("custom"),
         cache_stat=[stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns]))
     return state
 
@@ -783,9 +810,14 @@ def test_r2_05_vram_floor_and_worker_use_same_lease(custom_dispatch, monkeypatch
     monkeypatch.setattr(probe, "ROOT", tmp_path)
     monkeypatch.setattr(probe, "code_digest", lambda _: code)
     monkeypatch.setattr(admission, "code_digest", lambda _: code)
-    monkeypatch.setattr(admission, "native_observation", lambda node, req: probe.observe(req))
+    def native(node, req):
+        return probe.observe(dict(req, runner_root=str(tmp_path), interpreter=sys.executable))
+
+    monkeypatch.setattr(admission, "native_observation", native)
+    monkeypatch.setattr(probe, "observe_release", lambda req, result: result.update(
+        storage_writable=True, **release_proof("custom")))
     monkeypatch.setattr(wsl_runtime_guard, "is_wsl_runtime", lambda: True)
-    monkeypatch.setattr(probe.shutil, "which", lambda _: "isolated")
+    monkeypatch.setattr(probe.shutil, "which", lambda *a, **kw: "isolated")
     monkeypatch.setattr(probe.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="16384, 14000"))
     monkeypatch.setattr(probe.os, "sched_getaffinity", lambda _: range(24), raising=False)
     monkeypatch.setattr(probe.os, "getuid", lambda: tmp_path.stat().st_uid, raising=False)

@@ -25,6 +25,16 @@ LOGICAL_FIELDS = (
 )
 BINDING_FIELDS = ("logical_binding_digest", "legacy_binding_digest", "host_runtime_binding",
                   "logical_roster", "source_cache", "resumed_from_task_id", *RESOURCE_FIELDS)
+OPTIONAL_IDENTITY = ("logical_binding_digest", "logical_roster", "source_cache", "host_runtime_binding")
+
+
+def monthly_identity(payload):
+    """A JSON null is absent. Empty strings and containers are still supplied claims."""
+    return {key: payload[key] for key in OPTIONAL_IDENTITY if payload.get(key) is not None}
+
+
+def canonical_monthly_payload(payload):
+    return {key: value for key, value in payload.items() if value is not None or key not in OPTIONAL_IDENTITY}
 
 
 def logical_inputs(plan):
@@ -288,7 +298,7 @@ def indexed_retry(payload, worker, *, verify_files=True):
 def cache_plan(payload, *, verify_files=True):
     """Verify before staging or consuming, leaving the target runtime envelope unchanged."""
     plan = payload["monthly_binding"]
-    if "logical_binding_digest" in payload or "logical_roster" in payload or "source_cache" in payload:
+    if monthly_identity(payload):
         verify_identity(plan, payload)
     proof = payload.get("source_cache")
     if not proof:

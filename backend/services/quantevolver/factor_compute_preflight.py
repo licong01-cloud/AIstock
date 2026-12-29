@@ -13,7 +13,7 @@ from .monthly_factor_plan import cache_delta, current_plan, preview
 from .factor_eligibility_service import FactorEligibilityService
 from .factor_identity import (
     BindingConflict, batch_identity, cache_plan, check_request, inspect_source, logical_inputs,
-    logical_roster, verify_metric_contract, version_hex,
+    logical_roster, monthly_identity, verify_metric_contract, version_hex,
 )
 
 from ...data_service.moneyflow_contract import MONEYFLOW_UNIT_CONTRACT_VERSION
@@ -260,7 +260,7 @@ def staging_conflict(payload):
 
 def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=None, *,
                             task_type="official_factor_full_compute"):
-    if payload.get("logical_binding_digest"):
+    if payload.get("logical_binding_digest") or (payload.get("monthly_binding") and monthly_identity(payload)):
         conflict = logical_conflict(cur, payload, task_type, lock=True)
         if conflict:
             raise ComputeConflict(conflict)
@@ -328,8 +328,10 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
         if not source or str(source["task_id"]) != str(payload["resumed_from_task_id"]):
             raise ValueError("unverified retry source")
         config = source["config"]
+        prior = (json.loads(config) if isinstance(config, str) else config)["payload"]
+        if not payload.get("source_cache") and monthly_identity(prior) != monthly_identity(payload):
+            raise BindingConflict("resume_source_mismatch")
         if payload.get("logical_roster"):
-            prior = (json.loads(config) if isinstance(config, str) else config)["payload"]
             if (prior["task_id"] != payload.get("resume_attempt_id")
                     or prior.get("cache_generation") != payload.get("cache_generation")
                     or prior.get("logical_roster") != payload["logical_roster"]
@@ -718,7 +720,7 @@ def valid_metrics(root, name, entry, *, verify_file=False):
         return False
 
 
-def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None):
+def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None, legacy_rows=None):
     from .monthly_factor_plan import digest
     from .factor_official_evaluation_service import CALC_ENGINE, _metric_enrichment
     from datetime import datetime, timezone
@@ -727,6 +729,14 @@ def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None)
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {"factors": {}}
     calculation = digest(logical_inputs(plan))
     roster = (identity or {}).get("logical_roster") or {}
+    # A verified pre-G14 empty-batch retry retains its original physical attempt.
+    # Bind the NEW output to the code actually consumed. Do not retrofit an
+    # identity onto the old dispatch, attempt marker or an existing publication.
+    if legacy_rows is not None:
+        roster = logical_roster(legacy_rows)
+        if (identity or not roster or set(requested) != {value[0] for value in roster.values()}
+                or len(requested) != len(roster) or set(meta["factors"]) != set(requested)):
+            raise BindingConflict("legacy_publication_roster_mismatch")
     if identity and (not roster or digest([logical_inputs(plan), roster]) != identity["logical_binding_digest"]):
         raise BindingConflict("logical_binding_mismatch")
     if (meta.get("calculation_digest", calculation) != calculation
@@ -737,6 +747,8 @@ def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None)
         meta.pop(field, None)
     if identity:
         meta.update(identity)
+    elif legacy_rows is not None:
+        meta.update(logical_roster=roster, logical_binding_digest=digest([logical_inputs(plan), roster]))
     meta.update(metric_contract=2, calculation_digest=calculation, producer_attempt=str(task),
                 producer_generation=root.parent.name, calc_engine=CALC_ENGINE)
     meta["frozen_identity"] = preview(plan)

@@ -1,0 +1,375 @@
+{
+  "actual": "Eight empty selections and no candidate evaluation on legacy monthly retry.",
+  "allowed_write_scope": [
+    "tests/test_g13_g14_remote_first_and_cross_host_identity.py",
+    "backend/services/quantevolver/factor_identity.py",
+    "tests/aistock_validation/catalog/file_ownership.yaml",
+    "scripts/ci_change_classifier.py",
+    "noxfile.py",
+    "backend/services/quantevolver/factor_compute_preflight.py",
+    "backend/services/quantevolver/official_factor_batch_compute_service.py",
+    "tests/test_g13_g14_runtime_probe_8_task_preflight.py",
+    "backend/services/dispatch_service.py",
+    "backend/services/quantevolver/task_admission.py",
+    "backend/services/quantevolver/task_runtime_probe.py",
+    "backend/tests/quantevolver/test_wsl_custom_compute.py",
+    "tests/aistock_validation/bugs/20261229_BUG-2339-g13-g14-runtime-probe-rejects-all-eight-dispatch-types-and-legacy-retry.json",
+    "tests/aistock_validation/bugs/.bug_id_allocator.json"
+  ],
+  "assigned_agent": "PIPELINE",
+  "bug_id": "BUG-2339",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-29T09:38:14.694549Z",
+  "description": "MSG_72F66BE89FDD4ABD + MSG_5034E239BAB24A63. Health lacks handlers, node1 probe depends on a legacy checkout and the 287 preflight bypasses worker evidence.",
+  "events": [
+    {
+      "action": "expand_scope",
+      "actor": "PIPELINE",
+      "note": "Frozen PR 7697 R1-01 and R1-04 explicitly require correcting the cross-host compatibility tests and factor_identity.cache_plan null handling. Register only those two additional paths before R2 edits.",
+      "timestamp": "2026-12-29T10:28:35Z"
+    },
+    {
+      "action": "expand_scope",
+      "actor": "PIPELINE",
+      "note": "Assign the requested root-level suite to the existing QE node transport owner. No ownership default or gate changes.",
+      "timestamp": "2026-12-29T09:55:46Z"
+    },
+    {
+      "action": "expand_scope",
+      "actor": "PIPELINE",
+      "note": "Direct CI test mapping required by finish for tests/test_g13_g14_runtime_probe_8_task_preflight.py. Include the suite in qlib_data_backend PR and full targets.",
+      "timestamp": "2026-12-29T09:54:11Z"
+    },
+    {
+      "action": "expand_scope",
+      "actor": "PIPELINE",
+      "note": "Same-batch 287 has no G14 logical roster. Seal the verified worker definitions at 01 production for 02 same-host readback. Preserve historical attempts and consumer checks.",
+      "timestamp": "2026-12-29T09:48:00Z"
+    },
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261229-19b3858e837f",
+      "timestamp": "2026-12-29T09:38:14.694497Z"
+    }
+  ],
+  "evidence_uris": [
+    "CHIEF__RESEARCH_ADMISSION_CHECKS__20261229_1721.md"
+  ],
+  "execution_restrictions": [
+    "no_merge"
+  ],
+  "expected": "Validate the deployed worker, resources and readback on the actual dispatch path, preserving frozen retry identity and isolation.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/dispatch_service.py",
+      "backend/services/quantevolver/factor_compute_preflight.py",
+      "backend/services/quantevolver/factor_identity.py",
+      "backend/services/quantevolver/official_factor_batch_compute_service.py",
+      "backend/services/quantevolver/task_admission.py",
+      "backend/services/quantevolver/task_runtime_probe.py",
+      "backend/tests/quantevolver/test_wsl_custom_compute.py",
+      "noxfile.py",
+      "scripts/ci_change_classifier.py",
+      "tests/aistock_validation/bugs/.bug_id_allocator.json",
+      "tests/aistock_validation/bugs/20261229_BUG-2339-g13-g14-runtime-probe-rejects-all-eight-dispatch-types-and-legacy-retry.json",
+      "tests/aistock_validation/catalog/file_ownership.yaml",
+      "tests/test_g13_g14_remote_first_and_cross_host_identity.py",
+      "tests/test_g13_g14_runtime_probe_8_task_preflight.py"
+    ],
+    "added_files": [
+      "tests/test_g13_g14_runtime_probe_8_task_preflight.py"
+    ],
+    "changed_files": [
+      "backend/services/dispatch_service.py",
+      "backend/services/quantevolver/factor_compute_preflight.py",
+      "backend/services/quantevolver/factor_identity.py",
+      "backend/services/quantevolver/official_factor_batch_compute_service.py",
+      "backend/services/quantevolver/task_admission.py",
+      "backend/services/quantevolver/task_runtime_probe.py",
+      "backend/tests/quantevolver/test_wsl_custom_compute.py",
+      "noxfile.py",
+      "scripts/ci_change_classifier.py",
+      "tests/aistock_validation/bugs/.bug_id_allocator.json",
+      "tests/aistock_validation/bugs/20261229_BUG-2339-g13-g14-runtime-probe-rejects-all-eight-dispatch-types-and-legacy-retry.json",
+      "tests/aistock_validation/catalog/file_ownership.yaml",
+      "tests/test_g13_g14_remote_first_and_cross_host_identity.py",
+      "tests/test_g13_g14_runtime_probe_8_task_preflight.py"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/dispatch_service.py",
+        "backend/services/quantevolver/task_admission.py",
+        "backend/services/quantevolver/task_runtime_probe.py",
+        "backend/tests/quantevolver/test_wsl_custom_compute.py"
+      ],
+      "impacted_modules": [
+        "platform.api",
+        "platform.db",
+        "qe.core",
+        "qe.single_experiment",
+        "qe.custom_evolution",
+        "qe.auto_evolution",
+        "qe.enhanced_metrics",
+        "qe.data_completeness"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/dispatch_service.py",
+          "impact_modules": [
+            "platform.db"
+          ],
+          "primary_module": "platform.api",
+          "risk_level": "high",
+          "rule_id": "platform_api"
+        },
+        {
+          "file": "backend/services/quantevolver/task_admission.py",
+          "impact_modules": [
+            "qe.single_experiment",
+            "qe.custom_evolution",
+            "qe.auto_evolution",
+            "qe.enhanced_metrics",
+            "qe.data_completeness"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_services"
+        },
+        {
+          "file": "backend/services/quantevolver/task_runtime_probe.py",
+          "impact_modules": [
+            "qe.single_experiment",
+            "qe.custom_evolution",
+            "qe.auto_evolution",
+            "qe.enhanced_metrics",
+            "qe.data_completeness"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_services"
+        },
+        {
+          "file": "backend/tests/quantevolver/test_wsl_custom_compute.py",
+          "impact_modules": [
+            "qe.auto_evolution",
+            "qe.enhanced_metrics"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_remaining_tests"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/dispatch_service.py",
+        "backend/services/quantevolver/task_admission.py",
+        "backend/services/quantevolver/task_runtime_probe.py",
+        "backend/tests/quantevolver/test_wsl_custom_compute.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/dispatch_service.py",
+      "backend/services/quantevolver/task_admission.py",
+      "backend/services/quantevolver/task_runtime_probe.py",
+      "backend/tests/quantevolver/test_wsl_custom_compute.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/dispatch_service.py",
+      "backend/services/quantevolver/task_admission.py",
+      "backend/services/quantevolver/task_runtime_probe.py",
+      "backend/tests/quantevolver/test_wsl_custom_compute.py"
+    ]
+  },
+  "first_seen_at": "2026-12-29T09:38:14.694549Z",
+  "fix_branch": null,
+  "fix_commit": null,
+  "fixed_at": null,
+  "github_issue_number": 7696,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7696",
+  "last_seen_at": "2026-12-29T09:38:14.694549Z",
+  "module": "qe",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "registry_intake_updates_legacy_observation",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "platform_api_backend",
+    "qe_read_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "backend_restart_required": true,
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/dispatch/nodes",
+    "database_readback_ref": "not_required",
+    "fresh_process_evidence": [
+      "Fresh WSL rdagent-gpu Python 3.10.19 -I -B with network disabled compiled 21 and imported 19 modules from the isolated checkout. Standalone node1 probe smoke with simulated resources rejected WSL-only tasks. Windows direct GET parsed both live node identities and inventories. No service control, database writes or task creation.",
+      "R2: Offline WSL Python 3.10.19 -I -B compiled 22 files and imported 21 modules from the isolated checkout. Checked both RD-Agent Git releases (8/8 each), real CLI resolution and temporary scheduler ledgers as uid 1000. Windows-only monthly_worker_nodes transport imports monthly_runtime, whose datetime.UTC is unavailable on Python 3.10.",
+      "R1-02 microfix: WSL 3.10.19 -I -B compiled and imported 22/22 worktree modules. Offline controller replay against the WSL release verified 16/16 native probes and 8/8 launch envelopes intercepted before insert. No activation or live task."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": false,
+    "runtime_identity_match": "pending",
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "root_cause": "Both deployed releases expose status-only health. The scheduler stores ordinary commands under rdagent, while the worker probe imported an AIstock module from a legacy checkout on node1. The old SSH stderr was discarded. Legacy monthly placement also returned before candidate evaluation.",
+  "validation_notes": [
+    "Eight typed dispatch branches, worker/storage/isolation failures, pinned retry and 606 factors with 3030 metric rows validated offline. Operational regression suite 531 passed, one platform skip.",
+    "Additional static file scan: 14 passed, two existing failures at 22c3ffe6d (13 unchanged production files and missing MultiAlphaGroupEditor.tsx). No exemptions added.",
+    "Live GET only. No SSH invocation on node1, deployment, runtime activation, business submission, retry, slot change, systemd change, production database or cache writes.",
+    "PR 7697 frozen R1-01..05: status and serving evidence, effective launch paths, scheduler UID and both ledgers, source-bound 287 identity, finite loop metrics. Isolated 15-file pytest matrix: 654 passed, one Linux-only timeout skipped on Windows. No online dispatch, activation, retry, slot or memory policy changes.",
+    "R1-02 only: 15-file isolated pytest -p no:cacheprovider, 678 passed, 1 Windows platform skip. Four mounted WSL commands with default and explicit PATH, protected custom scope and 287 conflict checks passed. No DB writes, retry, release of slots or memory threshold changes."
+  ],
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P0",
+  "status": "open",
+  "suspected_modules": [
+    "qe"
+  ],
+  "title": "G13 G14 runtime probe rejects all eight dispatch types and legacy retry skips admission",
+  "trigger_condition": {
+    "fingerprint": "19b3858e837f3b8bfd9bfe4a",
+    "source_event_id": "FE-20261229-19b3858e837f"
+  },
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "qe",
+        "platform_api",
+        "qe_read"
+      ],
+      "plans": [
+        "platform_api_backend",
+        "qe_read_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "qe",
+          "platform_api",
+          "qe_read"
+        ],
+        "plans": [
+          "platform_api_backend",
+          "qe_read_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

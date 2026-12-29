@@ -4,11 +4,18 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
+from pathlib import Path
+import posixpath
+import re
 import shlex
 import subprocess
+from urllib.parse import urlsplit
 
-from .task_runtime_probe import CUSTOM, code_digest
+import httpx
+
+from .task_runtime_probe import COMMANDS, CUSTOM, WORKER_DIGESTS, code_digest
 
 REMOTE = "rdagent-node1"
 LOCAL = "wsl2-5080"
@@ -193,32 +200,45 @@ def evaluate_candidate(node, spec, evidence):
         ("route_eligible", route), ("executable_verified", execute), ("publish_readback_ready", publish))
         for reason in reasons]
     return dict(node_id=node_id, **spec, hardware=hardware, route_eligible=not route,
+                **({"worker_launch": evidence["worker_launch"]} if not blockers and evidence.get("worker_launch") else {}),
                 executable_verified=not (route or execute), publish_readback_ready=not publish,
+                running_tasks_state=evidence.get("running_tasks_state", "unknown"),
+                readback_source=evidence.get("readback_source"),
                 blockers=blockers, admitted=not blockers)
+
+
+def node_runtime_settings():
+    from ..dataset_release.monthly_worker_nodes import MonthlyNodeRuntimeSettings
+
+    try:
+        return MonthlyNodeRuntimeSettings.from_env()
+    except RuntimeError as exc:
+        raise AdmissionError("node_probe_configuration_missing") from exc
 
 
 def native_observation(node_id, request):
     """Use only the operator's existing node endpoints and fixed module, never request-supplied paths."""
-    from ..dataset_release.monthly_worker_nodes import MonthlyNodeRuntimeSettings
     from ..dataset_release.monthly_subprocess import run_headless
 
-    try:
-        settings = MonthlyNodeRuntimeSettings.from_env()
-    except RuntimeError as exc:
-        raise AdmissionError("node_probe_configuration_missing") from exc
+    settings = node_runtime_settings()
     module = "backend.services.quantevolver.task_runtime_probe"
     if node_id == LOCAL:
+        if request["task_type"] in CUSTOM:
+            request = dict(request, runner_root=settings.wsl_project_root, interpreter=settings.wsl_python)
+        body = json.dumps(request).encode()
         command = ["wsl.exe", "-d", settings.wsl_distro, "--cd", settings.wsl_project_root,
                    "--", settings.wsl_python, "-B", "-m", module]
     elif node_id == REMOTE and not settings.node1_host.startswith("-"):
-        remote = "cd -- " + shlex.quote(settings.node1_project_root) + " && exec " + shlex.join(
-            [settings.node1_python, "-B", "-m", module])
-        command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", settings.node1_host, remote]
+        # The configured legacy checkout is not an AIstock deployment. Stream the
+        # fixed stdlib probe only. The worker code it measures comes from the serving release.
+        body = Path(__file__).with_name("task_runtime_probe.py").read_bytes()
+        remote = "exec " + shlex.join([settings.node1_python, "-I", "-B", "-", json.dumps(request)])
+        command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", settings.node1_host, remote]
     else:
         raise AdmissionError("node_probe_unconfigured")
     # Full frozen-generation verification streams the factor files as well as the index.
     timeout = 300 if request.get("cache_ref") else 12
-    result = run_headless(command, input=json.dumps(request).encode(), capture_output=True, timeout=timeout, check=True)
+    result = run_headless(command, input=body, capture_output=True, timeout=timeout, check=True)
     return json.loads(result.stdout)
 
 
@@ -247,13 +267,130 @@ async def qe_readback(node_id):
 
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("""SELECT task_id, loop_id FROM qe_evolution_loops
-                       WHERE node_id=%s AND status='completed' ORDER BY updated_at DESC LIMIT 1""", (node_id,))
+                       WHERE node_id=%s AND status='completed'
+                       ORDER BY updated_at DESC NULLS LAST, loop_id DESC LIMIT 1""", (node_id,))
         row = cur.fetchone()
     if not row:
         return False
     async with QEWorkspaceClient.for_node(node_id) as workspace:
         result = await workspace.get_loop_metrics(str(row[0]), str(row[1]))
-    return _loop_has_metric(result.get("metrics") or result)
+    metrics = result.get("metrics", result)
+    # /metrics returns the raw Qlib summary before the evolution service aliases it.
+    aliases = {"IC", "ICIR", "Rank IC", "Rank_IC", "1day.excess_return_with_cost.information_ratio",
+               "1day.excess_return_with_cost.annualized_return", "1day.excess_return_with_cost.max_drawdown"}
+    return isinstance(metrics, dict) and any(
+        type(value) in (int, float) and math.isfinite(value) and (name in aliases or _loop_has_metric({name: value}))
+        for name, value in metrics.items())
+
+
+def scheduler_records(response):
+    rows = response.get("items") if isinstance(response, dict) else response
+    if not isinstance(rows, list) or not all(
+        isinstance(r, dict) and r.get("status") and r.get("task_type")
+        and (r["task_type"] != "rdagent" or r.get("command")) for r in rows
+    ):
+        raise AdmissionError("scheduler_response_invalid")
+    return rows
+
+
+async def serving_protocol(client, node, task, workspace_config, obs):
+    from ..dispatch_service import running_tasks_state
+
+    metrics = await client.get_system_metrics()
+    obs["running_tasks_state"] = running_tasks_state(metrics)
+    records = scheduler_records(await client.list_scheduler_tasks())
+    active = [r.get("id") for r in records if r["status"] == "running"]
+    if active and obs["running_tasks_state"] != "busy":
+        obs["running_tasks_state"] = running_tasks_state({"running_tasks": active})
+    response = await client.proxy_request("GET", "/_debug/paths", timeout=10)
+    response.raise_for_status()
+    paths = response.json()
+    if paths.get("ok") is not True:
+        raise AdmissionError("worker_paths_unverified")
+    paths = {key: paths.get(key) for key in ("repo_root", "log_root", "workspace_root")}
+    for path in paths.values():
+        if (not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or path == "/"
+                or posixpath.normpath(path) != path or "\x00" in path):
+            raise AdmissionError("worker_paths_unverified")
+    state, leaf = posixpath.split(paths["log_root"])
+    if leaf != "log" or paths["workspace_root"] != posixpath.join(state, "workspace"):
+        raise AdmissionError("worker_state_mismatch")
+    versions = metrics.get("versions") or {}
+    commit = versions.get("rdagent_commit")
+    release = posixpath.basename(paths["repo_root"])
+    if (not re.fullmatch("[0-9a-f]{40}", release) or not isinstance(commit, str)
+            or len(commit) < 7 or not release.startswith(commit)):
+        raise AdmissionError("worker_release_mismatch")
+    if task == "qe_evolution" and (not workspace_config.get("workspace_base")
+                                  or workspace_config["workspace_base"] != node.get("workspace_base")):
+        raise AdmissionError("qe_workspace_mismatch")
+    return paths, versions, records
+
+
+def registered_handler(task, health, paths, versions, manifest, native, obs):
+    handler = CUSTOM.get(task, task)
+    if "handlers" in health:
+        declared = health["handlers"]
+        if not (isinstance(declared, list) and handler in declared
+                or isinstance(declared, dict) and declared.get(handler) is True):
+            return False
+    expected = WORKER_DIGESTS.get("custom" if task in CUSTOM else task)
+    kernel = (manifest.get("os") or {}).get("release")
+    python = (manifest.get("python") or {}).get("version")
+    if not (paths and expected and native.get("release_sha256") == expected
+            and native.get("release") == posixpath.basename(paths["repo_root"])
+            and kernel and kernel == native.get("kernel")
+            and python and python == versions.get("python_version") == native.get("python")):
+        obs["errors"].append("worker_release_unverified")
+        return False
+    return native.get("handler_available") is True
+
+
+def launch_environment(task, node, options, paths):
+    """Bind scheduler defaults to the observed worker. Never send the caller's environment."""
+    from ..dispatch_service import _apply_rdagent_conda_defaults, _custom_worker_env, _normalize_env_overrides
+
+    if task not in COMMANDS and task not in CUSTOM:
+        return {}, None
+    normalize = _custom_worker_env if task in CUSTOM else _normalize_env_overrides
+    overrides = normalize(options.get("custom_env"))
+    launch = {"RDAGENT_STATE_ROOT": posixpath.dirname(paths["log_root"])}
+    if "PATH" in overrides:
+        launch["PATH"] = overrides["PATH"]
+    if task in COMMANDS:
+        if "QLIB_WSL_CONDA_SH" in overrides:
+            launch["QLIB_WSL_CONDA_SH"] = overrides["QLIB_WSL_CONDA_SH"]
+        _apply_rdagent_conda_defaults(launch, node)
+    search = launch.get("PATH")
+    if (any(overrides.get(key, value) != value for key, value in launch.items())
+            or any(key in overrides for key in ("PYTHONHOME", "PYTHONPATH"))
+            or (search is not None and any(not p.startswith("/") or "\x00" in p for p in search.split(":")))):
+        raise AdmissionError("worker_environment_mismatch")
+    return launch, search
+
+
+async def ordinary_readback(client, task, records, native, obs):
+    from ..dispatch_service import DispatchService
+
+    # Manual discovery assigns a default command even when the original command is unknown.
+    matches = [r for r in records if r["status"] in ("success", "completed") and r.get("source") != "manual"
+               and (r.get("task_type") == task or
+                    (r.get("task_type") == "rdagent" and r.get("command") == task))]
+    if not matches:
+        # The reader and handler share state_path("log"). This is readiness only,
+        # never proof that an experiment has produced any metrics.
+        obs["readback_source"] = "result_directory"
+        ready = (task in COMMANDS and obs["code_match"] and obs["handler_available"]
+                 and native.get("storage_writable") is True and native.get("storage_readable") is True)
+        obs["readback_verified"] = obs["consumer_ready"] = ready
+        return
+    prior = max(matches, key=lambda r: str(r.get("updated_at") or ""))
+    obs["readback_source"] = "scheduler_success"
+    if not prior.get("id"):
+        raise AdmissionError("scheduler_success_identity_missing")
+    verified, _, meta = await DispatchService()._validate_remote_rdagent_success(
+        task=dict(task_type=task, remote_task_id=prior["id"]), client=client, progress=prior)
+    obs["consumer_ready"] = obs["readback_verified"] = verified and bool(meta.get("loop_count"))
 
 
 def cutoff_date(value):
@@ -275,9 +412,10 @@ async def observe_node(node, spec, envelope, options):
         return dict(errors=["node_api_unavailable"])
     client = ComputeNodeClient(node["api_base_url"])
     health = await client.probe_health()
-    obs["online"] = health.get("online") is True
+    obs["online"] = health.get("online") is True and health.get("status") == "ok"
     if not obs["online"]:
         return obs
+    manifest, workspace_config = {}, {}
     try:
         async with QEWorkspaceClient.for_node(node_id) as workspace:
             root = envelope["binding"]["candidate_root"]
@@ -292,6 +430,9 @@ async def observe_node(node, spec, envelope, options):
             except ValueError:
                 obs["errors"].append("dataset_cutoff_unverified")
             env = await workspace.get_execution_environment()
+            manifest = getattr(env, "manifest", {})
+            if task == "qe_evolution":
+                workspace_config = await workspace.get_workspace_config()
             expected = options.get("execution_environment_manifest_sha256")
             if expected and expected != env.execution_environment_manifest_sha256:
                 obs["errors"].append("execution_environment_mismatch")
@@ -300,25 +441,57 @@ async def observe_node(node, spec, envelope, options):
             obs["errors"].append("dataset_cutoff_unverified")
         obs["errors"].append(getattr(exc, "reason_code", None) or "snapshot_probe_failed")
     try:
-        ref, checksum = cache_reference(options) if task in CUSTOM else (None, None)
+        paths, versions, records = await serving_protocol(client, node, task, workspace_config, obs)
+        launch, search = launch_environment(task, node, options, paths)
+        ref, checksum = None, None
+        if task in CUSTOM:
+            try:
+                ref, checksum = cache_reference(options)
+            except FileNotFoundError:
+                obs["cache_error"] = "cache_not_synchronized"
+        api = urlsplit(node["api_base_url"])
         native = await asyncio.to_thread(native_observation, node_id, dict(
             task_type=task, gpu=bool(spec["required_vram_mb"]), compute_device=spec.get("compute_device"),
-            cache_ref=ref, workspace_base=node.get("workspace_base")))
+            scheduler_port=api.port or (443 if api.scheme == "https" else 80),
+            cache_ref=ref, workspace_base=node.get("workspace_base"), paths=paths, search_path=search,
+        ))
         obs.update(native)
-        obs["code_match"] = native.get("code_sha256") == code_digest(task)
-        handlers = health.get("handlers")
-        registered = CUSTOM.get(task, task)
-        obs["handler_available"] = bool(
-            native.get("handler_available") and isinstance(handlers, (list, dict))
-            and registered in handlers and (not isinstance(handlers, dict) or handlers[registered]))
-        if handlers is None:
-            obs["errors"].append("handler_registration_unverified")
-        if task in CUSTOM:
-            from .official_factor_batch_compute_service import OFFICIAL_FACTOR_CACHE_ROOT as cache
+        if task in COMMANDS and native.get("handler_available") is True:
+            # Do not accept a pre-upgrade probe that merely checked a sibling
+            # executable without resolving the scheduler's search path.
+            if native.get("cli_path") not in {posixpath.join(d, "rdagent") for d in search.split(":")}:
+                raise AdmissionError("worker_environment_mismatch")
+        if task in CUSTOM and node_id == LOCAL and native.get("handler_available") is True:
+            from ..dispatch_service import _normalize_env_overrides
+
+            runner = native.get("runner_root")
+            interpreter = native.get("interpreter")
+            overrides = _normalize_env_overrides(options.get("custom_env"))
+            if (not runner or not interpreter or overrides.get("AISTOCK_REPO_ROOT", runner) != runner
+                    or overrides.get("AISTOCK_SCHEDULER_PYTHON", interpreter) != interpreter):
+                raise AdmissionError("worker_environment_mismatch")
+            launch.update(AISTOCK_REPO_ROOT=runner, AISTOCK_SCHEDULER_PYTHON=interpreter)
+        if options.get("_for_submission"):
+            obs["worker_launch"] = launch
+        obs["code_match"] = bool(native.get("code_sha256") and native["code_sha256"] == code_digest(task))
+        obs["handler_available"] = registered_handler(task, health, paths, versions, manifest, native, obs)
+        if task in CUSTOM or (task == "qe_evolution" and node_id == LOCAL):
             if native.get("isolation_verified") is not True and not obs.get("worker_error"):
                 obs["worker_error"] = "isolation_capacity_unverified"
-            if task == "correlation_compute" and not ref:
-                obs["cache_error"] = "cache_generation_required"
+        if task in CUSTOM:
+            from .official_factor_batch_compute_service import OFFICIAL_FACTOR_CACHE_ROOT as cache
+            if task == "correlation_compute":
+                if not ref:
+                    obs.setdefault("cache_error", "cache_generation_required")
+                elif not ref.endswith("/published.json"):
+                    obs["cache_error"] = "correlation_requires_publication"
+            if node_id != LOCAL:
+                obs.update(worker_error="wsl_runtime_required", handler_available=False,
+                           readback_verified=False, consumer_ready=False)
+                return obs
+            if obs.get("cache_error"):
+                obs.update(readback_verified=False, consumer_ready=False)
+                return obs
             resolved = cache.resolve()
             shared = (node_id == LOCAL and os.name == "nt" and native["cache_path"] ==
                       "/mnt/" + resolved.drive[0].lower() + resolved.as_posix()[2:])
@@ -351,30 +524,23 @@ async def observe_node(node, spec, envelope, options):
                 obs["consumer_ready"] = (shared and namespace.is_dir()
                                          and os.access(namespace, os.R_OK | os.W_OK | os.X_OK))
         else:
-            obs["handler_available"] = obs["handler_available"] and task in (node.get("capabilities") or [])
+            capabilities = node.get("capabilities")
+            obs["handler_available"] = (obs["handler_available"] and isinstance(capabilities, list)
+                                        and task in capabilities)
             if task == "qe_evolution":
+                obs["readback_source"] = "completed_qe_loop"
                 obs["consumer_ready"] = obs["readback_verified"] = await qe_readback(node_id)
                 return obs
-            tasks = await client.list_scheduler_tasks()
-            records = tasks.get("items", []) if isinstance(tasks, dict) else tasks
-            prior = next((row for row in records if row.get("task_type") == task and row.get("id")
-                          and row.get("status") in ("success", "completed")), None)
-            if prior:
-                from ..dispatch_service import DispatchService
-                # Use the very same loop consumer as terminal dispatch verification.
-                verified, _, meta = await DispatchService()._validate_remote_rdagent_success(
-                    task=dict(task_type=task, remote_task_id=prior["id"]), client=client, progress=prior)
-                obs["readback_verified"] = bool(meta.get("loop_count"))
-                obs["consumer_ready"] = verified and obs["readback_verified"]
+            await ordinary_readback(client, task, records, native, obs)
     except AdmissionError as exc:
         obs["errors"].append(exc.detail["error_code"])
     except subprocess.TimeoutExpired:
         obs["errors"].append("worker_probe_timeout")
-    except subprocess.CalledProcessError:
-        obs["errors"].append("node_worker_probe_unavailable")
-    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, KeyError, TypeError) as exc:
-        if isinstance(exc, FileNotFoundError) and task in CUSTOM:
-            obs["cache_error"] = "cache_not_synchronized"
-        else:
-            obs["errors"].append("worker_probe_failed:" + type(exc).__name__)
+    except subprocess.CalledProcessError as exc:
+        # Do not echo stderr (paths and environment may be private).
+        cause = {255: "ssh_transport_failed", 127: "interpreter_missing", 126: "interpreter_not_executable"}
+        obs["errors"].append(cause.get(exc.returncode, f"worker_probe_exit_{exc.returncode}"))
+    except (OSError, subprocess.SubprocessError, httpx.HTTPError, ValueError, RuntimeError,
+            KeyError, TypeError, AttributeError) as exc:
+        obs["errors"].append("worker_probe_failed:" + type(exc).__name__)
     return obs
