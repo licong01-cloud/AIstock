@@ -1,3 +1,4 @@
+from backend.infra import g12_recovery as g12
 import json
 import logging
 import os
@@ -649,6 +650,8 @@ class AutoEvolutionScheduler:
                         observed_generation=wait_generation,
                     )
                     state = qe_reconciliation_wakeup.resource_state(session_id)
+                    if g12.blocked((state or {}).get("node_id") or g12.NODE):
+                        continue
                     current_phase = str((state or {}).get("current_phase") or "")
                     if gpu_lease is not None and current_phase == "gpu_phase_released":
                         logger.info(
@@ -1489,6 +1492,7 @@ class AutoEvolutionScheduler:
         effective_long_trend_profile_id = normalize_long_trend_profile_id(
             long_trend_profile_id
         )
+        g12.require(node_id or resolve_default_qe_node_id())
         root_experiment_id = base_experiment_id
         # rdagent_task_sota: 从 0 开始，Loop1 为初始回测
         # qe_experiment: 从 1 开始，基础实验已完成相当于 Loop1
@@ -2590,6 +2594,7 @@ class AutoEvolutionScheduler:
             logger.error(f"Task {task_id} not found")
             return None
 
+        g12.require(task.get("node_id") or resolve_default_qe_node_id())
         if task['status'] not in ('pending', 'running'):
             logger.info(f"Task {task_id} is in state {task['status']}, cannot submit next loop.")
             return None
@@ -2764,6 +2769,9 @@ class AutoEvolutionScheduler:
                 submission_source_execution_id=evolution_loop_db_id,
             )
             await executor.submit(cfg, ctx, mode=BacktestMode.FULL_TRAIN)
+            g12.require(effective_node_id)
+        except g12.Held:
+            raise
         except Exception as e:
             import traceback
             tb_str = traceback.format_exc()
@@ -2797,6 +2805,8 @@ class AutoEvolutionScheduler:
         CAS 幂等保护：只有 status='running' 的 loop 会被处理。
         Returns: True if processing succeeded, False if skipped/failed.
         """
+        if g12.blocked(g12.NODE):
+            g12.require(self._get_loop_node_id(task_id, loop_id_str))
         # 检查任务类型：策略演进走简化流程
         with get_conn() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -3300,7 +3310,11 @@ class AutoEvolutionScheduler:
 
             return True
 
+        except g12.Held:
+            raise
         except Exception as e:
+            if g12.blocked(g12.NODE):
+                g12.require(self._get_loop_node_id(task_id, evolution_loop_db_id))
             import traceback
             tb_str = traceback.format_exc()
             if isinstance(e, QEWorkspaceResultReadUnavailable):
@@ -3363,7 +3377,8 @@ class AutoEvolutionScheduler:
                 with conn.cursor(cursor_factory=RealDictCursor) as cur:
                     # 原有：扫描 running 状态的 loop
                     cur.execute("""
-                        SELECT l.loop_id, l.task_id, l.loop_index
+                        SELECT l.loop_id, l.task_id, l.loop_index, l.updated_at,
+                               COALESCE(NULLIF(l.node_id, ''), t.node_id) AS node_id
                         FROM qe_evolution_loops l
                         JOIN qe_evolution_tasks t ON l.task_id = t.task_id
                         WHERE l.status = 'running' AND t.status = 'running'
@@ -3372,16 +3387,18 @@ class AutoEvolutionScheduler:
 
                     # F4: 检测卡在 processing 超过 30 分钟的 loop
                     cur.execute("""
-                        SELECT loop_id, task_id FROM qe_evolution_loops
-                        WHERE status = 'processing'
-                          AND updated_at < NOW() - INTERVAL '30 minutes'
+                        SELECT l.loop_id, l.task_id, l.updated_at,
+                               COALESCE(NULLIF(l.node_id, ''), t.node_id) AS node_id
+                        FROM qe_evolution_loops l JOIN qe_evolution_tasks t ON t.task_id = l.task_id
+                        WHERE l.status = 'processing'
+                          AND l.updated_at < NOW() - INTERVAL '30 minutes'
                     """)
                     stuck_processing = cur.fetchall()
 
                     # F5: 检测僵尸 task（running 但无活跃 loop）
                     # 排除最近10分钟内有 failed loop 的 task，防止无限重试循环
                     cur.execute("""
-                        SELECT t.task_id FROM qe_evolution_tasks t
+                        SELECT t.task_id, t.node_id FROM qe_evolution_tasks t
                         WHERE t.status = 'running'
                           AND NOT EXISTS (
                               SELECT 1 FROM qe_evolution_loops l
@@ -3410,7 +3427,8 @@ class AutoEvolutionScheduler:
                     zombie_tasks = cur.fetchall()
 
                     cur.execute("""
-                        SELECT l.loop_id, l.task_id, l.loop_index
+                        SELECT l.loop_id, l.task_id, l.loop_index, l.updated_at,
+                               COALESCE(NULLIF(l.node_id, ''), t.node_id) AS node_id
                         FROM qe_evolution_loops l
                         JOIN qe_evolution_tasks t ON t.task_id = l.task_id
                         WHERE l.status = 'pending'
@@ -3421,7 +3439,8 @@ class AutoEvolutionScheduler:
                     pending_retry_loops = cur.fetchall()
 
                     cur.execute("""
-                        SELECT l.loop_id, l.task_id, l.loop_index
+                        SELECT l.loop_id, l.task_id, l.loop_index, l.updated_at,
+                               COALESCE(NULLIF(l.node_id, ''), t.node_id) AS node_id
                         FROM qe_evolution_loops l
                         JOIN qe_evolution_tasks t ON t.task_id = l.task_id
                         WHERE l.status = 'pending'
@@ -3433,19 +3452,36 @@ class AutoEvolutionScheduler:
                     """, (_QE_RETRY_SUBMISSION_KEY,))
                     pending_custom_evo_capacity_loops = cur.fetchall()
 
+            from .qe_workspace_client import require_qe_admission
+
+            async def unavailable(row):
+                node_id = row.get("node_id") or g12.NODE
+                try:
+                    await require_qe_admission(node_id)
+                    if not row.get("task_id") or not row.get("node_id"):
+                        raise g12.Held("MISSING_EVOLUTION_MAPPING")
+                    return False
+                except g12.Held as exc:
+                    logger.warning("QE evolution UNKNOWN task=%s reason=%s", row.get("task_id"), exc.reason)
+                    return True
+
             # F4: 处理 processing 超时
             for row in stuck_processing:
+                if await unavailable(row):
+                    continue
                 logger.error(f"Loop {row['loop_id']} stuck in processing for >30min, marking as failed")
                 try:
-                    with get_conn() as conn:
+                    with g12.ledger.fence(row.get("node_id") or g12.NODE), get_conn() as conn:
                         with conn.cursor() as cur:
-                            cur.execute("UPDATE qe_evolution_loops SET status = 'failed', updated_at = NOW() WHERE loop_id = %s AND status = 'processing'", (row['loop_id'],))
+                            cur.execute("UPDATE qe_evolution_loops SET status = 'failed', updated_at = NOW() WHERE loop_id = %s AND status = 'processing' AND updated_at = %s", (row['loop_id'], row.get('updated_at')))
                         conn.commit()
                 except Exception as e:
                     raise RuntimeError(f"Failed to mark stuck loop {row['loop_id']} as failed: {e}") from e
 
             # F5: 处理僵尸 task — 尝试提交下一轮
             for row in zombie_tasks:
+                if await unavailable(row):
+                    continue
                 task_id = str(row["task_id"])
                 if self._schedule_zombie_recovery(task_id):
                     logger.warning(
@@ -3460,6 +3496,8 @@ class AutoEvolutionScheduler:
 
             self._ensure_retry_resume_state()
             for row in pending_retry_loops:
+                if await unavailable(row):
+                    continue
                 loop_db_id = str(row["loop_id"])
                 active = self._retry_resume_tasks.get(loop_db_id)
                 if active is not None and not active.done():
@@ -3473,6 +3511,8 @@ class AutoEvolutionScheduler:
                 self._track_retry_resume_task(loop_db_id, task)
 
             for row in pending_custom_evo_capacity_loops:
+                if await unavailable(row):
+                    continue
                 loop_db_id = str(row["loop_id"])
                 if self._schedule_custom_evo_capacity_recovery(
                     loop_db_id=loop_db_id,
@@ -3489,6 +3529,8 @@ class AutoEvolutionScheduler:
 
             # 原有逻辑：检查 running 的 loop 在 RDAgent 侧的状态
             for loop_row in running_loops:
+                if await unavailable(loop_row):
+                    continue
                 task_id = loop_row['task_id']
                 loop_index = loop_row['loop_index']
                 loop_id = f"Loop{loop_index}"
@@ -3497,6 +3539,7 @@ class AutoEvolutionScheduler:
                 try:
                     client = self._get_workspace_client_for_loop(task_id, evolution_loop_db_id)
                     status_resp = await client.get_loop_status(task_id, loop_id)
+                    g12.require(loop_row.get("node_id") or g12.NODE)
                     rd_status = status_resp.get("status")
 
                     if rd_status == "completed":
@@ -3504,14 +3547,16 @@ class AutoEvolutionScheduler:
                         asyncio.create_task(self._safe_process_completed_loop(task_id, evolution_loop_db_id))
                     elif rd_status in ("failed", "error"):
                         logger.warning(f"Timer scan: Loop {evolution_loop_db_id} failed on RDAgent side.")
-                        with get_conn() as conn:
+                        with g12.ledger.fence(loop_row.get("node_id") or g12.NODE), get_conn() as conn:
                             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                                cur.execute("UPDATE qe_evolution_loops SET status = 'failed', updated_at = NOW() WHERE loop_id = %s", (evolution_loop_db_id,))
+                                cur.execute("UPDATE qe_evolution_loops SET status = 'failed', updated_at = NOW() WHERE loop_id = %s AND task_id = %s AND status = 'running' AND updated_at = %s", (evolution_loop_db_id, task_id, loop_row.get("updated_at")))
+                                if cur.rowcount != 1:
+                                    continue
                                 # 策略演进任务：单个 loop 失败不标记整个 task 为 failed（其他 loop 可能还在跑）
                                 cur.execute("SELECT task_type FROM qe_evolution_tasks WHERE task_id = %s", (task_id,))
                                 task_row = cur.fetchone()
                                 if not task_row or task_row.get("task_type") not in ("strategy_evo", "custom_evo"):
-                                    cur.execute("UPDATE qe_evolution_tasks SET status = 'failed', updated_at = NOW() WHERE task_id = %s", (task_id,))
+                                    cur.execute("UPDATE qe_evolution_tasks SET status = 'failed', updated_at = NOW() WHERE task_id = %s AND status = 'running'", (task_id,))
                             conn.commit()
                 except Exception as e:
                     # 单个 loop 检查失败（超时/网络等）不应中断整个扫描
@@ -3530,6 +3575,9 @@ class AutoEvolutionScheduler:
             else:
                 logger.info(f"Zombie task {task_id}: submit_next_loop returned None (completed or stopped)")
         except Exception as e:
+            if isinstance(e, g12.Held):
+                logger.warning("%s", e)
+                return
             logger.error(f"Zombie task {task_id} recovery failed, marking as failed: {e}")
             try:
                 with get_conn() as conn:
@@ -3619,6 +3667,9 @@ class AutoEvolutionScheduler:
                 await self.process_completed_loop(task_id, loop_id)
                 return  # 成功
             except Exception as e:
+                if isinstance(e, g12.Held):
+                    logger.warning("%s", e)
+                    return
                 err_lower = str(e).lower()
                 is_transient = any(kw in err_lower for kw in self._LLM_TRANSIENT_KEYWORDS)
                 if is_transient and attempt < max_retries:
@@ -3734,6 +3785,13 @@ class AutoEvolutionScheduler:
         if not task:
             raise ValueError(f"演进任务不存在: {task_id}")
 
+        g12.require(task.get("node_id") or resolve_default_qe_node_id())
+        if g12.blocked(g12.NODE):
+            config = task.get("strategy_evo_config") or {}
+            if isinstance(config, str):
+                config = json.loads(config)
+            for planned in config.get("loops", []):
+                g12.require(planned.get("node_id"))
         if task['status'] == 'running':
             raise ValueError(f"演进任务正在运行中: {task_id}")
 
@@ -4580,6 +4638,7 @@ class AutoEvolutionScheduler:
                 "task_status": final_task_status,
             }
         except Exception as exc:
+            g12.require(effective_node_id)
             self._record_results_only_retry_failure(
                 evolution_loop_db_id=evolution_loop_db_id,
                 error=exc,
@@ -4837,6 +4896,7 @@ class AutoEvolutionScheduler:
             effective_node_id = retry_slot["node_id"] if retry_slot else resolve_default_qe_node_id()
         else:
             effective_node_id = loop_row.get("node_id") or task.get("node_id") or resolve_default_qe_node_id()
+        g12.require(effective_node_id)
         with get_conn() as conn:
             with conn.cursor() as cur:
                 if not loop_row.get("node_id"):
@@ -5150,6 +5210,7 @@ class AutoEvolutionScheduler:
             )
             retry_mode = BacktestMode.BACKTEST_ONLY if retry_mode_name == "backtest_only" else BacktestMode.FULL_TRAIN
             result = await executor.submit(cfg, ctx, mode=retry_mode)
+            g12.require(effective_node_id)
             if result.status == "waiting_capacity":
                 try:
                     self._set_retry_submission_state(
@@ -5216,6 +5277,8 @@ class AutoEvolutionScheduler:
                 retry_gpu_lease = None
             logger.info("Retry in %s mode via unified engine: %s", retry_mode_name, result.wsl_command)
 
+        except g12.Held:
+            raise
         except Exception as e:
             import traceback
             tb_str = traceback.format_exc()
@@ -6050,6 +6113,7 @@ class AutoEvolutionScheduler:
             logger.error(f"Loop {loop_index} 的配置未找到")
             raise ValueError(f"Loop configuration not found for loop_index={loop_index} in task {task_id}")
 
+        g12.require(loop_config.get("node_id") or task.get("node_id") or resolve_default_qe_node_id())
         # 加载源 Loop 的基础配置
         source_task_id = task.get("model_source_task_id")
         source_loop_idx = task.get("model_source_loop_index")
@@ -6189,10 +6253,13 @@ class AutoEvolutionScheduler:
                 submission_source_execution_id=evolution_loop_db_id,
             )
             await executor.submit(cfg, ctx, mode=BacktestMode.BACKTEST_ONLY)
+            g12.require(effective_node_id)
 
             logger.info(f"[unified] strategy evolution Loop {loop_index} submitted (backtest-only)")
             return evolution_loop_db_id
 
+        except g12.Held:
+            raise
         except Exception as e:
             import traceback
             tb_str = traceback.format_exc()
@@ -6233,6 +6300,8 @@ class AutoEvolutionScheduler:
             logger.error(f"策略演进任务 {task_id} 没有 loops 配置")
             return
 
+        for config in loops_config:
+            g12.require(config.get("node_id") or task.get("node_id") or resolve_default_qe_node_id())
         # Mark task as running only if it has not been stopped since enqueue.
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -6333,6 +6402,8 @@ class AutoEvolutionScheduler:
         tasks = [_run_strategy_loop(lc) for lc in loops_to_run]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for i, result in enumerate(results):
+            if isinstance(result, g12.Held):
+                raise result
             if isinstance(result, Exception):
                 logger.error(f"策略演进 Loop {loops_to_run[i].get('loop_index', i+1)} 提交失败: {result}")
 
@@ -6545,7 +6616,11 @@ class AutoEvolutionScheduler:
 
             return True
 
+        except g12.Held:
+            raise
         except Exception as e:
+            if g12.blocked(g12.NODE):
+                g12.require(self._get_loop_node_id(task_id, evolution_loop_db_id))
             import traceback
             tb_str = traceback.format_exc()
             if isinstance(e, QEWorkspaceResultReadUnavailable):
@@ -6609,6 +6684,8 @@ class AutoEvolutionScheduler:
             [dict(loop_cfg) for loop_cfg in loops_config],
             node_id,
         )
+        for selected in selected_node_ids:
+            g12.require(selected)
         from .qe_batch_execution_policy import bind_batch_model_nodes
         loops_config = bind_batch_model_nodes(
             loops_config, available_nodes=sorted(selected_node_ids), balanced=False,
@@ -6924,6 +7001,8 @@ class AutoEvolutionScheduler:
                     (task_id,),
                 )
                 loop_rows = [dict(row) for row in cur.fetchall()]
+                for planned in loop_rows or [task]:
+                    g12.require(planned.get("node_id") or task.get("node_id") or resolve_default_qe_node_id())
                 start_state = self._custom_evo_start_state_from_rows(dict(task), loop_rows)
                 if not start_state.get("startable"):
                     conn.commit()
@@ -8099,6 +8178,8 @@ class AutoEvolutionScheduler:
         missing = sorted(set(selected_indexes) - found_indexes)
         if missing:
             raise ValueError(f"Loop configuration missing for selected custom_evo loops: {missing}")
+        for config in selected_configs:
+            g12.require(config.get("node_id") or loop1_node_id)
 
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -8130,6 +8211,8 @@ class AutoEvolutionScheduler:
 
         results = await asyncio.gather(*(run_selected(cfg) for cfg in selected_configs), return_exceptions=True)
         for cfg, result in zip(selected_configs, results):
+            if isinstance(result, g12.Held):
+                raise result
             if isinstance(result, Exception):
                 logger.error("Selected custom_evo Loop %s failed in batch: %s", cfg.get("loop_index"), result)
             elif result:
@@ -8218,6 +8301,7 @@ class AutoEvolutionScheduler:
         evolution_loop_db_id = f"{task_id}_Loop{loop_index}"
         loop_id = f"Loop{loop_index}"
         effective_node_id = loop_config.get("node_id") or task.get("node_id") or resolve_default_qe_node_id()
+        g12.require(effective_node_id)
         if (loop_config.get(POLICY_KEY) or {}).get("version") == QE_BATCH_EXECUTION_POLICY:
             from .qe_batch_execution_policy import bind_batch_model_nodes
             validation_config = {**loop_config, "node_id": effective_node_id}
@@ -8650,6 +8734,7 @@ class AutoEvolutionScheduler:
                     )
                 mode = BacktestMode.FULL_TRAIN
             result = await executor.submit(cfg, ctx, mode=mode)
+            g12.require(effective_node_id)
             if result.status == "waiting_capacity":
                 if resource_session is not None:
                     resource_service.mark_session_terminal(
@@ -8683,7 +8768,10 @@ class AutoEvolutionScheduler:
             logger.info(f"[unified] 自定义演进 Loop {loop_index} 已提交")
             return evolution_loop_db_id
 
+        except g12.Held:
+            raise
         except Exception as e:
+            g12.require(effective_node_id)
             import traceback
             tb_str = traceback.format_exc()
             logger.error(f"[unified] 自定义演进 Loop {loop_index} 提交失败: {e}\n{tb_str}")
@@ -8761,6 +8849,8 @@ class AutoEvolutionScheduler:
             [dict(loop_cfg) for loop_cfg in loops_config],
             task.get("node_id"),
         )
+        for selected in selected_node_ids:
+            g12.require(selected)
         node_parallelism = strategy_node_parallelism(
             loops_config, custom_evo_config.get("node_parallelism"),
         )
@@ -8853,6 +8943,8 @@ class AutoEvolutionScheduler:
         tasks = [_run_custom_evo_loop(lc) for lc in loops_to_run]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for i, result in enumerate(results):
+            if isinstance(result, g12.Held):
+                raise result
             if isinstance(result, Exception):
                 logger.error(f"Loop {loops_to_run[i].get('loop_index', i+1)} 提交失败: {result}")
 
@@ -9027,7 +9119,10 @@ class AutoEvolutionScheduler:
             )
             return evolution_loop_db_id
 
+        except g12.Held:
+            raise
         except Exception as e:
+            g12.require(task.get("node_id") or resolve_default_qe_node_id())
             logger.error(
                 f"Multi-Alpha loop {loop_index} failed: {e}", exc_info=True
             )

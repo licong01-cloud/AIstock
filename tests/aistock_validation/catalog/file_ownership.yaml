@@ -950,6 +950,8 @@ rules:
     priority: 130
     include:
       - backend/infra/compute_node_client.py
+      - backend/infra/g12_recovery.py
+      - tests/test_g12_stage1_write_protection.py
       - backend/schedulers/node_health_scheduler.py
       - backend/tests/test_compute_node_client_direct_transport.py
       - backend/tests/test_dispatch_observer_quiet.py

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from backend.infra import g12_recovery as g12
 import asyncio
 import hashlib
 import json
@@ -1214,6 +1215,9 @@ class QEWorkspaceSubmissionCoordinator:
         source: QEWorkspaceSubmissionSource,
         payload: QEWorkspaceSubmissionPayload,
     ) -> QEWorkspaceSubmissionOutcome:
+        g12.require(source.node_id)
+        if isinstance(client, QEWorkspaceClient):
+            await client.verify_generation()
         self._validate_payload(payload)
         self._repository.preflight_schema(raise_on_error=True)
         prepared = (self.prepared_workspace_contract(source, payload)
@@ -1273,11 +1277,12 @@ class QEWorkspaceSubmissionCoordinator:
             capacity_node_id
         )
         if queue_only_diagnostics:
-            queued = self._repository.record_queue_only_wait_if_unreserved(
-                spec,
-                node_capacity=capacity,
-                record_waiting_capacity=source.record_waiting_capacity,
-            )
+            with g12.ledger.fence(capacity_node_id):
+                queued = self._repository.record_queue_only_wait_if_unreserved(
+                    spec,
+                    node_capacity=capacity,
+                    record_waiting_capacity=source.record_waiting_capacity,
+                )
             if queued is not None:
                 return self._capacity_wait_outcome(
                     payload,
@@ -1295,28 +1300,29 @@ class QEWorkspaceSubmissionCoordinator:
                         ],
                     },
                 )
-        acquired = self._repository.reserve_execution_and_claim_source(
-            spec,
-            node_capacity=capacity,
-            allow_same_task_backtest_parallelism=(
-                same_task_backtest_cohort and capacity > WSL_HARD_CAPACITY
-            ),
-            allow_same_task_parallel_training=(
-                same_task_parallel_training_cohort
-                and capacity > WSL_HARD_CAPACITY
-            ),
-            allow_durable_prediction_replay_parallelism=(
-                durable_replay_cohort and capacity > WSL_HARD_CAPACITY
-            ),
-            **({
-                "prepared_workspace_contract": prepared,
-                "isolate_prepared_workspace_cohort": self._capacity_service.is_wsl_node(source.node_id),
-            } if prepared else {}),
-            owner_id=source.owner_id,
-            lease_seconds=source.lease_seconds,
-            claim_source=source.claim_source,
-            record_waiting_capacity=source.record_waiting_capacity,
-        )
+        with g12.ledger.fence(capacity_node_id):
+            acquired = self._repository.reserve_execution_and_claim_source(
+                spec,
+                node_capacity=capacity,
+                allow_same_task_backtest_parallelism=(
+                    same_task_backtest_cohort and capacity > WSL_HARD_CAPACITY
+                ),
+                allow_same_task_parallel_training=(
+                    same_task_parallel_training_cohort
+                    and capacity > WSL_HARD_CAPACITY
+                ),
+                allow_durable_prediction_replay_parallelism=(
+                    durable_replay_cohort and capacity > WSL_HARD_CAPACITY
+                ),
+                **({
+                    "prepared_workspace_contract": prepared,
+                    "isolate_prepared_workspace_cohort": self._capacity_service.is_wsl_node(source.node_id),
+                } if prepared else {}),
+                owner_id=source.owner_id,
+                lease_seconds=source.lease_seconds,
+                claim_source=source.claim_source,
+                record_waiting_capacity=source.record_waiting_capacity,
+            )
         if not acquired.acquired:
             return self._capacity_wait_outcome(
                 payload,
@@ -1341,6 +1347,7 @@ class QEWorkspaceSubmissionCoordinator:
             )
         owned_by_caller = str(reservation.get("owner_id") or "") == source.owner_id
         if acquired.duplicate_replay:
+            g12.require(source.node_id)
             if not owned_by_caller:
                 claimed = self._repository.claim_reservation_for_source(
                     source_kind=source.source_kind,
@@ -1377,13 +1384,14 @@ class QEWorkspaceSubmissionCoordinator:
                 )
 
         token = self._token_for(reservation)
-        reservation = self._repository.transition_execution_reservation(
-            spec.reservation_id,
-            token=token,
-            expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
-            next_status="submitting",
-            remote_status="post_pending",
-        )
+        with g12.ledger.fence(source.node_id):
+            reservation = self._repository.transition_execution_reservation(
+                spec.reservation_id,
+                token=token,
+                expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
+                next_status="submitting",
+                remote_status="post_pending",
+            )
         token = self._token_for(reservation)
         return await self._post_with_reconciliation(
             client=client,
@@ -1449,51 +1457,52 @@ class QEWorkspaceSubmissionCoordinator:
                     "source_execution_id": source_execution_id,
                 },
             )
-        reservation_id = str(reservation.get("reservation_id") or "")
-        if expected_reservation_id and reservation_id != expected_reservation_id:
-            raise QEWorkspaceSubmissionCoordinatorError(
-                "QE execution reservation identity changed before terminal reconciliation",
-                reason_code="qe_execution_reservation_identity_conflict",
-                context={
-                    "expected_reservation_id": expected_reservation_id,
-                    "actual_reservation_id": reservation_id,
-                },
-            )
-        next_status, release_reason = self._reservation_state_for_remote(remote_status)
-        if str(reservation.get("status") or "") in {"released", "failed", "cancelled"}:
-            return reservation
-        owner_mismatch = str(reservation.get("owner_id") or "") != normalized_owner_id
-        exact_terminal_handoff = (
-            next_status in {"released", "failed", "cancelled"}
-            and bool(expected_reservation_id)
-            and reservation_id == expected_reservation_id
-        )
-        if owner_mismatch and not exact_terminal_handoff:
-            claimed = self._repository.claim_reservation_for_source(
-                source_kind=source_kind,
-                source_execution_id=source_execution_id,
-                owner_id=normalized_owner_id,
-                lease_seconds=lease_seconds,
-            )
-            if claimed is None or str(claimed.get("owner_id") or "") != normalized_owner_id:
+        with g12.ledger.fence(reservation.get("node_id")):
+            reservation_id = str(reservation.get("reservation_id") or "")
+            if expected_reservation_id and reservation_id != expected_reservation_id:
                 raise QEWorkspaceSubmissionCoordinatorError(
-                    "current reconciler could not claim the QE execution reservation",
-                    reason_code="qe_execution_reservation_owner_mismatch",
+                    "QE execution reservation identity changed before terminal reconciliation",
+                    reason_code="qe_execution_reservation_identity_conflict",
                     context={
-                        "reservation_id": reservation_id,
-                        "expected_owner_id": normalized_owner_id,
-                        "actual_owner_id": reservation.get("owner_id"),
+                        "expected_reservation_id": expected_reservation_id,
+                        "actual_reservation_id": reservation_id,
                     },
                 )
-            reservation = claimed
-        return self._repository.transition_execution_reservation(
-            reservation_id,
-            token=self._token_for(reservation),
-            expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
-            next_status=next_status,
-            remote_status=remote_status,
-            release_reason_code=release_reason,
-        )
+            next_status, release_reason = self._reservation_state_for_remote(remote_status)
+            if str(reservation.get("status") or "") in {"released", "failed", "cancelled"}:
+                return reservation
+            owner_mismatch = str(reservation.get("owner_id") or "") != normalized_owner_id
+            exact_terminal_handoff = (
+                next_status in {"released", "failed", "cancelled"}
+                and bool(expected_reservation_id)
+                and reservation_id == expected_reservation_id
+            )
+            if owner_mismatch and not exact_terminal_handoff:
+                claimed = self._repository.claim_reservation_for_source(
+                    source_kind=source_kind,
+                    source_execution_id=source_execution_id,
+                    owner_id=normalized_owner_id,
+                    lease_seconds=lease_seconds,
+                )
+                if claimed is None or str(claimed.get("owner_id") or "") != normalized_owner_id:
+                    raise QEWorkspaceSubmissionCoordinatorError(
+                        "current reconciler could not claim the QE execution reservation",
+                        reason_code="qe_execution_reservation_owner_mismatch",
+                        context={
+                            "reservation_id": reservation_id,
+                            "expected_owner_id": normalized_owner_id,
+                            "actual_owner_id": reservation.get("owner_id"),
+                        },
+                    )
+                reservation = claimed
+            return self._repository.transition_execution_reservation(
+                reservation_id,
+                token=self._token_for(reservation),
+                expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
+                next_status=next_status,
+                remote_status=remote_status,
+                release_reason_code=release_reason,
+            )
 
     async def _post_with_reconciliation(
         self,
@@ -1531,6 +1540,7 @@ class QEWorkspaceSubmissionCoordinator:
                     reason_code="qe_wsl_isolation_payload_invalid",
                     context={"error": str(exc), "task_id": payload.task_id, "loop_id": payload.loop_id},
                 ) from exc
+        g12.require(source.node_id)
         try:
             receipt = await client.submit_loop(
                 payload.task_id,
@@ -1547,20 +1557,36 @@ class QEWorkspaceSubmissionCoordinator:
                 postprocess_descriptor=dict(payload.postprocess_descriptor) if payload.postprocess_descriptor else None,
             )
         except QEWorkspaceSubmissionRejected as exc:
+            if g12.target(source.node_id):
+                g12.check_protection({"reason_code": exc.reason_code, "detail": exc.context.get("response_detail")},
+                                     g12.ledger.view(limit=0)["identity"])
+            g12.require(source.node_id)
             if exc.status_code < 500:
-                self._repository.transition_execution_reservation(
-                    spec.reservation_id,
-                    token=token,
-                    expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
-                    next_status="failed",
-                    remote_status=f"rejected_http_{exc.status_code}",
-                    release_reason_code=exc.reason_code,
-                )
+                with g12.ledger.fence(source.node_id):
+                    self._repository.transition_execution_reservation(
+                        spec.reservation_id,
+                        token=token,
+                        expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
+                        next_status="failed",
+                        remote_status=f"rejected_http_{exc.status_code}",
+                        release_reason_code=exc.reason_code,
+                    )
                 raise
             failure: Exception = exc
         except (QEWorkspaceSubmissionTransportError, QEWorkspaceSubmissionContractError) as exc:
             failure = exc
+        except asyncio.CancelledError:
+            if g12.target(source.node_id):
+                g12.ledger.observe(reason="QE_SUBMISSION_UNKNOWN")
+            raise
+        except (TimeoutError, ConnectionError, httpx.TransportError):
+            if g12.target(source.node_id):
+                g12.hold("QE_SUBMISSION_UNKNOWN")
+            raise
         else:
+            g12.require(source.node_id)
+            if not receipt and g12.target(source.node_id):
+                g12.hold("QE_SUBMISSION_UNKNOWN")
             try:
                 self._validate_receipt_identity(receipt, spec=spec, payload=payload)
                 return self._persist_receipt_outcome(
@@ -1572,7 +1598,11 @@ class QEWorkspaceSubmissionCoordinator:
                     receipt=receipt,
                     state="duplicate_replay" if receipt.duplicate_replay else "submitted",
                 )
+            except g12.Held:
+                raise
             except Exception as exc:
+                if g12.target(source.node_id):
+                    g12.hold("QE_RECEIPT_UNCONFIRMED")
                 logger.error(
                     "QE Workspace accepted task=%s loop=%s but local receipt persistence "
                     "did not complete; preserving the source as reconciling: %s",
@@ -1598,6 +1628,8 @@ class QEWorkspaceSubmissionCoordinator:
                     },
                 )
 
+        if g12.target(source.node_id):
+            g12.hold("QE_SUBMISSION_UNKNOWN")
         reconciled = await self._inspect_or_unknown(
             client=client,
             payload=payload,
@@ -1643,7 +1675,12 @@ class QEWorkspaceSubmissionCoordinator:
                 submission_intent_hash=spec.submission_intent_hash,
             )
         except (QEWorkspaceSubmissionTransportError, QEWorkspaceSubmissionRejected):
+            if g12.target(spec.node_id):
+                g12.hold("QE_INSPECTION_UNKNOWN")
             return None
+        g12.require(spec.node_id)
+        if g12.target(spec.node_id) and (not inspection or inspection.status == "not_reserved"):
+            g12.hold("QE_EXISTING_RESERVATION_UNKNOWN")
         if inspection.status == "not_reserved":
             return None
         self._validate_inspection_identity(inspection, spec=spec, payload=payload)
@@ -1681,14 +1718,15 @@ class QEWorkspaceSubmissionCoordinator:
         state: str,
     ) -> QEWorkspaceSubmissionOutcome:
         next_status, release_reason = self._reservation_state_for_remote(receipt.receipt_status)
-        updated = self._repository.transition_execution_reservation(
-            spec.reservation_id,
-            token=token,
-            expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
-            next_status=next_status,
-            remote_status=receipt.receipt_status,
-            release_reason_code=release_reason,
-        )
+        with g12.ledger.fence(spec.node_id):
+            updated = self._repository.transition_execution_reservation(
+                spec.reservation_id,
+                token=token,
+                expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
+                next_status=next_status,
+                remote_status=receipt.receipt_status,
+                release_reason_code=release_reason,
+            )
         return self._outcome(
             state=state,
             payload=payload,
@@ -1713,14 +1751,15 @@ class QEWorkspaceSubmissionCoordinator:
         trigger: str,
     ) -> QEWorkspaceSubmissionOutcome:
         next_status, release_reason = self._reservation_state_for_remote(inspection.status)
-        updated = self._repository.transition_execution_reservation(
-            spec.reservation_id,
-            token=token,
-            expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
-            next_status=next_status,
-            remote_status=inspection.status,
-            release_reason_code=release_reason,
-        )
+        with g12.ledger.fence(spec.node_id):
+            updated = self._repository.transition_execution_reservation(
+                spec.reservation_id,
+                token=token,
+                expected_statuses=tuple(ACTIVE_RESERVATION_STATUSES),
+                next_status=next_status,
+                remote_status=inspection.status,
+                release_reason_code=release_reason,
+            )
         return self._outcome(
             state="receipt_recovered",
             payload=payload,
@@ -2049,6 +2088,8 @@ class QEExecutionReservationReconciler:
                     counters[state] += 1
             except Exception as exc:
                 counters["errors"] += 1
+                if g12.target(reservation.get("node_id")) and not isinstance(exc, g12.Held):
+                    g12.ledger.observe(reason="QE_INSPECTION_UNKNOWN")
                 logger.warning(
                     "QE reservation reconciliation failed: reservation=%s source=%s/%s "
                     "remote=%s/%s error=%s",
@@ -2068,6 +2109,9 @@ class QEExecutionReservationReconciler:
         node_id = str(reservation.get("node_id") or "").strip()
         task_id = str(reservation.get("qe_task_id") or "").strip()
         loop_id = str(reservation.get("qe_loop_id") or "").strip()
+        g12.require(node_id)
+        if g12.target(node_id) and not (task_id and loop_id and reservation.get("submission_intent_hash")):
+            g12.hold("INCOMPLETE_RESERVATION")
         client = QEWorkspaceClient.for_node(node_id)
         async with client:
             inspection = await client.inspect_loop_submission(
@@ -2078,6 +2122,14 @@ class QEExecutionReservationReconciler:
                 ),
             )
 
+        with g12.ledger.fence(node_id):
+            if g12.target(node_id) and (not inspection
+                    or getattr(inspection, "task_id", None) != task_id
+                    or getattr(inspection, "loop_id", None) != loop_id):
+                g12.hold("RESERVATION_IDENTITY_CONFLICT")
+            return self._apply_inspection(reservation, inspection, node_id, task_id, loop_id)
+
+    def _apply_inspection(self, reservation, inspection, node_id, task_id, loop_id):
         if inspection.status == "not_reserved":
             if inspection.pid is not None or inspection.process_identity is not None:
                 raise QEWorkspaceSubmissionCoordinatorError(

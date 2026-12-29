@@ -32,6 +32,7 @@ Phase 2 API（Agent + 配置）：
 """
 from __future__ import annotations
 
+from backend.infra import g12_recovery as g12
 import asyncio
 import json
 import logging
@@ -3927,7 +3928,17 @@ async def _read_factor_cache_remote_progress(svc: Any, task: Mapping[str, Any]) 
         return {"remote_progress_status": "missing_remote_mapping"}, "missing remote_task_id or node_id"
     try:
         client = svc.get_node_client(str(node_id))
+        protected = g12.target(node_id, getattr(client, "base_url", None))
+        if protected:
+            g12.require(node_id, getattr(client, "base_url", None))
         progress = await client.get_task_progress(str(remote_task_id))
+        if protected:
+            g12.require(node_id, getattr(client, "base_url", None))
+            g12.check_response(progress, remote_id=remote_task_id, identity=g12.ledger.view(limit=0)["identity"])
+            if not progress.get("status"):
+                g12.hold("INCOMPLETE_PROGRESS")
+    except g12.Held as exc:
+        return {"remote_progress_status": "UNKNOWN"}, exc.reason
     except Exception as e:
         return {"remote_progress_status": "unreachable"}, str(e)
     if not isinstance(progress, Mapping):
@@ -6213,6 +6224,8 @@ async def _poll_multi_alpha_nodes(experiment_id: str, qe_task_id: str) -> str:
             )
             running_assignments = [(r[0], r[1]) for r in cur.fetchall()]
 
+    for assigned_node, _ in running_assignments:
+        g12.require(assigned_node)
     if not group_status_counts:
         raise RuntimeError(
             f"Multi-alpha experiment {experiment_id} has no group records"
@@ -6233,6 +6246,7 @@ async def _poll_multi_alpha_nodes(experiment_id: str, qe_task_id: str) -> str:
             client = QEWorkspaceClient.for_node(n_id)
             async with client:
                 live = await client.get_loop_status(qe_task_id, node_loop_id)
+                g12.require(n_id)
                 st = live.get("status")
                 if not st:
                     raise RuntimeError(f"节点 {n_id} 返回空状态: {live}")
@@ -6376,14 +6390,26 @@ def _mark_experiment_collection_failure(experiment_id: str, error_message: str) 
         conn.commit()
 
 
-def _update_experiment_status(experiment_id: str, status: str):
+def _observation_predicate(expected):
+    if expected is None:
+        return "", []
+    if not expected.get("observation_version") or not expected.get("qe_task_id") or not expected.get("qe_loop_id"):
+        raise g12.Held("MISSING_EXPERIMENT_BINDING")
+    return (" AND qe_task_id = %s AND qe_loop_id = %s AND status = %s AND xmin::text = %s",
+            [expected[k] for k in ("qe_task_id", "qe_loop_id", "status", "observation_version")])
+
+
+def _update_experiment_status(experiment_id: str, status: str, *, expected=None):
     """安全更新实验状态。"""
-    with get_conn() as conn:
+    predicate, binding = _observation_predicate(expected)
+    with g12.ledger.fence(g12.NODE if expected else None), get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE qe_experiments SET status = %s, completed_at = NOW() WHERE experiment_id = %s",
-                (status, experiment_id),
+                "UPDATE qe_experiments SET status = %s, completed_at = NOW() WHERE experiment_id = %s" + predicate,
+                (status, experiment_id, *binding),
             )
+            if expected and cur.rowcount != 1:
+                raise g12.Held("STALE_EXPERIMENT")
         conn.commit()
 
 
@@ -6399,7 +6425,7 @@ def _normalize_evolution_loop_db_id(qe_task_id: Any, qe_loop_id: Any) -> tuple[s
     return task_id, f"{task_id}_Loop{loop_index}", loop_index
 
 
-def _update_experiment_with_metrics(experiment_id: str, metrics: dict):
+def _update_experiment_with_metrics(experiment_id: str, metrics: dict, *, expected=None):
     """Persist metrics and keep the linked evolution-loop lineage authoritative."""
     # result_metrics JSON key -> 独立列名
     _COL_MAP = {
@@ -6428,18 +6454,22 @@ def _update_experiment_with_metrics(experiment_id: str, metrics: dict):
     extra_set = (", " + ", ".join(col_sets)) if col_sets else ""
     evolution_link: Optional[tuple[str, str, int]] = None
     metrics_payload = json.dumps(save_metrics, default=str, ensure_ascii=False)
-    with get_conn() as conn:
+    predicate, binding = _observation_predicate(expected)
+    tx = {"autocommit": False, "manage_transaction": True} if expected else {}
+    with get_conn(**tx) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """
+                f"""
                 SELECT qe_task_id, qe_loop_id, loop_index, is_evolution_loop
                 FROM qe_experiments
-                WHERE experiment_id = %s
+                WHERE experiment_id = %s{predicate}
                 FOR UPDATE
                 """,
-                (experiment_id,),
+                (experiment_id, *binding),
             )
             experiment_row = cur.fetchone()
+            if expected and (not experiment_row or tuple(experiment_row[:2]) != tuple(binding[:2])):
+                raise g12.Held("STALE_EXPERIMENT")
             if not experiment_row:
                 raise ValueError(f"experiment not found while syncing metrics: {experiment_id}")
 
@@ -6447,8 +6477,10 @@ def _update_experiment_with_metrics(experiment_id: str, metrics: dict):
             cur.execute(f"""
                 UPDATE qe_experiments
                 SET result_metrics = %s, status = 'completed', completed_at = NOW(){extra_set}
-                WHERE experiment_id = %s
-            """, [metrics_payload] + col_vals + [experiment_id])
+                WHERE experiment_id = %s{predicate}
+            """, [metrics_payload] + col_vals + [experiment_id, *binding])
+            if expected and cur.rowcount != 1:
+                raise g12.Held("STALE_EXPERIMENT")
 
             if bool(is_evolution_loop):
                 task_id, evolution_loop_id, derived_loop_index = _normalize_evolution_loop_db_id(
@@ -6874,10 +6906,6 @@ async def _run_multi_alpha_experiment(
         raise HTTPException(status_code=500, detail="MultiAlphaEngine 执行失败")
     from ..services.quantevolver.qe_run_registry import QERunRegistry
 
-    QERunRegistry(connection_factory=get_conn).mark_dispatched(
-        experiment_id=experiment_id
-    )
-
     all_experiment_files = engine_result.get("experiment_files", {})
     group_configs = engine_result.get("group_configs", [])
     execution_mode = engine_result.get("execution_mode", "serial")
@@ -6890,6 +6918,9 @@ async def _run_multi_alpha_experiment(
         n_id = gc.get("node_id") or node_id or "wsl2-5080"
         node_groups.setdefault(n_id, []).append(gc)
 
+    for assigned_node in node_groups:
+        g12.require(assigned_node)
+    QERunRegistry(connection_factory=get_conn).mark_dispatched(experiment_id=experiment_id)
     is_distributed = len(node_groups) > 1
 
     # 查询各节点 callback_url。compute_nodes.callback_url 可能只是 base URL，
@@ -7506,7 +7537,8 @@ async def reconcile_experiment_run_status(experiment_id: str):
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT status, qe_task_id, qe_loop_id, result_metrics, alpha_mode, custom_params
+                    SELECT status, qe_task_id, qe_loop_id, result_metrics, alpha_mode, custom_params,
+                           xmin::text AS observation_version
                     FROM qe_experiments
                     WHERE experiment_id = %s
                     """,
@@ -7638,9 +7670,17 @@ async def reconcile_experiment_run_status(experiment_id: str):
                 node_id = None
                 if isinstance(custom_params, dict):
                     node_id = custom_params.get("execution_node_id") or custom_params.get("node_id")
+                g12.require(node_id or g12.NODE)
                 client_cm = QEWorkspaceClient.for_node(node_id) if node_id else QEWorkspaceClient()
                 async with client_cm as client:
+                    protected = g12.target(node_id, getattr(client, "base_url", None))
+                    expected = record if protected else None
                     live_status = await client.get_loop_status(record["qe_task_id"], record["qe_loop_id"])
+                    if protected:
+                        g12.require(g12.NODE)
+                        g12.check_loop_response(live_status, record["qe_task_id"], record["qe_loop_id"])
+                        if live_status.get("status") in (None, "", "not_found"):
+                            g12.hold("UNKNOWN_LOOP")
                     rd_status = live_status.get("status")
                     if not rd_status:
                         raise RuntimeError(f"节点返回空状态: {live_status}")
@@ -7649,10 +7689,18 @@ async def reconcile_experiment_run_status(experiment_id: str):
                     if rd_status == "completed":
                         try:
                             metrics = await client.get_loop_metrics(record["qe_task_id"], record["qe_loop_id"])
-                            _update_experiment_with_metrics(experiment_id, metrics)
+                            with g12.ledger.fence(g12.NODE if protected else None):
+                                if protected:
+                                    g12.check_loop_response(live_status, record["qe_task_id"], record["qe_loop_id"])
+                                    g12.check_loop_response(metrics, record["qe_task_id"], record["qe_loop_id"], metrics=True)
+                                _update_experiment_with_metrics(experiment_id, metrics, expected=expected)
                             result["status"] = "completed"
                             result["result_metrics"] = {k: v for k, v in metrics.items() if k != "_raw_json"}
+                        except g12.Held:
+                            raise
                         except Exception as me:
+                            if protected:
+                                g12.hold("METRICS_UNAVAILABLE")
                             logger.error(f"Auto-sync metrics failed for {experiment_id}: {me}", exc_info=True)
                             error_msg = f"Auto-sync metrics failed: {me}"
                             _mark_experiment_collection_failure(experiment_id, error_msg)
@@ -7661,13 +7709,16 @@ async def reconcile_experiment_run_status(experiment_id: str):
                             result["collection_status"] = "failed"
                             result["error"] = error_msg
                     elif rd_status in ("failed", "error"):
-                        _update_experiment_status(experiment_id, "failed")
+                        _update_experiment_status(experiment_id, "failed", expected=expected)
                         result["status"] = "failed"
                     elif rd_status in ("interrupted", "not_found"):
-                        _update_experiment_status(experiment_id, "interrupted")
+                        _update_experiment_status(experiment_id, "interrupted", expected=expected)
                         result["status"] = "interrupted"
 
         return result
+    except g12.Held as exc:
+        logger.warning("QE UNKNOWN experiment=%s reason=%s", experiment_id, exc.reason)
+        return {**result, **exc.detail, "live_status": "UNKNOWN"}
     except HTTPException:
         raise
     except Exception as e:

@@ -1,7 +1,7 @@
 """Bounded QE dispatch observer.
 
 One process-local cycle owns automatic node health and remote task progress.
-It reads one aggregate database snapshot every minute, probes only ``/health``
+It reads one aggregate database snapshot every minute, probes health and optional recovery status
 for each node, and persists only real state changes.  Metrics and manual task
 discovery are explicit operator actions rather than heartbeat side effects.
 """
@@ -42,6 +42,10 @@ class NodeHealthScheduler:
         svc = DispatchService()
         stop = self._ensure_stop_event()
 
+        from ..infra import g12_recovery as recovery
+
+        if recovery.blocked(recovery.NODE):
+            logger.warning("G12 RECOVERY_HELD at startup, protected collectors remain suspended")
         # Collector recovery is a startup action only.  A failed collector owns
         # its own bounded reconnect loop and is not rediscovered every cycle.
         try:

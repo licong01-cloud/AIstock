@@ -1,3 +1,4 @@
+from backend.infra import g12_recovery as g12
 import asyncio
 import logging
 import os
@@ -340,6 +341,39 @@ class QEWorkspaceLogEvent:
     raw_line: str | None = None
 
 
+async def require_qe_admission(node_id, client=None):
+    """Probe from the consumer, even when the dispatch observer has not started."""
+    url = getattr(client, "base_url", None)
+    if not g12.target(node_id, url):
+        return
+    g12.require(node_id, url)
+    try:
+        if client is None:
+            async with QEWorkspaceClient.for_node(node_id) as workspace:
+                await workspace.verify_generation()
+        else:
+            await client.verify_generation()
+    except g12.Held:
+        raise
+    except Exception:
+        g12.hold("QE_PROBE_UNAVAILABLE")
+    g12.require(node_id, url)
+    if g12.ledger.view(limit=0)["identity"] is None:
+        g12.hold("NO_CURRENT_OBSERVATION")
+
+
+def _check_rejection(response):
+    try:
+        body = response.json()
+    except ValueError:
+        g12.hold("QE_SUBMISSION_UNKNOWN")
+    g12.check_protection(body, g12.ledger.view(limit=0)["identity"])
+    if (not 400 <= response.status_code < 500 or response.status_code in {408, 425, 429}
+            or not isinstance(body, dict) or not body.get("detail")
+            or body.get("status") in {"accepted", "running", "submitted"}):
+        g12.hold("QE_SUBMISSION_UNKNOWN")
+
+
 class QEWorkspaceClient:
     """
     专门负责与被物理隔离的 RDAgent 端进行网络交互的客户端
@@ -357,6 +391,13 @@ class QEWorkspaceClient:
             timeout=httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0),
             trust_env=False,
         )
+
+    async def verify_generation(self):
+        if g12.target(self.node_id, self.base_url):
+            from backend.infra.compute_node_client import ComputeNodeClient
+
+            base = self.base_url.split("/api/v1/qe_workspace")[0]
+            await ComputeNodeClient(base).require_admission(self.node_id)
 
     @staticmethod
     def _to_rdagent_loop_id(task_id: str, loop_id: str) -> str:
@@ -572,11 +613,17 @@ class QEWorkspaceClient:
             payload["callback_url"] = callback_url
 
         try:
+            await self.verify_generation()
             response = await self.client.post(url, json=normalize_json(payload))
+            await self.verify_generation()
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            if g12.target(self.node_id, self.base_url):
+                _check_rejection(exc.response)
             raise self._submission_rejected(exc) from exc
         except httpx.RequestError as exc:
+            if g12.target(self.node_id, self.base_url):
+                g12.hold("QE_SUBMISSION_UNKNOWN")
             raise QEWorkspaceSubmissionTransportError(
                 "QE Workspace submission transport failed; remote acceptance is unknown",
                 reason_code="qe_workspace_submission_transport_unknown",
@@ -592,18 +639,27 @@ class QEWorkspaceClient:
         try:
             data = response.json()
         except ValueError as exc:
+            if g12.target(self.node_id, self.base_url):
+                g12.hold("QE_SUBMISSION_UNKNOWN")
             raise QEWorkspaceSubmissionContractError(
                 "QE Workspace submission response is not valid JSON",
                 reason_code="qe_workspace_submission_response_invalid",
                 context={"task_id": normalized_task_id, "loop_id": expected_loop_id},
             ) from exc
-        return self._parse_submission_receipt(
-            data,
-            task_id=normalized_task_id,
-            expected_loop_id=expected_loop_id,
-            expected_intent_hash=normalized_intent_hash,
-            expected_execution_binding=execution_binding,
-        )
+        if g12.target(self.node_id, self.base_url):
+            g12.check_response(data, identity=g12.ledger.view(limit=0)["identity"])
+        try:
+            return self._parse_submission_receipt(
+                data,
+                task_id=normalized_task_id,
+                expected_loop_id=expected_loop_id,
+                expected_intent_hash=normalized_intent_hash,
+                expected_execution_binding=execution_binding,
+            )
+        except (ValueError, TypeError, QEWorkspaceSubmissionContractError, QELongTrendWorkspaceError):
+            if g12.target(self.node_id, self.base_url):
+                g12.hold("INCOMPLETE_ACCEPTANCE")
+            raise
 
     async def create_and_run_loop(
         self,
@@ -672,11 +728,17 @@ class QEWorkspaceClient:
                 )
             }
         try:
+            await self.verify_generation()
             response = await self.client.get(url, params=params)
+            await self.verify_generation()
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            if g12.target(self.node_id, self.base_url):
+                _check_rejection(exc.response)
             raise self._submission_rejected(exc) from exc
         except httpx.RequestError as exc:
+            if g12.target(self.node_id, self.base_url):
+                g12.hold("QE_SUBMISSION_UNKNOWN")
             raise QEWorkspaceSubmissionTransportError(
                 "QE Workspace receipt inspection transport failed",
                 reason_code="qe_workspace_submission_inspection_unavailable",
@@ -696,6 +758,8 @@ class QEWorkspaceClient:
                 reason_code="qe_workspace_submission_receipt_invalid",
                 context={"task_id": normalized_task_id, "loop_id": normalized_loop_id},
             ) from exc
+        if g12.target(self.node_id, self.base_url):
+            g12.check_response(data, identity=g12.ledger.view(limit=0)["identity"])
         return self._parse_submission_inspection(
             data,
             task_id=normalized_task_id,
@@ -1549,10 +1613,21 @@ class QEWorkspaceClient:
         """
         url = f"{self.base_url}/tasks/{task_id}/loops/{self._to_rdagent_loop_id(task_id, loop_id)}/status"
         try:
+            await self.verify_generation()
             response = await self.client.get(url)
+            await self.verify_generation()
             response.raise_for_status()
-            return response.json()
-        except httpx.HTTPError as e:
+            body = response.json()
+            if g12.target(self.node_id, self.base_url):
+                g12.check_response(body, identity=g12.ledger.view(limit=0)["identity"])
+                if (not body.get("status") or body["status"] == "not_found"
+                        or body.get("task_id", task_id) != task_id
+                        or body.get("loop_id", loop_id) not in {loop_id, self._to_rdagent_loop_id(task_id, loop_id)}):
+                    g12.hold("UNKNOWN_LOOP")
+            return body
+        except (httpx.HTTPError, ValueError) as e:
+            if g12.target(self.node_id, self.base_url):
+                g12.hold("LOOP_UNREACHABLE")
             logger.error(f"Failed to get status for task {task_id} loop {loop_id}: {str(e)}")
             raise
         
@@ -1566,15 +1641,27 @@ class QEWorkspaceClient:
         url = f"{self.base_url}/tasks/{task_id}/loops/{self._to_rdagent_loop_id(task_id, loop_id)}/{endpoint}"
         for attempt in range(3):
             try:
+                protected = g12.target(getattr(self, "node_id", None), self.base_url)
+                if protected:
+                    await self.verify_generation()
                 response = await self.client.get(url)
                 response.raise_for_status()
                 payload = response.json()
+                if g12.target(getattr(self, "node_id", None), self.base_url):
+                    await self.verify_generation()
+                    g12.check_loop_response(payload, task_id, loop_id, metrics=endpoint == "metrics")
                 if not isinstance(payload, dict) or not payload:
                     raise RuntimeError(
                         f"回测指标响应为空或格式错误: task={task_id} loop={loop_id} payload={payload}"
                     )
                 return payload
+            except ValueError:
+                if protected:
+                    g12.hold("INVALID_METRICS")
+                raise
             except httpx.HTTPStatusError as e:
+                if protected:
+                    g12.hold("METRICS_UNAVAILABLE")
                 if e.response.status_code == 404 and attempt == 0:
                     logger.warning("Result not ready: task=%s loop=%s endpoint=%s; retrying in 5s", task_id, loop_id, endpoint)
                     await asyncio.sleep(5)
@@ -1585,6 +1672,8 @@ class QEWorkspaceClient:
             except httpx.TransportError as e:
                 transient_error = e
             if attempt == 2:
+                if g12.target(getattr(self, "node_id", None), self.base_url):
+                    g12.hold("METRICS_UNAVAILABLE")
                 raise QEWorkspaceResultReadUnavailable(
                     task_id=task_id, loop_id=loop_id, endpoint=endpoint, error=transient_error,
                 ) from transient_error
@@ -2116,12 +2205,17 @@ class QEWorkspaceClient:
                 reason_code="QELT_NODE_JOB_IDENTITY_CONFLICT",
             )
         response_payload = await self._long_trend_json_request("POST", url, json=payload)
-        return self._parse_long_trend_job_receipt(
-            response_payload,
-            task_id=task_id,
-            loop_id=rdagent_loop_id,
-            evaluation_id=evaluation_id,
-        )
+        try:
+            return self._parse_long_trend_job_receipt(
+                response_payload,
+                task_id=task_id,
+                loop_id=rdagent_loop_id,
+                evaluation_id=evaluation_id,
+            )
+        except (ValueError, TypeError, QEWorkspaceSubmissionContractError, QELongTrendWorkspaceError):
+            if g12.target(self.node_id, self.base_url):
+                g12.hold("INCOMPLETE_ACCEPTANCE")
+            raise
 
     async def inspect_long_trend_evaluation(
         self,
@@ -2259,9 +2353,11 @@ class QEWorkspaceClient:
                         "actual_size_bytes": size,
                     },
                 )
+            if g12.target(getattr(self, "node_id", None), self.base_url):
+                await self.verify_generation()
             await self._durable_replace_stream(tmp, target)
             return {"path": str(target), "sha256": actual_sha, "size_bytes": size}
-        except QELongTrendWorkspaceError:
+        except (QELongTrendWorkspaceError, g12.Held):
             tmp.unlink(missing_ok=True)
             raise
         except asyncio.CancelledError:
@@ -2349,9 +2445,13 @@ class QEWorkspaceClient:
 
     async def _long_trend_json_request(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
         try:
+            await self.verify_generation()
             response = await self.client.request(method, url, **kwargs)
+            await self.verify_generation()
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            if g12.target(self.node_id, self.base_url):
+                _check_rejection(exc.response)
             try:
                 body = exc.response.json()
             except ValueError:
@@ -2368,6 +2468,8 @@ class QEWorkspaceClient:
                 context={"url": url, "status_code": exc.response.status_code, "body": body},
             ) from exc
         except httpx.RequestError as exc:
+            if g12.target(self.node_id, self.base_url):
+                g12.hold("LONG_TREND_UNKNOWN")
             raise QELongTrendWorkspaceError(
                 "QE node long-trend evaluation state is unknown",
                 reason_code="QELT_NODE_STATE_UNKNOWN",
@@ -2376,11 +2478,15 @@ class QEWorkspaceClient:
         try:
             payload = response.json()
         except ValueError as exc:
+            if g12.target(self.node_id, self.base_url):
+                g12.hold("LONG_TREND_UNKNOWN")
             raise QELongTrendWorkspaceError(
                 "QE node returned non-JSON long-trend response",
                 reason_code="QELT_NODE_JOB_IDENTITY_CONFLICT",
                 context={"url": url},
             ) from exc
+        if g12.target(self.node_id, self.base_url):
+            g12.check_response(payload, identity=g12.ledger.view(limit=0)["identity"])
         if not isinstance(payload, dict):
             raise QELongTrendWorkspaceError(
                 "QE node long-trend response must be an object",
