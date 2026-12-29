@@ -51,22 +51,56 @@ def requirements(task, options):
                 workload="heavy_gpu" if vram > 6144 else "light_gpu" if vram else "cpu")
 
 
-def candidate_nodes(spec, options):
+def dispatch_binding(options):
+    """Resolve all allowed locations once. A cache UUID is distinct from a dataset generation."""
     payload = options.get("payload") or {}
-    monthly = payload.get("monthly_binding") or options.get("monthly_binding") or {}
-    pins = {str(value).strip() for value in (
-        options.get("node_id"), payload.get("node_id"), options.get("bound_node_id"),
-        (options.get("dataset_binding") or {}).get("node_id"), (monthly.get("dataset_binding") or {}).get("node_id"),
-        (payload.get("host_runtime_binding") or {}).get("node_id"),
-    ) if str(value or "").strip()}
+    scopes = [options, payload]
+    for scope in (options, payload):
+        monthly = scope.get("monthly_binding")
+        if monthly is not None:
+            if not isinstance(monthly, dict) or not isinstance(monthly.get("dataset_binding"), dict):
+                raise AdmissionError("monthly_binding_incomplete")
+            scopes.append(monthly)
+    pins = set()
+    if (payload.get("compute_device") and options.get("compute_device")
+            and payload["compute_device"] != options["compute_device"]):
+        raise AdmissionError("conflicting_compute_device")
+    for scope in scopes:
+        for field in ("dataset_binding", "host_runtime_binding"):
+            value = scope.get(field)
+            if value is not None:
+                if not isinstance(value, dict) or not str(value.get("node_id") or "").strip():
+                    raise AdmissionError("bound_node_required")
+                pins.add(str(value["node_id"]).strip())
+        pins.update(str(scope[k]).strip() for k in ("node_id", "bound_node_id") if str(scope.get(k) or "").strip())
     if len(pins) > 1:
         raise AdmissionError("bound_node_mismatch", nodes=sorted(pins))
+    resolved = {}
+    for key in ("dataset_binding", "monthly_binding", "host_runtime_binding", "cache_generation",
+                "binding_digest", "resumed_from_task_id", "dataset_profile_path"):
+        values = [s[key] for s in scopes if s.get(key) is not None]
+        if values:
+            if not values[0] or any(x != values[0] for x in values):
+                raise AdmissionError(key + "_mismatch")
+            resolved[key] = values[0]
     if pins:
-        return sorted(pins)
-    if monthly or any(obj.get(key) for obj in (options, payload) for key in (
-            "cache_generation", "resumed_from_task_id", "binding_digest", "source_binding_digest",
+        resolved["node_id"] = pins.pop()
+        envelope = resolved.get("dataset_binding") or {}
+        host = resolved.get("host_runtime_binding") or {}
+        if any(host.get(key) and envelope.get(key) and host[key] != envelope[key]
+               for key in ("profile_sha256", "binding_sha256")):
+            raise AdmissionError("host_runtime_binding_mismatch")
+    elif resolved or any(obj.get(key) for obj in scopes for key in (
+            "source_binding_digest", "source_cache", "logical_binding_digest", "legacy_binding_digest",
             "remote_task_id", "resume_attempt_id", "zero_base")):
         raise AdmissionError("bound_node_required")
+    return resolved
+
+
+def candidate_nodes(spec, options):
+    pinned = dispatch_binding(options).get("node_id")
+    if pinned:
+        return [pinned]
     return [LOCAL, REMOTE] if spec["workload"] == "heavy_gpu" else [REMOTE, LOCAL]
 
 
@@ -151,7 +185,7 @@ def cache_reference(options):
     from .factor_compute_preflight import attempt_path
     from .factor_identity import version_hex
 
-    source = options.get("source_cache") or {}
+    source = options.get("source_cache") or options.get("resume_proof") or {}
     version = source.get("cache_generation") or options.get("cache_generation")
     if not version:
         return None, None
@@ -180,6 +214,15 @@ async def qe_readback(node_id):
     return _loop_has_metric(result.get("metrics") or result)
 
 
+def cutoff_date(value):
+    from datetime import date
+
+    value = str(value or "").strip()
+    if len(value) == 8 and value.isdigit():
+        value = f"{value[:4]}-{value[4:6]}-{value[6:]}"
+    return date.fromisoformat(value)
+
+
 async def observe_node(node, spec, envelope, options):
     from ...infra.compute_node_client import ComputeNodeClient
     from .qe_workspace_client import QEWorkspaceClient
@@ -201,11 +244,18 @@ async def observe_node(node, spec, envelope, options):
             obs["dataset_readable"] = (snapshot.complete and data.get("resolved_node_id") == node_id
                                        and data.get("resolved_data_root_uri") == root)
             obs["manifest_match"] = data.get("dataset_manifest_sha256") == envelope["dataset_manifest_sha256"]
+            try:
+                if cutoff_date(data.get("cutoff_trade_date")) != cutoff_date(envelope.get("cutoff")):
+                    obs["errors"].append("dataset_cutoff_mismatch")
+            except ValueError:
+                obs["errors"].append("dataset_cutoff_unverified")
             env = await workspace.get_execution_environment()
             expected = options.get("execution_environment_manifest_sha256")
             if expected and expected != env.execution_environment_manifest_sha256:
                 obs["errors"].append("execution_environment_mismatch")
     except Exception as exc:
+        if "cutoff_trade_date" in getattr(exc, "context", {}).get("missing_fields", []):
+            obs["errors"].append("dataset_cutoff_unverified")
         obs["errors"].append(getattr(exc, "reason_code", None) or "snapshot_probe_failed")
     try:
         ref, checksum = cache_reference(options) if task in CUSTOM else (None, None)
@@ -214,15 +264,16 @@ async def observe_node(node, spec, envelope, options):
         obs.update(native)
         obs["code_match"] = native.get("code_sha256") == code_digest(task)
         handlers = health.get("handlers")
-        if handlers is None and task in CUSTOM:
-            tasks = await client.list_scheduler_tasks()
-            handlers = [row.get("task_type") for row in tasks.get("items", [])
-                        if row.get("status") in ("success", "completed")]
-        if handlers is not None:
-            obs["handler_available"] = (native["handler_available"] and isinstance(handlers, (list, dict))
-                                        and CUSTOM.get(task, task) in handlers)
+        registered = CUSTOM.get(task, task)
+        obs["handler_available"] = bool(
+            native.get("handler_available") and isinstance(handlers, (list, dict))
+            and registered in handlers and (not isinstance(handlers, dict) or handlers[registered]))
+        if handlers is None:
+            obs["errors"].append("handler_registration_unverified")
         if task in CUSTOM:
             from .official_factor_batch_compute_service import OFFICIAL_FACTOR_CACHE_ROOT as cache
+            if native.get("isolation_verified") is not True and not obs.get("worker_error"):
+                obs["worker_error"] = "isolation_capacity_unverified"
             if task == "correlation_compute" and not ref:
                 obs["cache_error"] = "cache_generation_required"
             resolved = cache.resolve()
@@ -236,7 +287,26 @@ async def observe_node(node, spec, envelope, options):
                 shared = bool(stat.st_ino and native.get("cache_stat") ==
                               [stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns])
             obs["readback_verified"] = shared and (not ref or native.get("readback_sha256") == checksum)
-            obs["consumer_ready"] = cache.is_dir() and os.access(cache, os.R_OK | os.X_OK)
+            obs["consumer_ready"] = False
+            if ref:
+                from .task_runtime_probe import verify_replica
+
+                try:
+                    obs["consumer_ready"] = shared and verify_replica(cache, ref) == checksum
+                except (OSError, KeyError, TypeError, ValueError):
+                    obs["cache_error"] = "consumer_cache_not_readable"
+            elif task != "correlation_compute" and not options.get("source_cache"):
+                # Cold start has no values yet. Verify access to the actual publication namespace.
+                namespace = cache / "monthly"
+                binding = options.get("binding_digest")
+                if binding:
+                    if len(binding) != 64 or bytes.fromhex(binding).hex() != binding:
+                        raise AdmissionError("invalid_cache_binding")
+                    namespace /= binding
+                while namespace != cache and not namespace.exists():
+                    namespace = namespace.parent
+                obs["consumer_ready"] = (shared and namespace.is_dir()
+                                         and os.access(namespace, os.R_OK | os.W_OK | os.X_OK))
         else:
             obs["handler_available"] = obs["handler_available"] and task in (node.get("capabilities") or [])
             if task == "qe_evolution":

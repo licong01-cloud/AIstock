@@ -19,12 +19,10 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
 from typing import Any, Dict, List, Optional
 
-import schedule
-
 from ...db.pg_pool import get_conn
-from ...ingestion.tdx_scheduler import _build_frequency_job, _FutureTracker
 from ..dispatch_service import DispatchService
 from .factor_universe_mask_service import OFFICIAL_FACTOR_UNIVERSE_KEY
 OFFICIAL_FACTOR_WINDOW_START = "2018-08-01"
@@ -44,20 +42,31 @@ class FactorMetricsScheduler:
     """定时调度因子独立指标全量计算。"""
 
     def __init__(self) -> None:
-        self._scheduler = schedule.Scheduler()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fm-sched")
         self._schedule_thread: Optional[threading.Thread] = None
         self._refresh_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
-        self._tracker = _FutureTracker()
         self._lock = threading.RLock()
-        self._jobs: Dict[str, schedule.Job] = {}
+        self._jobs: Dict[str, Any] = {}
         self._job_snapshots: Dict[str, str] = {}
         self._dispatch_service = DispatchService()
 
     # ── 生命周期 ──
 
+    @cached_property
+    def _scheduler(self):
+        # Worker/read-only imports do not require the control-plane scheduler stack.
+        import schedule
+        return schedule.Scheduler()
+
+    @cached_property
+    def _tracker(self):
+        from ...ingestion.tdx_scheduler import _FutureTracker
+        return _FutureTracker()
+
     def start(self, refresh_interval: int = 60) -> None:
+        # Resolve dependencies synchronously before creating a scheduling thread.
+        _ = self._scheduler, self._tracker
         with self._lock:
             if self._schedule_thread and self._schedule_thread.is_alive():
                 return
@@ -143,6 +152,8 @@ class FactorMetricsScheduler:
                     self._job_snapshots.pop(schedule_id, None)
 
     def _cancel_job(self, schedule_id: str) -> None:
+        import schedule
+
         job = self._jobs.pop(schedule_id, None)
         if job:
             try:
@@ -150,7 +161,9 @@ class FactorMetricsScheduler:
             except schedule.ScheduleError as exc:
                 logger.warning(f"取消调度任务异常 schedule={schedule_id}: {exc}")
 
-    def _register_job(self, row: Dict[str, Any], options: Dict[str, Any]) -> Optional[schedule.Job]:
+    def _register_job(self, row: Dict[str, Any], options: Dict[str, Any]) -> Optional[Any]:
+        from ...ingestion.tdx_scheduler import _build_frequency_job
+
         job = _build_frequency_job(self._scheduler, row.get("frequency", ""), options)
         if not job:
             return None
@@ -181,7 +194,7 @@ class FactorMetricsScheduler:
     ) -> dict[str, Any]:
         """创建 ingestion_jobs 记录并提交 dispatch 任务。"""
         from .factor_compute_preflight import ComputeConflict, active_compute, batch_inputs
-        from .monthly_factor_plan import preview
+        from .monthly_factor_plan import preview, publication_address
 
         if triggered_by == "schedule" and not any(options.get(k) for k in (
                 "cache_generation", "source_binding_digest", "resumed_from_task_id", "logical_binding_digest")):
@@ -191,12 +204,14 @@ class FactorMetricsScheduler:
                        and key not in ("start_date", "window_train_start", "window_backtest_end")}
         bound = batch_inputs(options, correlation=False)
 
+        address = publication_address(bound, current=not bound["factor_names"])
         if not bound["factor_names"]:
-            return dict(ok=True, status="already_current", **preview(bound["monthly_binding"]))
+            return {**preview(bound["monthly_binding"]), **address, "ok": True, "status": "already_current"}
         existing = active_compute(bound["monthly_binding"], bound)
         if existing:
             return dict(ok=False, **existing, pending=bound["factor_names"], **preview(bound["monthly_binding"]))
         options = {**options, **bound}
+        tracker = self._tracker
         job_id = uuid.uuid4()
         node_id = str(bound["monthly_binding"]["dataset_binding"].get("node_id") or options["node_id"])
         max_workers = max(1, min(16, int(options.get("workers") or 4)))
@@ -218,7 +233,7 @@ class FactorMetricsScheduler:
         )
 
         summary_payload = {
-            **preview(bound["monthly_binding"]),
+            **preview(bound["monthly_binding"]), **address,
             **{k: bound[k] for k in ("logical_binding_digest", "host_runtime_binding") if k in bound},
             "dataset": dataset,
             "job_type": job_type,
@@ -270,7 +285,7 @@ class FactorMetricsScheduler:
         initial_status = str(created.get("status") or "queued")
         local_status = self._map_dispatch_status(initial_status)
         initial_summary = {
-            **preview(bound["monthly_binding"]),
+            **preview(bound["monthly_binding"]), **address,
             "dispatch_task_id": dispatch_task_id,
             "remote_task_id": created.get("remote_task_id"),
             "node_id": node_id,
@@ -294,9 +309,10 @@ class FactorMetricsScheduler:
             dispatch_task_id,
             bool(options.get("one_shot")),
             self._dispatch_summary_fingerprint(local_status, initial_summary),
+            address if bound.get("logical_binding_digest") else None,
         )
-        self._tracker.add(key, future)
-        future.add_done_callback(lambda _: self._tracker.remove(key))
+        tracker.add(key, future)
+        future.add_done_callback(lambda _: tracker.remove(key))
 
         if schedule_id:
             self._update_schedule_status(schedule_id, last_status=local_status)
@@ -305,7 +321,8 @@ class FactorMetricsScheduler:
             "提交因子指标计算: job=%s, dispatch=%s, dataset=%s, node=%s",
             job_id, dispatch_task_id, dataset, node_id,
         )
-        return dict(ok=True, status="submitted", job_id=str(job_id), **preview(bound["monthly_binding"]))
+        return {**preview(bound["monthly_binding"]), **address, "ok": True,
+                "status": "submitted", "job_id": str(job_id)}
 
     def _build_official_full_compute_payload(
         self,
@@ -376,6 +393,7 @@ class FactorMetricsScheduler:
         dispatch_task_id: str,
         one_shot: bool,
         initial_fingerprint: Optional[str] = None,
+        expected_publication: Optional[dict] = None,
     ) -> None:
         """Consume process-local dispatch observations and mirror real changes."""
         generation = 0
@@ -420,6 +438,9 @@ class FactorMetricsScheduler:
                 latest_result = result_bundle.get("latest_result") or {}
                 if dispatch_status == "success" and latest_result.get("success") is False:
                     local_status = "failed"
+                if local_status == "success" and expected_publication:
+                    from .factor_compute_preflight import verify_terminal_publication
+                    verify_terminal_publication(expected_publication, latest_result)
                 final_summary = self._build_terminal_summary(task, latest_result, local_status)
                 self._update_job_status(job_id, local_status, final_summary)
                 if schedule_id:
@@ -476,6 +497,9 @@ class FactorMetricsScheduler:
             "factor_data_dir": latest_result.get("factor_data_dir"),
             "counters": FactorMetricsScheduler._build_counters(local_status, progress),
         }
+        if local_status == "success":
+            from .monthly_factor_plan import terminal_publication
+            summary.update(terminal_publication(latest_result))
         if db_result is not None:
             summary["db_result"] = db_result
             inserted = db_result.get("inserted")

@@ -142,6 +142,14 @@ class OfficialFactorFullComputeDispatchService:
                 frozen_binding.get("profile_sha256") if frozen_binding else None
             ),
         }
+        if resumed_from_task_id and payload.get("logical_roster") and not payload.get("source_cache"):
+            from .factor_compute_preflight import attempt_path
+            from .factor_identity import indexed_retry
+
+            worker = resume_payload["task_id"]
+            # No index is allowed only after dispatch proves the empty-attempt chain.
+            if attempt_path(plan, worker).is_file():
+                payload["resume_proof"] = indexed_retry(payload, worker)
         dispatch_request = {
             "task_id": task_id,
             "task_name": f"official_factor_full_compute_{end_date}_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
@@ -152,6 +160,8 @@ class OfficialFactorFullComputeDispatchService:
         }
         if frozen_binding is not None:
             dispatch_request["dataset_binding"] = frozen_binding
+        if dataset_profile_path:
+            dispatch_request["_verified_profile"] = (dataset_profile_path, frozen_binding)
         created = asyncio.run(self._dispatch_service.create_and_submit_task(dispatch_request))
         return {
             "ok": created.get("status") != "failed",

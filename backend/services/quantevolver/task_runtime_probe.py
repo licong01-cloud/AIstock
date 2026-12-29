@@ -36,6 +36,7 @@ def code_digest(task):
 def verify_replica(cache, relative):
     """An index copy alone is insufficient. Read the target worker's actual frozen bytes."""
     from .factor_compute_preflight import valid_metrics
+    from .factor_identity import verify_metric_contract
     from .monthly_factor_plan import digest
     from uuid import UUID
 
@@ -48,19 +49,52 @@ def verify_replica(cache, relative):
     root = base / version / "factor_values"
     current = base / "current.json"
     pointer = json.loads(current.read_bytes())["version"] if current.is_file() else None
-    if pointer != (version if published else marker["base"]):
+    publish_only = bool(marker.get("publish_only")) and not published
+    if pointer != (version if published else marker["base"]) and not (publish_only and pointer == version):
         raise ValueError("cache_generation_mismatch")
     meta = json.loads((root / "_meta.json").read_bytes())
     if (not meta.get("factors") or meta["frozen_identity"]["binding_digest"] != base.name
-            or ("meta_sha256" in marker and digest(meta) != marker["meta_sha256"])):
+            or digest(meta) != marker.get("publication_meta_sha256" if publish_only else "meta_sha256")):
         raise ValueError("cache_index_mismatch")
+    verify_metric_contract(meta["frozen_identity"], meta, marker=None if publish_only else marker,
+                           published=published or publish_only)
     for name, entry in meta["factors"].items():
         if not published and name in marker.get("failed", {}):
+            if (entry != marker["failed"][name] or entry.get("status") != "error"
+                    or marker["task_id"] != meta.get("producer_attempt") or version != meta.get("producer_generation")):
+                raise ValueError("resume_failure_mismatch")
             continue
         if (Path(name).name != name or entry.get("status") != "ok"
                 or not valid_metrics(root, name, entry, verify_file=True)):
             raise ValueError("cache_readback_failed")
     return hashlib.sha256(data).hexdigest()
+
+
+def isolation_reason(runtime, kind):
+    """Take a read-only snapshot. reserve() still checks and claims under its own lock."""
+    from . import qe_wsl_workload_guard as guard
+
+    env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus")
+    state = runtime / "aistock-qe-memory"
+    if state.is_symlink() or (state.exists() and state.stat().st_uid != os.getuid()):
+        raise RuntimeError("unsafe lease directory")
+    path = state / "leases.json"
+    # The worker publishes leases by atomic replacement. Never create or amend the file.
+    try:
+        records = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        records = {}
+    records = guard.live_records(records, unit_reader=lambda name: guard.show_unit(name, env))
+    parent = guard.show_unit(guard.SLICE, env)
+    guard.validate_slice(parent)
+    if not parent.get("ControlGroup"):
+        raise RuntimeError("unknown slice control group")
+    snapshot = guard.memory_snapshot(parent["ControlGroup"])
+    policy = dict(schema=guard.SCHEMA, kind=kind, peak_bytes=guard.PEAK_BYTES[kind],
+                  budget_bytes=guard.MEMORY_BYTES + guard.SWAP_BYTES,
+                  resident_budget_bytes=guard.MEMORY_BYTES, swap_bytes=guard.SWAP_BYTES,
+                  job_swap_bytes=guard.job_swap_bytes(kind))
+    return guard.admission_reason(records, policy, snapshot)
 
 
 def observe(request):
@@ -90,10 +124,13 @@ def observe(request):
             result["worker_error"] = "isolation_runner_unavailable"
         else:
             try:
-                guard.validate_slice(guard.show_unit(guard.SLICE, dict(os.environ,
-                                     XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}")))
-            except (RuntimeError, OSError, subprocess.SubprocessError):
-                result["worker_error"] = "isolation_slice_unavailable"
+                kind = "gpu" if request.get("gpu") else ("cpu" if task == "correlation_compute" else guard.OFFICIAL)
+                reason = isolation_reason(Path(f"/run/user/{os.getuid()}"), kind)
+                if reason:
+                    result["worker_error"] = reason
+                result["isolation_verified"] = reason is None
+            except (RuntimeError, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, AttributeError):
+                result["worker_error"] = "isolation_capacity_unverified"
         cache = ROOT / "rdagent_assets/factor_values"
         result.update(cache_path=str(cache), storage_writable=cache.is_dir() and os.access(cache, os.W_OK | os.X_OK))
         if cache.is_dir():

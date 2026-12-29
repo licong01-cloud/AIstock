@@ -451,6 +451,7 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
         raise ValueError("catalog names differ from published cache")
     universe_metadata = mask.metadata(start_date=plan["start_date"], end_date=plan["backtest_end"])
     universe_metadata.update(binding_digest=plan["binding_digest"], cache_generation=version,
+                             execution_binding_digest=payload["monthly_binding"]["binding_digest"],
                              catalog_digest=payload["catalog_digest"], matrix_batch=str(UUID(str(job_id))))
     universe_metadata.update({k: payload[k] for k in ("host_runtime_binding", "logical_binding_digest") if k in payload})
     universe_metadata.update(route)
@@ -463,6 +464,7 @@ def _run_correlation_compute_local(factor_names: list, as_of_date: str = None, j
         factor_names, as_of_date, job_id, data_date, plan, cache_root, universe_metadata,
     )
     return {**preview(plan), **outcome, "cache_generation": version,
+            "execution_binding_digest": payload["monthly_binding"]["binding_digest"],
             "catalog_digest": payload["catalog_digest"], "matrix_batch": str(job_id)}
 
 
@@ -967,27 +969,22 @@ def _persist_correlations_batch(records, universe_metadata=None, *, replace_all=
 
 
 def _activate_matrix(pointer, version, previous, *, frozen=False):
-    # The official worker runs in WSL. OS locks are released even on worker death.
-    from .factor_compute_preflight import write_index
+    from .factor_compute_preflight import publication_lock, write_index
+    from .factor_identity import BindingConflict
 
-    with pointer.with_suffix(".lock").open("a+b") as lock:
-        if os.name == "posix":
-            import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        else:
-            import msvcrt
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    root = pointer.parent.parent
+    base = root.parent.parent
+    # Serialize the final CAS with cache generation changes, including a repeated acknowledgement.
+    with publication_lock(base):
+        if frozen or (base / "current.json").exists():
+            active = json.loads((base / "current.json").read_bytes())
+            if active["version"] != root.parent.name:
+                raise BindingConflict("cache_generation_mismatch")
         current = json.loads(pointer.read_text(encoding="utf-8"))["job"] if pointer.exists() else None
         if current == version:
             return
-        if frozen:
-            from .factor_identity import BindingConflict
-            root = pointer.parent.parent
-            active = json.loads((root.parent.parent / "current.json").read_bytes())
-            if active["version"] != root.parent.name:
-                raise BindingConflict("cache_generation_mismatch")
-            if current:
-                raise BindingConflict("matrix_already_published")
+        if frozen and current:
+            raise BindingConflict("matrix_already_published")
         if current != previous:
             raise ValueError("matrix superseded")
         write_index(pointer, {"job": version})
@@ -1021,9 +1018,8 @@ def recover_matrix(root, identity, factors):
             if stored != (row["correlation"], row["method"]):
                 raise ValueError("sealed pair mismatch")
     pointer = folder.parent / (catalog + ".json")
-    if not pointer.exists() or json.loads(pointer.read_text(encoding="utf-8"))["job"] != version:
-        _activate_matrix(pointer, version, meta["previous_matrix_batch"],
-                         frozen=bool(identity.get("logical_binding_digest")))
+    _activate_matrix(pointer, version, meta["previous_matrix_batch"],
+                     frozen=bool(identity.get("logical_binding_digest")))
     return dict(meta, success=True, status="success", record_count=len(records),
                 requested_factor_count=len(factors), success_factor_count=len(factors), failed_factor_count=0,
                 success_factors=factors, cache_root=str(root),
@@ -1043,13 +1039,17 @@ def matrix_snapshot(plan, delta, batch=None):
         return None
     version = UUID(batch or json.loads(pointer.read_text(encoding="utf-8"))["job"]).hex
     job = folder / version
-    return _read_matrix(job, plan, root, catalog, version, len(delta["ready"]))
+    return _read_matrix(job, plan, root, catalog, version, len(delta["ready"]), require_active=True)
 
 
-def _read_matrix(job, plan, root, catalog, version, expected_count=None):
+def _read_matrix(job, plan, root, catalog, version, expected_count=None, *, require_active=False):
     if not (job / "complete.json").is_file() or not (job / "pairs.sqlite").is_file():
         return None
     receipt = json.loads((job / "complete.json").read_text(encoding="utf-8"))
+    if require_active and receipt.get("logical_binding_digest"):
+        pointer = job.parent / (catalog + ".json")
+        if not pointer.is_file() or json.loads(pointer.read_bytes())["job"] != version:
+            return None
     with closing(sqlite3.connect((job / "pairs.sqlite").as_uri() + "?mode=ro", uri=True)) as conn:
         meta = json.loads(conn.execute("SELECT payload FROM metadata").fetchone()[0])
         if conn.execute("SELECT count(*) FROM pairs").fetchone()[0] != meta["pair_count"]:
@@ -1077,7 +1077,7 @@ def archived_matrix(binding, generation, catalog, batch):
         raise ValueError("invalid catalog digest")
     version = UUID(batch).hex
     job = (root / "matrices" / version).resolve()
-    return _read_matrix(job, receipt, root, catalog, version)
+    return _read_matrix(job, receipt, root, catalog, version, require_active=True)
 
 
 def query_pairs(metadata, where="1", params=(), *, limit=None, offset=0):

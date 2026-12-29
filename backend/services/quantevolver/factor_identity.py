@@ -64,8 +64,53 @@ def logical_roster(rows):
 
 
 def batch_identity(plan, roster):
-    return dict(logical_binding_digest=digest([logical_inputs(plan), roster]),
+    return dict(logical_binding_digest=digest([logical_inputs(plan), roster]), logical_roster=roster,
                 legacy_binding_digest=plan["binding_digest"], host_runtime_binding=host_binding(plan))
+
+
+def verify_metric_contract(plan, meta, *, marker=None, requested=None, published=True):
+    """Check the original producer and full publication independently of any requested subset."""
+    from .monthly_factor_plan import preview
+
+    inputs = logical_inputs(plan)
+    contract = digest(inputs)
+    if (meta.get("metric_contract") != 2 or meta.get("calculation_digest") != contract
+            or meta.get("calc_engine") != inputs["engine"]):
+        raise BindingConflict("metric_contract_mismatch")
+    if meta.get("frozen_identity") != preview(plan):
+        raise BindingConflict("cache_identity_mismatch")
+    roster = meta.get("logical_roster") or {}
+    if meta.get("logical_binding_digest") or roster:
+        if not roster or digest([logical_inputs(plan), roster]) != meta.get("logical_binding_digest"):
+            raise BindingConflict("cache_catalog_identity_mismatch")
+    if marker is not None:
+        if (marker.get("meta_sha256") != digest(meta)
+                or marker.get("logical_binding_digest") != meta.get("logical_binding_digest")
+                or (published and (meta.get("snapshot_status") != "complete"
+                                   or any(marker.get(k) != v for k, v in preview(plan).items())))):
+            raise BindingConflict("source_receipt_mismatch")
+    if published and roster and set(meta["factors"]) != {v[0] for v in roster.values()}:
+        raise BindingConflict("cache_catalog_identity_mismatch")
+    for key, definition in (requested or {}).items():
+        if key in roster and roster[key] != definition:
+            raise BindingConflict("factor_definition_mismatch", factor=definition[0])
+        if published and definition[0] in meta["factors"] and roster.get(key) != definition:
+            raise BindingConflict("factor_definition_unverified", factor=definition[0])
+    for name, entry in meta["factors"].items():
+        if entry.get("status") != "ok":
+            if published:
+                raise BindingConflict("cache_coverage_mismatch", factor=name)
+            continue
+        if (entry.get("calculation_digest") != contract or entry.get("binding_digest") != plan["binding_digest"]
+                or entry.get("calc_engine") != inputs["engine"]):
+            raise BindingConflict("metric_contract_mismatch", factor=name)
+        key = entry["factor_id"]
+        recorded = roster.get(key)
+        if recorded and (recorded[0] != name or recorded[1][:16] != entry["code_hash"]
+                         or entry.get("definition_sha256") != recorded[1]):
+            raise BindingConflict("factor_definition_mismatch", factor=name)
+        if published and roster and not recorded:
+            raise BindingConflict("factor_definition_unverified", factor=name)
 
 
 def verify_identity(plan, payload):
@@ -154,10 +199,12 @@ def inspect_source(plan, options, roster, *, verify_files=True):
                            or any(marker.get(k) != v for k, v in frozen.items())):
             raise BindingConflict("publication_identity_mismatch")
         logical = options["logical_binding_digest"]
-        if (not roster or not meta.get("metric_contract") or meta.get("logical_binding_digest") != logical
-                or marker.get("logical_binding_digest") != logical
-                or marker.get("meta_sha256") != digest(meta)):
+        if (not roster or not meta.get("logical_roster") or marker.get("meta_sha256") != digest(meta)
+                or (worker and (meta.get("logical_binding_digest") != logical
+                                or meta.get("producer_attempt") != worker or meta.get("producer_generation") != version))
+                or any(meta["logical_roster"].get(k) != v for k, v in roster.items())):
             raise BindingConflict("source_receipt_mismatch")
+        verify_metric_contract(frozen, meta, marker=marker, requested=roster, published=not worker)
         if not set(failed) <= {v[0] for v in roster.values()}:
             raise BindingConflict("resume_roster_mismatch")
         for key, (name, sha) in roster.items():
@@ -184,6 +231,60 @@ def inspect_source(plan, options, roster, *, verify_files=True):
         raise BindingConflict("cache_not_readable", generation=version) from exc
 
 
+def indexed_retry(payload, worker, *, verify_files=True):
+    """Bind a same-host retry to the worker receipt, never just the original request."""
+    from .factor_compute_preflight import attempt_path, generation_root, published_root, valid_metrics
+
+    plan = payload["monthly_binding"]
+    try:
+        marker = json.loads(attempt_path(plan, worker).read_bytes())
+        version = version_hex(marker["version"])
+        root = generation_root(plan) / version / "factor_values"
+        active = published_root(plan)
+        current = active.parent.name if active else None
+        base = payload.get("cache_generation")
+        if (not worker or worker == payload.get("task_id") or marker["task_id"] != worker
+                or marker["version"] != version or marker["base"] != base or base == version
+                or json.loads((root.parent / "base.json").read_bytes()) != base
+                or marker["logical_binding_digest"] != payload["logical_binding_digest"]
+                or marker["logical_roster"] != payload["logical_roster"]
+                or marker["host_runtime_binding"] != payload["host_runtime_binding"]):
+            raise BindingConflict("resume_generation_mismatch")
+        meta = json.loads((root / "_meta.json").read_bytes())
+        names = sorted(payload["factor_names"])
+        if meta.get("producer_generation") != version or (
+                not marker.get("publish_only") and meta.get("producer_attempt") != worker):
+            raise BindingConflict("resume_generation_mismatch")
+        failed = marker["failed"]
+        if marker.get("publish_only"):
+            if (current not in (base, version) or failed or names != marker["publish_only"]
+                    or meta.get("snapshot_status") != "complete" or digest(meta) != marker["publication_meta_sha256"]):
+                raise BindingConflict("publication_retry_mismatch")
+            verify_metric_contract(plan, meta, requested=payload["logical_roster"])
+        else:
+            if (current != base or (root.parent / "published.json").exists()
+                    or not failed or len(failed) >= len(payload["logical_roster"]) or names != sorted(failed)
+                    or payload.get("force") or payload.get("force_recompute")
+                    or {n: e for n, e in meta["factors"].items() if e.get("status") == "error"} != failed):
+                raise BindingConflict("resume_failure_mismatch")
+            verify_metric_contract(plan, meta, marker=marker, requested=payload["logical_roster"], published=False)
+            for key, (name, sha) in payload["logical_roster"].items():
+                entry = meta["factors"][name]
+                if entry.get("code_hash") != sha[:16] or entry.get("factor_id", key) != key:
+                    raise BindingConflict("factor_definition_mismatch", factor=name)
+                if name not in failed and entry["status"] != "ok":
+                    raise BindingConflict("resume_failure_mismatch", factor=name)
+        for name, entry in meta["factors"].items():
+            if name not in failed and not valid_metrics(root, name, entry, verify_file=verify_files):
+                raise BindingConflict("cache_readback_failed", factor=name)
+        return dict(cache_generation=version, source_attempt_id=worker, marker_digest=digest(marker),
+                    source_binding_digest=plan["binding_digest"], resumed_from_task_id=payload["resumed_from_task_id"])
+    except BindingConflict:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise BindingConflict("resume_index_unverified") from exc
+
+
 def cache_plan(payload, *, verify_files=True):
     """Verify before staging or consuming, leaving the target runtime envelope unchanged."""
     plan = payload["monthly_binding"]
@@ -191,6 +292,17 @@ def cache_plan(payload, *, verify_files=True):
         verify_identity(plan, payload)
     proof = payload.get("source_cache")
     if not proof:
+        if payload.get("logical_roster"):
+            if payload.get("resumed_from_task_id") and not payload.get("zero_base"):
+                observed = indexed_retry(payload, payload.get("resume_attempt_id"), verify_files=verify_files)
+                if observed != payload.get("resume_proof"):
+                    raise BindingConflict("resume_index_changed")
+            elif payload.get("cache_generation"):
+                from .factor_compute_preflight import published_root, verify_publication
+                current = published_root(plan)
+                if not current or current.parent.name != version_hex(payload["cache_generation"]):
+                    raise BindingConflict("cache_generation_mismatch")
+                verify_publication(plan, current, requested=payload["logical_roster"], verify_files=verify_files)
         return plan
     if payload.get("force") or payload.get("force_recompute"):
         raise BindingConflict("cross_host_force_forbidden")

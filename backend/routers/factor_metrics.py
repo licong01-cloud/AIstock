@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from psycopg2.extras import RealDictCursor
 
 from backend.db.pg_pool import get_conn
-from backend.services.quantevolver.factor_compute_preflight import factor_route
+from backend.services.quantevolver.factor_compute_preflight import default_publication, factor_route
 from backend.services.mcp_payload_budget import artifact_ref, clamp_limit, clamp_offset, strip_forbidden_fields, summary_envelope
 from backend.services.quantevolver.factor_metrics_scheduler import factor_metrics_scheduler
 from backend.services.quantevolver.monthly_factor_plan import current_plan, preview, frozen_job_identity
@@ -112,7 +112,7 @@ def plan_metrics(req: FactorMetricsPlanRequest) -> dict[str, Any]:
         "task_admission": admission,
         "node_id": (plan.get("dataset_binding") or {}).get("node_id"),
         **{k: cache_preflight[k] for k in ("logical_binding_digest", "legacy_binding_digest",
-                                          "host_runtime_binding", "cache_generation") if k in cache_preflight},
+                                          "host_runtime_binding", "cache_binding_digest", "cache_generation") if k in cache_preflight},
         "cache_rebuild_required": not cache_preflight["ok"],
         "required_confirmation": SUBMIT_FACTOR_METRICS_CONFIRM,
         "async_job": True,
@@ -197,16 +197,22 @@ def get_result(
         from backend.services.quantevolver.factor_compute_preflight import resolve_published_version
         if not binding_digest or not cache_generation:
             raise HTTPException(409, "history requires binding and cache generation")
-        root, plan = resolve_published_version(binding_digest, cache_generation)
+        try:
+            root, plan = resolve_published_version(binding_digest, cache_generation)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, "metric_publication_unavailable") from exc
         rows = list(metric_rows(root, {factor_name} if factor_name else None, calc_batch_id, eval_window))
     elif calc_batch_id:
-        plan = current_plan({})
+        plan = default_publication(current_plan, {})
         rows = list(metric_rows(next((version for version in published_versions(plan)
                                       if version.parent.name == str(calc_batch_id).replace("-", "")), None),
                                 {factor_name} if factor_name else None, calc_batch_id, eval_window))
     else:
-        plan = current_plan({})
-        delta = inspect_generation(plan, [factor_name] if factor_name else None)
+        try:
+            plan = default_publication(current_plan, {})
+            delta = inspect_generation(plan, [factor_name] if factor_name else None)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, getattr(exc, "detail", str(exc))) from exc
         names = {delta["names"][key] for key in delta["ready"]}
         from pathlib import Path
         rows = list(metric_rows(Path(delta["root"]) if delta["root"] else None, names, window=eval_window))
@@ -231,6 +237,9 @@ def get_result(
         response["cache_generation"] = UUID(calc_batch_id).hex if rows else None
     elif delta["root"]:
         response["cache_generation"] = Path(delta["root"]).parent.name
+    else:
+        response.update(ok=False, status="pending", error_code="metric_publication_unavailable",
+                        message="Use the job publication address for an explicit generation")
     return response
 
 
@@ -240,7 +249,7 @@ def compare_versions(factor_name: str, limit: int | None = Query(20, ge=1)) -> d
     from backend.services.quantevolver.factor_compute_preflight import metric_rows, published_versions
 
     rows = []
-    for root in published_versions(current_plan({})):
+    for root in published_versions(default_publication(current_plan, {})):
         rows.extend(row for row in metric_rows(root, {factor_name}, str(UUID(root.parent.name))))
         if len(rows) >= safe_limit:
             break
@@ -252,7 +261,7 @@ def compare_versions(factor_name: str, limit: int | None = Query(20, ge=1)) -> d
 def export_result_ref(factor_name: str | None = None, calc_batch_id: str | None = None) -> dict[str, Any]:
     from backend.services.quantevolver.factor_compute_preflight import published_root, published_versions
 
-    plan = current_plan({})
+    plan = default_publication(current_plan, {})
     root = published_root(plan)
     if calc_batch_id:
         root = next((item for item in published_versions(plan)

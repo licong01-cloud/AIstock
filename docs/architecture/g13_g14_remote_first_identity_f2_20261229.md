@@ -24,6 +24,12 @@ MSG_3A87014EA79341B8。相同月度输入在不同路径下生成不同目录摘
 - 两个因子接口的 plan 中返回 task_admission、node_id、binding_digest、logical_binding_digest、host_runtime_binding、cache_generation。确认提交继续携带目标 release_id 和 binding_digest。跨机读取另带源目录 source_binding_digest 和源代次，原始缓存需预先共享或同步，且消费方能读回。续缺的 resumed_from_task_id 是原调度 ID，source_attempt_id 是工作器 ID，cache_generation 指失败工作区的 UUID。核对源节点终态、索引及完整文件后，新的工作器仅在新 UUID 内补齐失败项。没有可验证索引的历史批次不能据此跨机重跑。
 - 数据库按任务和快照范围加事务锁并检查因子重叠、原失败行、重试后继与已发布代次。分批提交的尝试回执保留原请求摘要，成功发布时按完整可用目录计算缓存摘要。矩阵按目录、代次和 catalog 验证。丢失指针更新时只允许内容一致的发布回执重试。
 
+### R2 冻结身份与发布回读
+
+- R1 01、03、04、05。请求模型保留显式节点与信封。顶层、payload 和 monthly_binding 的同一字段必须一致。提交使用准入选定的信封并检查活动身份，历史恢复核对原记录、原节点和工作器证据。profile 路径本身不授予兼容资格。节点截止日按交易日比较，当前 handler 注册和实时租约、资源余量、压力都要有证明，工作器启动时继续复核。
+- R1 02、08。新指标采用 metric_contract=2，生成时记录计算口径摘要、引擎和因子定义，指标文件与索引相互校验。尝试回执保存请求范围，发布回执覆盖整个已核验目录。缺少证明的旧发布保留显式历史读取，不能作为新计算身份复用。索引续算只接受与原工作器、基代次、工作区和失败集合一致的请求。零进度恢复和只补发布指针各自沿用独立证明。
+- R1 06、07、09。代次 CAS 与矩阵指针写入共用 publish.lock，重试确认也要核对代次。相关性在预检与提交前查询在途重复，事务内复核后写入业务任务。计划的 binding_digest 用于执行确认。提交和任务回执以 execution_binding_digest 保留执行目录，cache_binding_digest 和 publication_binding_digest 指向实际缓存目录。可寻址时 publication 直接提供 results 或 matrix-ref 所需参数。新指标的最终 UUID 由工作器发布后返回，终态核对真实文件。默认读取优先原目录，无发布时仅选择相同逻辑输入的对端发布，缺少可用发布时返回具体原因。
+
 ## 实施方案
 通过 scripts/ci_change_classifier.py 与 noxfile.py 将指定的根目录独立测试映射到已有 qlib_data_backend 计划，不新增门禁。复用节点配置和数据集身份探测。两个 validate-inputs 与调度载荷共享计算身份，控制器、入库事务和工作器分别复核。保留旧版已冻结请求的读取和原机恢复语义。
 
@@ -33,12 +39,12 @@ MSG_3A87014EA79341B8。相同月度输入在不同路径下生成不同目录摘
 ## Design Acceptance Matrix
 | design_item | implementation_refs | test_or_evidence | status | gap_or_exception |
 |---|---|---|---|---|
-| F-001 | dispatch_service.py, qe_batch_execution_policy.py | tests/test_g13_g14_remote_first_and_cross_host_identity.py | PASS | 无 |
-| F-002 | node_execution.py | tests/test_g13_g14_remote_first_and_cross_host_identity.py | PASS | 无 |
-| F-003 | factor_identity.py, factor_metrics.py, factor_correlation.py | tests/test_g13_g14_remote_first_and_cross_host_identity.py | PASS | 无 |
-| F-004 | factor_compute_preflight.py, correlation_compute_service.py | tests/test_g13_g14_remote_first_and_cross_host_identity.py | PASS | 无 |
+| F-001 | dispatch.py, dispatch_service.py, task_admission.py, qe_batch_execution_policy.py | tests/test_g13_g14_remote_first_and_cross_host_identity.py 的节点排序、冻结冲突和 R1 01 | PASS | 无 |
+| F-002 | node_execution.py, task_runtime_probe.py, task_admission.py, dispatch_service.py | tests/test_g13_g14_remote_first_and_cross_host_identity.py R1 01、03、04、05、07、09 和分层故障注入 | PASS | 无 |
+| F-003 | factor_identity.py, monthly_factor_plan.py, factor_compute_preflight.py | tests/test_g13_g14_remote_first_and_cross_host_identity.py 双根 606、R1 02、定义变化和历史回读 | PASS | 无 |
+| F-004 | factor_compute_preflight.py, official_factor_batch_compute_service.py, correlation_compute_service.py, factor_metrics_scheduler.py, correlation_scheduler.py | tests/test_g13_g14_remote_first_and_cross_host_identity.py R1 02、06、07、08、09，真实临时 Parquet、HDF5、SQLite 及事务替身 | PASS | 无 |
 
-本次验收为隔离源码验收。新增 38 项测试，直接回归共 472 项通过、7 项环境跳过，CI 选路回归另有 12 项通过。原生 Python 3.10.19 编译及双根目录 606 输入一致性通过。全仓另有两项基线异常，涉及其他模块的硬编码路径和已移除的 MultiAlphaGroupEditor.tsx。本次不改动这些模块。
+R2 隔离验收通过专项 58 项、相关回归 546 项、CI 选路 31 项，0 失败。6 项 DEV 回滚和 1 项 Linux fork 环境用例跳过。原生 Python 3.10.19 编译 PR 的 19 个 Python 文件并导入 16 个后端模块与两个 runner，未启用服务。R1 另记的无关静态基线异常不在本轮冻结修复范围。
 
 ## 风险与失败模式
 节点未部署、信息缺失、证据不一致、缓存不可读、代次变化或并发提交均需显式报告。不能从路由优先级推定远端已经具备执行能力。

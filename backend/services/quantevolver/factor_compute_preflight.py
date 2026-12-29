@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from pathlib import Path
 import uuid
 import os
@@ -11,7 +12,8 @@ from typing import Any
 from .monthly_factor_plan import cache_delta, current_plan, preview
 from .factor_eligibility_service import FactorEligibilityService
 from .factor_identity import (
-    BindingConflict, batch_identity, cache_plan, check_request, inspect_source, logical_roster, version_hex,
+    BindingConflict, batch_identity, cache_plan, check_request, inspect_source, logical_inputs,
+    logical_roster, verify_metric_contract, version_hex,
 )
 
 from ...data_service.moneyflow_contract import MONEYFLOW_UNIT_CONTRACT_VERSION
@@ -23,7 +25,6 @@ def factor_route(plan, options, *, correlation, resolver, submit=False):
     import asyncio
     from .node_execution import preflight_task_candidates
     from .task_admission import AdmissionError
-    from .factor_identity import logical_inputs
 
     envelope = plan.get("dataset_binding") or {}
     if not envelope.get("node_id"):
@@ -55,6 +56,8 @@ def factor_route(plan, options, *, correlation, resolver, submit=False):
         if logical_inputs(candidate) != logical_inputs(plan):
             raise BindingConflict("route_snapshot_changed")
         plan = candidate
+    if selected and "dataset_binding" in admission and admission["dataset_binding"] != plan.get("dataset_binding"):
+        raise BindingConflict("route_snapshot_changed")
     return plan, admission
 
 
@@ -71,6 +74,7 @@ def build_official_cache_preflight(
     delta = input_delta(plan, factor_names, options or {}, correlation)
     roster = delta.pop("logical_roster", {})
     identity = batch_identity(plan, roster) if roster else {}
+    identity.pop("logical_roster", None)
     source = delta.get("source_cache")
     generation = Path(delta["root"]).parent.name if delta["root"] else None
     authoritative_count = len(delta["names"]) - len(delta["disabled"])
@@ -100,6 +104,11 @@ def build_official_cache_preflight(
         else:
             existing = active_compute(plan)
     if correlation and generation and identity and not delta["pending"]:
+        payload = dict(**preview(plan), monthly_binding=plan, **identity, cache_generation=generation,
+                       factor_names=[delta["names"][key] for key in delta["ready"]])
+        existing = active_compute(plan, payload, "correlation_compute")
+        if existing:
+            blockers.append("logical_batch_already_submitted")
         pointer = Path(delta["root"]) / "matrices" / (catalog_digest(delta) + ".json")
         if pointer.exists():
             blockers.append("matrix_already_published")
@@ -214,6 +223,9 @@ def staging_conflict(payload):
     from .monthly_factor_plan import digest
 
     plan = payload["monthly_binding"]
+    if payload.get("logical_roster") and payload.get("resumed_from_task_id") and not (
+            payload.get("source_cache") or payload.get("zero_base")):
+        cache_plan(payload, verify_files=False)
     version = payload.get("cache_generation")
     current = published_root(plan)
     if version != (current.parent.name if current else None):
@@ -316,6 +328,13 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
         if not source or str(source["task_id"]) != str(payload["resumed_from_task_id"]):
             raise ValueError("unverified retry source")
         config = source["config"]
+        if payload.get("logical_roster"):
+            prior = (json.loads(config) if isinstance(config, str) else config)["payload"]
+            if (prior["task_id"] != payload.get("resume_attempt_id")
+                    or prior.get("cache_generation") != payload.get("cache_generation")
+                    or prior.get("logical_roster") != payload["logical_roster"]
+                    or not set(payload["factor_names"]) <= set(prior["factor_names"])):
+                raise BindingConflict("resume_source_mismatch")
         cur.execute("""
             SELECT task_id FROM infra.dispatch_tasks
             WHERE task_id = %s AND node_id = %s AND remote_task_id = %s
@@ -327,16 +346,38 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
             raise ValueError("original failed dispatch changed during admission")
 
 
-def active_compute(plan, payload=None):
+def active_compute(plan, payload=None, task_type="official_factor_full_compute"):
     from psycopg2.extras import RealDictCursor
     from ...db.pg_pool import get_conn
 
     with get_conn() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         if payload and payload.get("logical_binding_digest"):
-            conflict = logical_conflict(cur, payload, "official_factor_full_compute")
-            if conflict:
+            conflict = logical_conflict(cur, payload, task_type)
+            if conflict or task_type == "correlation_compute":
                 return conflict
         return _submission_conflict(cur, plan["dataset_binding"]["node_id"], payload or {})
+
+
+def default_publication(resolver, options):
+    """Keep the usual local namespace. Only use its peer for the exact same monthly inputs."""
+    from .task_admission import LOCAL, REMOTE
+
+    plan = resolver(options)
+    owner = (plan.get("dataset_binding") or {}).get("node_id")
+    if owner not in (LOCAL, REMOTE) or published_root(plan):
+        return plan
+    peer = REMOTE if owner == LOCAL else LOCAL
+    try:
+        other = resolver(dict(options, node_id=peer))
+    except (ValueError, RuntimeError, KeyError) as exc:
+        raise BindingConflict("peer_publication_unverified", node_id=peer,
+                              binding_digest=plan["binding_digest"]) from exc
+    if other.get("dataset_binding", {}).get("node_id") == peer and logical_inputs(other) == logical_inputs(plan):
+        root = published_root(other)
+        if root:
+            verify_publication(other, root)
+            return other
+    return plan
 
 
 def generation_root(plan):
@@ -352,6 +393,25 @@ def published_root(plan):
         return None
     version = uuid.UUID(json.loads(pointer.read_text(encoding="utf-8"))["version"])
     return base / version.hex / "factor_values"
+
+
+def verify_publication(plan, root, *, requested=None, verify_files=False):
+    try:
+        marker = json.loads((root.parent / "published.json").read_bytes())
+        meta = json.loads((root / "_meta.json").read_bytes())
+        if (marker["version"] != root.parent.name or marker["binding_digest"] != plan["binding_digest"]
+                or root.parent.parent != generation_root(plan)):
+            raise BindingConflict("publication_identity_mismatch")
+        if meta["factors"] or meta.get("logical_binding_digest"):
+            verify_metric_contract(plan, meta, marker=marker, requested=requested)
+        for name, entry in meta["factors"].items():
+            if not valid_metrics(root, name, entry, verify_file=verify_files):
+                raise BindingConflict("cache_readback_failed", factor=name)
+        return meta
+    except BindingConflict:
+        raise
+    except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise BindingConflict("cache_not_readable") from exc
 
 
 def inspect_generation(plan, names=None, *, root=None, rows=None):
@@ -373,11 +433,14 @@ def inspect_generation(plan, names=None, *, root=None, rows=None):
         raise ValueError("frozen generation unavailable")
     meta = {}
     if root:
-        try:
-            meta = json.loads((root / "_meta.json").read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
-            # An unreadable index has no reusable entries. Repair remains schedulable.
-            meta = {}
+        if not explicit or (root.parent / "published.json").exists():
+            meta = verify_publication(plan, root, requested=None if explicit else roster, verify_files=not explicit)
+            if explicit and meta.get("logical_roster"):
+                verify_metric_contract(plan, meta, requested=roster)
+        else:
+            meta = json.loads((root / "_meta.json").read_bytes())
+            if meta.get("metric_contract"):
+                verify_metric_contract(plan, meta, requested=roster, published=False)
     definitions = {}
     records = {}
     by_id = {}
@@ -521,6 +584,8 @@ def stage_generation(plan, resume=None, *, frozen_source=None):
     root = generation_root(plan) / version / "factor_values"
     previous = published_root(plan)
     source = previous
+    if previous and not resume:
+        verify_publication(plan, previous, verify_files=True)
     if resume:
         attempt = json.loads(attempt_path(plan, resume).read_text(encoding="utf-8"))
         if frozen_source:
@@ -533,6 +598,9 @@ def stage_generation(plan, resume=None, *, frozen_source=None):
         source = generation_root(plan) / uuid.UUID(attempt["version"]).hex / "factor_values"
         if not (source / "_meta.json").is_file():
             raise ValueError("retry workspace unavailable")
+        prior_meta = json.loads((source / "_meta.json").read_bytes())
+        verify_metric_contract(plan, prior_meta, marker=attempt if attempt.get("logical_binding_digest") else None,
+                               published=False)
     if frozen_source and not (source / "single").is_dir():
         raise BindingConflict("cache_not_synchronized")
     if source and (source / "single").is_dir() and (source / "_meta.json").is_file():
@@ -560,15 +628,24 @@ def stage_generation(plan, resume=None, *, frozen_source=None):
     return root, previous
 
 
-def publish_generation(plan, root, previous):
-    from .monthly_factor_plan import digest
-    base = generation_root(plan)
+@contextmanager
+def publication_lock(base):
     lock = base / "publish.lock"
     try:
         handle = lock.open("x")
     except FileExistsError as exc:
         raise ValueError("concurrent cache publication, refresh delta") from exc
     try:
+        yield
+    finally:
+        handle.close()
+        lock.unlink()
+
+
+def publish_generation(plan, root, previous):
+    from .monthly_factor_plan import digest
+    base = generation_root(plan)
+    with publication_lock(base):
         if root.parent.parent != base or root == previous:
             raise ValueError("generation outside the pinned workspace")
         if published_root(plan) != previous:
@@ -577,6 +654,8 @@ def publish_generation(plan, root, previous):
         if (manifest.get("snapshot_status") != "complete" or not manifest.get("metric_contract")
                 or manifest.get("frozen_identity") != preview(plan)):
             raise ValueError("unpromoted metric generation")
+        if manifest["factors"] or manifest.get("logical_binding_digest"):
+            verify_metric_contract(plan, manifest)
         for name, entry in manifest["factors"].items():
             if entry.get("status") == "ok" and not valid_metrics(root, name, entry, verify_file=True):
                 raise ValueError(f"metric readback failed: {name}")
@@ -599,9 +678,6 @@ def publish_generation(plan, root, previous):
             write_index(receipt, expected)
         pointer.write_text(json.dumps({"version": root.parent.name}), encoding="utf-8")
         os.replace(pointer, base / "current.json")
-    finally:
-        handle.close()
-        lock.unlink()
 
 
 def value_checksum(root, name):
@@ -627,12 +703,15 @@ def valid_metrics(root, name, entry, *, verify_file=False):
         data = json.loads(metric_path(root, name).read_text(encoding="utf-8"))
         rows = data["rows"]
         return (digest(data) == entry.get("metric_digest")
+                and data.get("calculation_digest") == entry.get("calculation_digest")
+                and data.get("definition_sha256") == entry.get("definition_sha256")
                 and data["value_sha256"] == entry["value_sha256"]
                 and (not verify_file or value_checksum(root, name) == entry["value_sha256"])
                 and len(rows) == len(EVAL_WINDOWS)
                 and {row["eval_window"] for row in rows} == set(EVAL_WINDOWS)
                 and all(row["factor_name"] == name and row["factor_catalog_id"] == entry["factor_id"]
                         and row["calc_batch_id"] == entry["calc_batch_id"]
+                        and ("calc_engine" not in entry or row.get("calc_engine") == entry["calc_engine"])
                         and row["binding_digest"] == entry["binding_digest"]
                         and row["snapshot_date"] == entry["window_backtest_end"] for row in rows))
     except (OSError, ValueError, KeyError, TypeError):
@@ -646,11 +725,20 @@ def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None)
 
     meta_path = root / "_meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {"factors": {}}
-    for field in ("logical_binding_digest", "host_runtime_binding"):
+    calculation = digest(logical_inputs(plan))
+    roster = (identity or {}).get("logical_roster") or {}
+    if identity and (not roster or digest([logical_inputs(plan), roster]) != identity["logical_binding_digest"]):
+        raise BindingConflict("logical_binding_mismatch")
+    if (meta.get("calculation_digest", calculation) != calculation
+            or any(entry.get("status") == "ok" and name not in requested
+                   and entry.get("calculation_digest") != calculation for name, entry in meta["factors"].items())):
+        raise BindingConflict("metric_contract_mismatch")
+    for field in ("logical_binding_digest", "host_runtime_binding", "logical_roster"):
         meta.pop(field, None)
     if identity:
         meta.update(identity)
-    meta["metric_contract"] = 1
+    meta.update(metric_contract=2, calculation_digest=calculation, producer_attempt=str(task),
+                producer_generation=root.parent.name, calc_engine=CALC_ENGINE)
     meta["frozen_identity"] = preview(plan)
     (root / "metrics").mkdir(exist_ok=True)
     grouped = {name: [] for name in requested}
@@ -662,14 +750,23 @@ def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None)
         entry = meta["factors"].setdefault(name, {})
         if (entry.get("status") == "ok" and entry.get("calc_batch_id") == batch
                 and entry.get("binding_digest") == plan["binding_digest"]):
+            definition = roster.get(entry["factor_id"])
+            if roster and (not definition or definition[0] != name or definition[1][:16] != entry["code_hash"]):
+                raise BindingConflict("factor_definition_mismatch", factor=name)
+            entry.update(calculation_digest=calculation, definition_sha256=definition[1] if definition else None,
+                         calc_engine=CALC_ENGINE)
             normalized = [dict(row) for row in rows]
             for row in normalized:
+                if row.get("calc_engine", CALC_ENGINE) != CALC_ENGINE:
+                    raise BindingConflict("metric_contract_mismatch", factor=name)
                 row.update(_metric_enrichment(row))
                 row.update(calc_batch_id=batch, factor_catalog_id=entry["factor_id"],
                            snapshot_date=plan["backtest_end"], calc_engine=CALC_ENGINE,
                            binding_digest=plan["binding_digest"], calculated_at=datetime.now(timezone.utc).isoformat())
             entry["value_sha256"] = value_checksum(root, name)
-            payload = json.loads(json.dumps({"rows": normalized, "value_sha256": entry["value_sha256"]},
+            payload = json.loads(json.dumps(dict(rows=normalized, value_sha256=entry["value_sha256"],
+                                                 calculation_digest=calculation,
+                                                 definition_sha256=entry["definition_sha256"]),
                                             default=str, allow_nan=False))
             entry["metric_digest"] = digest(payload)
             write_index(metric_path(root, name), payload)
@@ -721,6 +818,7 @@ def catalog_digest(delta):
     return digest({key: [delta["names"][key], definition, delta["batches"].get(key)]
                    for key, definition in delta["definitions"].items()})
 
+
 def resolve_published_version(binding_digest, version):
     """Explicit immutable read. Only the CAS winner and its ancestors are published."""
     import re
@@ -735,3 +833,29 @@ def resolve_published_version(binding_digest, version):
                 raise ValueError("invalid publication identity")
             return root, receipt
     raise ValueError("unknown published generation")
+
+
+
+def verify_terminal_publication(expected, result):
+    """Only acknowledge an address that the controller can actually read."""
+    from .monthly_factor_plan import terminal_publication
+
+    matrix = "matrix_batch" in expected
+    ref = terminal_publication(result, matrix=matrix).get("publication")
+    if (not ref or result.get("success") is not True
+            or ref["binding_digest"] != expected["publication_binding_digest"]
+            or result.get("execution_binding_digest", expected["execution_binding_digest"])
+            != expected["execution_binding_digest"]):
+        raise BindingConflict("publication_address_mismatch")
+    if matrix:
+        from .correlation_compute_service import archived_matrix
+
+        if (ref != expected["publication"] or not archived_matrix(
+                ref["binding_digest"], ref["cache_generation"], ref["catalog_digest"], ref["matrix_batch"])):
+            raise BindingConflict("matrix_publication_unavailable")
+    else:
+        if ref["cache_generation"] != result.get("published_generation"):
+            raise BindingConflict("metric_publication_unavailable")
+        root, _ = resolve_published_version(ref["binding_digest"], ref["cache_generation"])
+        plan = json.loads((root / "_meta.json").read_bytes())["frozen_identity"]
+        verify_publication(plan, root)

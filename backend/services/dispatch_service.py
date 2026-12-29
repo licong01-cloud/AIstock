@@ -62,6 +62,7 @@ _TASK_TYPE_DATASET_CONSUMER = {
     "fin_factor": "factor_research",
     "fin_factor_report": "factor_research",
     "fin_model": "selection",
+    "qe_evolution": "qe_single",
     "fin_quant": "unified_backtest",
     "correlation_compute": "factor_research",
     "official_evaluation": "factor_research",
@@ -316,7 +317,7 @@ def _freeze_dispatch_dataset_binding(
         )
     else:
         return active
-    if active is not None and selected != active:
+    if (frozen_binding is not None and active is None) or (active is not None and selected != active):
         raise ValueError("DATASET_BINDING_NOT_ACTIVE: new task must use the global active dataset")
     return active or selected
 
@@ -327,6 +328,13 @@ def _require_active_dispatch_payload(payload: Mapping[str, Any], env: Mapping[st
     for key, path in expected.items():
         if payload.get(key) not in (None, "", path):
             raise ValueError(f"DATASET_PAYLOAD_PATH_NOT_ACTIVE: {key}")
+
+
+def dispatch_config_binding(data):
+    from .quantevolver.task_admission import dispatch_binding
+
+    return {key: value for key, value in dispatch_binding(data).items()
+            if key not in ("node_id", "dataset_binding")}
 
 
 class DispatchService:
@@ -1023,30 +1031,90 @@ class DispatchService:
 
     async def plan_task(self, data: Dict[str, Any]) -> Dict[str, Any]:
         from .quantevolver.node_execution import preflight_task_candidates
+        from .quantevolver.task_admission import AdmissionError, dispatch_binding
 
-        return await preflight_task_candidates(data["task_type"], data, get_node=self.get_node)
+        binding = dispatch_binding(data)
+        payload = data.get("payload") or {}
+        profile = binding.get("dataset_profile_path")
+        retry = binding.get("resumed_from_task_id")
+        if retry and data["task_type"] != "official_factor_full_compute":
+            raise AdmissionError("unsupported_recovery_task")
+        if (data["task_type"] == "official_factor_full_compute" and binding.get("monthly_binding")
+                and not profile and not payload.get("logical_binding_digest")):
+            # An old monthly recovery uses the persisted envelope, never today's active
+            # release. Native exit, worker lineage and source locks are checked before insert.
+            node_id = binding["node_id"]
+            envelope = require_frozen_dataset_task_binding(
+                binding["dataset_binding"], consumer_id="factor_research", node_id=node_id)
+            if retry:
+                original = self.get_task(str(retry)) or {}
+                config = original.get("config") or {}
+                if isinstance(config, str):
+                    config = json.loads(config)
+                prior = config.get("payload") or {}
+                if (original.get("status") != "failed" or original.get("node_id") != node_id
+                        or original.get("task_type") != data["task_type"] or not original.get("remote_task_id")
+                        or str(original.get("task_id")) != str(retry) or config.get("dataset_binding") != envelope
+                        or prior.get("logical_binding_digest") or prior.get("monthly_binding") != binding["monthly_binding"]
+                        or not prior.get("task_id") or prior.get("definitions") != payload.get("definitions")):
+                    raise AdmissionError("historical_source_mismatch")
+            elif envelope.get("schema_version"):
+                raise AdmissionError("logical_binding_required")
+            return dict(task_type=data["task_type"], pinned=True, preferred_node_id=node_id,
+                        selected_node_id=node_id, dataset_binding=envelope, candidates=[], legacy_monthly=True)
+
+        admission = await preflight_task_candidates(data["task_type"], data, get_node=self.get_node)
+        if not admission["selected_node_id"]:
+            return admission
+        if profile:
+            # Only the explicit-profile service loads the canonical profile. Never open a
+            # path supplied to the generic dispatch endpoint as verification evidence.
+            envelope = admission["dataset_binding"]
+            if (data["task_type"] != "official_factor_full_compute" or binding.get("monthly_binding")
+                    or data.get("_verified_profile") != (profile, envelope)
+                    or payload.get("dataset_profile_sha256") != envelope["profile_sha256"]
+                    or payload.get("end_date") != envelope["cutoff"]):
+                raise AdmissionError("historical_profile_unverified")
+            if retry:
+                original = self.get_task(str(retry)) or {}
+                stored = original.get("config") or {}
+                if isinstance(stored, str):
+                    stored = json.loads(stored)
+                prior = stored.get("payload") or {}
+                names = payload.get("factor_names")
+                if (str(original.get("task_id")) != str(retry) or original.get("status") != "failed"
+                        or original.get("task_type") != data["task_type"] or not original.get("remote_task_id")
+                        or original.get("node_id") != envelope["node_id"] or stored.get("dataset_binding") != envelope
+                        or prior.get("monthly_binding") or not names
+                        or not set(names) <= set(prior.get("factor_names") or ())
+                        or any(prior.get(k) != payload.get(k) for k in (
+                            "dataset_profile_path", "dataset_profile_sha256", "factor_data_dir", "qlib_bin_path",
+                            "start_date", "end_date", "universe_key"))):
+                    raise AdmissionError("historical_source_mismatch")
+        elif retry and not binding.get("monthly_binding"):
+            raise AdmissionError("historical_source_required")
+        if (binding.get("monthly_binding") and data["task_type"] in _CUSTOM_TASK_TYPES
+                and not payload.get("logical_binding_digest") and not retry):
+            raise AdmissionError("logical_binding_required")
+        return admission
 
     async def create_and_submit_task(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        """创建调度任务并提交到目标节点。"""
-        task_type = data["task_type"]
-        from .quantevolver.task_admission import AdmissionError, candidate_nodes, requirements
+        """Persist only the envelope observed by the selected candidate."""
+        from .quantevolver.task_admission import AdmissionError, dispatch_binding
 
-        payload = data.get("payload") or {}
-        spec = requirements(task_type, {**payload, **{k: v for k, v in data.items() if v is not None}})
-        nodes = candidate_nodes(spec, data)
-        node_id = nodes[0]
-        # Preserve already frozen legacy dispatch/recovery. A new admission never rebinds one.
-        legacy = payload.get("monthly_binding") and not payload.get("logical_binding_digest")
-        if legacy and not payload.get("resumed_from_task_id") and (
-                payload["monthly_binding"].get("dataset_binding") or {}).get("schema_version"):
-            raise AdmissionError("logical_binding_required")
-        historical = payload.get("dataset_profile_path") and not payload.get("monthly_binding")
-        if not legacy and not historical:
-            admission = await self.plan_task(data)
-            if not admission["selected_node_id"]:
-                raise AdmissionError("no_verified_execution_node", **admission)
-            node_id = admission["selected_node_id"]
-            data = dict(data, node_id=node_id)
+        task_type = data["task_type"]
+        data = copy.deepcopy(data)
+        binding = dispatch_binding(data)
+        admission = await self.plan_task(data)
+        node_id = admission["selected_node_id"]
+        if not node_id:
+            raise AdmissionError("no_verified_execution_node", **admission)
+        payload = dict(data.get("payload") or {})
+        payload.update({k: v for k, v in binding.items() if k not in ("dataset_binding", "node_id")})
+        if task_type in _CUSTOM_TASK_TYPES and data.get("compute_device"):
+            payload["compute_device"] = data["compute_device"]
+        data.update(node_id=node_id, dataset_binding=admission["dataset_binding"], payload=payload)
+        data.pop("dataset_profile_path", None)
 
         # 验证节点存在
         node = self.get_node(node_id)
@@ -1086,7 +1154,9 @@ class DispatchService:
         frozen_dataset_binding = _freeze_dispatch_dataset_binding(
             task_type=task_type,
             node_id=str(node["node_id"]),
+            frozen_binding=data.get("dataset_binding"),
         )
+        config.update(dispatch_config_binding(data))
         if frozen_dataset_binding is not None:
             config["dataset_binding"] = frozen_dataset_binding
         env_overrides = build_rdagent_env_overrides(
@@ -1211,7 +1281,11 @@ class DispatchService:
         if task_type == "official_factor_full_compute" and payload.get("monthly_binding"):
             # Persist the worker's attempt key before submission, even for jobless callers.
             payload["task_id"] = str(payload.get("task_id") or "").strip() or str(uuid.uuid4())
-        if retry_id and payload.get("monthly_binding"):
+        if retry_id and payload.get("dataset_profile_path") and not payload.get("monthly_binding"):
+            # plan_task verified the failed source, profile, scope and node before this branch.
+            frozen_dataset_binding = require_frozen_dataset_task_binding(
+                data["dataset_binding"], consumer_id="factor_research", node_id=str(node["node_id"]))
+        elif retry_id and payload.get("monthly_binding"):
             original = self.get_task(str(retry_id)) or {}
             stored = original.get("config") or {}
             if isinstance(stored, str):
@@ -1241,6 +1315,9 @@ class DispatchService:
                 attempt_id = str(prior.get("task_id") or "").strip()
                 if not attempt_id or attempt_id == payload["task_id"]:
                     raise ValueError("resume requires a distinct persisted worker attempt key")
+                if not cross and any(prior.get(k) != payload.get(k) for k in (
+                        "logical_roster", "logical_binding_digest", "host_runtime_binding", "cache_generation")):
+                    raise ValueError("retry identity differs from original attempt")
                 payload["resume_attempt_id"] = attempt_id
                 if ((not cross and str(original.get("node_id")) != str(node["node_id"]))
                         or not original.get("remote_task_id")
@@ -1255,6 +1332,13 @@ class DispatchService:
                 except Exception as exc:
                     raise ValueError(f"unverified native failure for dispatch {retry_id}, "
                                      f"remote {original['remote_task_id']} ({type(exc).__name__})") from exc
+            if not cross and payload.get("logical_roster") and not payload.get("zero_base"):
+                from .quantevolver.factor_identity import indexed_retry
+
+                proof = indexed_retry(payload, payload["resume_attempt_id"])
+                if payload.get("resume_proof", proof) != proof:
+                    raise ValueError("retry receipt changed after request")
+                payload["resume_proof"] = proof
             if cross:
                 frozen_dataset_binding = _freeze_dispatch_dataset_binding(
                     task_type=task_type, node_id=str(node["node_id"]), frozen_binding=data["dataset_binding"])
@@ -1374,13 +1458,20 @@ class DispatchService:
             "random_seed": qe_config.get("random_seed"),
         }
 
+        frozen = _freeze_dispatch_dataset_binding(
+            task_type="qe_evolution", node_id=node["node_id"], frozen_binding=data.get("dataset_binding"))
+        env = _normalize_env_overrides(data.get("custom_env"))
+        config.update(dispatch_config_binding(data))
+        if frozen is not None:
+            config["dataset_binding"] = frozen
+            _merge_dataset_environment(env, frozen_dataset_environment(frozen))
         task = self._insert_task(
             {
                 "task_name": data["task_name"],
                 "task_type": "qe_evolution",
                 "node_id": node["node_id"],
                 "config": config,
-                "env_overrides": data.get("custom_env", {}),
+                "env_overrides": env,
                 "total_loops": config["max_loops"],
             }
         )

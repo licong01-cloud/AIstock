@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from psycopg2.extras import RealDictCursor
 
 from backend.db.pg_pool import get_conn
-from backend.services.quantevolver.factor_compute_preflight import factor_route
+from backend.services.quantevolver.factor_compute_preflight import default_publication, factor_route
 from backend.services.mcp_payload_budget import artifact_ref, clamp_limit, clamp_offset, strip_forbidden_fields, summary_envelope
 from backend.services.quantevolver.correlation_scheduler import correlation_scheduler
 from backend.services.quantevolver.factor_compute_preflight import build_official_cache_preflight
@@ -118,7 +118,7 @@ def plan_correlation(req: FactorCorrelationPlanRequest) -> dict[str, Any]:
         "task_admission": admission,
         "node_id": (plan.get("dataset_binding") or {}).get("node_id"),
         **{k: cache_preflight[k] for k in ("logical_binding_digest", "legacy_binding_digest",
-                                          "host_runtime_binding", "cache_generation") if k in cache_preflight},
+                                          "host_runtime_binding", "cache_binding_digest", "cache_generation") if k in cache_preflight},
         "required_confirmation": SUBMIT_FACTOR_CORRELATION_CONFIRM,
         "async_job": True,
         "matrix_inline_allowed": False,
@@ -133,12 +133,11 @@ def validate_inputs(req: FactorCorrelationPlanRequest) -> dict[str, Any]:
     admission = plan.get("task_admission")
     if admission and not admission["selected_node_id"]:
         blockers.append("no_verified_execution_node")
-    if plan["cache_preflight"].get("existing_job"):
-        blockers.append("logical_batch_already_submitted")
     if int(plan["eligible_factor_count"] or 0) < 2:
         blockers.append("at_least_two_factors_required")
     blockers.extend(plan["cache_preflight"].get("blockers") or [])
-    return {"ok": not blockers, "domain": "factor_correlation", "blockers": blockers, "plan": plan}
+    return {"ok": not blockers, "domain": "factor_correlation", "blockers": blockers, "plan": plan,
+            "existing_job": plan["cache_preflight"].get("existing_job")}
 
 
 @router.post("/submit-confirmed")
@@ -261,15 +260,27 @@ def get_matrix_ref(as_of_date: str | None = None, matrix_batch: str | None = Non
         from backend.services.quantevolver.correlation_compute_service import archived_matrix
         if not all((binding_digest, cache_generation, catalog_digest, matrix_batch)):
             raise HTTPException(409, "historical matrix requires binding, generation, catalog and batch")
-        row = archived_matrix(binding_digest, cache_generation, catalog_digest, matrix_batch)
+        try:
+            row = archived_matrix(binding_digest, cache_generation, catalog_digest, matrix_batch)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, "matrix_publication_unavailable") from exc
         if row and as_of_date and row["as_of_date"] != as_of_date:
             raise HTTPException(409, "historical matrix date mismatch")
-        plan = frozen_job_identity(row or {})
+        plan = frozen_job_identity(row or dict(binding_digest=binding_digest, cache_generation=cache_generation,
+                                                catalog_digest=catalog_digest, matrix_batch=matrix_batch))
     else:
-        plan = current_plan({"as_of_date": as_of_date})
-        row = matrix_snapshot(plan, inspect_generation(plan), matrix_batch)
+        try:
+            plan = default_publication(current_plan, {"as_of_date": as_of_date})
+            delta = inspect_generation(plan)
+            row = matrix_snapshot(plan, delta, matrix_batch)
+            if not row and delta["root"]:
+                plan = dict(plan, cache_generation=Path(delta["root"]).parent.name)
+        except ValueError as exc:
+            raise HTTPException(409, getattr(exc, "detail", str(exc))) from exc
     if not row:
-        return {**preview(plan), "status": "pending", "ok": True, "domain": "factor_correlation.matrix_ref", "artifact_ref": None, "message": "no correlation metadata found", "matrix_inline_allowed": False}
+        return {**preview(plan), "status": "pending", "ok": False, "domain": "factor_correlation.matrix_ref",
+                "artifact_ref": None, "error_code": "matrix_publication_unavailable",
+                "message": "Use the job publication address for an explicit generation", "matrix_inline_allowed": False}
     return {
         **preview(plan),
         "ok": True,

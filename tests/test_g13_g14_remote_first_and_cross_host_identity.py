@@ -420,7 +420,8 @@ def test_live_adapter_reads_registered_node_dataset_and_actual_result_contract(m
     async def workspace(node):
         yield SimpleNamespace(
             get_dataset_identity=AsyncMock(return_value=SimpleNamespace(complete=True, dataset={
-                "resolved_node_id": node, "resolved_data_root_uri": "/snapshot", "dataset_manifest_sha256": "a" * 64})),
+                "resolved_node_id": node, "cutoff_trade_date": "20261130", "resolved_data_root_uri": "/snapshot",
+                "dataset_manifest_sha256": "a" * 64})),
             get_execution_environment=AsyncMock(return_value=SimpleNamespace(
                 execution_environment_manifest_sha256="b" * 64)))
 
@@ -437,7 +438,7 @@ def test_live_adapter_reads_registered_node_dataset_and_actual_result_contract(m
         handler_available=True, storage_writable=True))
     node = dict(node_id=R, api_base_url="isolated", capabilities=["fin_quant"])
     spec = admission.requirements("fin_quant", {})
-    envelope = dict(binding=dict(candidate_root="/snapshot"), dataset_manifest_sha256="a" * 64)
+    envelope = dict(binding=dict(candidate_root="/snapshot"), cutoff="2026-11-30", dataset_manifest_sha256="a" * 64)
     obs = asyncio.run(admission.observe_node(node, spec, envelope, {}))
     assert admission.evaluate_candidate(node, spec, obs)["admitted"]
     client.get_rdagent_loops.return_value = {"loops": []}
@@ -445,3 +446,497 @@ def test_live_adapter_reads_registered_node_dataset_and_actual_result_contract(m
     obs = asyncio.run(admission.observe_node(node, spec, envelope, {}))
     assert {"manifest_mismatch", "publish_readback_unverified"} <= codes(
         admission.evaluate_candidate(node, spec, obs))
+
+
+def frozen_envelope(generation="G-a", node=W, consumer="unified_backtest"):
+    from backend.services.dataset_release.active_task_binding import freeze_active_dataset_task_binding
+
+    return freeze_active_dataset_task_binding(consumer_id=consumer, node_id=node, resolver=lambda **scope: dict(
+        **scope, schema_version="aistock_active_dataset_consumer_binding_v1", generation=generation,
+        candidate_root="/snapshot", release_id="release", cutoff="2026-11-30", resolved_once=True,
+        legacy_fallback=False, profile_sha256="a" * 64, dataset_manifest_sha256=sha256(generation.encode()).hexdigest()))
+
+
+@pytest.mark.parametrize("location", ["top", "payload", "monthly", "bound", "automatic"])
+def test_r1_01_request_preflight_insert_and_rotation(monkeypatch, location):
+    from backend.routers import dispatch
+    from backend.services.dataset_release import active_task_binding
+
+    original = frozen_envelope()
+    svc = dispatch._svc
+    monkeypatch.setattr(svc, "get_node", lambda n: dict(node_id=n, api_base_url="offline",
+                                                         workspace_base="/home/test/work"))
+    rotated = frozen_envelope("G-b")
+    bindings = {W: original, R: frozen_envelope(node=R)}
+    monkeypatch.setattr(active_task_binding, "freeze_active_dataset_task_binding",
+                        lambda **kw: bindings[kw["node_id"]])
+    active = [original]
+    monkeypatch.setattr(dispatch_service, "freeze_optional_active_dataset_task_binding", lambda **kw: active[0])
+    observed = []
+
+    async def observe(node, spec, envelope, options):
+        observed.append(envelope)
+        return evidence() | dict(online=node["node_id"] == W)
+
+    monkeypatch.setattr(admission, "observe_node", observe)
+    insert = Mock(side_effect=RuntimeError("isolated insert"))
+    monkeypatch.setattr(svc, "_insert_task", insert)
+    submit = AsyncMock()
+    monkeypatch.setattr(dispatch_service.ComputeNodeClient, "create_task", submit)
+    inputs = dict(task_type="fin_quant", task_name="pinned")
+    if location == "top":
+        inputs.update(dataset_binding=original, cache_generation="cache")
+    elif location == "payload":
+        inputs.update(payload=dict(dataset_binding=original))
+    elif location == "monthly":
+        inputs.update(payload=dict(monthly_binding=dict(dataset_binding=original)))
+    elif location == "bound":
+        inputs.update(bound_node_id=W)
+    req = dispatch.TaskCreateRequest(**inputs)
+    preflight = asyncio.run(dispatch.preflight_task(req))
+    assert preflight["dataset_binding"] == original and preflight["selected_node_id"] == W
+    if location != "automatic":
+        assert preflight["pinned"] and observed == [original]
+    with pytest.raises(RuntimeError, match="isolated insert"):
+        asyncio.run(svc.create_and_submit_task(req.model_dump(exclude_none=True)))
+    record = insert.call_args.args[0]
+    assert record["node_id"] == W and record["config"]["dataset_binding"] == original
+    assert record["env_overrides"]["AISTOCK_DATASET_GENERATION"] == "G-a"
+    if location == "top":
+        assert record["config"]["cache_generation"] == "cache"
+    insert.reset_mock()
+    active[0] = rotated
+    with pytest.raises(ValueError, match="DATASET_BINDING_NOT_ACTIVE"):
+        asyncio.run(svc.create_and_submit_task(req.model_dump(exclude_none=True)))
+    insert.assert_not_called()
+    submit.assert_not_awaited()
+
+
+def test_r1_01_conflicts_and_unowned_binding_never_insert(monkeypatch):
+    from backend.routers import dispatch
+
+    insert = Mock()
+    monkeypatch.setattr(dispatch._svc, "_insert_task", insert)
+    for fields in (dict(cache_generation="cache"), dict(bound_node_id=R, payload=dict(dataset_binding=frozen_envelope())),
+                   dict(dataset_binding=frozen_envelope(), payload=dict(monthly_binding=dict(
+                       dataset_binding=frozen_envelope("G-b")))),
+                   dict(bound_node_id=W, cache_generation="A", payload=dict(cache_generation="B")),
+                   dict(dataset_binding={})):
+        req = dispatch.TaskCreateRequest(task_name="isolated", task_type="fin_quant", **fields)
+        for route in (dispatch.preflight_task, dispatch.create_task):
+            with pytest.raises(HTTPException) as denied:
+                asyncio.run(route(req))
+            assert denied.value.status_code == 409
+    insert.assert_not_called()
+
+
+@pytest.mark.parametrize("task", ["fin_quant", "official_factor_full_compute"])
+def test_r1_03_profile_path_is_not_admission(monkeypatch, task):
+    from backend.services.dataset_release import active_task_binding
+
+    svc = dispatch_service.DispatchService()
+    monkeypatch.setattr(svc, "get_node", lambda n: dict(node_id=n, status="offline"))
+    envelope = frozen_envelope(consumer=dispatch_service._TASK_TYPE_DATASET_CONSUMER[task])
+    monkeypatch.setattr(active_task_binding, "freeze_active_dataset_task_binding", lambda **kw: envelope)
+    insert = Mock()
+    monkeypatch.setattr(svc, "_insert_task", insert)
+    request = dict(task_type=task, task_name="unverified", node_id=W, payload=dict(dataset_profile_path="/audit"))
+    preview = asyncio.run(svc.plan_task(request))
+    with pytest.raises(admission.AdmissionError, match="no_verified_execution_node") as denied:
+        asyncio.run(svc.create_and_submit_task(request))
+    assert denied.value.detail["candidates"] == preview["candidates"]
+    assert "node_offline" in codes(preview["candidates"][0])
+    monkeypatch.setattr(svc, "get_node", lambda n: dict(node_id=n))
+    monkeypatch.setattr(admission, "observe_node", AsyncMock(return_value=evidence()))
+    with pytest.raises(admission.AdmissionError, match="historical_profile_unverified"):
+        asyncio.run(svc.create_and_submit_task(request))
+    insert.assert_not_called()
+
+
+def test_r1_03_verified_historical_profile_checks_failed_source_and_owner(monkeypatch):
+    svc = dispatch_service.DispatchService()
+    monkeypatch.setattr(svc, "get_node", lambda n: dict(node_id=n))
+    monkeypatch.setattr(admission, "observe_node", AsyncMock(return_value=evidence()))
+    envelope = frozen_envelope(consumer="factor_research")
+    profile = "/validated"
+    payload = dict(dataset_profile_path=profile, dataset_profile_sha256=envelope["profile_sha256"],
+                   factor_names=["a"], end_date=envelope["cutoff"], start_date="2018-08-01")
+    task = dict(task_type="official_factor_full_compute", task_id="prior", remote_task_id="9", status="failed",
+                node_id=W, config=dict(payload=payload, dataset_binding=envelope))
+    monkeypatch.setattr(svc, "get_task", lambda _: task)
+    request = dict(task_type=task["task_type"], task_name="retry", node_id=W, dataset_binding=envelope,
+                   payload=dict(payload, resumed_from_task_id="prior"), _verified_profile=(profile, envelope))
+    insert = Mock(side_effect=RuntimeError("isolated insert"))
+    monkeypatch.setattr(svc, "_insert_task", insert)
+    with pytest.raises(RuntimeError, match="isolated insert"):
+        asyncio.run(svc.create_and_submit_task(request))
+    assert insert.call_args.args[0]["config"]["dataset_binding"] == envelope
+    task["node_id"] = R
+    with pytest.raises(admission.AdmissionError, match="historical_source_mismatch"):
+        asyncio.run(svc.create_and_submit_task(request))
+    insert.assert_called_once()
+
+
+def test_r1_04_05_live_handler_and_normalized_cutoff(monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from backend.infra import compute_node_client
+    from backend.services.quantevolver import qe_workspace_client
+
+    envelope = frozen_envelope(consumer="factor_research")
+    data = dict(deployment_snapshot_id="s", dataset_manifest_sha256=envelope["dataset_manifest_sha256"],
+                cutoff_trade_date="20261130", qlib_calendar_sha256="c"*64, qlib_instruments_sha256="d"*64,
+                st_pit_snapshot_id="s", st_pit_manifest_sha256="e"*64, resolved_node_id=W,
+                resolved_data_root_uri="/snapshot")
+    client = Mock()
+    health = dict(online=True, handlers=["official_evaluation"])
+    client.probe_health = AsyncMock(return_value=health)
+    client.list_scheduler_tasks = AsyncMock(return_value=dict(items=[dict(task_type="official_evaluation",
+                                                                         status="success")]))
+    monkeypatch.setattr(compute_node_client, "ComputeNodeClient", lambda _: client)
+    monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", tmp_path)
+    monkeypatch.setenv("AISTOCK_COMPUTE_NODE_ID", W)
+
+    @asynccontextmanager
+    async def workspace(node):
+        snapshot = qe_workspace_client.QEWorkspaceClient._parse_dataset_identity(dict(
+            schema_version="qe_dataset_identity_v1", complete=True, missing=[], acquisition_suggestions=[],
+            reason_code=None, dataset=data))
+        yield SimpleNamespace(get_dataset_identity=AsyncMock(return_value=snapshot),
+                              get_execution_environment=AsyncMock(return_value=SimpleNamespace(
+                                  execution_environment_manifest_sha256="b"*64)))
+
+    monkeypatch.setattr(qe_workspace_client.QEWorkspaceClient, "for_node", workspace)
+    task = "official_factor_full_compute"
+    stat = tmp_path.stat()
+    native = dict(handler_available=True, isolation_verified=True, memory_available_mb=76000, cpu_count=24,
+                  storage_writable=True, code_sha256=admission.code_digest(task), cache_path=str(tmp_path),
+                  cache_stat=[stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns])
+    monkeypatch.setattr(admission, "native_observation", lambda *_: native)
+    node = dict(node_id=W, api_base_url="isolated")
+    spec = admission.requirements(task, {})
+
+    def check(**options):
+        return admission.evaluate_candidate(node, spec, asyncio.run(admission.observe_node(node, spec, envelope, options)))
+
+    assert check()["admitted"]
+    data["cutoff_trade_date"] = "2026-10-30"
+    assert "dataset_cutoff_mismatch" in codes(check())
+    data["cutoff_trade_date"] = "invalid"
+    assert "dataset_cutoff_unverified" in codes(check())
+    data.pop("cutoff_trade_date")
+    assert "dataset_cutoff_unverified" in codes(check())
+    data["cutoff_trade_date"] = "2026-11-30"
+    assert "execution_environment_mismatch" in codes(check(execution_environment_manifest_sha256="0"*64))
+    health.pop("handlers")
+    assert "handler_registration_unverified" in codes(check())
+    client.list_scheduler_tasks.assert_not_awaited()
+    health["handlers"] = []
+    assert "handler_unavailable" in codes(check())
+    health["handlers"] = ["official_evaluation"]
+    native["code_sha256"] = "changed"
+    assert "worker_code_mismatch" in codes(check())
+    native.pop("isolation_verified")
+    assert "isolation_capacity_unverified" in codes(check())
+
+
+def test_r1_05_worker_lease_limit_pressure_and_recovery(monkeypatch, tmp_path):
+    from backend.services.quantevolver import qe_wsl_workload_guard as guard, task_runtime_probe as probe
+
+    state = tmp_path / "aistock-qe-memory"
+    state.mkdir()
+    monkeypatch.setattr(probe.os, "getuid", lambda: state.stat().st_uid, raising=False)
+    group = "/user.slice/test/qe-training.slice"
+    unit = dict(ActiveState="active", LoadState="loaded", MemoryHigh="infinity", ControlGroup=group,
+                MemoryMax=str(guard.MEMORY_BYTES), MemorySwapMax=str(guard.SWAP_BYTES))
+    monkeypatch.setattr(guard, "show_unit", lambda *a: unit)
+    snapshot = dict(available=56*guard.GIB, swap_free=64*guard.GIB, training_memory=0, training_swap=0,
+                    memory_full_avg10=0, io_full_avg10=0)
+    monkeypatch.setattr(guard, "memory_snapshot", lambda path: snapshot)
+    path = state / "leases.json"
+    records = {str(i): dict(pid=900000+i, start="0", unit="job", kind="cpu",
+                            peak_bytes=guard.PEAK_BYTES["cpu"]) for i in range(4)}
+    checks.write_index(path, records)
+    before = path.read_bytes()
+    assert probe.isolation_reason(tmp_path, guard.OFFICIAL) == "job_limit"
+    assert path.read_bytes() == before
+    checks.write_index(path, {})
+    snapshot["io_full_avg10"] = 23
+    assert probe.isolation_reason(tmp_path, guard.OFFICIAL) == "sustained_memory_or_io_pressure"
+    snapshot["io_full_avg10"] = 0
+    assert probe.isolation_reason(tmp_path, guard.OFFICIAL) is None
+
+
+@pytest.mark.parametrize("change", ["groups", "engine"])
+def test_r1_02_producer_contract_cannot_be_relabelled(isolated, tmp_path, monkeypatch, change):
+    from backend.services.quantevolver import factor_official_evaluation_service, qe_eval_v2_metric_engine
+    from backend.services.quantevolver.factor_metrics_scheduler import FactorMetricsScheduler
+    from backend.services.quantevolver.task_runtime_probe import verify_replica
+
+    old, options = cache(isolated)
+    local = dict(node_id=W, cache_generation=old.parent.name)
+    frozen = plan(W)
+    fresh, previous = checks.stage_generation(frozen)
+    before = checks.metric_path(old, "factor_1").read_bytes()
+    if change == "groups":
+        monkeypatch.setattr(qe_eval_v2_metric_engine, "N_GROUPS", 6)
+    else:
+        monkeypatch.setattr(factor_official_evaluation_service, "CALC_ENGINE", "new-engine")
+    new = identity.batch_identity(frozen, identity.logical_roster(isolated))
+    assert new["logical_binding_digest"] != options["logical_binding_digest"]
+    with pytest.raises(identity.BindingConflict, match="metric_contract_mismatch"):
+        checks.batch_inputs(local)
+    with pytest.raises(identity.BindingConflict, match="metric_contract_mismatch"):
+        FactorMetricsScheduler().submit_job(None, "metrics", dict(node_id=W))
+    with pytest.raises(HTTPException) as exc:
+        factor_correlation.validate_inputs(factor_correlation.FactorCorrelationPlanRequest(**local))
+    assert exc.value.detail["error_code"] == "metric_contract_mismatch"
+    with pytest.raises(identity.BindingConflict):
+        checks.batch_inputs(dict(options, logical_binding_digest=new["logical_binding_digest"]))
+    with pytest.raises(identity.BindingConflict):
+        verify_replica(tmp_path, (old.parent / "published.json").relative_to(tmp_path))
+    with pytest.raises(identity.BindingConflict):
+        checks.stage_generation(frozen)
+    with pytest.raises(identity.BindingConflict, match="metric_contract_mismatch"):
+        checks.stage_metrics(frozen, fresh, ["factor_0"], [], str(uuid4()), "partial",
+                             identity=identity.batch_identity(frozen, identity.logical_roster(isolated[:1])))
+    with pytest.raises(identity.BindingConflict):
+        checks.publish_generation(frozen, fresh, previous)
+    historic = factor_metrics.get_result(binding_digest=frozen["binding_digest"], cache_generation=old.parent.name,
+                                         offset=0, limit=50)
+    assert historic["total"] == 15
+    assert checks.published_root(frozen) == old and checks.metric_path(old, "factor_1").read_bytes() == before
+
+
+def test_r1_02_same_host_subset_checks_catalog_and_published_seal(isolated, monkeypatch):
+    root, _ = cache(isolated)
+    subset = isolated[:1]
+    monkeypatch.setattr(checks.FactorEligibilityService, "list_eligible_factors", lambda *a, **kw: subset)
+    bound = checks.batch_inputs(dict(node_id=W, factor_names=["factor_0"]))
+    assert not bound["factor_names"] and len(bound["logical_roster"]) == 1
+    remote = checks.batch_inputs(dict(node_id=R, factor_names=["factor_0"], cache_generation=root.parent.name,
+                                      source_binding_digest=plan(W)["binding_digest"],
+                                      logical_binding_digest=bound["logical_binding_digest"]))
+    assert remote["factor_names"] == [] and identity.cache_plan(remote)["binding_digest"] == plan(W)["binding_digest"]
+    assert bound["logical_binding_digest"] != json.loads((root.parent / "published.json").read_bytes())[
+        "logical_binding_digest"]
+    old = subset[0]
+    subset[0] = dict(old, code_text="changed", code_text_hash=sha256(b"changed").hexdigest()[:16])
+    with pytest.raises(identity.BindingConflict, match="factor_definition_mismatch"):
+        checks.batch_inputs(dict(node_id=W))
+    subset[0] = old
+    marker = root.parent / "published.json"
+    checks.write_index(marker, dict(json.loads(marker.read_bytes()), meta_sha256="a"*64))
+    with pytest.raises(identity.BindingConflict, match="source_receipt_mismatch"):
+        checks.batch_inputs(dict(node_id=W))
+
+
+def test_r1_06_generation_and_matrix_share_publication_fence(isolated, monkeypatch):
+    from backend.services.quantevolver.correlation_compute_service import _activate_matrix
+
+    root, _ = cache(isolated)
+    frozen = plan(W)
+    fresh, prior = checks.stage_generation(frozen)
+    pointer = root / "matrices" / ("c"*64 + ".json")
+    pointer.parent.mkdir()
+    write = checks.write_index
+    attempts = []
+
+    def race(path, value):
+        if path == pointer:
+            with pytest.raises(ValueError, match="concurrent cache publication"):
+                checks.publish_generation(frozen, fresh, prior)
+            attempts.append(value["job"])
+        write(path, value)
+
+    monkeypatch.setattr(checks, "write_index", race)
+    job = uuid4().hex
+    _activate_matrix(pointer, job, None, frozen=True)
+    assert attempts == [job] and checks.published_root(frozen) == root
+    _activate_matrix(pointer, job, None, frozen=True)
+    checks.publish_generation(frozen, fresh, prior)
+    assert checks.published_root(frozen) == fresh
+    for attempt in (job, uuid4().hex):
+        with pytest.raises(identity.BindingConflict, match="cache_generation_mismatch"):
+            _activate_matrix(pointer, attempt, job, frozen=True)
+    assert json.loads(pointer.read_bytes())["job"] == job and attempts == [job]
+
+
+def test_r1_07_submit_terminal_and_default_consumers_share_published_address(isolated, monkeypatch):
+    import numpy as np
+    from backend.services.quantevolver import correlation_compute_service as matrix
+    from backend.services.quantevolver.correlation_scheduler import CorrelationScheduler
+    from backend.services.quantevolver.factor_metrics_scheduler import FactorMetricsScheduler
+    from backend.services.quantevolver.correlation_engine import CorrelationResult
+
+    root, options = cache(isolated)
+    scheduler = CorrelationScheduler()
+    scheduler._dispatch_service = Mock(create_and_submit_task=AsyncMock(return_value=dict(task_id="id", status="running")))
+    monkeypatch.setattr(scheduler, "_update_job_status", Mock())
+    monkeypatch.setattr(scheduler, "_executor", Mock())
+    monkeypatch.setattr(scheduler, "_tracker", Mock())
+    submitted = scheduler.submit_job(None, "matrix", options)
+    address = submitted["publication"]
+    assert address["binding_digest"] == submitted["binding_digest"] == options["source_binding_digest"]
+    assert submitted["execution_binding_digest"] == plan(R)["binding_digest"] != address["binding_digest"]
+    assert address["matrix_batch"] == submitted["job_id"]
+    request = scheduler._dispatch_service.create_and_submit_task.await_args.args[0]
+    cur = Mock()
+    request["_insert_metrics_job"](cur, "dispatch")
+    assert json.loads(cur.execute.call_args.args[1][-1])["publication"] == address
+    result = CorrelationResult(np.eye(3), [r["factor_name"] for r in isolated], "2026-11-30", 2, 0.1)
+    result.metadata.update(hdf5_path=str(root / "matrices" / UUID(address["matrix_batch"]).hex / "matrix.h5"))
+    meta = dict(address, logical_binding_digest=options["logical_binding_digest"], backtest_end=result.as_of_date)
+    assert matrix._persist_correlations_batch(result.to_db_records(-1), meta, replace_all=True,
+                                              correlation_result=result) == 3
+    summary = scheduler._build_terminal_summary({}, dict(meta, success=True), 3, "success")
+    assert summary["publication"] == address
+    checks.verify_terminal_publication(submitted, dict(meta, success=True))
+    with pytest.raises(identity.BindingConflict):
+        checks.verify_terminal_publication(submitted, dict(meta, success=True, binding_digest=plan(R)["binding_digest"]))
+    monkeypatch.setattr(factor_correlation, "_one", lambda *_: dict(summary=summary))
+    job = factor_correlation.get_job("id")
+    assert factor_correlation.get_matrix_ref(**job["publication"])["metadata"]["pair_count"] == 3
+    metrics = FactorMetricsScheduler()
+    current = metrics.submit_job(None, "metrics", options)
+    terminal = metrics._build_terminal_summary({}, dict(meta, published_generation=root.parent.name), "success")
+    assert current["publication"] == terminal["publication"]
+    checks.verify_terminal_publication(current, dict(meta, published_generation=root.parent.name, success=True,
+                                                     execution_binding_digest=plan(R)["binding_digest"]))
+    monkeypatch.setattr(factor_metrics, "_job", lambda *_: dict(summary=terminal))
+    assert factor_metrics.get_result(**factor_metrics.get_job("id")["publication"], limit=50, offset=0)["total"] == 15
+    for api in (factor_correlation, factor_metrics):
+        monkeypatch.setattr(api, "current_plan", lambda opts: plan(opts.get("node_id", R)))
+    assert factor_correlation.get_matrix_ref()["binding_digest"] == address["binding_digest"]
+    assert factor_metrics.get_result(limit=50, offset=0)["total"] == 15
+
+
+def test_r1_08_same_host_resume_rejects_full_set_and_rechecks_marker(isolated, monkeypatch):
+    from backend.services.quantevolver import monthly_factor_plan
+    from backend.services.quantevolver.official_factor_full_compute_dispatch_service import (
+        OfficialFactorFullComputeDispatchService,
+    )
+
+    frozen = plan(W)
+    prior = checks.batch_inputs(dict(node_id=W))
+    prior["task_id"] = "worker"
+    root, _ = cache(isolated, failed=True)
+    dispatch = Mock(create_and_submit_task=AsyncMock(return_value=dict(task_id="dispatch-2", status="running")))
+    monkeypatch.setattr(monthly_factor_plan, "verify_worker", lambda _: None)
+    service = OfficialFactorFullComputeDispatchService(dispatch)
+
+    def submit(names):
+        return service.submit(factor_names=names, node_id=W, task_id="next", resumed_from_task_id="failed",
+                              resume_payload=prior, factor_data_dir=frozen["factor_data_dir"],
+                              start_date=frozen["start_date"], end_date=frozen["backtest_end"])
+
+    for names in ([], ["factor_0"], ["factor_2", "factor_2"], ["factor_1", "factor_2"], prior["factor_names"]):
+        with pytest.raises(ValueError):
+            submit(names)
+    dispatch.create_and_submit_task.assert_not_awaited()
+    payload = dict(submit(["factor_2"])["payload"], resume_attempt_id="worker")
+    assert identity.cache_plan(payload) == frozen
+    assert payload["resume_proof"]["cache_generation"] == root.parent.name
+    source = dict(task_id="failed", node_id=W, remote_task_id="77", task_type="official_factor_full_compute",
+                  status="failed", config=dict(payload=prior, dataset_binding=frozen["dataset_binding"]))
+    svc = dispatch_service.DispatchService()
+    monkeypatch.setattr(svc, "get_task", lambda _: source)
+    monkeypatch.setattr(dispatch_service, "require_frozen_dataset_task_binding", lambda value, **kw: value)
+    monkeypatch.setattr(dispatch_service, "frozen_dataset_environment", lambda _: {
+        "QE_QLIB_DATA_PATH": frozen["qlib_bin_path"], "RDAGENT_FACTOR_DATA_WSL": frozen["factor_data_dir"]})
+    client = Mock(get_scheduler_task=AsyncMock(return_value=dict(task=dict(id="77", status="fail", payload=prior))))
+    monkeypatch.setattr(dispatch_service, "ComputeNodeClient", lambda _: client)
+
+    def insert(data):
+        attempted = data["config"]["payload"]
+        cur = Mock()
+        cur.fetchone.side_effect = [None, None, dict(task_id="failed")]
+        checks.lock_compute_submission(cur, W, attempted, data["retry_source"])
+        assert attempted["factor_names"] == ["factor_2"] and "FOR UPDATE" in cur.execute.call_args.args[0]
+        raise RuntimeError("verified insert boundary")
+
+    monkeypatch.setattr(svc, "_insert_task", insert)
+    request = dispatch.create_and_submit_task.await_args.args[0]
+    node = dict(node_id=W, api_base_url="isolated")
+    with pytest.raises(RuntimeError, match="verified insert boundary"):
+        asyncio.run(svc._create_custom_task(request, node))
+    with pytest.raises(identity.BindingConflict, match="resume_failure_mismatch"):
+        asyncio.run(svc._create_custom_task(dict(request, payload=dict(payload, factor_names=prior["factor_names"])),
+                                            node))
+    client.create_task.assert_not_called()
+    for drift in (dict(factor_names=prior["factor_names"]), dict(resume_attempt_id="other"),
+                  dict(cache_generation=uuid4().hex), dict(resumed_from_task_id="other")):
+        with pytest.raises(identity.BindingConflict):
+            identity.cache_plan(dict(payload, **drift))
+    cur = Mock()
+    cur.fetchone.return_value = None
+    with pytest.raises(identity.BindingConflict):
+        checks.lock_compute_submission(cur, W, dict(payload, factor_names=prior["factor_names"]))
+    marker = checks.attempt_path(frozen, "worker")
+    checks.write_index(marker, dict(json.loads(marker.read_bytes()), task_id="other"))
+    with pytest.raises(identity.BindingConflict):
+        checks.staging_conflict(payload)
+
+
+def test_r1_09_correlation_read_only_conflict_and_transaction_race(isolated, monkeypatch):
+    from unittest.mock import MagicMock
+    from backend.db import pg_pool
+    from backend.services.quantevolver.correlation_scheduler import CorrelationScheduler
+
+    _, options = cache(isolated)
+    connection = MagicMock()
+    cur = connection.__enter__.return_value.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = dict(task_id="active-corr", status="running", node_id=W, remote_task_id="123")
+    monkeypatch.setattr(pg_pool, "get_conn", lambda: connection)
+    monkeypatch.setattr(checks, "active_compute", real_active_compute)
+    req = factor_correlation.FactorCorrelationPlanRequest(**options)
+    response = factor_correlation.validate_inputs(req)
+    assert not response["ok"] and "logical_batch_already_submitted" in response["blockers"]
+    assert response["existing_job"]["task_id"] == "active-corr" and response["existing_job"]["node_id"] == W
+    assert "pg_advisory_xact_lock" not in cur.execute.call_args.args[0]
+    assert cur.execute.call_args.args[1][0] == "correlation_compute"
+    scheduler = CorrelationScheduler()
+    scheduler._dispatch_service = Mock(create_and_submit_task=AsyncMock())
+    assert scheduler.submit_job(None, "matrix", options)["task_id"] == "active-corr"
+    scheduler._dispatch_service.create_and_submit_task.assert_not_awaited()
+    assert all("INSERT" not in call.args[0] for call in cur.execute.call_args_list)
+    active = cur.fetchone.return_value
+    cur.fetchone.return_value = None
+    assert factor_correlation.validate_inputs(req)["ok"]
+    cur.fetchone.return_value = active
+    with pytest.raises(checks.ComputeConflict):
+        checks.lock_compute_submission(cur, R, checks.batch_inputs(options, correlation=True),
+                                       task_type="correlation_compute")
+    assert "pg_advisory_xact_lock" in cur.execute.call_args_list[-2].args[0]
+    assert all("INSERT" not in call.args[0] for call in cur.execute.call_args_list)
+
+
+real_active_compute = checks.active_compute
+
+
+def test_r1_08_publication_ack_only_cannot_be_used_to_recompute(isolated):
+    frozen = plan(W)
+    payload = checks.batch_inputs(dict(node_id=W))
+    root, _ = cache(isolated)
+    marker = checks.attempt_path(frozen, "worker")
+    attempt = json.loads(marker.read_bytes())
+    attempt.update(publish_only=sorted(payload["factor_names"]), publication_meta_sha256=attempt["meta_sha256"])
+    checks.write_index(marker, attempt)
+    payload.update(resumed_from_task_id="prior", resume_attempt_id="worker", task_id="next")
+    payload["resume_proof"] = identity.indexed_retry(payload, "worker")
+    service = batch.OfficialFactorBatchComputeService()
+    service._monthly = identity.cache_plan(payload)
+    result = service._recover_metric_publication(payload, "worker")
+    assert result["published_generation"] == root.parent.name and result["total_metrics_inserted"] == 0
+    assert result["recovery"] == "publication_readback_only"
+    with pytest.raises(identity.BindingConflict, match="publication_retry_mismatch"):
+        identity.cache_plan(dict(payload, factor_names=payload["factor_names"][:1]))
+
+
+def test_r1_07_missing_default_is_locatable_and_not_success(isolated, monkeypatch):
+    for api in (factor_correlation, factor_metrics):
+        monkeypatch.setattr(api, "current_plan", lambda opts: plan(opts.get("node_id", R)))
+    for response in (factor_correlation.get_matrix_ref(), factor_metrics.get_result(limit=50, offset=0)):
+        assert not response["ok"] and response["status"] == "pending"
+        assert response["binding_digest"] == plan(R)["binding_digest"]
+        assert response["error_code"].endswith("_publication_unavailable")

@@ -78,6 +78,9 @@ class QEEvolutionConfig(BaseModel):
 
 
 class TaskCreateRequest(BaseModel):
+    # Unknown top-level binding fields must never disappear on model_dump().
+    model_config = {"extra": "forbid"}
+
     task_name: str
     task_type: str  # fin_factor/fin_model/fin_quant/fin_factor_report/qe_evolution/correlation_compute/official_evaluation/official_factor_full_compute
     node_id: Optional[str] = None
@@ -86,6 +89,14 @@ class TaskCreateRequest(BaseModel):
     required_memory_mb: Optional[int] = Field(None, ge=1)
     required_vram_mb: Optional[int] = Field(None, ge=0)
     execution_environment_manifest_sha256: Optional[str] = None
+    bound_node_id: Optional[str] = None
+    dataset_binding: Optional[Dict[str, Any]] = None
+    monthly_binding: Optional[Dict[str, Any]] = None
+    host_runtime_binding: Optional[Dict[str, Any]] = None
+    cache_generation: Optional[str] = None
+    binding_digest: Optional[str] = None
+    dataset_profile_path: Optional[str] = None
+    resumed_from_task_id: Optional[str] = None
     # RDAgent 参数
     evolving_n: int = 10
     action_selection: str = "llm"
