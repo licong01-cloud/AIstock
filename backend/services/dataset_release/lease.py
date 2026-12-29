@@ -6,10 +6,12 @@ import hashlib
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
 from .control_store import ControlStore, StateConflict, append_event
+
+UTC = timezone.utc
 
 
 class LeaseConflict(StateConflict):

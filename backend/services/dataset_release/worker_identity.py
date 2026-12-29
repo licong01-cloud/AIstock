@@ -12,7 +12,7 @@ import tempfile
 import threading
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -20,6 +20,8 @@ import psutil
 
 from .control_store import CONTROL_SCHEMA_VERSION, ControlStore
 from .errors import DatasetReleaseError
+
+UTC = timezone.utc
 
 
 WORKER_IDENTITY_SCHEMA = "dataset_release_worker_identity_v1"

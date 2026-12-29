@@ -11,7 +11,7 @@ from __future__ import annotations
 import calendar
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Literal, Mapping
 from zoneinfo import ZoneInfo
 
@@ -22,6 +22,8 @@ from .control_store import NONTERMINAL_RUN_STATES, ControlStore, StateConflict
 from .errors import DatasetReleaseError
 from .profile import DatasetProfile
 from .resolution import ResolutionService
+
+UTC = timezone.utc
 
 
 RECONCILE_SCHEMA_VERSION = "dataset_release_reconcile_v1"

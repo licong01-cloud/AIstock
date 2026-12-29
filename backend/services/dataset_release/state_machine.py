@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from .contracts import attestation_observation_key
@@ -17,6 +17,8 @@ from .control_store import (
     utc_now,
 )
 from .lease import LeaseManager, LeaseToken
+
+UTC = timezone.utc
 
 
 CURRENT_SOURCE_EQUIVALENT_OUTCOMES = {

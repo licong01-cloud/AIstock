@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +13,9 @@ from backend.services.dataset_release.monthly_runtime import (
 )
 from backend.services.dataset_release.monthly_unified import MonthlyReleaseRequest
 from backend.services.dataset_release.monthly_worker import MonthlyProducerError, _artifact_refs
+
+
+UTC = timezone.utc
 
 
 def _environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Path]:
@@ -168,3 +171,58 @@ def test_runtime_derives_next_year_release_identity_without_month_constants(
             "20270129-qe_hmm_full_v2-direct-monthly-v2-unified-candidate"
         ),
     }
+
+
+@pytest.mark.parametrize("module", [
+    "data_refresh_audit",
+    "dataset_release.artifact_ready_source",
+    "dataset_release.attestation",
+    "dataset_release.build_processor",
+    "dataset_release.control_service",
+    "dataset_release.lease",
+    "dataset_release.monthly_build_recovery",
+    "dataset_release.monthly_runtime",
+    "dataset_release.process_liveness",
+    "dataset_release.reconciler",
+    "dataset_release.resolution",
+    "dataset_release.resolution_processor",
+    "dataset_release.runtime_adapters",
+    "dataset_release.state_machine",
+    "dataset_release.worker",
+    "dataset_release.worker_commands",
+    "dataset_release.worker_identity",
+])
+def test_audit_and_release_clocks_keep_utc_singleton(module):
+    import ast
+    from datetime import timedelta
+    from importlib import import_module
+
+    service = import_module(f"backend.services.{module}")
+    tree = ast.parse(Path(service.__file__).read_bytes())
+    assert not any(isinstance(node, ast.ImportFrom) and node.module == "datetime"
+                   and any(alias.name == "UTC" for alias in node.names) for node in ast.walk(tree))
+    utc = service.UTC
+    assert utc is timezone.utc
+    local = datetime(2026, 12, 1, 0, 15, tzinfo=timezone(timedelta(hours=8)))
+    assert local.astimezone(utc).isoformat() == "2026-11-30T16:15:00+00:00"
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_retention_enum_keeps_wire_values_on_python310(monkeypatch, native):
+    import enum
+    import json
+    import runpy
+    from backend.services.dataset_release import retention
+
+    if not native:
+        monkeypatch.delattr(enum, "StrEnum", raising=False)
+    module = runpy.run_path(retention.__file__)
+    for item in module["RetentionClass"]:
+        assert str(item) == f"{item}" == item.value
+        assert item == item.value and module["RetentionClass"](item.value) is item
+        assert json.dumps(item) == json.dumps(item.value)
+    for failed, proven in ((False, False), (True, False), (True, True)):
+        params = dict(terminal_failure=failed, reference_absence_proven=proven)
+        actual = module["classify_dataset_retention"](module["DatasetReferenceState"](**params))
+        expected = retention.classify_dataset_retention(retention.DatasetReferenceState(**params))
+        assert actual.as_dict() == expected.as_dict()
