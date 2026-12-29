@@ -837,8 +837,10 @@ class OfficialFactorBatchComputeService:
             for row in eligible:
                 if row["factor_name"] not in successful_metrics:
                     self._record_error_meta(row["factor_name"], row["code_text"], "metric or cache failure")
+            legacy_retry = config.get("zero_base") and not config.get("logical_binding_digest")
             inserted, failures = stage_metrics(self._monthly, self._cache_root, requested,
                                                self._pending_metrics, calc_batch_id, task_id,
+                                               legacy_rows=eligible if legacy_retry else None,
                                                identity={k: config[k] for k in (
                                                    "logical_binding_digest", "host_runtime_binding",
                                                    "logical_roster") if k in config})

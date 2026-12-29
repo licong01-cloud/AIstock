@@ -718,7 +718,7 @@ def valid_metrics(root, name, entry, *, verify_file=False):
         return False
 
 
-def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None):
+def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None, legacy_rows=None):
     from .monthly_factor_plan import digest
     from .factor_official_evaluation_service import CALC_ENGINE, _metric_enrichment
     from datetime import datetime, timezone
@@ -727,6 +727,14 @@ def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None)
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {"factors": {}}
     calculation = digest(logical_inputs(plan))
     roster = (identity or {}).get("logical_roster") or {}
+    # A verified pre-G14 empty-batch retry retains its original physical attempt.
+    # Bind the NEW output to the code actually consumed. Do not retrofit an
+    # identity onto the old dispatch, attempt marker or an existing publication.
+    if legacy_rows is not None:
+        roster = logical_roster(legacy_rows)
+        if (identity or not roster or set(requested) != {value[0] for value in roster.values()}
+                or len(requested) != len(roster) or set(meta["factors"]) != set(requested)):
+            raise BindingConflict("legacy_publication_roster_mismatch")
     if identity and (not roster or digest([logical_inputs(plan), roster]) != identity["logical_binding_digest"]):
         raise BindingConflict("logical_binding_mismatch")
     if (meta.get("calculation_digest", calculation) != calculation
@@ -737,6 +745,8 @@ def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None)
         meta.pop(field, None)
     if identity:
         meta.update(identity)
+    elif legacy_rows is not None:
+        meta.update(logical_roster=roster, logical_binding_digest=digest([logical_inputs(plan), roster]))
     meta.update(metric_contract=2, calculation_digest=calculation, producer_attempt=str(task),
                 producer_generation=root.parent.name, calc_engine=CALC_ENGINE)
     meta["frozen_identity"] = preview(plan)

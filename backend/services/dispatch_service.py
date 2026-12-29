@@ -189,13 +189,22 @@ def _normalize_running_task_ids(metrics: Optional[Dict[str, Any]]) -> list[str]:
 
     normalized: list[str] = []
     for item in running_tasks:
-        if item is None:
+        if type(item) not in (str, int):
             continue
         task_id = str(item).strip()
         if not task_id or task_id.lower() in {"none", "null", "nan"}:
             continue
         normalized.append(task_id)
     return normalized
+
+
+def running_tasks_state(metrics):
+    """Null scheduler IDs are serialized as 'None'. Never turn them into idle evidence."""
+    if _normalize_running_task_ids(metrics):
+        return "busy"
+    if isinstance(metrics, dict) and metrics.get("running_tasks") == []:
+        return "none_reported"
+    return "unknown"
 
 
 def build_rdagent_env_overrides(
@@ -661,9 +670,11 @@ class DispatchService:
         if result["online"]:
             try:
                 metrics = await client.get_system_metrics()
+                metrics["running_tasks_state"] = running_tasks_state(metrics)
                 running_tasks = _normalize_running_task_ids(metrics)
-                metrics["running_tasks"] = running_tasks
-                if running_tasks:
+                metrics["running_tasks"] = running_tasks if metrics["running_tasks_state"] != "unknown" else None
+                if running_tasks or (metrics["running_tasks_state"] == "unknown"
+                                     and (node.get("current_task_id") or node.get("status") == "busy")):
                     new_status = "busy"
             except Exception as e:
                 logger.warning("获取节点 %s 系统指标失败: %s", node_id, e)
@@ -1029,9 +1040,9 @@ class DispatchService:
 
     # ── 创建并提交任务 ──
 
-    async def plan_task(self, data: Dict[str, Any]) -> Dict[str, Any]:
+    async def plan_task(self, data: Dict[str, Any], *, _for_submission=False) -> Dict[str, Any]:
         from .quantevolver.node_execution import preflight_task_candidates
-        from .quantevolver.task_admission import AdmissionError, dispatch_binding
+        from .quantevolver.task_admission import AdmissionError, dispatch_binding, dispatch_payload
 
         binding = dispatch_binding(data)
         payload = data.get("payload") or {}
@@ -1060,8 +1071,38 @@ class DispatchService:
                     raise AdmissionError("historical_source_mismatch")
             elif envelope.get("schema_version"):
                 raise AdmissionError("logical_binding_required")
-            return dict(task_type=data["task_type"], pinned=True, preferred_node_id=node_id,
-                        selected_node_id=node_id, dataset_binding=envelope, candidates=[], legacy_monthly=True)
+            admission = await preflight_task_candidates(data["task_type"], data, get_node=self.get_node)
+            admission["legacy_monthly"] = True
+            # During submission _create_custom_task verifies the same native failures
+            # immediately before the transaction. A preview never opens that transaction.
+            if retry and not _for_submission:
+                from .quantevolver.factor_compute_preflight import active_compute
+                from .quantevolver.factor_zero_base import validate_successor, verify_retry
+                from .quantevolver.wsl_custom_compute import CONTRACT
+
+                preview = dispatch_payload(data["task_type"], data, binding)
+                preview.update(resume_attempt_id=prior["task_id"], compute_isolation=CONTRACT)
+                reason = None
+                try:
+                    if (not preview.get("factor_names")
+                            or not set(preview["factor_names"]) <= set(prior["factor_names"])
+                            or preview.get("cache_generation") != prior.get("cache_generation")
+                            or preview.get("task_id") == prior["task_id"]
+                            or preview.get("source_cache")):
+                        raise ValueError("legacy retry differs from source")
+                    await verify_retry(self.get_node_client(node_id), original, prior, preview, get_dispatch=self.get_task)
+                    if preview.get("zero_base") and preview.get("task_id"):
+                        validate_successor(preview, preview["zero_base"])
+                    if active_compute(binding["monthly_binding"], preview):
+                        reason = "legacy_retry_conflict"
+                except Exception as exc:
+                    reason = "legacy_retry_unverified:" + type(exc).__name__
+                if reason:
+                    candidate, = admission["candidates"]
+                    candidate.update(admitted=False, executable_verified=False)
+                    candidate["blockers"].append(dict(layer="executable_verified", code=reason))
+                    admission.update(selected_node_id=None, dataset_binding=None)
+            return admission
 
         admission = await preflight_task_candidates(data["task_type"], data, get_node=self.get_node)
         if not admission["selected_node_id"]:
@@ -1105,7 +1146,7 @@ class DispatchService:
         task_type = data["task_type"]
         data = copy.deepcopy(data)
         binding = dispatch_binding(data)
-        admission = await self.plan_task(data)
+        admission = await self.plan_task(data, _for_submission=True)
         node_id = admission["selected_node_id"]
         if not node_id:
             raise AdmissionError("no_verified_execution_node", **admission)
