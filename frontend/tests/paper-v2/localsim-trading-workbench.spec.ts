@@ -27,6 +27,7 @@ const readiness=()=>({schema_version:"localsim_cutover_readiness_v1",ready:true,
 const replay={schema_version:"localsim_replay_job_v1",replay_job_id:"lsreplay_private",simulation_account_id:a,start_trade_date:"2026-01-05",end_trade_date:"2026-08-31",completed_trade_date:"2026-01-06",next_trade_date:"2026-01-07",status:"FAILED_TERMINAL",historical_source_id:"dataset_files.frozen_market.v1",failure_code:"PRIVATE_ERROR_CODE",failure_context:{message:"qe_private_package C:/private/model.json"},version:3,created_at:stamp,updated_at:stamp};
 async function json(route:Route,payload:unknown,status=200){await route.fulfill({status,contentType:"application/json",body:JSON.stringify(payload)});}
 async function mock(page:Page,state:State){
+  await page.route("**/api/ingestion/alerts/**",route=>json(route,{count:0,alerts:[]}));
   await page.route("**/api/v1/**",async route=>{
     const req=route.request(),url=new URL(req.url()),path=url.pathname.replace(/^\/api\/v1/,"");
     state.seen.push({method:req.method(),path,query:url.search,body:req.postData()?req.postDataJSON():null});
@@ -135,17 +136,18 @@ test("overview shows separate strategy assets and profit and preserves original 
   await expect(page.getByText("可比实时账户总资产",{exact:true})).toHaveCount(0);
   await expect(first.getByRole("group",{name:"今日盈亏",exact:true})).toContainText("尚无今日估值");
   await expect(page.locator("aside.sidebar")).toHaveCount(1);
-  await page.locator(".sidebar-group-title").filter({hasText:"策略包与模拟交易"}).click();
-  await expect(page.locator(".sidebar a[href='/simulation/localsim']")).toHaveCount(1);
-  expect((await page.locator("aside.sidebar").boundingBox())!.width).toBeCloseTo(260,0);
+  await expect(page.getByRole("button",{name:"策略包与模拟交易",exact:true})).toHaveAttribute("aria-pressed","true");
+  await expect(page.locator(".sidebar a[href='/simulation/localsim']")).toHaveAttribute("aria-current","page");
+  await expect(page.locator("aside.sidebar")).toHaveCSS("width","280px");
   await noOpaque(page);await page.screenshot({path:info.outputPath("overview-wide.png"),fullPage:true});
-  await page.setViewportSize({width:698,height:1000});
+  await page.setViewportSize({width:474,height:1000});
+  await expect(page.locator("aside.sidebar")).toHaveCSS("width","60px");
   const contentWidth=await page.locator(".app-main > div").first().evaluate(node=>node.getBoundingClientRect().width);
   expect(contentWidth).toBeCloseTo(390,0);
-  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(699);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(474);
   await page.screenshot({path:info.outputPath("overview-content-390.png"),fullPage:true});
   await page.setViewportSize({width:390,height:844});
-  expect((await page.locator("aside.sidebar").boundingBox())!.width).toBeCloseTo(260,0);
+  await expect(page.locator("aside.sidebar")).toHaveCSS("width","60px");
   expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(391);
   await page.screenshot({path:info.outputPath("overview-narrow.png"),fullPage:true});
   await page.setViewportSize({width:1440,height:1000});

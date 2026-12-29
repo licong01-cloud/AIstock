@@ -190,7 +190,7 @@ export default function TaskCreatePanel({
 
       {/* RDAgent 基本参数 */}
       {!isQE && (
-        <div style={{ display: "flex", gap: 12, marginBottom: 12, alignItems: "center" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 12, marginBottom: 12, alignItems: "center" }}>
           <div>
             <label style={{ fontSize: 11, color: "#6b7280" }}>循环数</label>
             <input
@@ -264,11 +264,11 @@ export default function TaskCreatePanel({
               onChange={e => setMultiProcN(parseInt(e.target.value) || 1)}
             />
           </div>
-          <div style={{ flex: "1 1 360px", minWidth: 280 }}>
+          <div style={{ flex: "1 1 360px", minWidth: 0 }}>
             <label style={{ fontSize: 11, color: "#6b7280", display: "block" }}>RD-Agent app_tpl</label>
             <div style={{ display: "flex", gap: 8 }}>
               <input
-                style={{ ...inputStyle, flex: 1 }}
+                style={{ ...inputStyle, flex: 1, minWidth: 0 }}
                 value={appTpl}
                 onChange={e => setAppTpl(e.target.value)}
                 placeholder="../app_tpl/all/v4/rdagent"
@@ -288,7 +288,7 @@ export default function TaskCreatePanel({
               V25 requires the target node to have app_tpl/all/v25 deployed.
             </div>
           </div>
-          <div style={{ flex: "1 1 100%", minWidth: 280 }}>
+          <div style={{ flex: "1 1 100%", minWidth: 0 }}>
             <label style={{ fontSize: 11, color: "#6b7280", display: "block" }}>
               Custom Env JSON
             </label>

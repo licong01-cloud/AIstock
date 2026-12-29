@@ -103,11 +103,11 @@ export default function TaskHistoryTable({
       background: "#fff", borderRadius: 12, padding: 20,
       border: "1px solid #e5e7eb",
     }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
         <h3 style={{ fontSize: 15, fontWeight: 600, margin: 0, color: "#1f2937" }}>
           历史任务 ({filteredTasks.length})
         </h3>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
           <select style={selectStyle} value={filterType} onChange={e => setFilterType(e.target.value)}>
             <option value="">全部类型</option>
             {Object.entries(TYPE_SHORT).map(([k, v]) => (

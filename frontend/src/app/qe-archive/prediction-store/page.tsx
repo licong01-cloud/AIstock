@@ -412,7 +412,7 @@ export default function PredictionStorePage() {
 
       <SectionCard title="Run / pred 浏览与下载" eyebrow="prediction_store_get_pointer / prediction_store_pull_pred">
         <div className="pv2-row-actions" style={{ marginBottom: 12 }}>
-          <label className="pv2-field" style={{ minWidth: 360 }}>
+          <label style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 5, width: "min(360px, 100%)" }}>
             <span>选择 Run</span>
             <select className="pv2-select" value={selectedRunId} onChange={(event) => setSelectedRunId(event.target.value)} aria-label="select prediction store run">
               <option value="">选择带指针的 run</option>

@@ -1034,8 +1034,8 @@ function ComposePageContent() {
     }}>
       {/* 顶部标题区 */}
       <div style={{ marginBottom: "24px" }}>
-        <h1 style={{ margin: 0, fontSize: "24px", fontWeight: 700, color: "#ffffff", textShadow: "0 1px 3px rgba(0,0,0,0.15)" }}>{isEditPendingExperiment ? "编辑待启动 QE 实验" : "QE实验设计"}</h1>
-        <p style={{ margin: "8px 0 0", fontSize: "14px", color: "rgba(255,255,255,0.75)" }}>{isEditPendingExperiment ? `正在编辑 ${editExperimentId}，保存后仍保持待启动，不会自动执行。` : "双轨驱动：支持AI智能生成配置与人工分步流程式选择，为您构建优质的因子组合与模型演进任务。"}</p>
+        <h1 style={{ margin: 0, fontSize: "24px", fontWeight: 700, color: "#182433" }}>{isEditPendingExperiment ? "编辑待启动 QE 实验" : "QE实验设计"}</h1>
+        <p style={{ margin: "8px 0 0", fontSize: "14px", color: "#475569" }}>{isEditPendingExperiment ? `正在编辑 ${editExperimentId}，保存后仍保持待启动，不会自动执行。` : "双轨驱动：支持AI智能生成配置与人工分步流程式选择，为您构建优质的因子组合与模型演进任务。"}</p>
         {editLoadError && (
           <div style={{ marginTop: 12, padding: "10px 12px", borderRadius: 8, background: "#fee2e2", color: "#991b1b", fontSize: 13, fontWeight: 600 }}>
             加载待启动实验失败：{editLoadError}

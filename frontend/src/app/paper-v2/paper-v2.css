@@ -120,6 +120,7 @@
   margin-bottom: 18px;
 }
 .pv2-hero-top { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start; }
+.pv2-hero-top > * { max-width: 100%; overflow-wrap: anywhere; }
 .pv2-hero h1 { margin: 6px 0 8px; font-size: 26px; line-height: 1.15; letter-spacing: -0.02em; font-weight: 700; }
 .pv2-hero p { margin: 0; color: var(--pv2-palette-muted); max-width: 820px; font-size: 13px; }
 .pv2-kicker, .pv2-eyebrow {
@@ -184,12 +185,12 @@
   box-shadow: var(--pv2-palette-shadow-sm);
 }
 .pv2-card { padding: 20px; margin-bottom: 16px; }
-.pv2-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
+.pv2-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
 .pv2-card h2 { margin: 4px 0 0; font-size: 16px; letter-spacing: -0.01em; font-weight: 650; }
 .pv2-card-action { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 
 /* ---------- Metric 卡: 左侧 3px 语义色条, 无色斑 ---------- */
-.pv2-metric { padding: 16px 18px; position: relative; }
+.pv2-metric { padding: 16px 18px; position: relative; overflow-wrap: anywhere; }
 .pv2-metric::after {
   content: "";
   position: absolute;
@@ -341,7 +342,7 @@
 .pv2-readable-row:first-child { border-top: 0; }
 .pv2-readable-key { padding: 10px 12px; background: var(--pv2-palette-panel-subtle); color: var(--pv2-palette-muted); font-size: 12px; font-weight: 600; }
 .pv2-readable-value { padding: 10px 12px; min-width: 0; overflow-wrap: anywhere; }
-.pv2-readable-list { display: grid; gap: 8px; }
+.pv2-readable-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .pv2-readable-item { border: 1px solid var(--pv2-palette-line); border-radius: 10px; background: var(--pv2-palette-panel); padding: 8px 10px; }
 .pv2-readable-item summary { cursor: pointer; color: var(--pv2-accent-ink); font-weight: 600; }
 
@@ -808,7 +809,7 @@
 
 /* ---------- 响应式 ---------- */
 @media (max-width: 1100px) {
-  .pv2-grid-2, .pv2-grid-3, .pv2-grid-4, .pv2-grid-main, .pv2-form-grid, .pv2-phase-nav { grid-template-columns: 1fr; }
+  .pv2-grid-2, .pv2-grid-3, .pv2-grid-4, .pv2-grid-main, .pv2-form-grid, .pv2-phase-nav { grid-template-columns: minmax(0, 1fr); }
   .pv2-hero-top { flex-direction: column; }
   .ra-two-column { grid-template-columns: 1fr; }
   .ra-chat-shell { grid-template-columns: 1fr; }
@@ -820,20 +821,17 @@
 }
 
 @media (max-width: 900px) {
-  body:has(.pv2-shell-advisory) .app-shell { display: block; }
-  body:has(.pv2-shell-advisory) .sidebar {
-    width: 100%;
-    max-height: 280px;
-    padding: 14px 16px;
-  }
-  body:has(.pv2-shell-advisory) .sidebar-nav { overflow-y: auto; }
   body:has(.pv2-shell-advisory) .app-main { min-width: 0; padding: 12px; }
   .pv2-shell-advisory { width: 100%; min-width: 0; margin: 0; padding: 0; overflow-x: hidden; }
 }
 
+@media (max-width: 767px) {
+  .pv2-shell:not(.pv2-shell-advisory) { margin: -12px; padding: 12px; }
+}
+
 @media (max-width: 600px) {
   .pv2-shell-advisory .pv2-hero { padding: 16px; }
-  .pv2-shell-advisory .pv2-card { padding: 14px; }
+  .pv2-shell .pv2-card { padding: 14px; }
   .pv2-shell-advisory .pv2-card-head { align-items: stretch; flex-direction: column; }
   .pv2-shell-advisory .pv2-row-actions { justify-content: flex-start; }
   .ahr-view-switch { display: grid; width: 100%; }
