@@ -24,6 +24,7 @@ import schedule
 
 from ...db.pg_pool import get_conn
 from ...ingestion.tdx_scheduler import _build_frequency_job, _FutureTracker
+from ...infra import g12_recovery as recovery
 from ..dispatch_service import DispatchService
 from .factor_eligibility_service import FactorEligibilityService
 
@@ -208,15 +209,21 @@ class CorrelationScheduler:
             "counters": self._build_counters("queued", 0),
             "progress": 0,
         }
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """INSERT INTO market.ingestion_jobs
-                       (job_id, job_type, status, created_at, summary)
-                       VALUES (%s, %s, 'queued', NOW(), %s)""",
-                    (str(job_id), job_type, json.dumps(summary_payload, ensure_ascii=False, default=str)),
-                )
-            conn.commit()
+
+        def insert_job(cur, task_id):
+            summary = dict(summary_payload, dispatch_task_id=task_id) if task_id else summary_payload
+            cur.execute(
+                """INSERT INTO market.ingestion_jobs
+                   (job_id, job_type, status, created_at, summary)
+                   VALUES (%s, %s, 'queued', NOW(), %s)""",
+                (str(job_id), job_type, json.dumps(summary, ensure_ascii=False, default=str)),
+            )
+
+        if not recovery.target(node_id):
+            with get_conn() as conn:
+                with conn.cursor() as cur:
+                    insert_job(cur, None)
+                conn.commit()
 
         if not factor_names:
             msg = f"调度 {schedule_id}: 无可计算的因子"
@@ -241,8 +248,13 @@ class CorrelationScheduler:
                 "node_id": node_id,
                 "payload": payload,
                 "dataset_binding": bound["monthly_binding"]["dataset_binding"],
+                **({"_insert_metrics_job": insert_job} if recovery.target(node_id) else {}),
             }))
+        except recovery.Held as exc:
+            return dict(ok=False, status="RECOVERY_HELD", job_id=str(job_id), **exc.detail)
         except Exception as exc:
+            if recovery.target(node_id):
+                recovery.hold("CORRELATION_SUBMISSION_UNKNOWN")
             logger.error("提交相关性 dispatch 任务失败: %s", exc, exc_info=True)
             self._update_job_status(str(job_id), "failed", {
                 "error": str(exc),
@@ -254,6 +266,9 @@ class CorrelationScheduler:
                 self._update_schedule_status(schedule_id, last_status="failed")
             raise
 
+        recovery.require(node_id)
+        if recovery.target(node_id) and not created.get("remote_task_id"):
+            recovery.hold("MISSING_REMOTE_ID")
         dispatch_task_id = str(created["task_id"])
         initial_status = str(created.get("status") or "queued")
         local_status = self._map_dispatch_status(initial_status)
@@ -267,7 +282,7 @@ class CorrelationScheduler:
             "eligible_factor_count": factor_count,
             "message": created.get("log_tail"),
         }
-        self._update_job_status(str(job_id), local_status, initial_summary)
+        self._mirror(str(job_id), local_status, initial_summary, created)
 
         if local_status in {"failed", "canceled"}:
             if schedule_id:
@@ -307,6 +322,7 @@ class CorrelationScheduler:
         """Consume process-local dispatch observations and mirror real changes."""
         generation = 0
         last_fingerprint = initial_fingerprint
+        task = None
         try:
             while not self._stop_event.is_set():
                 wait_observation = getattr(self._dispatch_service, "wait_for_task_observation", None)
@@ -321,7 +337,12 @@ class CorrelationScheduler:
                 if not task:
                     raise RuntimeError(f"dispatch task 不存在: {dispatch_task_id}")
 
-                dispatch_status = str(task.get("status") or "queued")
+                if (task.get("task_id") != dispatch_task_id or not task.get("node_id")
+                        or not task.get("remote_task_id") or not task.get("status")):
+                    logger.warning("G12 UNKNOWN incomplete factor observation dispatch=%s", dispatch_task_id)
+                    return
+                recovery.require(task["node_id"])
+                dispatch_status = str(task["status"])
                 progress = self._coerce_progress(task.get("progress_pct"))
                 local_status = self._map_dispatch_status(dispatch_status)
 
@@ -338,7 +359,7 @@ class CorrelationScheduler:
                     }
                     fingerprint = self._dispatch_summary_fingerprint(local_status, summary)
                     if fingerprint != last_fingerprint:
-                        self._update_job_status(job_id, local_status, summary)
+                        self._mirror(job_id, local_status, summary, task)
                         last_fingerprint = fingerprint
                     if not callable(wait_observation):
                         self._stop_event.wait(60.0)
@@ -346,23 +367,34 @@ class CorrelationScheduler:
 
                 result_bundle = asyncio.run(self._dispatch_service.get_task_results(dispatch_task_id))
                 latest_result = result_bundle.get("latest_result") or {}
+                if recovery.target(task["node_id"]):
+                    recovery.require(task["node_id"])
+                    if (type(latest_result.get("success")) is not bool
+                            or str(latest_result.get("task_id")) != str(task["remote_task_id"])):
+                        recovery.hold("RESULT_EVIDENCE_UNKNOWN")
                 if dispatch_status == "success" and latest_result.get("success") is False:
                     local_status = "failed"
                 final_summary = self._build_terminal_summary(task, latest_result, factor_count, local_status)
-                self._update_job_status(job_id, local_status, final_summary)
-                if schedule_id:
-                    self._update_schedule_status(schedule_id, last_status=local_status)
+                with recovery.ledger.fence(task["node_id"]):
+                    self._mirror(job_id, local_status, final_summary, task)
+                    if schedule_id:
+                        self._update_schedule_status(schedule_id, last_status=local_status)
                 return
         except Exception as exc:
-            logger.error("监控相关性 dispatch 任务失败 job=%s dispatch=%s: %s", job_id, dispatch_task_id, exc, exc_info=True)
-            self._update_job_status(job_id, "failed", {
-                "dispatch_task_id": dispatch_task_id,
-                "error": str(exc),
-                "counters": self._build_counters("failed", 0),
-                "progress": 0,
-            })
-            if schedule_id:
-                self._update_schedule_status(schedule_id, last_status="failed")
+            logger.error("G12 UNKNOWN correlation observation job=%s dispatch=%s error=%s",
+                         job_id, dispatch_task_id, type(exc).__name__, exc_info=True)
+            if task and recovery.target(task.get("node_id")) and not isinstance(exc, recovery.Held):
+                recovery.ledger.observe(reason="CORRELATION_OBSERVATION_UNKNOWN")
+
+    def _mirror(self, job_id, status, summary, task):
+        if not recovery.target(task.get("node_id")):
+            return self._update_job_status(job_id, status, summary)
+        from .factor_metrics_scheduler import FactorMetricsScheduler
+
+        if not task.get("updated_at"):
+            raise recovery.Held("MISSING_ROW_VERSION")
+        with recovery.ledger.fence(task["node_id"]):
+            return FactorMetricsScheduler._update_job_status(job_id, status, summary, observed=task)
 
     @staticmethod
     def _dispatch_summary_fingerprint(status: str, summary: Dict[str, Any]) -> str:

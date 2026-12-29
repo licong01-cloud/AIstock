@@ -6,6 +6,7 @@ custom-evo GPU phase lease.  It never creates schema at runtime.
 
 from __future__ import annotations
 
+from backend.infra import g12_recovery as g12
 import hashlib
 import json
 import secrets
@@ -282,7 +283,7 @@ class QEResourcePhaseService:
         source_run_key = f"{task_id}_L{int(loop_index)}"
         session_id = f"qers_{uuid.uuid4().hex}"
         token = secrets.token_urlsafe(32)
-        with self._connection(transactional=True) as conn:
+        with g12.ledger.fence(node_id), self._connection(transactional=True) as conn:
             with conn.cursor() as cur:
                 if reserve_gpu_phase:
                     if not phase_pipeline_enabled:
@@ -409,10 +410,12 @@ class QEResourcePhaseService:
         normalized = "cancelled" if status in {"cancelled", "canceled"} else status
         if normalized not in TERMINAL_PHASES:
             raise ValueError(f"invalid terminal resource session status: {status}")
-        with self._connection(transactional=True) as conn:
+        held = g12.blocked(g12.NODE)
+        predicate = "AND node_id <> 'wsl2-5080'" if held else ""
+        with g12.ledger.fence(None if held else g12.NODE), self._connection(transactional=True) as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     UPDATE qe_archive.run_resource_session
                     SET status = CASE
                             WHEN status IN ('completed', 'failed', 'cancelled') THEN status
@@ -428,7 +431,7 @@ class QEResourcePhaseService:
                         END,
                         completed_at = COALESCE(completed_at, NOW()),
                         updated_at = NOW()
-                    WHERE session_id = %s
+                    WHERE session_id = %s {predicate}
                       AND (
                           status NOT IN ('completed', 'failed', 'cancelled')
                           OR current_phase NOT IN ('completed', 'failed', 'cancelled')
@@ -510,10 +513,12 @@ class QEResourcePhaseService:
         """Converge session state from durable loop terminal state after callbacks/restarts."""
 
         self.ensure_schema_ready()
-        with self._connection(transactional=True) as conn:
+        held = g12.blocked(g12.NODE)
+        predicate = "AND s.node_id <> 'wsl2-5080'" if held else ""
+        with g12.ledger.fence(None if held else g12.NODE), self._connection(transactional=True) as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     UPDATE qe_archive.run_resource_session s
                     SET status = CASE
                             WHEN l.status IN ('cancelled', 'canceled') THEN 'cancelled'
@@ -535,6 +540,7 @@ class QEResourcePhaseService:
                     WHERE s.task_id = l.task_id
                       AND s.loop_index = l.loop_index
                       AND s.status IN ('reserved', 'running')
+                      {predicate}
                       AND s.source_run_key NOT LIKE 'qelt:%'
                       AND l.status IN (
                           'completed', 'failed', 'cancelled', 'canceled',

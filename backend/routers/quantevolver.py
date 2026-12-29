@@ -32,6 +32,7 @@ Phase 2 API（Agent + 配置）：
 """
 from __future__ import annotations
 
+from backend.infra import g12_recovery as g12
 import asyncio
 import json
 import logging
@@ -6213,6 +6214,8 @@ async def _poll_multi_alpha_nodes(experiment_id: str, qe_task_id: str) -> str:
             )
             running_assignments = [(r[0], r[1]) for r in cur.fetchall()]
 
+    for assigned_node, _ in running_assignments:
+        g12.require(assigned_node)
     if not group_status_counts:
         raise RuntimeError(
             f"Multi-alpha experiment {experiment_id} has no group records"
@@ -6233,6 +6236,7 @@ async def _poll_multi_alpha_nodes(experiment_id: str, qe_task_id: str) -> str:
             client = QEWorkspaceClient.for_node(n_id)
             async with client:
                 live = await client.get_loop_status(qe_task_id, node_loop_id)
+                g12.require(n_id)
                 st = live.get("status")
                 if not st:
                     raise RuntimeError(f"节点 {n_id} 返回空状态: {live}")
@@ -6874,10 +6878,6 @@ async def _run_multi_alpha_experiment(
         raise HTTPException(status_code=500, detail="MultiAlphaEngine 执行失败")
     from ..services.quantevolver.qe_run_registry import QERunRegistry
 
-    QERunRegistry(connection_factory=get_conn).mark_dispatched(
-        experiment_id=experiment_id
-    )
-
     all_experiment_files = engine_result.get("experiment_files", {})
     group_configs = engine_result.get("group_configs", [])
     execution_mode = engine_result.get("execution_mode", "serial")
@@ -6890,6 +6890,9 @@ async def _run_multi_alpha_experiment(
         n_id = gc.get("node_id") or node_id or "wsl2-5080"
         node_groups.setdefault(n_id, []).append(gc)
 
+    for assigned_node in node_groups:
+        g12.require(assigned_node)
+    QERunRegistry(connection_factory=get_conn).mark_dispatched(experiment_id=experiment_id)
     is_distributed = len(node_groups) > 1
 
     # 查询各节点 callback_url。compute_nodes.callback_url 可能只是 base URL，
@@ -7638,9 +7641,11 @@ async def reconcile_experiment_run_status(experiment_id: str):
                 node_id = None
                 if isinstance(custom_params, dict):
                     node_id = custom_params.get("execution_node_id") or custom_params.get("node_id")
+                g12.require(node_id or g12.NODE)
                 client_cm = QEWorkspaceClient.for_node(node_id) if node_id else QEWorkspaceClient()
                 async with client_cm as client:
                     live_status = await client.get_loop_status(record["qe_task_id"], record["qe_loop_id"])
+                    g12.require(node_id or g12.NODE)
                     rd_status = live_status.get("status")
                     if not rd_status:
                         raise RuntimeError(f"节点返回空状态: {live_status}")
@@ -7649,10 +7654,16 @@ async def reconcile_experiment_run_status(experiment_id: str):
                     if rd_status == "completed":
                         try:
                             metrics = await client.get_loop_metrics(record["qe_task_id"], record["qe_loop_id"])
+                            g12.require(node_id or g12.NODE)
+                            if g12.target(node_id or g12.NODE) and not metrics:
+                                g12.hold("EMPTY_METRICS")
                             _update_experiment_with_metrics(experiment_id, metrics)
                             result["status"] = "completed"
                             result["result_metrics"] = {k: v for k, v in metrics.items() if k != "_raw_json"}
                         except Exception as me:
+                            g12.require(node_id or g12.NODE)
+                            if g12.target(node_id or g12.NODE) and isinstance(me, (TimeoutError, ConnectionError, httpx.TransportError)):
+                                g12.hold("METRICS_UNAVAILABLE")
                             logger.error(f"Auto-sync metrics failed for {experiment_id}: {me}", exc_info=True)
                             error_msg = f"Auto-sync metrics failed: {me}"
                             _mark_experiment_collection_failure(experiment_id, error_msg)

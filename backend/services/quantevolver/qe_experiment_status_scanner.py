@@ -8,6 +8,7 @@ state converge to RD-Agent/workspace state even when no page is open.
 
 from __future__ import annotations
 
+from backend.infra import g12_recovery as g12
 import asyncio
 import json
 import logging
@@ -52,7 +53,12 @@ class QEExperimentStatusScanner:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT e.experiment_id, e.qe_task_id, e.qe_loop_id, e.alpha_mode,
+                    SELECT e.experiment_id, e.qe_task_id, e.qe_loop_id,
+                           COALESCE(e.custom_params->>'execution_node_id', e.custom_params->>'node_id') AS node_id,
+                           ARRAY(SELECT DISTINCT a.assigned_node_id FROM qe_multi_alpha_groups a
+                                 WHERE a.parent_experiment_id = e.experiment_id
+                                   AND a.assigned_node_id IS NOT NULL) AS assigned_nodes,
+                           e.alpha_mode,
                            EXISTS (
                                SELECT 1
                                FROM qe_multi_alpha_groups g
@@ -76,7 +82,12 @@ class QEExperimentStatusScanner:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT e.experiment_id, e.qe_task_id, e.qe_loop_id, e.alpha_mode
+                    SELECT e.experiment_id, e.qe_task_id, e.qe_loop_id,
+                           COALESCE(e.custom_params->>'execution_node_id', e.custom_params->>'node_id') AS node_id,
+                           ARRAY(SELECT DISTINCT a.assigned_node_id FROM qe_multi_alpha_groups a
+                                 WHERE a.parent_experiment_id = e.experiment_id
+                                   AND a.assigned_node_id IS NOT NULL) AS assigned_nodes,
+                           e.alpha_mode
                     FROM qe_experiments e
                     WHERE e.status = 'pending'
                       AND e.qe_task_id IS NOT NULL
@@ -128,6 +139,10 @@ class QEExperimentStatusScanner:
         )
 
         for row in pending_rows:
+            nodes = row.get("assigned_nodes") or [row.get("node_id") or g12.NODE]
+            if any(g12.blocked(node) for node in nodes):
+                stats["recovery_held"] = stats.get("recovery_held", 0) + 1
+                continue
             experiment_id = row["experiment_id"]
             alpha_mode = row.get("alpha_mode") or "single"
             stats["pending_checked"] += 1
@@ -157,6 +172,10 @@ class QEExperimentStatusScanner:
                 await asyncio.sleep(0)
 
         for row in rows:
+            nodes = row.get("assigned_nodes") or [row.get("node_id") or g12.NODE]
+            if any(g12.blocked(node) for node in nodes):
+                stats["recovery_held"] = stats.get("recovery_held", 0) + 1
+                continue
             experiment_id = row["experiment_id"]
             alpha_mode = row.get("alpha_mode") or "single"
             try:

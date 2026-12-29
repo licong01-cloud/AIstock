@@ -7,15 +7,17 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 from typing import Any, Dict, List, Optional
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from ..infra import g12_recovery as recovery
 from ..services.dispatch_service import DispatchService
 from ..infra.compute_node_client import ComputeNodeClient
 
@@ -24,6 +26,34 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/dispatch", tags=["dispatch"])
 
 _svc = DispatchService()
+
+
+def _local_peer(request: Request):
+    if (not request.client or request.headers.get("origin") or request.headers.get("forwarded")
+            or request.headers.get("x-forwarded-for")):
+        raise HTTPException(403, "local channel required")
+    try:
+        if ipaddress.ip_address(request.client.host).is_loopback:
+            return
+    except ValueError:
+        pass
+    raise HTTPException(403, "local channel required")
+
+
+@router.post("/recovery/events", dependencies=[Depends(_local_peer)])
+def receive_recovery_event(event: recovery.Event):
+    try:
+        return recovery.ledger.receive(event)
+    except recovery.Held as exc:
+        raise HTTPException(409, exc.detail) from exc
+
+
+@router.get("/recovery/events", dependencies=[Depends(_local_peer)])
+def recovery_events(after: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
+    try:
+        return recovery.ledger.view(after, limit)
+    except recovery.Held as exc:
+        raise HTTPException(409, exc.detail) from exc
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━
@@ -189,6 +219,7 @@ async def proxy_to_node(node_id: str, path: str, request: Request):
             raise HTTPException(400, f"请求体解析失败: {e}")
 
     try:
+        await client.require_admission(node_id)
         resp = await client.proxy_request(
             request.method,
             path,
@@ -222,6 +253,8 @@ async def list_tasks(
 async def create_task(req: TaskCreateRequest):
     try:
         return await _svc.create_and_submit_task(req.model_dump())
+    except recovery.Held as exc:
+        raise HTTPException(409, exc.detail) from exc
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception as e:

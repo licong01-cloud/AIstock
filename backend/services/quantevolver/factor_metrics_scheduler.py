@@ -26,6 +26,7 @@ import schedule
 
 from ...db.pg_pool import get_conn
 from ...ingestion.tdx_scheduler import _build_frequency_job, _FutureTracker
+from ...infra import g12_recovery as recovery
 from ..dispatch_service import DispatchService
 from .factor_universe_mask_service import OFFICIAL_FACTOR_UNIVERSE_KEY
 OFFICIAL_FACTOR_WINDOW_START = "2018-08-01"
@@ -252,9 +253,14 @@ class FactorMetricsScheduler:
                 "_insert_metrics_job": insert_job,
                 "all_duration": options.get("all_duration") or "72:00:00",
             }))
+        except recovery.Held as exc:
+            logger.warning("G12 factor submission held job=%s reason=%s", job_id, exc.reason)
+            return dict(ok=False, status="RECOVERY_HELD", job_id=str(job_id), **exc.detail)
         except ComputeConflict as exc:
             return dict(ok=False, **exc.conflict, pending=bound["factor_names"], **preview(bound["monthly_binding"]))
         except Exception as exc:
+            if recovery.target(node_id):
+                recovery.hold("FACTOR_SUBMISSION_UNKNOWN")
             logger.error("submit official factor full-compute dispatch task failed: %s", exc, exc_info=True)
             self._update_job_status(str(job_id), "failed", {
                 "error": str(exc),
@@ -266,6 +272,9 @@ class FactorMetricsScheduler:
                 self._update_schedule_status(schedule_id, last_status="failed")
             raise
 
+        recovery.require(node_id)
+        if recovery.target(node_id) and not created.get("remote_task_id"):
+            recovery.hold("MISSING_REMOTE_ID")
         dispatch_task_id = str(created["task_id"])
         initial_status = str(created.get("status") or "queued")
         local_status = self._map_dispatch_status(initial_status)
@@ -279,7 +288,7 @@ class FactorMetricsScheduler:
             "counters": self._build_counters(local_status, 0),
             "message": created.get("log_tail"),
         }
-        self._update_job_status(str(job_id), local_status, initial_summary)
+        self._mirror(str(job_id), local_status, initial_summary, created)
 
         if local_status in {"failed", "canceled"}:
             if schedule_id:
@@ -299,7 +308,8 @@ class FactorMetricsScheduler:
         future.add_done_callback(lambda _: self._tracker.remove(key))
 
         if schedule_id:
-            self._update_schedule_status(schedule_id, last_status=local_status)
+            with recovery.ledger.fence(node_id):
+                self._update_schedule_status(schedule_id, last_status=local_status)
 
         logger.info(
             "提交因子指标计算: job=%s, dispatch=%s, dataset=%s, node=%s",
@@ -378,6 +388,7 @@ class FactorMetricsScheduler:
         """Consume process-local dispatch observations and mirror real changes."""
         generation = 0
         last_fingerprint = initial_fingerprint
+        task = None
         try:
             while not self._stop_event.is_set():
                 wait_observation = getattr(self._dispatch_service, "wait_for_task_observation", None)
@@ -392,7 +403,12 @@ class FactorMetricsScheduler:
                 if not task:
                     raise RuntimeError(f"dispatch task 不存在: {dispatch_task_id}")
 
-                dispatch_status = str(task.get("status") or "queued")
+                if (task.get("task_id") != dispatch_task_id or not task.get("node_id")
+                        or not task.get("remote_task_id") or not task.get("status")):
+                    logger.warning("G12 UNKNOWN incomplete factor observation dispatch=%s", dispatch_task_id)
+                    return
+                recovery.require(task["node_id"])
+                dispatch_status = str(task["status"])
                 progress = self._coerce_progress(task.get("progress_pct"))
                 local_status = self._map_dispatch_status(dispatch_status)
 
@@ -408,7 +424,7 @@ class FactorMetricsScheduler:
                     }
                     fingerprint = self._dispatch_summary_fingerprint(local_status, summary)
                     if fingerprint != last_fingerprint:
-                        self._update_job_status(job_id, local_status, summary)
+                        self._mirror(job_id, local_status, summary, task)
                         last_fingerprint = fingerprint
                     if not callable(wait_observation):
                         self._stop_event.wait(60.0)
@@ -416,25 +432,35 @@ class FactorMetricsScheduler:
 
                 result_bundle = asyncio.run(self._dispatch_service.get_task_results(dispatch_task_id))
                 latest_result = result_bundle.get("latest_result") or {}
+                if recovery.target(task["node_id"]):
+                    recovery.require(task["node_id"])
+                    if (not latest_result or type(latest_result.get("success")) is not bool
+                            or str(latest_result.get("task_id")) != str(task["remote_task_id"])
+                            or latest_result.get("worker_task_id") not in (None, job_id)):
+                        recovery.hold("RESULT_EVIDENCE_UNKNOWN")
                 if dispatch_status == "success" and latest_result.get("success") is False:
                     local_status = "failed"
                 final_summary = self._build_terminal_summary(task, latest_result, local_status)
-                self._update_job_status(job_id, local_status, final_summary)
-                if schedule_id:
-                    self._update_schedule_status(schedule_id, last_status=local_status)
-                if one_shot and schedule_id:
-                    self._disable_schedule(schedule_id)
+                with recovery.ledger.fence(task["node_id"]):
+                    self._mirror(job_id, local_status, final_summary, task)
+                    if schedule_id:
+                        self._update_schedule_status(schedule_id, last_status=local_status)
+                    if one_shot and schedule_id:
+                        self._disable_schedule(schedule_id)
                 return
         except Exception as exc:
-            logger.error("监控因子指标 dispatch 任务失败 job=%s dispatch=%s: %s", job_id, dispatch_task_id, exc, exc_info=True)
-            self._update_job_status(job_id, "failed", {
-                "dispatch_task_id": dispatch_task_id,
-                "error": str(exc),
-                "counters": self._build_counters("failed", 0),
-                "progress": 0,
-            })
-            if schedule_id:
-                self._update_schedule_status(schedule_id, last_status="failed")
+            logger.error("G12 UNKNOWN factor observation job=%s dispatch=%s error=%s",
+                         job_id, dispatch_task_id, type(exc).__name__, exc_info=True)
+            if task and recovery.target(task.get("node_id")) and not isinstance(exc, recovery.Held):
+                recovery.ledger.observe(reason="FACTOR_OBSERVATION_UNKNOWN")
+
+    def _mirror(self, job_id, status, summary, task):
+        if not recovery.target(task.get("node_id")):
+            return self._update_job_status(job_id, status, summary)
+        if not task.get("updated_at"):
+            raise recovery.Held("MISSING_ROW_VERSION")
+        with recovery.ledger.fence(task["node_id"]):
+            self._update_job_status(job_id, status, summary, observed=task)
 
     @staticmethod
     def _dispatch_summary_fingerprint(status: str, summary: Dict[str, Any]) -> str:
@@ -546,7 +572,7 @@ class FactorMetricsScheduler:
     # ── 辅助方法 ──
 
     @staticmethod
-    def _update_job_status(job_id: str, status: str, summary: Optional[dict] = None) -> None:
+    def _update_job_status(job_id: str, status: str, summary: Optional[dict] = None, *, observed=None) -> None:
         sets = ["status = %s"]
         vals: list = [status]
         if status == "running":
@@ -557,15 +583,35 @@ class FactorMetricsScheduler:
             sets.append("summary = COALESCE(summary, '{}'::jsonb) || %s::jsonb")
             vals.append(json.dumps(summary, ensure_ascii=False, default=str))
         vals.append(job_id)
+        predicate = ""
+        if observed:
+            predicate = """
+                AND status IN ('queued','running','pending')
+                AND summary->>'dispatch_task_id' = %s
+                AND summary->>'node_id' = %s
+                AND EXISTS (SELECT 1 FROM infra.dispatch_tasks d
+                            WHERE d.task_id = %s AND d.node_id = %s AND d.remote_task_id = %s
+                              AND d.status = %s AND d.updated_at = %s
+                              AND CASE d.task_type
+                                    WHEN 'correlation_compute' THEN d.config #>> '{payload,job_id}'
+                                    WHEN 'official_factor_full_compute' THEN d.config #>> '{payload,task_id}'
+                                  END = %s FOR SHARE)
+            """
+            vals.extend([str(observed["task_id"]), observed["node_id"], observed["task_id"], observed["node_id"],
+                         observed["remote_task_id"], observed["status"], observed["updated_at"], str(job_id)])
         try:
             with get_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        f"UPDATE market.ingestion_jobs SET {', '.join(sets)} WHERE job_id = %s",
+                        f"UPDATE market.ingestion_jobs SET {', '.join(sets)} WHERE job_id = %s{predicate}",
                         tuple(vals),
                     )
+                    if observed and cur.rowcount != 1:
+                        raise recovery.Held("STALE_FACTOR_OBSERVATION")
                 conn.commit()
         except Exception as exc:
+            if observed:
+                raise
             logger.error(f"更新 job 状态失败 job={job_id} status={status}: {exc} — job 将卡在旧状态")
 
     def _update_schedule_status(

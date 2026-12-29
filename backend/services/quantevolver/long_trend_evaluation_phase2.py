@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from backend.infra import g12_recovery as g12
 import asyncio
 import hashlib
 import json
@@ -300,6 +301,7 @@ class QELongTrendPhase2Service:
         expected_recorder_ref: Mapping[str, Any] | None,
     ) -> PreparedLongTrendEvaluation:
         loop_id = f"Loop{int(loop_index)}"
+        g12.require(node_id)
         identity_incomplete_before_node = _known_dataset_identity_incomplete(resolved_request)
         environment = None
         bundle: QELongTrendEvaluatorBundle | None = None
@@ -605,6 +607,7 @@ class QELongTrendPhase2Service:
         if not prepared.ready_for_node or prepared.request_payload is None:
             return None
         row = dict(_claimed_row or prepared.control_row)
+        g12.require(row.get("node_id"))
         if row["status"] in {"submitted", "running", "collecting", "succeeded", "partial", "failed", "cancelled"} and row.get("job_id"):
             inspection = await client.inspect_long_trend_evaluation(
                 task_id=task_id,
@@ -654,6 +657,9 @@ class QELongTrendPhase2Service:
                 request_payload=prepared.request_payload,
             )
         except QELongTrendWorkspaceError as exc:
+            if g12.target(row.get("node_id")) and exc.reason_code == "QELT_NODE_STATE_UNKNOWN":
+                g12.hold("LONG_TREND_UNCONFIRMED")
+            g12.require(row.get("node_id"))
             next_status = "remote_state_unknown" if exc.reason_code == "QELT_NODE_STATE_UNKNOWN" else "failed"
             delivery_status = (
                 {"worker": "remote_state_unknown", "cas": "awaiting_worker"}
@@ -678,7 +684,10 @@ class QELongTrendPhase2Service:
                     reason_code=exc.reason_code,
                 )
             raise
+        g12.require(row.get("node_id"))
         if receipt.request_sha != str(submitting["request_sha"]):
+            if g12.target(row.get("node_id")):
+                g12.hold("LONG_TREND_IDENTITY_CONFLICT")
             self.control_repository.transition(
                 lease,
                 expected_statuses=("submitting",),
@@ -738,6 +747,8 @@ class QELongTrendPhase2Service:
         _claimed_row: Mapping[str, Any] | None = None,
         _inspection: QELongTrendJobInspection | None = None,
     ) -> dict[str, Any]:
+        node_id = (_claimed_row or {}).get("node_id") or getattr(client, "node_id", None)
+        g12.require(node_id)
         inspection = _inspection
         if inspection is None:
             inspection = await self.inspect(
@@ -746,6 +757,7 @@ class QELongTrendPhase2Service:
                 loop_index=loop_index,
                 client=client,
             )
+        g12.require(node_id)
         if inspection.status not in {"succeeded", "partial", "failed", "cancelled"}:
             return {"status": "awaiting_worker", "evaluation_id": evaluation_id, "remote_status": inspection.status}
         claimed = (
@@ -775,7 +787,9 @@ class QELongTrendPhase2Service:
                     artifact_store=artifact_store,
                 ),
             )
+            g12.require(node_id)
         except Exception as exc:
+            g12.require(node_id)
             try:
                 self.control_repository.transition(
                     lease,
@@ -1011,6 +1025,7 @@ class QELongTrendPhase2Service:
         )
 
     async def reconcile(self, *, row: Mapping[str, Any], client: QEWorkspaceClient) -> dict[str, Any]:
+        g12.require(row.get("node_id"))
         evaluation_id = str(row["evaluation_id"])
         row = self.control_repository.bind_available_archive_run(evaluation_id)
         claimed = self.control_repository.claim(
@@ -1028,6 +1043,7 @@ class QELongTrendPhase2Service:
         inspection: QELongTrendJobInspection | None = None,
     ) -> dict[str, Any]:
         evaluation_id = str(row["evaluation_id"])
+        g12.require(row.get("node_id"))
         task_id = str(row["parent_task_id"])
         loop_index = int(row["parent_loop_index"])
         if not row.get("job_id") and row.get("status") in {"queued", "submitting", "remote_state_unknown"}:
@@ -1075,6 +1091,7 @@ class QELongTrendPhase2Service:
                 loop_index=loop_index,
                 client=client,
             )
+        g12.require(row.get("node_id"))
         if inspection.status in {"succeeded", "partial", "failed", "cancelled"}:
             return await self.collect_and_publish(
                 evaluation_id=evaluation_id,
@@ -1107,8 +1124,11 @@ class QELongTrendPhase2Service:
         results: list[dict[str, Any]] = []
         for row in self.control_repository.list_nonterminal(limit=limit):
             try:
+                g12.require(row.get("node_id"))
                 evaluation_id = str(row["evaluation_id"])
                 if not row.get("job_id"):
+                    if g12.target(row.get("node_id")) and row.get("status") in {"submitting", "remote_state_unknown"}:
+                        g12.hold("LONG_TREND_UNCONFIRMED")
                     bound = self.control_repository.bind_available_archive_run(evaluation_id)
                     if self._long_trend_prejob_observation_unchanged(bound):
                         results.append(
@@ -1147,6 +1167,7 @@ class QELongTrendPhase2Service:
                         loop_index=int(row["parent_loop_index"]),
                         client=client,
                     )
+                    g12.require(row.get("node_id"))
                     if self._long_trend_observation_unchanged(row, inspection):
                         results.append(
                             {
@@ -1179,7 +1200,13 @@ class QELongTrendPhase2Service:
                             inspection=inspection,
                         )
                     )
+            except g12.Held as exc:
+                results.append({"evaluation_id": row["evaluation_id"], "status": "UNKNOWN", **exc.detail})
             except QELongTrendWorkspaceError as exc:
+                if g12.target(row.get("node_id")) and exc.reason_code == "QELT_NODE_STATE_UNKNOWN":
+                    reason = g12.ledger.observe(reason="LONG_TREND_UNKNOWN")
+                    results.append({"evaluation_id": row["evaluation_id"], "status": "UNKNOWN", "reason": reason})
+                    continue
                 if self._long_trend_failure_unchanged(row, exc):
                     results.append(
                         {
@@ -1211,6 +1238,11 @@ class QELongTrendPhase2Service:
                 else:
                     results.append({"evaluation_id": row["evaluation_id"], "status": "remote_state_unknown", **recovery})
             except Exception as exc:
+                if g12.target(row.get("node_id")) and (isinstance(exc, (TimeoutError, ConnectionError))
+                                                       or g12.blocked(row["node_id"])):
+                    reason = g12.ledger.observe(reason="LONG_TREND_UNKNOWN")
+                    results.append({"evaluation_id": row["evaluation_id"], "status": "UNKNOWN", "reason": reason})
+                    continue
                 if self._long_trend_failure_unchanged(row, exc):
                     results.append(
                         {

@@ -7,12 +7,20 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from enum import StrEnum
+try:
+    from enum import StrEnum
+except ImportError:  # Python 3.10
+    from enum import Enum
+
+    class StrEnum(str, Enum):
+        __str__ = str.__str__
+
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from psycopg2.extras import RealDictCursor
 
 from backend.db.pg_pool import get_conn
+from backend.infra import g12_recovery as g12
 
 
 logger = logging.getLogger("aistock.qe_reconciliation")
@@ -882,10 +890,14 @@ class QEReconciliationCoordinator:
         resource_session_ids: Sequence[str] = (),
         loop_ids: Sequence[str] = (),
     ) -> QEReconciliationDue:
+        # Scanners also check individual rows, including mixed remote/local batches.
+        held = g12.blocked(g12.NODE)
+        available = "AND node_id <> 'wsl2-5080'" if held else ""
+        available_session = "AND s.node_id <> 'wsl2-5080'" if held else ""
         reservation_due = (
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1 FROM infra.qe_execution_reservation
-                WHERE status IN ('reserved', 'submitting', 'running', 'reconciling')
+                WHERE status IN ('reserved', 'submitting', 'running', 'reconciling') {available}
             )"""
             if self._scope_enabled(QEReconciliationScope.RESERVATION)
             else "FALSE"
@@ -912,21 +924,21 @@ class QEReconciliationCoordinator:
             else "FALSE"
         )
         long_trend_due = (
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1 FROM qe_archive.run_evaluation
                 WHERE status NOT IN ('succeeded', 'partial', 'failed', 'cancelled')
-                  AND (owner_id IS NULL OR lease_expires_at < clock_timestamp())
+                  AND (owner_id IS NULL OR lease_expires_at < clock_timestamp()) {available}
             )"""
             if self._scope_enabled(QEReconciliationScope.LONG_TREND)
             else "FALSE"
         )
         resource_due = (
-            """EXISTS (
+            f"""EXISTS (
                 SELECT 1
                 FROM qe_archive.run_resource_session s
                 JOIN qe_evolution_loops l
                   ON l.task_id = s.task_id AND l.loop_index = s.loop_index
-                WHERE s.status IN ('reserved', 'running')
+                WHERE s.status IN ('reserved', 'running') {available_session}
                   AND s.source_run_key NOT LIKE 'qelt:%%'
                   AND l.status IN (
                       'completed', 'failed', 'cancelled', 'canceled',
@@ -951,6 +963,7 @@ class QEReconciliationCoordinator:
                                 s.session_id,
                                 jsonb_build_object(
                                     'session_id', s.session_id,
+                                    'node_id', s.node_id,
                                     'current_phase', s.current_phase,
                                     'session_status', s.status,
                                     'gpu_phase_released_at', s.gpu_phase_released_at,

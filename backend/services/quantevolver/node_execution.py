@@ -5,6 +5,7 @@ silently fall back to the local RD-Agent API when a selected node is unavailable
 """
 from __future__ import annotations
 
+from backend.infra import g12_recovery as g12
 import os
 import posixpath
 from typing import Any, Iterable
@@ -166,6 +167,8 @@ async def preflight_qe_node(node_id: str) -> dict[str, Any]:
 
     status = str(node.get("status") or "").lower()
     if status == "offline":
+        if g12.target(node_id, node.get("api_base_url")):
+            g12.ledger.observe(reason="NODE_OFFLINE")
         raise QENodePreflightError(
             "QE_NODE_OFFLINE",
             f"Node {node_id} is offline and cannot accept QE tasks.",
@@ -180,9 +183,20 @@ async def preflight_qe_node(node_id: str) -> dict[str, Any]:
         )
 
     try:
+        if g12.target(node_id, node["api_base_url"]):
+            from backend.infra.compute_node_client import ComputeNodeClient
+
+            await ComputeNodeClient(node["api_base_url"]).require_admission(node_id)
         async with QEWorkspaceClient.for_node(node_id) as client:
             workspace_config = await client.get_workspace_config()
+            if g12.target(node_id, node["api_base_url"]) and not workspace_config:
+                g12.hold("EMPTY_WORKSPACE")
+            g12.require(node_id, node["api_base_url"])
+    except g12.Held as exc:
+        raise QENodePreflightError("RECOVERY_HELD", str(exc), exc.detail) from exc
     except Exception as exc:
+        if g12.target(node_id, node["api_base_url"]):
+            g12.ledger.observe(reason="WORKSPACE_UNAVAILABLE")
         raise QENodePreflightError(
             "QE_NODE_API_UNREACHABLE",
             f"Node {node_id} QE workspace API is unreachable; refusing to submit.",
