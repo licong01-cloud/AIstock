@@ -4608,7 +4608,7 @@ def factor_cache_retry_failed(task_id: str, req: FactorCacheRetryFailedRequest):
             dataset_profile_path=payload.get("dataset_profile_path"),
             expected_profile_sha256=payload.get("dataset_profile_sha256"),
         )
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         raise HTTPException(409, f"retry {task_id} rejected: {exc}") from exc
     dispatch_task_id = str(dispatch_result.get("dispatch_task_id") or dispatch_result.get("task_id") or worker_task_id)
     _active_cache_tasks[dispatch_task_id] = {

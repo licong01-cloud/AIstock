@@ -54,8 +54,8 @@ DEFAULT_RESOURCE_RECOVERY_POLLS = 3
 DEFAULT_ONE_WORKER_AVAILABLE_MULTIPLIER = 5
 DEFAULT_TWO_WORKER_AVAILABLE_MULTIPLIER = 8
 DEFAULT_RESULT_DRAIN_CHUNK_SIZE = 4
-DEFAULT_FACTOR_WORKER_ESTIMATED_MB = 12 * 1024
-DEFAULT_METRIC_WORKER_ESTIMATED_MB = 8 * 1024
+DEFAULT_FACTOR_WORKER_ESTIMATED_MB = wsl_custom_compute.FACTOR_PEAK // 1024**2
+DEFAULT_METRIC_WORKER_ESTIMATED_MB = wsl_custom_compute.METRIC_PEAK // 1024**2
 DEFAULT_MAX_EFFECTIVE_WORKERS = 4
 RESOURCE_GATE_FAILED = "memory_gate_failed"
 FACTOR_TIMEOUT = "factor_timeout"
@@ -315,7 +315,8 @@ class OfficialFactorBatchComputeService:
             from .monthly_factor_plan import digest
 
             self._progress_receipt.roster_digest = digest(sorted(config["factor_names"]))
-        if self._monthly and not config.get("resumed_from_task_id") and not config.get("cache_generation"):
+        if self._monthly and (config.get("zero_base") or (
+                not config.get("resumed_from_task_id") and not config.get("cache_generation"))):
             from .factor_zero_base import frozen
 
             self._progress_receipt.frozen_batch = frozen(config)
@@ -368,7 +369,7 @@ class OfficialFactorBatchComputeService:
         )
         universe_meta.setdefault("universe_key", cfg.universe_key)
         universe_meta.setdefault("index_policy", "st_pit_buy_eligible_reindexed_v1")
-        self._capacity(max(1, int(cfg.workers or 1)), base=4 * 1024**3, peak=4 * 1024**3)
+        self._capacity(max(1, int(cfg.workers or 1)), **wsl_custom_compute.load_estimates())
         eligible_index = self._universe_service.build_eligible_index(
             start_date=start_date,
             end_date=end_date,
@@ -379,9 +380,13 @@ class OfficialFactorBatchComputeService:
         resource_at_start = _resource_snapshot()
         extra_inputs = {"supplemental_data_dir": cfg.supplemental_data_dir} if cfg.supplemental_data_dir else {}
         # PIT may have consumed either job or parent headroom since the first sample.
-        self._capacity(max(1, int(cfg.workers or 1)), base=4 * 1024**3, peak=4 * 1024**3)
+        self._capacity(max(1, int(cfg.workers or 1)), **wsl_custom_compute.load_estimates())
         base_cache = BacktestBaseDataMemoryCache.load_once(cfg.factor_data_dir, start_date, end_date, **extra_inputs)
         base_cache_manifest = base_cache.manifest()
+        if wsl_custom_compute.official_scope():
+            # Sample H5 separately, before allocating the long close panel and
+            # forward matrices. Do not turn a refusal into a metric error.
+            self._capacity(1, base=4 * wsl_custom_compute.GIB, peak=wsl_custom_compute.FACTOR_PEAK)
         resource_after_base = _resource_snapshot()
         self._emit(
             "base_cache_loaded",
@@ -404,6 +409,7 @@ class OfficialFactorBatchComputeService:
 
             qlib_bin_path = self._resolve_qlib_bin_path(cfg.qlib_bin_path)
             metrics_ctx = prepare_shared_context(
+                **({"cache_close_prices": False} if wsl_custom_compute.official_scope() else {}),
                 **({"frozen_universe": self._universe_service} if self._monthly else {}),
                 qlib_bin_path=qlib_bin_path,
                 start_date=start_date,
@@ -957,9 +963,13 @@ class OfficialFactorBatchComputeService:
     def _worker_limit(self, requested, snapshot, *, metric=False, running=0, resident_bytes=None):
         # Only called after load_once has returned. Current usage includes the resident base.
         factor_peak = max(1, _env_int("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", DEFAULT_FACTOR_WORKER_ESTIMATED_MB))
+        if wsl_custom_compute.official_scope():
+            factor_peak = max(factor_peak, DEFAULT_FACTOR_WORKER_ESTIMATED_MB)
         if metric:
             maximum = _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_WORKERS", DEFAULT_METRIC_WORKERS)
             peak = _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_ESTIMATED_WORKER_MB", DEFAULT_METRIC_WORKER_ESTIMATED_MB)
+            if wsl_custom_compute.official_scope():
+                peak = max(peak, DEFAULT_METRIC_WORKER_ESTIMATED_MB)
             # Result draining can start a metric wave while sibling factors still run.
             running = len(getattr(self, "_running_factors", {}))
         else:

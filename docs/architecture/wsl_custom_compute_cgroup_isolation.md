@@ -6,6 +6,13 @@ ATT_1CD60CAC0C9F, native 286. The deployed worker starts a new session which inh
 4 GiB RAM / 4 GiB swap API group. Kernel OOM during universe preparation removed the waiter.
 The two official scripts and correlation must prove placement before importing compute.
 
+Native 287 reached the training slice. Its last pre-load job charge was 135,528,448 B.
+After H5 and Qlib the job charged 19,431,854,080 B RAM and 4,681,064,448 B swap.
+The 20 GiB cap less current and a 1 GiB margin left 969,240,576 B for an 8 GiB metric
+worker. Parent free RAM was 40,590,176,256 B and host availability was 41,065,058,304 B.
+The log does not contain memory.stat or an intermediate H5 sample. It cannot establish
+the historical split between anonymous pages, file cache, and kernel charges.
+
 ## Non-goals
 
 Keep control limits, Windows reserves, monthly release, PIT, roster, dates and publication rules.
@@ -20,8 +27,12 @@ Exec systemd-run --user --scope --collect --slice=qe-training.slice in the origi
 The manager collects failed scopes when empty. Durable exit evidence lives in scheduler results.
 Reserve task_id for the scheduler and emit worker_task_id for business lineage. Verify PID,
 session, lease, kernel path, memory.high/max, swap and group OOM before importing compute.
-Each CPU scope reserves 20/16 GiB within shared 56/32. Explicit CUDA contracts use
-the existing GPU lease of 32/16 GiB. The paired #7690 chunk route and metric-only
+Both official CPU entrypoints reserve 40/24 GiB RAM/swap inside shared 56/32. Correlation
+CPU stays at 20/16 and explicit CUDA at 32/16. The runner selects the official lease.
+Hold the common lease lock and check live RAM and swap reservations separately in both
+orders whenever an official job participates. The smallest sibling reserves 20/16 so
+this currently requires an empty lease set. Check parent and host availability, pressure,
+4 GiB host reserve and exact kernel limits. Control stays at 4/4. The paired #7690 chunk route and metric-only
 publication retry stay within kernel verification. An empty attempt has no publication
 record and takes its own exclusive path before ordinary checkpoint lookup. The initial JSON progress proof carries
 kernel current/max RAM and swap, estimated base and worker peak, headroom and worker count.
@@ -30,6 +41,21 @@ Deduct the entire pending base allocation and 1 GiB margin. Existing job pages c
 and interpreter allocations. Recheck after PIT immediately before load_once. Only completed
 loads remove the pending charge. Swap contributes zero to worker capacity. Recheck before
 factor launches, parent metrics and serial matrix work. Zero capacity stops new work.
+
+For official CPU batches reserve 24 GiB pending base (287 charged 22.457 GiB including swap)
+and 12 GiB for one factor before PIT and again before load_once. After H5 reserve 4 GiB
+pending for context and recheck. After context retain the 12 GiB factor and 8 GiB parent
+metric floors. Reserve the full swap charge for page-in and each live factor's peak.
+At the 287 sample this leaves 17,763,012,608 B and admits one factor. Capture job and
+parent memory.stat. Estimate clean inactive file pages by capping inactive_file at
+file minus active_file, then subtracting dirty, writeback, mapped and shmem counters
+and clamping at zero. These counters can overlap or be sampled at different times.
+Missing breakdowns stay unknown. Charge memory.current in full in all cases.
+
+The read-once H5/Parquet cache holds the date-sliced inputs for forked workers.
+Release per-instrument Qlib frames before sorting and skip the process cache for the
+one-shot long close panel. Keep its wide form, reuse the identical shifted denominator
+and allocate only the selected PIT mask. Retain all price gaps, spans and dtypes.
 
 For F-003, ordinary, scheduled and forced submissions check the failed dispatch history for
 the same monthly binding, base generation and roster. An unknown native outcome stays unresolved.
@@ -44,11 +70,27 @@ Both running and failed incident checks bind the same log, ledger, PID absence, 
 explicit empty results and empty staging. Compare failed rows against the original byte digest
 by reversing only the scheduler's status and updated_at changes in memory.
 
+Native 287 left recovery.json and a second running progress receipt with event
+worker_admission_denied. Its missing frozen_batch is accepted only for the pinned
+progress and claim hashes, original batch, ordered roster and 287 identities. Subsequent
+workers write the frozen digest. Re-read the latest failed dispatch, native failure,
+unique nonzero exit and matching lineage. Require a plan-only or zero-live denied
+receipt, zero counts, empty single directory and no publication, metadata or index.
+Replay every predecessor and require exactly its progress. Exempt only verified failed
+ancestors from the roster conflict, re-lock them and the incident business row in the
+submission transaction. Competing children, unresolved sources and unrelated failures
+remain blocked. Create recovery.2.json, recovery.3.json and so on with exclusive create
+per ordinal, each binding its parent worker, dispatch, progress SHA, preceding claim SHA
+and original generation UUID. A gap, duplicate worker or incomplete claim blocks replay.
+Historical files remain immutable. Indexed subset and publication recovery stay separate.
+
 ## Design Acceptance Index
 
 - F-001. Entry isolation, group OOM, leases and terminal failure.
 - F-002. Kernel-aware concurrency.
 - F-003. Native reconciliation and exclusive same-generation recovery.
+- F-004. Official scope reservations, 287 working set and numerical equivalence.
+- F-005. Multi-attempt zero-output lineage, transaction and filesystem exclusion.
 
 ## Implementation plan
 
@@ -76,6 +118,8 @@ job under 56 GiB, swap 16/32 GiB and a three-worker bootstrap ceiling on a 57 Gi
 | F-001 | backend/services/quantevolver/wsl_custom_compute.py, backend/services/dispatch_service.py, backend/scripts/run_official_evaluation_wsl.py, backend/scripts/run_official_factor_full_compute_wsl.py, backend/scripts/run_correlation_compute_wsl.py | backend/tests/quantevolver/test_wsl_custom_compute.py (bootstrap, device policy, deployed result order and first observation), backend/tests/test_dispatch_observer_quiet.py | Passed | - |
 | F-002 | backend/services/quantevolver/official_factor_batch_compute_service.py, backend/services/quantevolver/correlation_compute_service.py, backend/services/quantevolver/correlation_chunks.py | backend/tests/quantevolver/test_wsl_custom_compute.py (budget, PIT, shrinking parent and fork progress), backend/tests/test_correlation_chunks.py | Passed | - |
 | F-003 | backend/services/quantevolver/factor_zero_base.py, backend/scripts/inspect_custom_compute_orphan_wsl.py, backend/services/quantevolver/factor_compute_preflight.py, backend/services/quantevolver/factor_metrics_scheduler.py, backend/services/quantevolver/official_factor_full_compute_dispatch_service.py, backend/services/dispatch_service.py, backend/routers/quantevolver.py | backend/tests/quantevolver/test_wsl_custom_compute.py (entrypoints, races, failed ledger, same generation claim), backend/tests/test_monthly_factor_plan.py (indexed subset) | Passed | - |
+| F-004 | backend/services/quantevolver/qe_wsl_workload_guard.py, backend/services/quantevolver/wsl_custom_compute.py, backend/services/quantevolver/official_factor_batch_compute_service.py, backend/services/quantevolver/qe_eval_v2_metric_engine.py, backend/services/quantevolver/qe_eval_v2_qlib_reader.py | backend/tests/quantevolver/test_wsl_custom_compute.py (test_287_after_shared_context, test_official_lease_reservations_both_orders, test_one_shot_close_panel_exact_pit_and_forward_returns) | Passed | - |
+| F-005 | backend/services/quantevolver/factor_zero_base.py, backend/services/quantevolver/factor_compute_preflight.py, backend/services/quantevolver/official_factor_batch_compute_service.py, backend/routers/quantevolver.py | backend/tests/quantevolver/test_wsl_custom_compute.py (test_286_287_retry_route_and_transaction_race, test_multi_retry_409, test_same_generation_atomic_claim_and_fourth_attempt, test_after_287_only_verified_retry_can_continue) | Passed | - |
 
 ## Rollout and rollback
 
@@ -92,10 +136,10 @@ job under 56 GiB, swap 16/32 GiB and a three-worker bootstrap ceiling on a 57 Gi
    incarnation, process list, task/log hashes, PID absence, zero results and staging before
    posting fail and reading it back. Keep native submissions quiescent during the status
    update because the deployed scheduler rewrites the task ledger. Require controller and business failure readback.
-3. On separate owner authorization use retry-failed for the original dispatch once. Retain
+3. On separate owner authorization use retry-failed only for the latest failed dispatch. Retain
    worker lineage with a distinct native attempt. Recheck frozen release, binding, definitions,
    ordered names, zero progress and empty staging. Exclusively claim the original generation
-   and calc_batch_id with recovery.json. Preserve old progress bytes. Check the new receipt
+   and calc_batch_id with the next exclusive recovery file. Preserve old progress bytes. Check the new receipt
    and control health. Stop on ambiguous claim or changed evidence.
 4. Roll back by suspending submissions and reverting source after scopes drain.
    Retain staging and failed receipts.
@@ -108,6 +152,8 @@ exit after group OOM. API loss still requires reconciliation.
 
 ## Production gates
 
-286 is conditionally recoverable in place. Current native running blocks submission.
-Owner authorizes service recovery, status repair and execution separately. An exclusive
-claim and transaction lock protect the generation from competing retries.
+The historical 286 repair is complete for this incident. The latest candidate is 287
+(dispatch 03db9990-9588-4711-b585-e94666b7b4c0). Never replay 286 over its child.
+Deployment must include the same guard for all lease writers. Runtime verification,
+retry authorization and publication remain separate. The source tests do not establish
+a successful 606-factor run or an observed production memory peak for the new profile.

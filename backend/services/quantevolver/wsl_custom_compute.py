@@ -13,6 +13,10 @@ CONTRACT = "qe-custom-scope-v1"
 ROOT = Path("/sys/fs/cgroup")
 GIB = guard.GIB
 PEAK = guard.PEAK_BYTES["cpu"]
+OFFICIAL_PEAK = guard.PEAK_BYTES[guard.OFFICIAL]
+OFFICIAL_BASE = 24 * GIB  # 287 resident + swapped after PIT/H5/Qlib, rounded up
+FACTOR_PEAK = 12 * GIB
+METRIC_PEAK = 8 * GIB
 _peak = PEAK
 _scope = None
 last_proof = None
@@ -36,7 +40,7 @@ def reserve(runtime, env, identity, unit, kind="cpu"):
     policy = dict(schema=guard.SCHEMA, kind=kind, peak_bytes=guard.PEAK_BYTES[kind],
                   budget_bytes=guard.MEMORY_BYTES + guard.SWAP_BYTES,
                   resident_budget_bytes=guard.MEMORY_BYTES, swap_bytes=guard.SWAP_BYTES,
-                  job_swap_bytes=guard.JOB_SWAP_BYTES)
+                  job_swap_bytes=guard.job_swap_bytes(kind))
     with (state / "leases.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         records = json.loads(path.read_text()) if path.exists() else {}
@@ -53,8 +57,32 @@ def reserve(runtime, env, identity, unit, kind="cpu"):
 
 
 def read_group(path):
-    return {name: int((path / ("memory." + name)).read_text())
-            for name in ("max", "current", "swap.max", "swap.current")}
+    group = {name: int((path / ("memory." + name)).read_text())
+             for name in ("max", "current", "swap.max", "swap.current")}
+    fields = ("anon", "file", "active_file", "inactive_file", "file_dirty",
+              "file_writeback", "shmem", "file_mapped")
+    try:
+        rows = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
+        stat = {key: int(rows[key]) for key in fields}
+        if min(stat.values()) < 0:
+            raise ValueError("negative cgroup counter")
+    except (OSError, KeyError, ValueError):
+        # memory.current is mandatory. Optional, non-atomic breakdowns never
+        # grant headroom, including when a kernel omits individual fields.
+        return {**group, "stat": None, "clean_inactive_file_estimate_bytes": None}
+    protected = sum(stat[k] for k in ("shmem", "file_mapped", "file_dirty", "file_writeback"))
+    candidate = min(stat["inactive_file"], stat["file"] - stat["active_file"])
+    return {**group, "stat": stat, "clean_inactive_file_estimate_bytes": max(0, candidate - protected)}
+
+
+def official_scope():
+    return _scope is not None and _peak == OFFICIAL_PEAK
+
+
+def load_estimates():
+    if official_scope():
+        return dict(base=OFFICIAL_BASE, peak=FACTOR_PEAK)
+    return dict(base=4 * GIB, peak=4 * GIB)
 
 
 class InsufficientHeadroom(RuntimeError):
@@ -70,7 +98,11 @@ def budget(job, parent, available, requested, base, peak, *, running=0, resident
     parent_free = parent["max"] - parent["current"]
     free = min(job["max"] - job["current"], parent_free, available - guard.HOST_RESERVE_BYTES)
     # base is the *pending* allocation. Neither cgroup attributes pages to a dataset.
-    remaining = free - base - GIB
+    # Hold room for faulting the large shared base back in. Do not count
+    # inactive file pages as cash: reclaim is neither synchronous nor assured.
+    official = job["max"] == OFFICIAL_PEAK
+    swap_in = job.get("swap.current", 0) if official else 0
+    remaining = free - base - GIB - swap_in
     for group in (job, parent):
         # Swap is a separate stop condition. A saturated allowance never
         # increases physical concurrency, even if host RAM looks plentiful.
@@ -78,7 +110,8 @@ def budget(job, parent, available, requested, base, peak, *, running=0, resident
             remaining = 0
     # Only the job delta since the resident, pre-fork sample can pay down the
     # live cohort's reservation. Parent/sibling growth never earns credit.
-    charged = 0 if resident_bytes is None else max(0, job["current"] - resident_bytes)
+    # For official loads cache growth cannot be attributed to a running worker.
+    charged = 0 if resident_bytes is None or official else max(0, job["current"] - resident_bytes)
     pending = max(0, running * running_peak - charged)
     slots = max(0, min(requested, (remaining - pending) // peak))
     return dict(job=job, parent=parent, host_available_bytes=available,
@@ -86,7 +119,7 @@ def budget(job, parent, available, requested, base, peak, *, running=0, resident
                 parent_slice_headroom_bytes=parent_free, estimated_base_bytes=base,
                 estimated_worker_peak_bytes=peak, running_worker_peak_bytes=running_peak,
                 resident_baseline_bytes=resident_bytes, sampled_pending_running_bytes=pending,
-                net_headroom_bytes=remaining, pending_running_bytes=pending,
+                swap_in_reserve_bytes=swap_in, net_headroom_bytes=remaining, pending_running_bytes=pending,
                 sampled_running_workers=running, sampled_additional_workers=slots,
                 running_workers=running, additional_workers=slots, effective_max_workers=running + slots)
 
@@ -97,8 +130,11 @@ def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None,
         return requested
     job = read_group(_scope)
     parent = read_group(_scope.parent)
+    if official_scope() and (job["max"], job["swap.max"]) != (OFFICIAL_PEAK, guard.job_swap_bytes(guard.OFFICIAL)):
+        raise RuntimeError("custom_compute_scope_limits_mismatch")
     if (current_group() != "/" + _scope.relative_to(ROOT).as_posix()
-            or not 0 < job["max"] <= _peak or not 0 <= job["swap.max"] <= guard.JOB_SWAP_BYTES
+            or not 0 < job["max"] <= _peak
+            or not 0 <= job["swap.max"] <= guard.job_swap_bytes(guard.OFFICIAL if official_scope() else "cpu")
             or (parent["max"], parent["swap.max"]) != (guard.MEMORY_BYTES, guard.SWAP_BYTES)):
         raise RuntimeError("custom_compute_scope_limits_mismatch")
     if (job["swap.current"] > job["swap.max"] or parent["swap.current"] > parent["swap.max"]):
@@ -135,6 +171,11 @@ def enter(payload):
 
     route = device_route(payload)
     kind = "gpu" if route["compute_device"] == "cuda" else "cpu"
+    # Bind this to the two actual entrypoints, including the scheduler's
+    # official_evaluation wrapper. Correlation cannot opt in via payload keys.
+    if kind == "cpu" and os.path.basename(sys.argv[0]) in (
+            "run_official_factor_full_compute_wsl.py", "run_official_evaluation_wsl.py"):
+        kind = guard.OFFICIAL
     _peak = guard.PEAK_BYTES[kind]
     _scope = last_proof = None
     if payload.get("compute_isolation", CONTRACT) != CONTRACT:
@@ -164,7 +205,7 @@ def enter(payload):
             env[key] = "1"
         cmd = ["/usr/bin/systemd-run", "--user", "--scope", "--collect", "--quiet", "--same-dir",
                f"--slice={guard.SLICE}", f"--unit={unit}", "--property=MemoryHigh=infinity",
-               f"--property=MemoryMax={_peak}", f"--property=MemorySwapMax={guard.JOB_SWAP_BYTES}",
+               f"--property=MemoryMax={_peak}", f"--property=MemorySwapMax={guard.job_swap_bytes(kind)}",
                "--", sys.executable, *sys.argv]
         os.execve(cmd[0], cmd, env)
         raise RuntimeError("custom_compute_scope_exec_returned")
@@ -181,7 +222,7 @@ def enter(payload):
     if (_scope / "memory.oom.group").read_text().strip() != "1":
         raise RuntimeError("custom_compute_oom_group_unavailable")
     requested = max(1, int(payload.get("workers") or payload.get("max_workers") or 4))
-    workers = capacity(requested, base=4 * GIB, peak=4 * GIB)
+    workers = capacity(requested, **load_estimates())
     for field in ("workers", "max_workers"):
         if field in payload:
             payload[field] = min(max(1, int(payload[field] or 1)), workers)

@@ -822,7 +822,8 @@ class DispatchService:
                         raise RuntimeError("official compute admission requires a transaction")
                     from .quantevolver.factor_compute_preflight import lock_compute_submission
 
-                    lock_compute_submission(cur, data["node_id"], config["payload"], data.get("retry_source"))
+                    lock_compute_submission(cur, data["node_id"], config["payload"], data.get("retry_source"),
+                                            data.get("verified_ancestors"))
                     if data.get("_insert_metrics_job") is not None:
                         data["_insert_metrics_job"](cur, task_id)
                 cur.execute(
@@ -1181,6 +1182,7 @@ class DispatchService:
                 and "official_factor_full_compute" in (payload.get("task_type"), payload.get("handler_task_type"))):
             task_type = "official_factor_full_compute"
         original = None
+        verified_ancestors = None
         retry_id = payload.get("resumed_from_task_id")
         if task_type == "official_factor_full_compute" and payload.get("monthly_binding"):
             # Persist the worker's attempt key before submission, even for jobless callers.
@@ -1208,7 +1210,8 @@ class DispatchService:
                 from .quantevolver.factor_zero_base import verify_retry
 
                 try:
-                    await verify_retry(ComputeNodeClient(node["api_base_url"]), original, prior, payload)
+                    verified_ancestors = await verify_retry(
+                        ComputeNodeClient(node["api_base_url"]), original, prior, payload, get_dispatch=self.get_task)
                 except Exception as exc:
                     raise ValueError(f"unverified native failure for dispatch {retry_id}, "
                                      f"remote {original['remote_task_id']} ({type(exc).__name__})") from exc
@@ -1241,6 +1244,7 @@ class DispatchService:
                 "node_id": node["node_id"],
                 "config": config,
                 "retry_source": original,
+                "verified_ancestors": verified_ancestors,
                 "_insert_metrics_job": data.get("_insert_metrics_job"),
                 "env_overrides": env_overrides,
                 "total_loops": 1,

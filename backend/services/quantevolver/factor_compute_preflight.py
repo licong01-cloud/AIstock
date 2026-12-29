@@ -68,6 +68,7 @@ def _submission_conflict(cur, node, payload):
     # Indexed retries have already proved the native failure and are re-locked
     # against that exact source below. Older failed subset ancestors may repeat.
     indexed = bool(retry and not payload.get("zero_base"))
+    ancestors = [a["dispatch"] for a in (payload.get("zero_base") or {}).get("ancestors", [])]
     cur.execute("""
         SELECT task_id, status, remote_task_id FROM infra.dispatch_tasks
         WHERE node_id = %s AND task_type = 'official_factor_full_compute'
@@ -75,12 +76,13 @@ def _submission_conflict(cur, node, payload):
                OR (config -> 'payload' ->> 'resumed_from_task_id' = %s
                    AND config -> 'payload' -> 'zero_base' IS NOT NULL)
                OR (status = 'failed' AND task_id IS DISTINCT FROM %s
+                   AND task_id::text <> ALL(%s::text[])
                    AND config #>> '{payload,monthly_binding,binding_digest}' = %s
                    AND config #>> '{payload,cache_generation}' IS NOT DISTINCT FROM %s
                    AND config #> '{payload,factor_names}' @> %s::jsonb
                    AND config #> '{payload,factor_names}' <@ %s::jsonb))
         ORDER BY created_at DESC LIMIT 1
-    """, (node, retry, retry, None if indexed else plan.get("binding_digest"),
+    """, (node, retry, retry, ancestors, None if indexed else plan.get("binding_digest"),
           payload.get("cache_generation"), roster, roster))
     row = cur.fetchone()
     if row:
@@ -135,15 +137,17 @@ def staging_conflict(payload):
     return None
 
 
-def lock_compute_submission(cur, node, payload, source=None):
+def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=None):
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("official-compute:" + str(node),))
     conflict = _submission_conflict(cur, node, payload)
     if conflict:
         raise ComputeConflict(conflict)
     if payload.get("zero_base"):
-        from .factor_zero_base import INCIDENT, inspect_empty
+        from .factor_zero_base import INCIDENT, inspect_chain, validate_successor
+        from .monthly_factor_plan import digest
 
-        if payload["zero_base"]["worker"] == INCIDENT["worker"]:
+        ancestors = payload["zero_base"].get("ancestors", [])
+        if INCIDENT["worker"] in [a["worker"] for a in [*ancestors, payload["zero_base"]]]:
             cur.execute("""
                 SELECT job_id FROM market.ingestion_jobs
                 WHERE job_id = %s AND status = 'failed' AND finished_at IS NOT NULL
@@ -153,8 +157,34 @@ def lock_compute_submission(cur, node, payload, source=None):
             """, (INCIDENT["worker"], INCIDENT["dispatch"], INCIDENT["binding"]))
             if not cur.fetchone():
                 raise ValueError("original business job has not reconciled")
-        if inspect_empty(payload, payload["resume_attempt_id"])[1] != payload["zero_base"]:
-            raise ValueError("empty attempt changed during admission")
+        _, proofs = inspect_chain(payload, payload["resume_attempt_id"])
+        validate_successor(payload, proofs[-1])
+        # Only the exact failed predecessors in the verified on-disk chain
+        # are exempt from the roster conflict. Lock them until insert commits.
+        for i, ancestor in enumerate(ancestors):
+            cur.execute("""
+                SELECT remote_task_id, config FROM infra.dispatch_tasks
+                WHERE task_id = %s AND node_id = %s AND status = 'failed'
+                  AND task_type = 'official_factor_full_compute' AND remote_task_id IS NOT NULL
+                FOR UPDATE
+            """, (ancestor["dispatch"], node))
+            row = cur.fetchone()
+            config = row["config"] if row else None
+            if isinstance(config, str):
+                config = json.loads(config)
+            expected = (verified_ancestors or {}).get(ancestor["dispatch"])
+            if not isinstance(config, dict) or (str(row["remote_task_id"]), digest(config)) != expected:
+                raise ValueError("ancestor differs from verified native identity")
+            prior = config.get("payload")
+            previous = ancestors[i - 1] if i else None
+            # A dispatch carries its parent's proof, never its own progress.
+            # The root predates the first recovery and has no entry proof.
+            if (not isinstance(prior, dict) or prior.get("task_id") != ancestor["worker"]
+                    or prior.get("cache_generation") is not None
+                    or prior.get("resumed_from_task_id") != (previous and previous["dispatch"])
+                    or prior.get("resume_attempt_id") != (previous and previous["worker"])
+                    or ("zero_base" in prior if not i else prior.get("zero_base") != proofs[i - 1])):
+                raise ValueError("failed ancestor changed during admission")
     if payload.get("resumed_from_task_id"):
         if not source or str(source["task_id"]) != str(payload["resumed_from_task_id"]):
             raise ValueError("unverified retry source")
