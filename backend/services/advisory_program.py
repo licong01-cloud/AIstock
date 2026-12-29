@@ -2398,6 +2398,7 @@ class AdvisoryProgramService:
         expected_binding_version_id: str,
         input_bindings: dict[str, Any],
         data_source: str = "DB_HISTORICAL",
+        before_selection: Callable[[], None] | None = None,
     ) -> tuple[AdvisoryProgram, AdvisoryStrategyBindingVersion, SelectionRun, dict[str, Any]]:
         program = self.repository.get_program(program_id)
         binding = self._ensure_active_binding(program)
@@ -2432,12 +2433,15 @@ class AdvisoryProgramService:
                                     cutoff_date=decision_as_of_trade_date.isoformat(),
                                     cutoff_policy="FIXED_CUTOFF", fixed_cutoff=True)
                 config[package_id]["selection_artifact_config"] = per_artifact
+        if before_selection is not None:
+            before_selection()
         run = self._selection_run_for_review(
             program=bound_program,
             trade_date=target_trade_date,
             selection_run_id=None,
             data_source=data_source,
             runtime_config=config,
+            before_selection=before_selection,
         )
         # Account decisions carry their exact snapshot/plan into the same
         # forward publication transaction, rather than losing it in a view.
@@ -2498,6 +2502,7 @@ class AdvisoryProgramService:
         symbols: list[str],
         target_trade_date: date,
         signal_policy: bool = False,
+        suspension_pin: Mapping[str, Any] | None = None,
     ) -> dict[str, AdvisoryMarketMark]:
         conn_factory = getattr(self.repository, "_conn_factory", None)
         if conn_factory is None:
@@ -2508,7 +2513,17 @@ class AdvisoryProgramService:
         normalized = sorted({str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()})
         if not normalized:
             return {}
-        with conn_factory() as conn:
+        if suspension_pin is not None:
+            from backend.services.advisory_forward.input_readiness import verify_suspension
+            from backend.services.data_integrity.repository import IntegrityRepository
+            # Both the EXISTS query and the full-day projection must see
+            # exactly the event scan certified at the forward preflight.
+            market_connection = IntegrityRepository(conn_factory).transaction(readonly=True)
+        else:
+            market_connection = conn_factory()
+        with market_connection as conn:
+            if suspension_pin is not None:
+                verify_suspension(conn, target_trade_date, suspension_pin)
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
                     """
@@ -3960,6 +3975,7 @@ class AdvisoryProgramService:
         data_source: str,
         runtime_config: dict[str, Any],
         advisory_archive_context: dict[str, Any] | None = None,
+        before_selection: Callable[[], None] | None = None,
     ) -> SelectionRun:
         runtime_config = {**runtime_config,
             "advisory_recommendation_policy_version": program.recommendation_policy_version}
@@ -3978,6 +3994,8 @@ class AdvisoryProgramService:
                             raise RuntimeConfigInvalidError("Advisory role recommendations require an active program binding")
                         runtime_config = {**runtime_config,
                             "advisory_strategy_binding_version_id": active_binding.binding_version_id}
+                    if before_selection is not None:
+                        before_selection()
                     return run_account_selection(package_id=program.package_ids[0], program=program,
                         trade_date=trade_date, data_source=data_source, config=runtime_config,
                         selection_service=self.selection_service)
@@ -3985,6 +4003,8 @@ class AdvisoryProgramService:
             config = self._review_runtime_config(program, runtime_config)
             if mode == SelectionMode.WEIGHTED_FUSION:
                 config["package_weights"] = program.package_weights
+            if before_selection is not None:
+                before_selection()
             run = self.selection_service.run_packages(
                 package_ids=program.package_ids,
                 mode=mode,

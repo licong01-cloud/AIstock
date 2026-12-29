@@ -169,7 +169,7 @@ class DailyIntegrityService:
                 return self.readiness(data_date=decision_date.isoformat(), consumer="ADVISORY",
                                       binding_id=package_id, _snapshot=(conn, daily))
 
-            yield daily, read_package
+            yield daily, read_package, conn
 
     def readiness(self, *, data_date: str, consumer: str, binding_id: str, _snapshot=None):
         from backend.services.canonical_equity_pit import (

@@ -20,6 +20,7 @@ from backend.services.advisory_forward.evaluation import (
     build_forward_model_evaluation,
 )
 from backend.services.advisory_forward.repository import (
+    OPEN_PASSED,
     RETRYABLE_MODEL_OBSERVATION_REASON_CODES,
     AdvisoryForwardPGRepository,
     is_retryable_model_observation,
@@ -59,6 +60,10 @@ from backend.services.trading_core.errors import DataUnavailableError
 LOGGER = logging.getLogger(__name__)
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 ACTION_WATCH = "WATCH"
+
+
+class _TargetOpenPassed(DataUnavailableError):
+    error_code = OPEN_PASSED
 
 
 class AdvisoryForwardService:
@@ -250,7 +255,7 @@ class AdvisoryForwardService:
             # a late NOT_ENTERED list. Expired live work must not block today.
             if through is None and not publication_timing(now, pending["target_trade_date"])["execution_eligible"]:
                 results.append({"program_id": pid, "forward_run_id": pending["forward_run_id"],
-                                "status": "SKIPPED_TARGET_OPEN_PASSED", "stage": "CROSS_DAY_RECOVERY",
+                                "status": OPEN_PASSED, "stage": "CROSS_DAY_RECOVERY",
                                 "decision_as_of_trade_date": decision.isoformat(),
                                 "target_trade_date": pending["target_trade_date"].isoformat()})
                 continue
@@ -571,6 +576,11 @@ class AdvisoryForwardService:
             )
         if persisted and persisted["publication_status"] == "PUBLISHED":
             return self._resume_published_observation(persisted)
+        # A successor can be activated between the two reads. Reject a torn
+        # read early; _store_run also checks under lock after the preflight.
+        binding_version = initial_binding.get("program_version")
+        if (binding_version is not None and binding_version > run.program_version) or decision_date >= target_date:
+            raise DataUnavailableError("Advisory Program binding or dates changed before registration")
         expected_attempt_identity = {
             **stable_identity,
             "program_version": run.program_version,
@@ -580,8 +590,16 @@ class AdvisoryForwardService:
             raise DataUnavailableError(
                 "unpublished advisory forward attempt identity differs from the current Program binding"
             )
+        signal_inputs = {}
+        options = {}
+        if initial_program.recommendation_policy_version == "advisory_recommendation_signal_v1":
+            options["signal_inputs"] = signal_inputs
+        if (persisted and persisted["publication_status"] == "WAITING_DATA"
+                and persisted.get("last_reason_code") == InputReadinessError.error_code
+                and (persisted.get("last_error_json") or {}).get("context", {}).get("wait_probe")):
+            options["previous_wait"] = persisted["last_error_json"]
         try:
-            input_bindings = self.input_readiness.prepare(initial_binding["package_ids"], decision_date)
+            input_bindings = self.input_readiness.prepare(initial_binding["package_ids"], decision_date, **options)
             if not input_bindings or set(input_bindings) != set(initial_binding["package_ids"]):
                 raise InputReadinessError("策略包输入绑定不完整")
         except InputReadinessError as exc:
@@ -593,14 +611,23 @@ class AdvisoryForwardService:
                     "status": "WAITING_DATA", "stage": "INPUT_READINESS", "reason_code": exc.error_code,
                     "decision_as_of_trade_date": decision_date.isoformat(), "target_trade_date": target_date.isoformat(),
                     **error}
-        if require_before_open and not publication_timing(self.now_provider(), target_date)["execution_eligible"]:
-            return {"program_id": program_id, "status": "SKIPPED_TARGET_OPEN_PASSED",
-                    "target_trade_date": target_date.isoformat(), "decision_as_of_trade_date": decision_date.isoformat()}
+
+        def check_open():
+            if require_before_open and not publication_timing(self.now_provider(), target_date)["execution_eligible"]:
+                raise _TargetOpenPassed("目标交易日已开盘，跳过选股",
+                    context={"target_trade_date": target_date.isoformat(),
+                             "decision_as_of_trade_date": decision_date.isoformat()})
+
+        try:
+            check_open()
+        except _TargetOpenPassed as exc:
+            return {"program_id": program_id, "status": OPEN_PASSED, **exc.context}
         persisted = self.repository.begin_attempt(run)
         if any(persisted.get(k) != v for k, v in expected_attempt_identity.items()):
             raise RuntimeError("advisory forward attempt identity differs from the gated Program/date context")
         publication_payload: dict[str, Any] | None = None
         try:
+            check_open()
             program, binding, selection_run, runtime_config = self.program_service.prepare_forward_selection(
                 program_id,
                 decision_as_of_trade_date=decision_date,
@@ -608,6 +635,7 @@ class AdvisoryForwardService:
                 expected_program_version=run.program_version,
                 expected_binding_version_id=run.binding_version_id,
                 input_bindings=input_bindings,
+                before_selection=check_open,
             )
             if (
                 program.version != initial_program.version
@@ -635,7 +663,7 @@ class AdvisoryForwardService:
                 signal_previous = previous_signal_episodes(previous_list, previous_items, active_episodes)
                 signal_market = self.program_service.load_forward_market_marks(
                     symbols=sorted({c.symbol for c in candidates} | {e.symbol for e in signal_previous}),
-                    target_trade_date=decision_date, signal_policy=True)
+                    target_trade_date=decision_date, signal_policy=True, suspension_pin=signal_inputs["suspend_d"])
                 if not signal_market:
                     raise DataUnavailableError("recommendation close/suspension inputs are unavailable")
             account_receipt = runtime_config.get("advisory_account_decision_receipt")
@@ -677,6 +705,9 @@ class AdvisoryForwardService:
                 signal_market=signal_market,
                 position_controls=position_controls,
             )
+            if signal_inputs:
+                runtime_config = {**runtime_config, "signal_inputs": signal_inputs}
+                list_version.summary_json["signal_inputs"] = signal_inputs
             review_run = AdvisoryReviewRun(
                 review_run_id=review_run_id,
                 program_id=program.program_id,
@@ -732,6 +763,8 @@ class AdvisoryForwardService:
                 "items": [list_item_to_dict(item) for item in items],
                 "input_readiness": summaries(input_bindings),
             }
+            if signal_inputs:
+                publication_payload["signal_inputs"] = signal_inputs
             if account_receipt is not None:
                 publication_payload["advisory_account_decision_receipt"] = account_receipt
             if position_controls is not None:
@@ -767,10 +800,13 @@ class AdvisoryForwardService:
                     or "ADVISORY_FORWARD_PUBLICATION_FAILED"
                 ),
                 error={"message": str(exc), "context": dict(getattr(exc, "context", {}) or {})},
-                waiting_data=isinstance(exc, DataUnavailableError),
+                waiting_data=isinstance(exc, DataUnavailableError) and not isinstance(exc, _TargetOpenPassed),
             )
             if _published_publication_matches(failed, publication_payload):
                 return self._resume_published_observation(failed)
+            if isinstance(exc, _TargetOpenPassed):
+                return {"program_id": program_id, "forward_run_id": persisted["forward_run_id"],
+                        "status": OPEN_PASSED, "reason_code": exc.error_code, **exc.context}
             raise exc
         try:
             observation = self._model_observation(
