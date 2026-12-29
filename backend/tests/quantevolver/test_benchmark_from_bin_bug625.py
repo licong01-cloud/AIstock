@@ -35,7 +35,7 @@ def _load_benchmark_fn(runner_rel: str):
     return ns["load_benchmark_series"]
 
 
-def _install_fake_D(features_result):
+def _install_fake_D(monkeypatch, features_result):
     mod = types.ModuleType("qlib.data")
 
     class _D:
@@ -45,8 +45,8 @@ def _install_fake_D(features_result):
             return features_result
 
     mod.D = _D
-    sys.modules["qlib"] = sys.modules.get("qlib") or types.ModuleType("qlib")
-    sys.modules["qlib.data"] = mod
+    monkeypatch.setitem(sys.modules, "qlib", sys.modules.get("qlib") or types.ModuleType("qlib"))
+    monkeypatch.setitem(sys.modules, "qlib.data", mod)
 
 
 def _bench_df(dates, vals):
@@ -57,8 +57,8 @@ def _bench_df(dates, vals):
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-def test_load_benchmark_from_bin_success(runner):
-    _install_fake_D(_bench_df(["2024-07-01", "2025-01-02", "2026-06-30"], [0.01, 0.02, 0.03]))
+def test_load_benchmark_from_bin_success(runner, monkeypatch):
+    _install_fake_D(monkeypatch, _bench_df(["2024-07-01", "2025-01-02", "2026-06-30"], [0.01, 0.02, 0.03]))
     fn = _load_benchmark_fn(runner)
     sr = fn(FULL_WINDOW)
     assert list(sr.index.strftime("%Y-%m-%d")) == ["2024-07-01", "2025-01-02", "2026-06-30"]
@@ -68,42 +68,42 @@ def test_load_benchmark_from_bin_success(runner):
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-def test_load_benchmark_empty_bin_fail_fast(runner):
-    _install_fake_D(pd.DataFrame())
+def test_load_benchmark_empty_bin_fail_fast(runner, monkeypatch):
+    _install_fake_D(monkeypatch, pd.DataFrame())
     fn = _load_benchmark_fn(runner)
     with pytest.raises(RuntimeError, match="bench_empty"):
         fn(FULL_WINDOW)
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-def test_load_benchmark_end_short_fail_fast(runner):
+def test_load_benchmark_end_short_fail_fast(runner, monkeypatch):
     # ends 2026-03-10 while required_end=2026-06-30 -> refuse partial benchmark
-    _install_fake_D(_bench_df(["2024-07-01", "2026-03-10"], [0.01, 0.02]))
+    _install_fake_D(monkeypatch, _bench_df(["2024-07-01", "2026-03-10"], [0.01, 0.02]))
     fn = _load_benchmark_fn(runner)
     with pytest.raises(RuntimeError, match="bench_end_short"):
         fn(FULL_WINDOW)
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-def test_load_benchmark_no_window_fail_fast(runner):
-    _install_fake_D(_bench_df(["2024-07-01", "2026-06-30"], [0.01, 0.02]))
+def test_load_benchmark_no_window_fail_fast(runner, monkeypatch):
+    _install_fake_D(monkeypatch, _bench_df(["2024-07-01", "2026-06-30"], [0.01, 0.02]))
     fn = _load_benchmark_fn(runner)
     with pytest.raises(RuntimeError, match="bench_no_window"):
         fn({})
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-def test_load_benchmark_interior_gap_fail_fast(runner):
-    _install_fake_D(_bench_df(["2024-07-01", "2025-01-02", "2026-06-30"], [0.01, np.nan, 0.03]))
+def test_load_benchmark_interior_gap_fail_fast(runner, monkeypatch):
+    _install_fake_D(monkeypatch, _bench_df(["2024-07-01", "2025-01-02", "2026-06-30"], [0.01, np.nan, 0.03]))
     fn = _load_benchmark_fn(runner)
     with pytest.raises(RuntimeError, match="bench_internal_gap"):
         fn(FULL_WINDOW)
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
-def test_load_benchmark_leading_nan_tolerated(runner):
+def test_load_benchmark_leading_nan_tolerated(runner, monkeypatch):
     # first row NaN (no prior close at window start) is dropped, not an error
-    _install_fake_D(_bench_df(["2024-07-01", "2025-01-02", "2026-06-30"], [np.nan, 0.02, 0.03]))
+    _install_fake_D(monkeypatch, _bench_df(["2024-07-01", "2025-01-02", "2026-06-30"], [np.nan, 0.02, 0.03]))
     fn = _load_benchmark_fn(runner)
     sr = fn(FULL_WINDOW)
     assert list(sr.index.strftime("%Y-%m-%d")) == ["2025-01-02", "2026-06-30"]

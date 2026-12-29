@@ -1,0 +1,286 @@
+{
+  "actual": "Eight node1 task preflights return ssh_transport_failed (255) despite HTTP health. Local SSH configuration evaluation reproduces the failure. Managed configuration isolation succeeds.",
+  "allowed_write_scope": [
+    "backend/services/quantevolver/task_admission.py",
+    "tests/test_g13_g14_runtime_probe_8_task_preflight.py",
+    "backend/tests/quantevolver/test_benchmark_from_bin_bug625.py",
+    "backend/tests/quantevolver/test_legacy_factor_paths_removed.py",
+    "tests/aistock_validation/bugs/20261229_BUG-2340-dispatch-node1-ssh-preflight-fails-before-connecting-on-windows.json",
+    "tests/aistock_validation/bugs/.bug_id_allocator.json"
+  ],
+  "assigned_agent": "PIPELINE",
+  "bug_id": "BUG-2340",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-29T21:24:18.428756Z",
+  "description": "MSG_86AFA00641BC4D64. Windows OpenSSH checks the interactive user config before connecting. The admission probe diverges from the managed monthly transport. Require strict host verification and the full native worker checks.",
+  "events": [
+    {
+      "action": "expand_scope",
+      "actor": "PIPELINE",
+      "note": "The required full QE matrix reproduced two baseline test defects. Limit additional edits to test_benchmark_from_bin_bug625.py (restore Qlib modules after each fake provider) and test_legacy_factor_paths_removed.py (assert the explicit single loader and matrix root used since PR 7689). No production logic changes outside the node1 probe.",
+      "timestamp": "2026-12-29T21:34:45Z"
+    },
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261229-99e55a8144b0",
+      "timestamp": "2026-12-29T21:24:18.428756Z"
+    }
+  ],
+  "evidence_uris": [
+    "MSG_86AFA00641BC4D64"
+  ],
+  "execution_restrictions": [
+    "no_merge"
+  ],
+  "expected": "Use the managed SSH target, verify host identity and native evidence, and reject unavailable or mismatched workers with bounded diagnostics.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/services/quantevolver/task_admission.py",
+      "backend/tests/quantevolver/test_benchmark_from_bin_bug625.py",
+      "backend/tests/quantevolver/test_legacy_factor_paths_removed.py",
+      "tests/aistock_validation/bugs/.bug_id_allocator.json",
+      "tests/test_g13_g14_runtime_probe_8_task_preflight.py",
+      "tests/aistock_validation/bugs/20261229_BUG-2340-dispatch-node1-ssh-preflight-fails-before-connecting-on-windows.json"
+    ],
+    "added_files": [],
+    "changed_files": [
+      "backend/services/quantevolver/task_admission.py",
+      "backend/tests/quantevolver/test_benchmark_from_bin_bug625.py",
+      "backend/tests/quantevolver/test_legacy_factor_paths_removed.py",
+      "tests/aistock_validation/bugs/.bug_id_allocator.json",
+      "tests/test_g13_g14_runtime_probe_8_task_preflight.py",
+      "tests/aistock_validation/bugs/20261229_BUG-2340-dispatch-node1-ssh-preflight-fails-before-connecting-on-windows.json"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/quantevolver/task_admission.py",
+        "tests/test_g13_g14_runtime_probe_8_task_preflight.py"
+      ],
+      "impacted_modules": [
+        "qe.core",
+        "qe.single_experiment",
+        "qe.custom_evolution",
+        "qe.auto_evolution",
+        "qe.enhanced_metrics",
+        "qe.data_completeness",
+        "platform.api"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/quantevolver/task_admission.py",
+          "impact_modules": [
+            "qe.single_experiment",
+            "qe.custom_evolution",
+            "qe.auto_evolution",
+            "qe.enhanced_metrics",
+            "qe.data_completeness"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_services"
+        },
+        {
+          "file": "tests/test_g13_g14_runtime_probe_8_task_preflight.py",
+          "impact_modules": [
+            "platform.api"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_node_health_scheduler"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/quantevolver/task_admission.py",
+        "tests/test_g13_g14_runtime_probe_8_task_preflight.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/quantevolver/task_admission.py",
+      "tests/test_g13_g14_runtime_probe_8_task_preflight.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/quantevolver/task_admission.py",
+      "tests/test_g13_g14_runtime_probe_8_task_preflight.py"
+    ]
+  },
+  "first_seen_at": "2026-12-29T21:24:18.428756Z",
+  "fix_branch": "fix/rdagent-node1-ssh-probe-transport-20261230",
+  "fix_commit": null,
+  "fixed_at": null,
+  "github_issue_number": 7703,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7703",
+  "last_seen_at": "2026-12-29T21:24:18.428756Z",
+  "module": "qe",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "registry_intake_updates_legacy_observation",
+  "reproduce_command": "python -m pytest -p no:cacheprovider tests/test_g13_g14_runtime_probe_8_task_preflight.py -k ssh",
+  "required_verification": [
+    "l0",
+    "qe_read_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "backend_restart_required": true,
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/dispatch/nodes",
+    "database_readback_ref": "not_required",
+    "fresh_process_evidence": [
+      "Fresh Windows controller process with the serving SSH environment allowlist reproduced local config rejection (255) and succeeded with isolated config. Read-only node1 preflights returned native evidence 8/8. fin_quant CPU and fin_factor_report admitted. fin_factor remained blocked by missing prior result location. No task submission, DB writes or service activation.",
+      "WSL Python 3.10.19 -I -B compiled and imported 22 worktree modules offline. Live WSL baseline and worktree with only the shared cache path mapped read-only admitted seven types and pinned 606-item batch 287. Correlation without a cache generation stayed blocked. Four staging file digests unchanged.",
+      "Python 3.10.19 compile and import succeeded for all 22 native modules. Windows probe regression tests 19 passed. Both managed CPU probes verified code, scheduler storage, available memory and directory readback. Production activation is pending."
+    ],
+    "health_ref": "http://127.0.0.1:8001/api/v1/health",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "actual_changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "planned_target_ids": [
+      "backend-main"
+    ],
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": false,
+    "runtime_identity_match": "pending",
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P0",
+  "status": "open",
+  "suspected_modules": [
+    "qe"
+  ],
+  "title": "Dispatch node1 SSH preflight fails before connecting on Windows",
+  "trigger_condition": {
+    "fingerprint": "99e55a8144b0881e3dcb2f53",
+    "source_event_id": "FE-20261229-99e55a8144b0"
+  },
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "qe",
+        "qe_read"
+      ],
+      "plans": [
+        "qe_read_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "qe",
+          "qe_read"
+        ],
+        "plans": [
+          "qe_read_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}
