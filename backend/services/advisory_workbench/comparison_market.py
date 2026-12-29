@@ -1,4 +1,5 @@
 """Batch market observations and conservative execution semantics (never fills)."""
+from bisect import bisect_left, bisect_right
 from datetime import date
 
 from backend.services.advisory_historical_range.program_performance import number
@@ -37,7 +38,10 @@ def observation_keys(versions, items, episodes, calendar, end):
 
 class ComparisonMarketReader:
     def load(self, *, symbols, start, end, cutoff, benchmark, observations, calendar):
-        codes, dates = zip(*observations) if observations else ([], [])
+        codes, dates = [], []
+        for symbol, day in observations or ():
+            codes.append(symbol)
+            dates.append(day)
         # All values remain bound parameters. Existing table indexes resolve exact facts.
         requested = 'WITH requested AS (SELECT * FROM unnest(%s::text[],%s::date[]) AS t(symbol,day)) '
         with get_conn() as connection:
@@ -50,13 +54,13 @@ class ComparisonMarketReader:
                     LEFT JOIN market.stk_limit l ON l.ts_code=r.symbol AND l.trade_date=r.day
                       AND l.trade_date BETWEEN %s AND %s
                     WHERE k.trade_date BETWEEN %s AND %s ORDER BY k.trade_date,k.ts_code""",
-                    (list(codes), list(dates), start, cutoff, start, cutoff, start, cutoff))
+                    (codes, dates, start, cutoff, start, cutoff, start, cutoff))
                 fields = [d.name for d in cur.description]
                 prices = [dict(zip(fields, row)) for row in cur.fetchall()]
                 cur.execute(requested + """SELECT TRIM(s.ts_code),s.trade_date
                     FROM requested r JOIN market.suspend_d s ON s.ts_code=r.symbol AND s.trade_date=r.day
                     WHERE COALESCE(TRIM(s.suspend_type),'S')='S' AND s.trade_date BETWEEN %s AND %s""",
-                    (list(codes), list(dates), start, cutoff))
+                    (codes, dates, start, cutoff))
                 suspended = set(cur.fetchall())
                 cur.execute("""SELECT trade_date,open,close FROM market.index_daily
                     WHERE ts_code=%s AND trade_date BETWEEN %s AND %s ORDER BY trade_date""", (benchmark, start, min(end, cutoff)))
@@ -68,7 +72,8 @@ class Market:
     def __init__(self, raw):
         self.raw = raw
         self.calendar = self.unique(raw['calendar'], lambda r: str(r['cal_date']))
-        self.days = sorted(k for k, r in self.calendar.items() if r['is_trading'])
+        self._calendar_dates = sorted(self.calendar)
+        self.days = [d for d in self._calendar_dates if self.calendar[d]['is_trading']]
         self.positions = {d: i for i, d in enumerate(self.days)}
         self.maturities = {}
         self.prices = self.unique(raw['prices'], lambda r: (r['symbol'], str(r['trade_date'])))
@@ -100,8 +105,12 @@ class Market:
 
     def covers(self, start, end):
         span = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
-        rows = [r for d, r in self.calendar.items() if start <= d <= end]
-        return len(rows) == span and all(isinstance(r['is_trading'], bool) for r in rows)
+        # Check all civil days, including weekends, without scanning the entire history.
+        first = bisect_left(self._calendar_dates, start)
+        stop = bisect_right(self._calendar_dates, end, lo=first)
+        return stop - first == span and all(
+            isinstance(self.calendar[self._calendar_dates[i]]['is_trading'], bool) for i in range(first, stop)
+        )
 
     def price(self, symbol, day, field='close', *, execution=False, side=None, adjusted=True):
         if symbol == '__HS300__':

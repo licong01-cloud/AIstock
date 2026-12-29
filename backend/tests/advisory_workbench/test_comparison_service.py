@@ -73,6 +73,61 @@ def test_common_dates_original_published_holds_and_lazy_curve_share_identity():
     assert curve['series'][0]['nav'][0][1] == 1
 
 
+@pytest.mark.parametrize('source', ['FORWARD', 'REPLAY', 'ALL'])
+@pytest.mark.parametrize('sample', ['OWN', 'COMMON'])
+def test_multi_binding_report_matches_original_scans_with_blocked_holds(monkeypatch, source, sample):
+    class MixedRepo(Repo):
+        def __init__(self):
+            self.versions = [dict(version(pid=pid), binding_version_id=bid, source=kind,
+                                  list_version_id=f'{pid}-{bid}-{kind}')
+                             for pid, bid, kind in [('q', 'b', 'FORWARD'), ('p', 'b', 'FORWARD'),
+                                                    ('p', 'old', 'REPLAY'), ('q', 'b', 'UNKNOWN')]]
+
+        def items_many(self, ids):
+            return [dict(row, binding_version_id=v['binding_version_id'])
+                    for v in self.versions if v['list_version_id'] in ids for row in items(v)]
+
+        def rows(self, sql, params):
+            return [dict(program_id=pid, binding_version_id=bid, source=kind, symbol='A',
+                         effective_entry_date='2026-10-01', episode_status='ACTIVE')
+                    for pid, bid, kind in [('q', None, 'UNKNOWN'), ('p', 'old', 'REPLAY'),
+                                           ('p', 'b', 'FORWARD'), ('p', 'old', 'UNKNOWN')]]
+
+    class BlockedReader(Reader):
+        def load(self, **kwargs):
+            raw = super().load(**kwargs)
+            raw['suspended'].add(('A', date(2026, 10, 1)))
+            first_b = next(r for r in raw['prices'] if r['symbol'] == 'B' and str(r['trade_date']) == '2026-10-01')
+            first_b.update(open_li=12000, low_li=12000)
+            return raw
+
+    svc = service(MixedRepo())
+    svc.market_reader = BlockedReader()
+    filters = dict(ARGS, now=svc.clock(), binding='ALL', source=source, sample=sample)
+    actual = svc.build(**filters)
+    keys = [('p', 'b'), ('p', 'old'), ('q', 'b')]
+    assert [(r['program_id'], r['binding_version_id']) for r in actual['items']] == keys
+    assert [r['coverage']['unverified_origin_episode_count'] for r in actual['items']] == [1, 1, 1]
+    if source == 'FORWARD':
+        assert actual['items'][0]['coverage']['cash_slots'] == 2
+        assert actual['items'][1]['portfolio']['status'] == 'NOT_EVALUATED'
+        assert actual['items'][2]['portfolio']['reason'] == 'PUBLICATION_SOURCE_UNKNOWN'
+
+    def scan_versions(rows):
+        return {(p, b): [r for r in rows if r['program_id'] == p and r['binding_version_id'] == b] for p, b in keys}
+
+    def scan_tracking(rows, selected):
+        entered = {(p, b): [r for r in rows if r['program_id'] == p and r.get('binding_version_id') == b
+                            and (selected == 'ALL' or r['source'] == selected)] for p, b in keys}
+        unverified = {p: sum(r['program_id'] == p and (not r.get('binding_version_id') or r['source'] == 'UNKNOWN')
+                             for r in rows) for p in ('p', 'q')}
+        return entered, unverified
+
+    monkeypatch.setattr(comparison_service, '_publications_by_arm', scan_versions)
+    monkeypatch.setattr(comparison_service, '_tracking_by_arm', scan_tracking)
+    assert actual == svc.build(**filters)
+
+
 @pytest.mark.parametrize('period,start,published', [('5', '2026-10-08', 2), ('10', '2026-10-01', 3)])
 def test_short_periods_count_market_sessions_and_keep_unmatured_targets(period, start, published):
     class WeekdayRepo(Repo):

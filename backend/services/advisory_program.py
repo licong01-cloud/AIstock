@@ -31,6 +31,7 @@ from backend.services.advisory_historical_range.program_performance import (
     fixed_five_day_outcomes,
     net_return,
     performance_metrics,
+    performance_metrics_from_views,
     reporting_cutoff,
 )
 from backend.services.advisory_universe import (
@@ -2246,10 +2247,13 @@ class AdvisoryProgramService:
         now = self._now_provider()
         episodes = self._episodes_for_metrics(program, now=now)
         rows = []
+        views = []
         for episode in episodes:
-            row = episode_to_dict(episode)
-            view = episode_performance(row, now=now)
-            row.update(view)
+            original = episode_to_dict(episode)
+            view = episode_performance(original, now=now)
+            views.append((original, view))
+            # Planned exits and displayed returns must not overwrite the metric inputs.
+            row = {**original, **view}
             gross = view["realized_gross_return_bps"]
             row["realized_net_return_bps"] = net_return(gross, cost) if gross is not None and cost is not None else None
             row["cost_drag_bps"] = gross - row["realized_net_return_bps"] if row["realized_net_return_bps"] is not None else None
@@ -2261,7 +2265,10 @@ class AdvisoryProgramService:
                 row["exit_price"] = None
                 row["win_rate_inclusion_status"] = WIN_EXCLUDED
             rows.append(row)
-        return {"returns": self._enrich_display_names(rows), "metrics": compute_program_metrics(program, episodes, now=now, cost=cost)}
+        return {
+            "returns": self._enrich_display_names(rows),
+            "metrics": performance_metrics_from_views(program_to_dict(program), views, now=now, cost=cost),
+        }
 
     def _enrich_display_names(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not rows:

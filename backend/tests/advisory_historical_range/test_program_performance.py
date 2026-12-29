@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -21,6 +22,7 @@ from backend.services.advisory_program import (
 )
 from backend.services.advisory_historical_range.program_performance import (
     ProgramPerformanceMarketReader,
+    _cohort_summary,
     compare_program_outcomes,
     cost_contract,
     fixed_five_day_outcomes,
@@ -90,6 +92,34 @@ def test_future_exit_and_open_marks_are_not_realized_wins() -> None:
     assert metrics["win_rate"] is None
     assert metrics["metric_evaluable_count"] == 0
     assert metrics["take_profit_count"] == 0
+
+
+@pytest.mark.parametrize("fees", [(None, None), (0, 0), (10, 20)])
+def test_snapshot_reuses_serialization_without_display_fields_leaking_into_metrics(monkeypatch, fees):
+    from backend.services import advisory_program
+
+    now = datetime(2026, 10, 14, 16, tzinfo=SHANGHAI)
+    repo = InMemoryAdvisoryProgramRepository()
+    repo.programs["p"] = program()
+    service = AdvisoryProgramService(repository=repo, selection_service=object(), calendar_provider=object(),
+                                     now_provider=lambda: now, symbol_name_resolver=SimpleNamespace(resolve=lambda _: {}))
+    episodes = [
+        episode(), episode(episode_id="planned", effective_exit_date=date(2026, 10, 15)),
+        episode(episode_id="active", status="ACTIVE", exit_price=None, effective_exit_date=None,
+                evidence_json={"open_mark_to_market": {"trade_date": "2026-10-14", "mark_price": 12}}),
+        episode(episode_id="paused", price_quality_status="SUSPENDED"),
+    ]
+    expected = compute_program_metrics(repo.programs["p"], episodes, now=now, cost=cost_contract(*fees))
+    serialize = Mock(wraps=episode_to_dict)
+    monkeypatch.setattr(advisory_program, "episode_to_dict", serialize)
+    monkeypatch.setattr(service, "_episodes_for_metrics", lambda *_, **kw: episodes)
+    snapshot = service.return_snapshot("p", buy_cost_bps=fees[0], sell_cost_bps=fees[1])
+    assert snapshot["metrics"] == expected
+    assert serialize.call_count == len(episodes)
+    settled, planned, active, paused = snapshot["returns"]
+    assert settled["return_bps"] == 1000 and active["return_bps"] == pytest.approx(2000)
+    assert planned["planned_exit_price"] == episodes[1].exit_price == 11 and planned["exit_price"] is None
+    assert paused["performance_state"] == "DEFERRED" and paused["return_bps"] is None
 
 
 @pytest.mark.parametrize("hour,expected", [(1, 0), (14, 0), (15, 1)])
@@ -225,6 +255,39 @@ def test_comparison_preserves_exclusions_and_equal_weights_common_dates() -> Non
     )
     assert not failed["comparable"] and failed["common_candidate_dates"] == ["2026-10-09"]
     assert failed["programs"][1]["status_counts"] == {"MISSING_DATA": 1}
+
+
+@pytest.mark.parametrize("cost", [None, cost_contract(1, 6)])
+def test_indexed_windows_match_scan_with_interleaved_packages_and_incomplete_dates(cost):
+    days = [date(2026, 1, 1) + timedelta(days=i) for i in range(96)]
+    base = fixed_five_day_outcomes([episode_to_dict(episode())], market(), cutoff=date(2026, 10, 15),
+                                   cost=cost)[0]
+    rows = [dict(base, program_id=pid, episode_id=f"{pid}{i}", entry_trade_date=days[i].isoformat(),
+                 gross_return_bps=i - 30, net_excess_return_bps=i - 40 if cost else None, package_ids=[pid])
+            for i in (95, 0, 40, 10, 72) for pid in ("p", "q")]
+    rows.extend([dict(rows[0], net_excess_return_bps=None), dict(rows[4], status="IMMATURE"),
+                 dict(rows[2], entry_trade_date=None), dict(rows[2], program_id="outside")])
+    result = compare_program_outcomes(rows, program_ids=["q", "p"], calendar=days, start=days[0],
+                                      end=days[-1], cost=cost, benchmark="000300.SH")
+    field = "net_excess_return_bps" if cost else "gross_return_bps"
+    valid = {d for d in result["common_candidate_dates"]
+             if all(r["status"] == "MATURE" and r[field] is not None for r in rows
+                    if r["program_id"] in ("p", "q") and r["entry_trade_date"] == d)}
+    assert result["outcomes"] == rows and result["common_valid_dates"] == sorted(valid)
+    assert [p["program_id"] for p in result["programs"]] == ["q", "p"]
+    windows = {"ALL": valid}
+    for month in ("2026-01", "2026-02", "2026-03", "2026-04"):
+        windows[f"MONTH:{month}"] = {d for d in valid if d.startswith(month)}
+    for size in (20, 60):
+        windows[f"ROLLING:{size}"] = valid & {d.isoformat() for d in days[-size:]}
+    for p in result["programs"]:
+        own = [r for r in rows if r["program_id"] == p["program_id"]]
+        assert list(p["windows"]) == list(windows)
+        assert p["windows"] == {
+            key: _cohort_summary([r for r in own if r["entry_trade_date"] in selected])
+            for key, selected in windows.items()
+        }
+        assert p["windows"]["MONTH:2026-02"]["episode_count"] == 0
 
 
 class ReadConnection:

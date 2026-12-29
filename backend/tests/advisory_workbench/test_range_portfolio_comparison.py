@@ -1,6 +1,7 @@
 from datetime import date, timedelta
 from math import sqrt
-from statistics import mean, stdev
+from statistics import correlation, mean, stdev
+from unittest.mock import Mock
 
 import pytest
 
@@ -243,6 +244,22 @@ def test_metrics_from_daily_nav_and_zero_variance():
     assert matrix['values'][0][1] == pytest.approx(1)
     assert matrix['values'][0][2] is None
     assert correlation_matrix({'a': series(nav)})['values'] == [[1.0]]
+
+
+def test_pairwise_correlations_match_original_scan_and_compute_one_deviation_per_complete_run(monkeypatch):
+    from backend.services.advisory_workbench import range_portfolio_comparison as comparison
+
+    navs = {'r1': [1, 1.1, .98, 1.2], 'cash': [1] * 4, 'r2': [1.02, 1.04, 1.1, 1.09],
+            'gap': [1, None, 1, 1], 'tiny': [1, 1, 1 + 1e-14, 1]}
+    series = {rid: [dict(date=str(i), nav=v) for i, v in enumerate(values)] for rid, values in navs.items()}
+    returns = [[v / prev - 1 for v, prev in zip(values, [1, *values[:-1]], strict=True)]
+               if None not in values else None for values in navs.values()]
+    expected = [[correlation(a, b) if a and b and stdev(a) > 1e-12 and stdev(b) > 1e-12 else None
+                 for b in returns] for a in returns]
+    deviation = Mock(wraps=stdev)
+    monkeypatch.setattr(comparison, 'stdev', deviation)
+    assert correlation_matrix(series) == {'run_ids': list(navs), 'values': expected}
+    assert deviation.call_count == len(navs) - 1
 
 
 def test_benchmark_gap_does_not_invent_relative_metrics_or_correlation():

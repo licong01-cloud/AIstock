@@ -1,6 +1,7 @@
 """Native publication comparison; read-only, bounded, selected-end financial clock."""
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
+from itertools import chain
 from statistics import mean
 
 from backend.services.advisory_program import _json_ready
@@ -16,6 +17,24 @@ from .comparison_tracking import read_tracking, tracking_metrics
 from .projection import WorkbenchError, identity
 from .quotes import CN
 from .stitched_comparison import eligible_runs, project_history, resolve_handoff_collisions
+
+
+def _publications_by_arm(versions):
+    grouped = defaultdict(list)
+    for row in versions:
+        grouped[row['program_id'], row['binding_version_id']].append(row)
+    return grouped
+
+
+def _tracking_by_arm(episodes, source):
+    grouped, unverified = defaultdict(list), Counter()
+    for row in episodes:
+        pid, bid = row['program_id'], row.get('binding_version_id')
+        if not bid or row['source'] == 'UNKNOWN':
+            unverified[pid] += 1
+        if source == 'ALL' or row['source'] == source:
+            grouped[pid, bid].append(row)
+    return grouped, unverified
 
 
 class ComparisonService:
@@ -104,7 +123,7 @@ class ComparisonService:
             episodes = read_tracking(repo, ids, start_day, end_day)
             if len(episodes) > 100000:
                 raise WorkbenchError('COMPARISON_EPISODE_LIMIT', '跟踪样本超过读取限额，请缩短时间。')
-            symbols = sorted({r['symbol'] for r in raw_items + episodes})
+            symbols = sorted({r['symbol'] for r in chain(raw_items, episodes)})
             observed = observation_keys(versions, raw_items, episodes, calendar, end_day)
             market_raw = self.market_reader.load(symbols=symbols, start=start_day, end=end_day,
                 cutoff=end_day, benchmark='000300.SH', observations=observed, calendar=calendar)
@@ -114,18 +133,25 @@ class ComparisonService:
         items = defaultdict(list)
         for row in raw_items:
             items[row['list_version_id']].append(row)
+        # Keep full coverage headers separate from the filtered publication stream.
+        headers_by_arm = _publications_by_arm(all_versions)
+        native_by_arm = _publications_by_arm(versions)
+        bindings_by_program = defaultdict(list)
+        for pid, bid in headers_by_arm:
+            bindings_by_program[pid].append(bid)
         arms, outcomes = [], {}
         for p in programs:
-            bound = sorted({v['binding_version_id'] for v in all_versions if v['program_id'] == p['program_id']})
+            bound = sorted(bindings_by_program[p['program_id']])
             if binding == 'CURRENT':
                 bound = [active.get(p['program_id'], {}).get('binding_version_id')]
             for bid in bound or [None]:
-                arm_id = identity((p['program_id'], bid))[:20]
-                native = [v for v in versions if v['program_id'] == p['program_id'] and v['binding_version_id'] == bid]
+                key = (p['program_id'], bid)
+                arm_id = identity(key)[:20]
+                headers, native = headers_by_arm[key], native_by_arm[key]
                 daily = [cohort(v, items[v['list_version_id']], market, str(end_day), cost) for v in native]
                 duplicates = Counter(r['date'] for r in daily)
-                uncertain_dates = {str(v['trade_date']) for v in all_versions if v['program_id'] == p['program_id']
-                    and v['binding_version_id'] == bid and v['source'] == 'UNKNOWN' and source not in {'UNKNOWN', 'ALL'}}
+                uncertain_dates = {str(v['trade_date']) for v in headers
+                                   if v['source'] == 'UNKNOWN' and source not in {'UNKNOWN', 'ALL'}}
                 for row in daily:
                     if duplicates[row['date']] > 1:
                         row.update(status='DUPLICATE_PUBLICATION', net_bps=None, gross_bps=None, excess_bps=None,
@@ -136,31 +162,27 @@ class ComparisonService:
                 outcomes[arm_id] = daily
                 arms.append(dict(arm_id=arm_id, program_id=p['program_id'],
                     name=p['program_name'] + (f' · {(bid or "UNKNOWN")[-8:]}' if binding == 'ALL' else ''),
-                    binding_version_id=bid, native=native,
+                    binding_version_id=bid, unknown_dates=uncertain_dates,
                     publication_start=str(active.get(p['program_id'], {}).get('effective_from_trade_date') or '')
-                        if binding == 'CURRENT' else min((str(v['trade_date']) for v in all_versions
-                            if v['program_id'] == p['program_id'] and v['binding_version_id'] == bid), default='')))
+                        if binding == 'CURRENT' else min((str(v['trade_date']) for v in headers), default='')))
         if len(arms) > 50:
             raise WorkbenchError('COMPARISON_BINDING_LIMIT', '历史绑定过多，请减少参与策略或缩短时间。')
         sets = [{r['date'] for r in outcomes[a['arm_id']] if r['excess_bps'] is not None} for a in arms]
         comparable_sets = [days for days in sets if days] if stitched else sets
         minimum_arms = 2 if stitched and len(arms) > 1 else 1
         common = set.intersection(*comparable_sets) if len(comparable_sets) >= minimum_arms else set()
+        tracking, unverified = _tracking_by_arm(episodes, publication_source)
+        # ALL starts at the first actual selected publication across all arms.
+        nav_start = min(str(v['trade_date']) for v in versions) if period == 'ALL' and versions else str(start_day)
+        chart_limit = max(30, min(800, 3000 // max(1, 2 * len(arms))))
         result, charts = [], []
         for arm in arms:
             daily = outcomes[arm['arm_id']]
             rows = [r for r in daily if r['date'] in common] if sample == 'COMMON' else daily
             eligible = [r for r in rows if r['net_bps'] is not None]
-            native = arm.pop('native')
-            entered = [r for r in episodes if r['program_id'] == arm['program_id']
-                       and r.get('binding_version_id') == arm['binding_version_id']
-                       and (source == 'ALL' or r['source'] == publication_source)]
-            # ALL starts at first actual selected publication, avoiding years of empty chart points.
-            nav_start = str(start_day)
-            if period == 'ALL' and versions:
-                nav_start = min(str(v['trade_date']) for v in versions)
-            headers = [v for v in all_versions if v['program_id'] == arm['program_id'] and v['binding_version_id'] == arm['binding_version_id']]
-            unknown_dates = {str(v['trade_date']) for v in headers if v['source'] == 'UNKNOWN' and source not in {'UNKNOWN', 'ALL'}}
+            key = (arm['program_id'], arm['binding_version_id'])
+            headers, native = headers_by_arm[key], native_by_arm[key]
+            unknown_dates = arm.pop('unknown_dates')
             scoped_dates = {r['date'] for r in daily}
             missing_dates = {d for d in market.days if nav_start <= d <= str(end_day) and d not in scoped_dates} if stitched else ()
             nav = reference_portfolio(native, items, market, nav_start, str(end_day), cost,
@@ -189,18 +211,17 @@ class ComparisonService:
                 status_counts=original['status_counts'], source_counts=source_counts,
                 source_excluded_date_count=len(set(expected) & (all_dates - scoped_dates)),
                 historical_run_ids=sorted({v['range_run_id'] for v in native if v['source'] == 'HISTORICAL_RANGE'}),
-                unverified_origin_episode_count=sum(r['program_id'] == arm['program_id'] and
-                    (not r.get('binding_version_id') or r['source'] == 'UNKNOWN') for r in episodes))
+                unverified_origin_episode_count=unverified[arm['program_id']])
             monthly = defaultdict(list)
             for row in rows:
                 if row['excess_bps'] is not None:
                     monthly[row['date'][:7]].append(row['excess_bps'])
             charts.append(dict(arm_id=arm['arm_id'], name=arm['name'],
-                nav=self.downsample(nav.pop('series'), max(30, min(800, 3000 // max(1, 2 * len(arms))))),
-                benchmark=self.downsample(benchmark.pop('series'), max(30, min(800, 3000 // max(1, 2 * len(arms))))),
+                nav=self.downsample(nav.pop('series'), chart_limit),
+                benchmark=self.downsample(benchmark.pop('series'), chart_limit),
                 monthly=[dict(month=m, excess_bps=mean(v), count=len(v)) for m, v in sorted(monthly.items())]))
-            result.append(dict(**arm, fixed_5td=summarize(rows), coverage=coverage,
-                tracking=tracking_metrics(entered, market, str(start_day), str(end_day), cost),
+            result.append(dict(**arm, fixed_5td=original if rows is daily else summarize(rows), coverage=coverage,
+                tracking=tracking_metrics(tracking[key], market, str(start_day), str(end_day), cost),
                 portfolio=nav, benchmark_portfolio=benchmark))
         market_identity = {**market_raw, 'suspended': sorted(market_raw['suspended'])}
         contract = dict(cost=cost, start=str(start_day), end=str(end_day), source=source, binding=binding, sample=sample,

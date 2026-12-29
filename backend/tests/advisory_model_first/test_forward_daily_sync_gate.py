@@ -369,7 +369,9 @@ def test_waiting_preserves_settlement_and_outcome_refresh_and_original_binding(c
 @pytest.mark.parametrize("day,clock,expected", [
     (date(2026, 8, 15), time(0, 5), "PUBLISHED"),
     (TARGET, time(9, 29, 59), "PUBLISHED"),  # unrelated 08:30 item already overdue
+    (TARGET, time(9, 29, 59, 999999), "PUBLISHED"),
     (TARGET, time(9, 30), "SKIPPED_TARGET_OPEN_PASSED"),
+    (TARGET, time(9, 30, 0, 1), "SKIPPED_TARGET_OPEN_PASSED"),
     (TARGET, time(9, 31), "SKIPPED_TARGET_OPEN_PASSED"),
 ])
 def test_cross_day_auto_recovery_honors_original_cutoff_and_target_open(case, day, clock, expected):
@@ -502,12 +504,13 @@ def test_wait_upsert_never_rebinds_or_increments_a_waiting_or_published_run():
 
 
 @pytest.mark.parametrize("delay", ["last_item", "update", "none", "history"])
-def test_database_clock_after_all_publication_writes(delay):
+@pytest.mark.parametrize("after_open_us", [0, 1000000])
+def test_database_clock_after_all_publication_writes(delay, after_open_us):
     conn = _Connection()
     cursor = conn.cursor_instance
     execute = cursor.execute
     before = datetime.combine(TARGET, time(9, 29, 59), CN)
-    after = before + timedelta(seconds=2)
+    after = datetime.combine(TARGET, time(9, 30), CN) + timedelta(microseconds=after_open_us)
     now = after if delay == "history" else before
     events = []
     writes = []
