@@ -46,6 +46,7 @@ RETRYABLE_MODEL_OBSERVATION_REASON_CODES = frozenset(
     }
 )
 LATE_PUBLICATION_REASON = "ADVISORY_FORWARD_LATE_PUBLICATION_NOT_ENTERED"
+OPEN_PASSED = "SKIPPED_TARGET_OPEN_PASSED"
 
 
 def publication_timing(published_at: datetime, target_date: date) -> dict[str, Any]:
@@ -60,6 +61,16 @@ def publication_timing(published_at: datetime, target_date: date) -> dict[str, A
         "reason_code": LATE_PUBLICATION_REASON if late else None,
         "historical_first_availability_claimed": False,
     }
+
+
+def _publication_clock(cur, target_date, *, require_before_open):
+    cur.execute("SELECT clock_timestamp() AS published_at")
+    published_at = cur.fetchone()["published_at"]
+    timing = publication_timing(published_at, target_date)
+    if require_before_open and not timing["execution_eligible"]:
+        from backend.services.data_integrity.inputs import InputReadinessError
+        raise InputReadinessError("目标交易日已开盘，禁止发布过期推荐", context=timing)
+    return published_at, timing
 
 
 def is_retryable_model_observation(observation: Mapping[str, Any]) -> bool:
@@ -105,9 +116,10 @@ class AdvisoryForwardPGRepository:
                        JOIN app.advisory_program p ON p.program_id=f.program_id
                        WHERE f.publication_status IN ('PENDING','WAITING_DATA','FAILED')
                          AND f.decision_as_of_trade_date < %s AND p.status='ENABLED'
+                         AND (%s OR f.last_reason_code IS DISTINCT FROM %s)
                          AND (%s::text[] IS NULL OR f.program_id=ANY(%s::text[]))
                        ORDER BY f.decision_as_of_trade_date, f.program_id""",
-                    (before, list(program_ids) if program_ids is not None else None,
+                    (before, program_ids is not None, OPEN_PASSED, list(program_ids) if program_ids is not None else None,
                      list(program_ids) if program_ids is not None else None),
                 )
                 return [dict(row) for row in cur.fetchall()]
@@ -132,44 +144,69 @@ class AdvisoryForwardPGRepository:
                 if owns_transaction:
                     conn.autocommit = True
 
+    def publication_for_target(self, run: AdvisoryForwardRunV1) -> dict[str, Any] | None:
+        with self._conn_factory() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT * FROM app.advisory_forward_run WHERE program_id=%s AND target_trade_date=%s",
+                    (run.program_id, run.target_trade_date),
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def wait_for_inputs(self, run: AdvisoryForwardRunV1, *, reason_code: str, error: dict) -> dict[str, Any]:
+        # The existing CHECK requires attempt_count > 0. Reserve slot one on
+        # first wait, consume it on first inference, never count readiness polls.
+        return self._store_run(replace(
+            run, publication_status="WAITING_DATA", last_stage="INPUT_READINESS",
+            last_reason_code=reason_code, last_error_json=error,
+            run_payload_json={"awaiting_first_attempt": True},
+        ))
+
     def begin_attempt(self, run: AdvisoryForwardRunV1) -> dict[str, Any]:
+        return self._store_run(run)
+
+    def _store_run(self, run: AdvisoryForwardRunV1) -> dict[str, Any]:
+        # One statement even on autocommit connections. Lock the current pair
+        # through registration. A config-only edit need not recreate a binding.
         with self._conn_factory() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
                     """
-                    INSERT INTO app.advisory_forward_run (
+                    INSERT INTO app.advisory_forward_run AS f (
                         forward_run_id, program_id, program_version, binding_version_id,
                         decision_as_of_trade_date, target_trade_date, publication_status,
                         settlement_status, last_stage, attempt_count, model_resolution_json,
-                        run_payload_json, created_at, updated_at
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                        run_payload_json, created_at, updated_at, last_reason_code, last_error_json
+                    )
+                    SELECT %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
+                    FROM app.advisory_program p
+                    JOIN app.advisory_strategy_binding_version b ON b.program_id=p.program_id
+                    WHERE p.program_id=%s AND p.version=%s AND p.status='ENABLED'
+                      AND b.binding_version_id=%s AND b.activation_status='ACTIVE'
+                      AND b.effective_from_trade_date <= %s AND b.effective_to_trade_date IS NULL
+                      AND EXISTS (SELECT 1 FROM market.trading_calendar WHERE is_trading AND cal_date=%s)
+                      AND (SELECT MIN(cal_date) FROM market.trading_calendar
+                           WHERE is_trading AND cal_date>%s)=%s
+                    FOR SHARE OF p,b
                     ON CONFLICT (program_id, target_trade_date) DO UPDATE SET
                         attempt_count = CASE
-                            WHEN app.advisory_forward_run.publication_status = 'PUBLISHED'
-                            THEN app.advisory_forward_run.attempt_count
-                            ELSE app.advisory_forward_run.attempt_count + 1
+                            WHEN EXCLUDED.publication_status = 'WAITING_DATA'
+                                OR f.run_payload_json->>'awaiting_first_attempt' = 'true'
+                            THEN f.attempt_count
+                            ELSE f.attempt_count + 1
                         END,
-                        updated_at = EXCLUDED.updated_at,
-                        last_stage = CASE
-                            WHEN app.advisory_forward_run.publication_status = 'PUBLISHED'
-                            THEN app.advisory_forward_run.last_stage
-                            ELSE EXCLUDED.last_stage
-                        END,
-                        program_version = CASE
-                            WHEN app.advisory_forward_run.publication_status = 'PUBLISHED'
-                            THEN app.advisory_forward_run.program_version
-                            ELSE EXCLUDED.program_version
-                        END,
-                        binding_version_id = CASE
-                            WHEN app.advisory_forward_run.publication_status = 'PUBLISHED'
-                            THEN app.advisory_forward_run.binding_version_id
-                            ELSE EXCLUDED.binding_version_id
-                        END,
-                        decision_as_of_trade_date = CASE
-                            WHEN app.advisory_forward_run.publication_status = 'PUBLISHED'
-                            THEN app.advisory_forward_run.decision_as_of_trade_date
-                            ELSE EXCLUDED.decision_as_of_trade_date
-                        END
+                        run_payload_json = CASE WHEN EXCLUDED.publication_status = 'WAITING_DATA'
+                            THEN f.run_payload_json ELSE f.run_payload_json - 'awaiting_first_attempt' END,
+                        publication_status = EXCLUDED.publication_status,
+                        last_stage = EXCLUDED.last_stage,
+                        last_reason_code = EXCLUDED.last_reason_code,
+                        last_error_json = EXCLUDED.last_error_json,
+                        updated_at = EXCLUDED.updated_at
+                    WHERE f.publication_status <> 'PUBLISHED'
+                      AND f.program_version = EXCLUDED.program_version
+                      AND f.binding_version_id = EXCLUDED.binding_version_id
+                      AND f.decision_as_of_trade_date = EXCLUDED.decision_as_of_trade_date
                     RETURNING *
                     """,
                     (
@@ -187,9 +224,16 @@ class AdvisoryForwardPGRepository:
                         psycopg2.extras.Json(run.run_payload_json),
                         run.created_at,
                         run.updated_at,
+                        run.last_reason_code,
+                        psycopg2.extras.Json(run.last_error_json) if run.last_error_json else None,
+                        run.program_id, run.program_version, run.binding_version_id, run.target_trade_date,
+                        run.decision_as_of_trade_date, run.decision_as_of_trade_date, run.target_trade_date,
                     ),
                 )
-                return dict(cur.fetchone())
+                row = cur.fetchone()
+                if row is None:
+                    raise InvalidStateTransitionError("forward publication already committed or identity changed")
+                return dict(row)
 
     def mark_failure(
         self,
@@ -268,6 +312,7 @@ class AdvisoryForwardPGRepository:
         items: list[AdvisoryRecommendationListItem],
         model_resolution: dict[str, Any],
         publication_payload: dict[str, Any],
+        require_before_open: bool = False,
     ) -> dict[str, Any]:
         payload_hash = canonical_json_sha256(publication_payload)
         with self._publication_connection() as conn:
@@ -312,15 +357,26 @@ class AdvisoryForwardPGRepository:
                     if not bindings or summaries(bindings) != publication_payload["input_readiness"]:
                         raise InputReadinessError("publication input binding summary differs")
                     verify_current(conn, bindings, lock=True)
+                policy = (publication_payload.get("program_snapshot") or {}).get("recommendation_policy_version")
+                if policy == "advisory_recommendation_signal_v1":
+                    from .input_readiness import verify_suspension
+                    from backend.services.data_integrity.inputs import InputReadinessError
+                    signal_inputs = publication_payload.get("signal_inputs")
+                    decision_date = forward["decision_as_of_trade_date"]
+                    if (not signal_inputs or signal_inputs != review_run.runtime_config_json.get("signal_inputs")
+                            or signal_inputs != list_version.summary_json.get("signal_inputs")
+                            or publication_payload.get("decision_as_of_trade_date") != str(decision_date)):
+                        raise InputReadinessError("发布停牌输入或决策日不一致")
+                    verify_suspension(conn, decision_date, signal_inputs.get("suspend_d"), lock=True)
                 account_receipt = review_run.runtime_config_json.get("advisory_account_decision_receipt")
                 if account_receipt is not None:
                     from backend.services.advisory_account_decision.service import AdvisoryAccountDecisionService
                     AdvisoryAccountDecisionService().verify_receipt(account_receipt, conn=conn)
                 # Decide eligibility at the actual publication transaction, not
                 # at inference start: inference may cross the target open.
-                cur.execute("SELECT clock_timestamp() AS published_at")
-                published_at = cur.fetchone()["published_at"]
-                timing = publication_timing(published_at, forward["target_trade_date"])
+                published_at, timing = _publication_clock(
+                    cur, forward["target_trade_date"], require_before_open=require_before_open,
+                )
                 late = not timing["execution_eligible"]
                 stored_payload = {**publication_payload, "publication_timing": timing}
                 list_version = replace(list_version, summary_json={
@@ -395,7 +451,12 @@ class AdvisoryForwardPGRepository:
                         forward_run_id,
                     ),
                 )
-                return dict(cur.fetchone())
+                committed = dict(cur.fetchone())
+                # Last statement before COMMIT. Even a blocked final UPDATE
+                # must roll back the entire prospective list at the open.
+                if not late:
+                    _publication_clock(cur, forward["target_trade_date"], require_before_open=True)
+                return committed
 
     def save_observation(self, observation: AdvisoryForwardModelObservationV1) -> dict[str, Any]:
         payload = observation.payload()

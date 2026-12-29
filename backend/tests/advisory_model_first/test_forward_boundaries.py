@@ -84,9 +84,20 @@ class _Repository:
     def list_runs(self, **_kwargs):
         return []
 
+    def publication_for_target(self, run):
+        return self.run
+
+    def wait_for_inputs(self, run, *, reason_code, error):
+        self.run = {
+            **(self.run or run.__dict__), "publication_status": "WAITING_DATA",
+            "last_reason_code": reason_code, "last_error_json": error,
+        }
+        return dict(self.run)
+
     def begin_attempt(self, run):
         self.run = {
             **run.__dict__,
+            "forward_run_id": self.run["forward_run_id"] if self.run else run.forward_run_id,
             "publication_status": "PENDING",
             "run_payload_json": {},
             "model_resolution_json": {},
@@ -247,7 +258,10 @@ def test_waiting_never_calls_selection_and_revision_drift_never_publishes():
             now_provider=lambda: datetime(2026, 8, 14, 16, 31, tzinfo=ZoneInfo("Asia/Shanghai")))
         result = service.run_once()
         assert result["results"][0]["status"] == "WAITING_DATA"
-        assert repo.failure["waiting_data"] is True and repo.run["publication_status"] == "PENDING"
+        if after_compute:
+            assert repo.failure["waiting_data"] is True and repo.run["publication_status"] == "PENDING"
+        else:
+            assert repo.run["publication_status"] == "WAITING_DATA" and not hasattr(repo, "failure")
         assert calls == (["selection"] if after_compute else [])
 
 
@@ -255,7 +269,7 @@ def test_published_retry_keeps_original_and_does_not_require_current_data():
     from dataclasses import asdict
     program = _program("advp_test")
     repo = _Repository()
-    repo.begin_attempt = lambda run: {**asdict(run), "publication_status": "PUBLISHED"}
+    repo.publication_for_target = lambda run: {**asdict(run), "publication_status": "PUBLISHED"}
     def forbidden(*_): raise AssertionError("published retry cannot reread data")
     service = AdvisoryForwardService(repository=repo, program_service=_Programs(program),
         input_readiness=SimpleNamespace(prepare=forbidden), model_service=SimpleNamespace())

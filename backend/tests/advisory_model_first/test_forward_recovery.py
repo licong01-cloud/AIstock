@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +26,8 @@ from backend.services.advisory_program import (
     _forward_episode_id,
 )
 from backend.services.strategy_package.runtime_variant import canonical_json_sha256
+
+UTC = timezone.utc
 
 
 class _CrossDayRepository:
@@ -54,15 +56,16 @@ class _CrossDayRepository:
         return row
 
 
-def _cross_day_service(*, failed_program=None, acquired=True, clock=None):
+def _cross_day_service(*, failed_program=None, acquired=True, clock=None,
+                       decisions=(date(2026, 10, 28), date(2026, 10, 29))):
     from datetime import timedelta
     from zoneinfo import ZoneInfo
     from backend.services.trading_core.errors import DataUnavailableError
-    rows = [dict(forward_run_id=f"{pid}-{day}", program_id=pid, program_version=3,
-                 binding_version_id="binding", decision_as_of_trade_date=date(2026, 10, day),
-                 target_trade_date=date(2026, 10, day + 1), publication_status="WAITING_DATA",
+    rows = [dict(forward_run_id=f"{pid}-{day.day}", program_id=pid, program_version=3,
+                 binding_version_id="binding", decision_as_of_trade_date=day,
+                 target_trade_date=day + timedelta(days=1), publication_status="WAITING_DATA",
                  settlement_status="NOT_DUE", newer_published=False)
-            for day in (28, 29) for pid in ("a", "b")]
+            for day in decisions for pid in ("a", "b")]
     repo = _CrossDayRepository(rows, acquired=acquired)
     service = AdvisoryForwardService(repository=repo,
         program_service=SimpleNamespace(get_program=lambda pid: replace(_program(), program_id=pid),
@@ -71,7 +74,9 @@ def _cross_day_service(*, failed_program=None, acquired=True, clock=None):
         calendar=SimpleNamespace(next_trading_day=lambda d, **kwargs: d + timedelta(days=1)),
         now_provider=lambda: clock or datetime(2026, 10, 30, 10, tzinfo=ZoneInfo("Asia/Shanghai")))
     calls = []
-    def publish(pid, *, decision_date, target_date):
+    def publish(pid, *, decision_date, target_date, require_before_open):
+        if require_before_open:
+            assert publication_timing(service.now_provider(), target_date)["execution_eligible"]
         calls.append((pid, decision_date))
         if pid == failed_program:
             raise DataUnavailableError("frozen seed asset unavailable")
@@ -152,7 +157,9 @@ def test_scheduler_recovers_known_pending_rows_before_close_and_on_weekend(day, 
     service._entry_value_after_baseline = lambda: {}
     service._lstm_shadow_after_baseline = lambda: {}
     result = service.run_once()
-    assert not result["publication_due"] and len(calls) == 4
+    assert not result["publication_due"] and len(result["results"]) == 4
+    assert len(calls) == (2 if day == 30 else 0)
+    assert sum(r["status"] == "SKIPPED_TARGET_OPEN_PASSED" for r in result["results"]) == 4 - len(calls)
     assert all(r["stage"] == "CROSS_DAY_RECOVERY" for r in result["results"])
 
 
@@ -542,7 +549,7 @@ def test_publish_rejects_reused_target_row_with_mixed_decision_identity() -> Non
     persisted["decision_as_of_trade_date"] = date(2026, 8, 13)
 
     class _AttemptRepository(_RecoveryRepository):
-        def begin_attempt(self, _run: AdvisoryForwardRunV1):
+        def publication_for_target(self, _run: AdvisoryForwardRunV1):
             return self.persisted
 
     service = AdvisoryForwardService(

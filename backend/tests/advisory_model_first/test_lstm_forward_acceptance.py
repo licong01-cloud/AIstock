@@ -114,11 +114,13 @@ def test_revision_change_during_compute_retries_current_input_without_replacing_
 
 
 def test_midnight_native_failure_in_another_program_does_not_block_exact_lstm_capture(trial):
+    from datetime import date
     from backend.tests.advisory_model_first.test_forward_recovery import _cross_day_service
 
     formal_cohort(trial)
     trial.now[0] = app.clock("2026-11-03", 0, 15)
-    service, repository, _calls = _cross_day_service(failed_program="a", clock=trial.now[0])
+    decision = date.fromisoformat(trial.publication["decision_date"])
+    service, repository, _calls = _cross_day_service(failed_program="a", clock=trial.now[0], decisions=(decision,))
     service.calendar.is_trading_day = lambda _day: True
     service._evaluate_mature_model_observations = lambda *a, **kw: None
     service._retry_one_model_observation = lambda _results: None
@@ -129,7 +131,7 @@ def test_midnight_native_failure_in_another_program_does_not_block_exact_lstm_ca
     assert first["publication_due"] is False
     assert any(r["program_id"] == "a" and r["status"] == "WAITING_DATA" for r in first["results"])
     assert any(r["program_id"] == "b" and r["status"] == "PUBLISHED" for r in first["results"])
-    assert repository.rows["a-28"]["publication_status"] == "WAITING_DATA"
+    assert repository.rows[f"a-{decision.day}"]["publication_status"] == "WAITING_DATA"
     assert first["lstm_spo_shadow"]["results"][0]["status"] == "PREDICTED"
     original = trial.path.read_bytes()
     trial.source.inputs = lambda _p: pytest.fail("parallel baseline retry cannot replace the LSTM prediction")

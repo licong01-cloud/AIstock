@@ -13,7 +13,7 @@ import logging
 import os
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from math import isfinite
 from typing import Any, Callable, Iterable, Mapping, Protocol
 from uuid import uuid4
@@ -220,7 +220,7 @@ def normalize_advisory_review_policy(
 
 
 def _utcnow() -> datetime:
-    return datetime.now(UTC)
+    return datetime.now(timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -2394,11 +2394,18 @@ class AdvisoryProgramService:
         *,
         decision_as_of_trade_date: date,
         target_trade_date: date,
+        expected_program_version: int,
+        expected_binding_version_id: str,
+        input_bindings: dict[str, Any],
         data_source: str = "DB_HISTORICAL",
-        input_bindings: dict[str, Any] | None = None,
+        before_selection: Callable[[], None] | None = None,
     ) -> tuple[AdvisoryProgram, AdvisoryStrategyBindingVersion, SelectionRun, dict[str, Any]]:
         program = self.repository.get_program(program_id)
         binding = self._ensure_active_binding(program)
+        if (program.status != PROGRAM_STATUS_ENABLED or program.version != expected_program_version
+                or binding.binding_version_id != expected_binding_version_id):
+            raise DataUnavailableError("Advisory Program or binding changed before forward Selection",
+                                       context={"program_id": program_id, "target_trade_date": target_trade_date.isoformat()})
         bound_program = _program_with_binding(program, binding)
         self._require_native_package_config(
             package_mode=bound_program.package_mode,
@@ -2413,26 +2420,28 @@ class AdvisoryProgramService:
         # This receipt is an output of the native account adapter, never a
         # caller-supplied selection override for a weighted strategy package.
         config.pop("advisory_account_decision_receipt", None)
-        if input_bindings is not None:
-            if set(input_bindings) != set(bound_program.package_ids):
-                raise RuntimeConfigInvalidError("forward input bindings differ from active packages")
-            config["selection_artifact_config"]["input_readiness_by_package"] = deepcopy(input_bindings)
-            # Selection overlays per-package settings on the program config.
-            # A legacy package override must not erase the new mandatory pin.
-            for package_id in bound_program.package_ids:
-                if isinstance(config.get(package_id), dict):
-                    per_artifact = deepcopy(config[package_id].get("selection_artifact_config") or
-                                            config[package_id].get("selection_artifact") or config["selection_artifact_config"])
-                    per_artifact.update(input_readiness_by_package=deepcopy(input_bindings),
-                                        cutoff_date=decision_as_of_trade_date.isoformat(),
-                                        cutoff_policy="FIXED_CUTOFF", fixed_cutoff=True)
-                    config[package_id]["selection_artifact_config"] = per_artifact
+        if not input_bindings or set(input_bindings) != set(bound_program.package_ids):
+            raise RuntimeConfigInvalidError("forward input bindings differ from active packages")
+        config["selection_artifact_config"]["input_readiness_by_package"] = deepcopy(input_bindings)
+        # Selection overlays per-package settings on the program config.
+        # A legacy package override must not erase the new mandatory pin.
+        for package_id in bound_program.package_ids:
+            if isinstance(config.get(package_id), dict):
+                per_artifact = deepcopy(config[package_id].get("selection_artifact_config") or
+                                        config[package_id].get("selection_artifact") or config["selection_artifact_config"])
+                per_artifact.update(input_readiness_by_package=deepcopy(input_bindings),
+                                    cutoff_date=decision_as_of_trade_date.isoformat(),
+                                    cutoff_policy="FIXED_CUTOFF", fixed_cutoff=True)
+                config[package_id]["selection_artifact_config"] = per_artifact
+        if before_selection is not None:
+            before_selection()
         run = self._selection_run_for_review(
             program=bound_program,
             trade_date=target_trade_date,
             selection_run_id=None,
             data_source=data_source,
             runtime_config=config,
+            before_selection=before_selection,
         )
         # Account decisions carry their exact snapshot/plan into the same
         # forward publication transaction, rather than losing it in a view.
@@ -2493,6 +2502,7 @@ class AdvisoryProgramService:
         symbols: list[str],
         target_trade_date: date,
         signal_policy: bool = False,
+        suspension_pin: Mapping[str, Any] | None = None,
     ) -> dict[str, AdvisoryMarketMark]:
         conn_factory = getattr(self.repository, "_conn_factory", None)
         if conn_factory is None:
@@ -2503,7 +2513,17 @@ class AdvisoryProgramService:
         normalized = sorted({str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()})
         if not normalized:
             return {}
-        with conn_factory() as conn:
+        if suspension_pin is not None:
+            from backend.services.advisory_forward.input_readiness import verify_suspension
+            from backend.services.data_integrity.repository import IntegrityRepository
+            # Both the EXISTS query and the full-day projection must see
+            # exactly the event scan certified at the forward preflight.
+            market_connection = IntegrityRepository(conn_factory).transaction(readonly=True)
+        else:
+            market_connection = conn_factory()
+        with market_connection as conn:
+            if suspension_pin is not None:
+                verify_suspension(conn, target_trade_date, suspension_pin)
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
                     """
@@ -3955,6 +3975,7 @@ class AdvisoryProgramService:
         data_source: str,
         runtime_config: dict[str, Any],
         advisory_archive_context: dict[str, Any] | None = None,
+        before_selection: Callable[[], None] | None = None,
     ) -> SelectionRun:
         runtime_config = {**runtime_config,
             "advisory_recommendation_policy_version": program.recommendation_policy_version}
@@ -3973,6 +3994,8 @@ class AdvisoryProgramService:
                             raise RuntimeConfigInvalidError("Advisory role recommendations require an active program binding")
                         runtime_config = {**runtime_config,
                             "advisory_strategy_binding_version_id": active_binding.binding_version_id}
+                    if before_selection is not None:
+                        before_selection()
                     return run_account_selection(package_id=program.package_ids[0], program=program,
                         trade_date=trade_date, data_source=data_source, config=runtime_config,
                         selection_service=self.selection_service)
@@ -3980,6 +4003,8 @@ class AdvisoryProgramService:
             config = self._review_runtime_config(program, runtime_config)
             if mode == SelectionMode.WEIGHTED_FUSION:
                 config["package_weights"] = program.package_weights
+            if before_selection is not None:
+                before_selection()
             run = self.selection_service.run_packages(
                 package_ids=program.package_ids,
                 mode=mode,

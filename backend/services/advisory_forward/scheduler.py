@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from backend.services.advisory_forward.service import AdvisoryForwardService
@@ -73,7 +73,7 @@ class AdvisoryForwardScheduler:
             }
             self._last_result = busy
             return busy
-        started = datetime.now(UTC)
+        started = datetime.now(timezone.utc)
         self._last_run_at = started
         try:
             try:
