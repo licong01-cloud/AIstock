@@ -241,6 +241,52 @@ async def preflight_qe_node(node_id: str) -> dict[str, Any]:
     return node
 
 
+async def preflight_task_candidates(task_type, options, *, get_node=None):
+    """Read-only admission, including rejected candidates. Never infer readiness from priority."""
+    from ..dataset_release.active_task_binding import freeze_active_dataset_task_binding
+    from ..dispatch_service import DispatchService, _TASK_TYPE_DATASET_CONSUMER
+    from ..dataset_release.active_task_binding import require_frozen_dataset_task_binding
+    from .task_admission import (
+        candidate_nodes, dispatch_binding, dispatch_payload, evaluate_candidate, observe_node, require_host_binding,
+        requirements,
+    )
+
+    lookup = get_node or DispatchService().get_node
+    payload = options.get("payload") or {}
+    request = {**payload, **{k: v for k, v in options.items() if v is not None}}
+    binding = dispatch_binding(options)
+    request.update(binding)
+    spec = requirements(task_type, request, worker_payload=dispatch_payload(task_type, options, binding))
+    nodes = candidate_nodes(spec, options)
+    candidates = []
+    selected_binding = None
+    consumer = _TASK_TYPE_DATASET_CONSUMER.get(task_type, "qe_single")
+    for node_id in nodes:
+        node = lookup(node_id) or dict(node_id=node_id, missing=True)
+        try:
+            if node.get("node_id") != node_id:
+                raise QENodePreflightError("node_identity_mismatch", "node identity changed")
+            if "dataset_binding" in binding:
+                envelope = require_frozen_dataset_task_binding(
+                    binding["dataset_binding"], consumer_id=consumer, node_id=node_id)
+            else:
+                envelope = freeze_active_dataset_task_binding(consumer_id=consumer, node_id=node_id)
+            if envelope["node_id"] != node_id:
+                raise ValueError("node binding differs")
+            require_host_binding(binding, envelope)
+            evidence = await observe_node(node, spec, envelope, request)
+        except Exception as exc:
+            code = getattr(exc, "reason_code", None) or getattr(exc, "error_code", None)
+            evidence = dict(errors=[code or "node_preflight_failed:" + type(exc).__name__])
+        candidate = evaluate_candidate(node, spec, evidence)
+        if candidate["admitted"] and selected_binding is None:
+            selected_binding = envelope
+        candidates.append(candidate)
+    selected = next((row["node_id"] for row in candidates if row["admitted"]), None)
+    return dict(task_type=task_type, preferred_node_id=nodes[0], selected_node_id=selected,
+                pinned=len(nodes) == 1, candidates=candidates, dataset_binding=selected_binding)
+
+
 async def preflight_qe_nodes(node_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
     """Preflight all selected nodes. The first failing node aborts the submission."""
     results: dict[str, dict[str, Any]] = {}

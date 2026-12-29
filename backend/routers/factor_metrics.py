@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from psycopg2.extras import RealDictCursor
 
 from backend.db.pg_pool import get_conn
+from backend.services.quantevolver.factor_compute_preflight import default_publication, factor_route
 from backend.services.mcp_payload_budget import artifact_ref, clamp_limit, clamp_offset, strip_forbidden_fields, summary_envelope
 from backend.services.quantevolver.factor_metrics_scheduler import factor_metrics_scheduler
 from backend.services.quantevolver.monthly_factor_plan import current_plan, preview, frozen_job_identity
@@ -26,6 +27,12 @@ class FactorMetricsPlanRequest(BaseModel):
     dataset: str = "factor_metrics_compute"
     release_id: str | None = None
     binding_digest: str | None = None
+    logical_binding_digest: str | None = None
+    source_binding_digest: str | None = None
+    cache_generation: str | None = None
+    node_id: str | None = None
+    source_attempt_id: str | None = None
+    resumed_from_task_id: str | None = None
     options: dict[str, Any] = Field(default_factory=dict)
 
     class Config:
@@ -39,7 +46,8 @@ class FactorMetricsSubmitRequest(FactorMetricsPlanRequest):
 
 def request_options(req):
     options = dict(req.options)
-    for key in ("binding_digest", "release_id"):
+    for key in ("logical_binding_digest", "source_binding_digest", "cache_generation", "node_id",
+                "source_attempt_id", "resumed_from_task_id", "binding_digest", "release_id"):
         value = getattr(req, key)
         if value is not None:
             if options.get(key, value) != value:
@@ -83,13 +91,13 @@ def plan_metrics(req: FactorMetricsPlanRequest) -> dict[str, Any]:
         count_row = _one("SELECT COUNT(*) AS total FROM aistock_factor_catalog WHERE is_available = TRUE") or {}
         eligible_count = int(count_row.get("total") or 0)
     try:
-        plan = current_plan(request_options(req))
+        options = request_options(req)
+        plan, admission = factor_route(current_plan(options), options, correlation=False, resolver=current_plan)
+        cache_preflight = build_official_cache_preflight(
+            plan=plan, factor_names=names, eligible_factor_count=eligible_count, options=options, correlation=False,
+        )
     except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-    cache_preflight = build_official_cache_preflight(
-        plan=plan, factor_names=names,
-        eligible_factor_count=eligible_count,
-    )
+        raise HTTPException(409, getattr(exc, "detail", str(exc))) from exc
     return {
         "ok": True,
         "domain": "factor_metrics",
@@ -101,6 +109,10 @@ def plan_metrics(req: FactorMetricsPlanRequest) -> dict[str, Any]:
         "eligible_preview_count": min(len(found), 20),
         **preview(plan),
         "cache_preflight": cache_preflight,
+        "task_admission": admission,
+        "node_id": (plan.get("dataset_binding") or {}).get("node_id"),
+        **{k: cache_preflight[k] for k in ("logical_binding_digest", "legacy_binding_digest",
+                                          "host_runtime_binding", "cache_binding_digest", "cache_generation") if k in cache_preflight},
         "cache_rebuild_required": not cache_preflight["ok"],
         "required_confirmation": SUBMIT_FACTOR_METRICS_CONFIRM,
         "async_job": True,
@@ -113,6 +125,11 @@ def plan_metrics(req: FactorMetricsPlanRequest) -> dict[str, Any]:
 def validate_inputs(req: FactorMetricsPlanRequest) -> dict[str, Any]:
     plan = plan_metrics(req)
     blockers: list[str] = []
+    admission = plan.get("task_admission")
+    if admission and not admission["selected_node_id"]:
+        blockers.append("no_verified_execution_node")
+    if plan["cache_preflight"].get("existing_job"):
+        blockers.append("logical_batch_already_submitted")
     if req.factor_names is not None and not plan["eligible_preview"]:
         blockers.append("no_requested_factors_found")
     return {
@@ -135,14 +152,14 @@ def submit_confirmed(req: FactorMetricsSubmitRequest) -> dict[str, Any]:
         require_preview(options)
         current_plan(options)
     except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
+        raise HTTPException(409, getattr(exc, "detail", str(exc))) from exc
     if req.factor_names is not None:
         options["factor_names"] = [str(name).strip() for name in req.factor_names if str(name).strip()]
     options["one_shot"] = True
     try:
         job_id = factor_metrics_scheduler.submit_job(req.schedule_id, req.dataset, options, triggered_by="mcp")
     except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
+        raise HTTPException(409, getattr(exc, "detail", str(exc))) from exc
     if isinstance(job_id, dict):
         return job_id
     return {"ok": True, "domain": "factor_metrics", "job_id": str(job_id), "status": "submitted", "confirmation": SUBMIT_FACTOR_METRICS_CONFIRM, "detail_tool": "aistock-factor-metrics/factor_metrics_get_job"}
@@ -180,16 +197,22 @@ def get_result(
         from backend.services.quantevolver.factor_compute_preflight import resolve_published_version
         if not binding_digest or not cache_generation:
             raise HTTPException(409, "history requires binding and cache generation")
-        root, plan = resolve_published_version(binding_digest, cache_generation)
+        try:
+            root, plan = resolve_published_version(binding_digest, cache_generation)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, "metric_publication_unavailable") from exc
         rows = list(metric_rows(root, {factor_name} if factor_name else None, calc_batch_id, eval_window))
     elif calc_batch_id:
-        plan = current_plan({})
+        plan = default_publication(current_plan, {})
         rows = list(metric_rows(next((version for version in published_versions(plan)
                                       if version.parent.name == str(calc_batch_id).replace("-", "")), None),
                                 {factor_name} if factor_name else None, calc_batch_id, eval_window))
     else:
-        plan = current_plan({})
-        delta = inspect_generation(plan, [factor_name] if factor_name else None)
+        try:
+            plan = default_publication(current_plan, {})
+            delta = inspect_generation(plan, [factor_name] if factor_name else None)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, getattr(exc, "detail", str(exc))) from exc
         names = {delta["names"][key] for key in delta["ready"]}
         from pathlib import Path
         rows = list(metric_rows(Path(delta["root"]) if delta["root"] else None, names, window=eval_window))
@@ -214,6 +237,9 @@ def get_result(
         response["cache_generation"] = UUID(calc_batch_id).hex if rows else None
     elif delta["root"]:
         response["cache_generation"] = Path(delta["root"]).parent.name
+    else:
+        response.update(ok=False, status="pending", error_code="metric_publication_unavailable",
+                        message="Use the job publication address for an explicit generation")
     return response
 
 
@@ -223,7 +249,7 @@ def compare_versions(factor_name: str, limit: int | None = Query(20, ge=1)) -> d
     from backend.services.quantevolver.factor_compute_preflight import metric_rows, published_versions
 
     rows = []
-    for root in published_versions(current_plan({})):
+    for root in published_versions(default_publication(current_plan, {})):
         rows.extend(row for row in metric_rows(root, {factor_name}, str(UUID(root.parent.name))))
         if len(rows) >= safe_limit:
             break
@@ -235,7 +261,7 @@ def compare_versions(factor_name: str, limit: int | None = Query(20, ge=1)) -> d
 def export_result_ref(factor_name: str | None = None, calc_batch_id: str | None = None) -> dict[str, Any]:
     from backend.services.quantevolver.factor_compute_preflight import published_root, published_versions
 
-    plan = current_plan({})
+    plan = default_publication(current_plan, {})
     root = published_root(plan)
     if calc_batch_id:
         root = next((item for item in published_versions(plan)

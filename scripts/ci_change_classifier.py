@@ -265,6 +265,7 @@ PROMPT_EVALUATION_FILES = {
     "scripts/llm_provider_adapter.py",
 }
 DIRECT_BACKEND_PLAN_KEYS_BY_FILE = {
+    "tests/test_g13_g14_remote_first_and_cross_host_identity.py": ("qlib_data_backend",),
     "backend/tests/test_factor_metrics_h20_contract.py": ("qe_read_backend",),
     "backend/services/quantevolver/monthly_factor_plan.py": ("qlib_data_backend",),
     "backend/services/quantevolver/factor_zero_base.py": ("qlib_data_backend",),

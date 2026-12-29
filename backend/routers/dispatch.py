@@ -78,9 +78,25 @@ class QEEvolutionConfig(BaseModel):
 
 
 class TaskCreateRequest(BaseModel):
+    # Unknown top-level binding fields must never disappear on model_dump().
+    model_config = {"extra": "forbid"}
+
     task_name: str
     task_type: str  # fin_factor/fin_model/fin_quant/fin_factor_report/qe_evolution/correlation_compute/official_evaluation/official_factor_full_compute
-    node_id: str
+    node_id: Optional[str] = None
+    compute_device: Optional[str] = None
+    required_cpu: Optional[int] = Field(None, ge=1)
+    required_memory_mb: Optional[int] = Field(None, ge=1)
+    required_vram_mb: Optional[int] = Field(None, ge=0)
+    execution_environment_manifest_sha256: Optional[str] = None
+    bound_node_id: Optional[str] = None
+    dataset_binding: Optional[Dict[str, Any]] = None
+    monthly_binding: Optional[Dict[str, Any]] = None
+    host_runtime_binding: Optional[Dict[str, Any]] = None
+    cache_generation: Optional[str] = None
+    binding_digest: Optional[str] = None
+    dataset_profile_path: Optional[str] = None
+    resumed_from_task_id: Optional[str] = None
     # RDAgent 参数
     evolving_n: int = 10
     action_selection: str = "llm"
@@ -218,12 +234,20 @@ async def list_tasks(
     return _svc.list_tasks(status=status, node_id=node_id, task_type=task_type, limit=limit, offset=offset)
 
 
+@router.post("/tasks/preflight")
+async def preflight_task(req: TaskCreateRequest):
+    try:
+        return await _svc.plan_task(req.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(409, getattr(exc, "detail", str(exc))) from exc
+
+
 @router.post("/tasks")
 async def create_task(req: TaskCreateRequest):
     try:
-        return await _svc.create_and_submit_task(req.model_dump())
+        return await _svc.create_and_submit_task(req.model_dump(exclude_none=True))
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(409 if hasattr(e, "detail") else 400, getattr(e, "detail", str(e))) from e
     except Exception as e:
         logger.error("创建任务失败: %s", e, exc_info=True)
         raise HTTPException(500, f"创建任务失败: {e}")

@@ -255,6 +255,9 @@ class OfficialFactorBatchComputeService:
             write_index(attempt_path(plan, task), dict(attempt, task_id=task))
             publish_generation(plan, root, current)
         return dict(preview(plan), success=True, status="success", task_id=task,
+                    execution_binding_digest=config.get("monthly_binding", plan)["binding_digest"],
+                    logical_binding_digest=config.get("logical_binding_digest"),
+                    calc_batch_id=str(uuid.UUID(root.parent.name)),
                     cache_root=str(root), cache_generation=root.parent.name,
                     published_generation=root.parent.name, requested_factors=names,
                     retry_factor_names=[], success_count=len(names), fail_count=0,
@@ -269,8 +272,10 @@ class OfficialFactorBatchComputeService:
             raise RuntimeError("compute service is scoped to a single generation")
         if isinstance(config, dict) and "monthly_binding" in config:
             self._universe_service = verify_worker(config)
-            self._monthly = config["monthly_binding"]
-            if self._monthly["dataset_binding"]["binding_sha256"] != os.environ.get(
+            from .factor_identity import cache_plan
+
+            self._monthly = cache_plan(config)
+            if config["monthly_binding"]["dataset_binding"]["binding_sha256"] != os.environ.get(
                     "AISTOCK_DATASET_BINDING_SHA256"):
                 raise ValueError("worker environment differs from frozen dispatch")
             if not config.get("factor_names"):
@@ -294,10 +299,13 @@ class OfficialFactorBatchComputeService:
                         return recovered
                 from .factor_compute_preflight import ComputeConflict, staging_conflict
 
-                conflict = staging_conflict(config)
+                conflict = staging_conflict(dict(config, monthly_binding=self._monthly))
                 if conflict:
                     raise ComputeConflict(conflict)
-                self._generation_dir, previous = stage_generation(self._monthly, resume)
+                self._generation_dir, previous = stage_generation(
+                    self._monthly, resume, frozen_source=config.get("source_cache") or config.get("resume_proof"))
+                if config.get("cache_generation") != (previous.parent.name if previous else None):
+                    raise ValueError("official compute base changed during staging")
             config = {**config, "universe_key": OFFICIAL_FACTOR_UNIVERSE_KEY}
         elif isinstance(config, dict) and config.get("dataset_profile_path"):
             if not config.get("dataset_profile_sha256"):
@@ -338,6 +346,10 @@ class OfficialFactorBatchComputeService:
             for row in eligible:
                 self._factor_keys[row["factor_name"]] = str(row["id"])
                 definition = config["definitions"][str(row["id"])]
+                if config.get("logical_roster"):
+                    expected = config["logical_roster"][str(row["id"])]
+                    if expected != [row["factor_name"], hashlib.sha256(row["code_text"].encode()).hexdigest()]:
+                        raise ValueError("logical factor code changed after submission")
                 if definition["digest"] != _code_hash(row["code_text"]):
                     raise ValueError("catalog changed after submission")
         requested = list(cfg.factor_names or [row["factor_name"] for row in eligible])
@@ -826,7 +838,10 @@ class OfficialFactorBatchComputeService:
                 if row["factor_name"] not in successful_metrics:
                     self._record_error_meta(row["factor_name"], row["code_text"], "metric or cache failure")
             inserted, failures = stage_metrics(self._monthly, self._cache_root, requested,
-                                               self._pending_metrics, calc_batch_id, task_id)
+                                               self._pending_metrics, calc_batch_id, task_id,
+                                               identity={k: config[k] for k in (
+                                                   "logical_binding_digest", "host_runtime_binding",
+                                                   "logical_roster") if k in config})
             db_result["staged_rows"] = inserted
             retry_factor_names = sorted(set(retry_factor_names + failures))
             if failures:
@@ -855,9 +870,12 @@ class OfficialFactorBatchComputeService:
             if overall_success and snapshot_promotion["status"] == "promoted":
                 from .factor_compute_preflight import attempt_path, write_index
 
+                if config.get("source_cache"):
+                    cache_plan(config)
                 marker = attempt_path(self._monthly, task_id)
                 attempt = json.loads(marker.read_text(encoding="utf-8"))
                 attempt["publish_only"] = sorted(requested)
+                attempt["publication_meta_sha256"] = digest(self._load_meta())
                 write_index(marker, attempt)
                 try:
                     publish_generation(self._monthly, self._cache_root, previous)
@@ -911,7 +929,9 @@ class OfficialFactorBatchComputeService:
             "snapshot_promotion": snapshot_promotion,
         }
         if self._monthly:
+            result.update({k: config[k] for k in ("host_runtime_binding", "logical_binding_digest") if k in config})
             result.update(preview(self._monthly), calc_batch_id=calc_batch_id,
+                          execution_binding_digest=config["monthly_binding"]["binding_digest"],
                           cache_generation=self._cache_root.parent.name)
             if overall_success:
                 result["published_generation"] = self._cache_root.parent.name
@@ -1858,6 +1878,15 @@ class OfficialFactorBatchComputeService:
             if catalog["pending"] or not catalog["ready"]:
                 return {"status": "not_promoted", "reason": "catalog_delta_pending",
                         "pending": catalog["pending"]}
+            # The dispatch/attempt receipt covers the submitted subset. Consumers of a
+            # promoted cache need the identity of the entire validated enabled catalog.
+            if catalog["logical_roster"] and self._load_meta().get("logical_binding_digest"):
+                from .factor_identity import batch_identity, verify_metric_contract
+
+                published = batch_identity(self._monthly, catalog["logical_roster"])
+                universe_meta = dict(universe_meta, logical_binding_digest=published["logical_binding_digest"],
+                                     logical_roster=published["logical_roster"])
+                verify_metric_contract(self._monthly, {**self._load_meta(), **universe_meta})
         if not all_eligible:
             return {"status": "not_promoted", "reason": "no_official_eligible_factors"}
         meta = self._load_meta()

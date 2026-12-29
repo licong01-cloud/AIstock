@@ -29,6 +29,24 @@ def current_group():
     return line[3:]
 
 
+def workload_kind(runner, payload):
+    """Only the actual entrypoint and execution device determine the lease."""
+    from .correlation_chunks import device_route
+
+    if device_route(payload)["compute_device"] == "cuda":
+        return "gpu"
+    if os.path.basename(runner) in ("run_official_factor_full_compute_wsl.py", "run_official_evaluation_wsl.py"):
+        return guard.OFFICIAL
+    return "cpu"
+
+
+def lease_policy(kind):
+    return dict(schema=guard.SCHEMA, kind=kind, peak_bytes=guard.PEAK_BYTES[kind],
+                budget_bytes=guard.MEMORY_BYTES + guard.SWAP_BYTES,
+                resident_budget_bytes=guard.MEMORY_BYTES, swap_bytes=guard.SWAP_BYTES,
+                job_swap_bytes=guard.job_swap_bytes(kind))
+
+
 def reserve(runtime, env, identity, unit, kind="cpu"):
     import fcntl
 
@@ -37,10 +55,7 @@ def reserve(runtime, env, identity, unit, kind="cpu"):
     if state.is_symlink() or state.stat().st_uid != os.getuid():
         raise RuntimeError("unsafe lease directory")
     path = state / "leases.json"
-    policy = dict(schema=guard.SCHEMA, kind=kind, peak_bytes=guard.PEAK_BYTES[kind],
-                  budget_bytes=guard.MEMORY_BYTES + guard.SWAP_BYTES,
-                  resident_budget_bytes=guard.MEMORY_BYTES, swap_bytes=guard.SWAP_BYTES,
-                  job_swap_bytes=guard.job_swap_bytes(kind))
+    policy = lease_policy(kind)
     with (state / "leases.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         records = json.loads(path.read_text()) if path.exists() else {}
@@ -167,15 +182,7 @@ def record_running(count):
 
 def enter(payload):
     global _scope, last_proof, _peak
-    from .correlation_chunks import device_route
-
-    route = device_route(payload)
-    kind = "gpu" if route["compute_device"] == "cuda" else "cpu"
-    # Bind this to the two actual entrypoints, including the scheduler's
-    # official_evaluation wrapper. Correlation cannot opt in via payload keys.
-    if kind == "cpu" and os.path.basename(sys.argv[0]) in (
-            "run_official_factor_full_compute_wsl.py", "run_official_evaluation_wsl.py"):
-        kind = guard.OFFICIAL
+    kind = workload_kind(sys.argv[0], payload)
     _peak = guard.PEAK_BYTES[kind]
     _scope = last_proof = None
     if payload.get("compute_isolation", CONTRACT) != CONTRACT:

@@ -96,6 +96,9 @@ def monthly_plan(snapshot, params):
         raise ValueError("static pool override")
     for key, expected in identity.items():
         if key in params and params[key] is not None and params[key] != expected:
+            if key == "binding_digest":
+                from .factor_identity import BindingConflict
+                raise BindingConflict("legacy_binding_mismatch", reason="refresh preview: binding_digest")
             raise ValueError(f"refresh preview: {key}")
     return identity
 
@@ -198,7 +201,8 @@ def preview(plan):
 def frozen_job_identity(summary):
     keys = ("release_id", "manifest_sha256", "binding_digest", "target_end", "end_date",
             "as_of_date", "data_date", "universe_key", "pit_version", "backtest_end",
-            "cache_generation", "catalog_digest")
+            "cache_generation", "catalog_digest", "matrix_batch", "execution_binding_digest",
+            "cache_binding_digest", "publication_binding_digest", "published_generation", "publication")
     return {key: summary[key] for key in keys if key in summary}
 
 
@@ -242,3 +246,32 @@ def verify_worker(payload):
     if mask.frozen_spans_digest != plan["pit_digest"]:
         raise ValueError("PIT digest mismatch")
     return mask
+
+
+def publication_address(bound, *, matrix_batch=None, current=False):
+    """The execution namespace and cache namespace need not be the same."""
+    plan = bound["monthly_binding"]
+    source = bound.get("source_cache") or {}
+    owner = source.get("source_binding_digest") or plan.get("binding_digest")
+    address = dict(execution_binding_digest=plan.get("binding_digest"), cache_binding_digest=owner,
+                   binding_digest=owner, publication_binding_digest=owner)
+    if matrix_batch or current:
+        ref = dict(binding_digest=owner, cache_generation=bound["cache_generation"])
+        if matrix_batch:
+            ref.update(matrix_batch=str(matrix_batch), catalog_digest=bound["catalog_digest"])
+        address.update(ref, publication=ref)
+    return address
+
+
+def terminal_publication(result, *, matrix=False):
+    fields = ("binding_digest", "cache_generation") + (("catalog_digest", "matrix_batch") if matrix else ())
+    ref = {key: result[key] for key in fields if result.get(key)}
+    if len(ref) != len(fields):
+        return {}
+    address = dict(ref, publication_binding_digest=ref["binding_digest"],
+                   cache_binding_digest=ref["binding_digest"], publication=ref)
+    if result.get("published_generation"):
+        address["published_generation"] = result["published_generation"]
+    if result.get("execution_binding_digest"):
+        address["execution_binding_digest"] = result["execution_binding_digest"]
+    return address

@@ -56,22 +56,28 @@ class OfficialFactorFullComputeDispatchService:
             verify_worker(resume_payload)
             plan = resume_payload["monthly_binding"]
             frozen_binding = plan["dataset_binding"]
+            pinned = frozen_binding.get("node_id")
+            if pinned and node_id and node_id != pinned:
+                raise ValueError("retry node differs from frozen task")
+            effective_node_id = pinned or effective_node_id
             if not factor_names or not set(factor_names) <= set(resume_payload["factor_names"]):
                 raise ValueError("retry subset differs from frozen task")
             monthly = dict(**preview(plan), monthly_binding=plan, definitions=resume_payload["definitions"])
-            for key in ("catalog_digest", "cache_generation"):
+            from .factor_identity import BINDING_FIELDS
+            for key in ("catalog_digest", "cache_generation", *BINDING_FIELDS):
                 if key in resume_payload:
                     monthly[key] = resume_payload[key]
             universe_key = plan["universe_key"]
         elif not dataset_profile_path:
             from .factor_compute_preflight import batch_inputs
 
-            monthly = batch_inputs(dict(node_id=effective_node_id, factor_names=factor_names, force=force,
+            monthly = batch_inputs(dict(node_id=node_id, factor_names=factor_names, force=force,
                                         binding_digest=binding_digest, release_id=release_id,
                                         start_date=start_date, end_date=end_date,
                                         factor_data_dir=factor_data_dir or None, qlib_bin_path=qlib_bin_path or None,
                                         universe_key=None if universe_key == OFFICIAL_FACTOR_UNIVERSE_KEY else universe_key))
             frozen_binding = monthly["monthly_binding"]["dataset_binding"]
+            effective_node_id = frozen_binding.get("node_id") or effective_node_id
             factor_names = monthly["factor_names"]
             from .factor_compute_preflight import active_compute
 
@@ -136,6 +142,14 @@ class OfficialFactorFullComputeDispatchService:
                 frozen_binding.get("profile_sha256") if frozen_binding else None
             ),
         }
+        if resumed_from_task_id and payload.get("logical_roster") and not payload.get("source_cache"):
+            from .factor_compute_preflight import attempt_path
+            from .factor_identity import indexed_retry
+
+            worker = resume_payload["task_id"]
+            # No index is allowed only after dispatch proves the empty-attempt chain.
+            if attempt_path(plan, worker).is_file():
+                payload["resume_proof"] = indexed_retry(payload, worker)
         dispatch_request = {
             "task_id": task_id,
             "task_name": f"official_factor_full_compute_{end_date}_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
@@ -146,6 +160,8 @@ class OfficialFactorFullComputeDispatchService:
         }
         if frozen_binding is not None:
             dispatch_request["dataset_binding"] = frozen_binding
+        if dataset_profile_path:
+            dispatch_request["_verified_profile"] = (dataset_profile_path, frozen_binding)
         created = asyncio.run(self._dispatch_service.create_and_submit_task(dispatch_request))
         return {
             "ok": created.get("status") != "failed",
