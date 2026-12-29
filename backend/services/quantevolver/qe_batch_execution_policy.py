@@ -81,7 +81,6 @@ def loop_compute_kind(loop: Mapping[str, Any], model_info: Mapping[str, Any] | N
 def bind_batch_model_nodes(
     loops: Sequence[Mapping[str, Any]], *, available_nodes: Sequence[str],
     balanced: bool, preferred_node: str | None = None, model_lookup: Any = None,
-    explicit_nodes: bool = False,
 ) -> list[dict[str, Any]]:
     """Place CPU models on either capable node; GPU execution requires WSL.
 
@@ -99,10 +98,16 @@ def bind_batch_model_nodes(
             cache[model_id] = model_lookup(model_id)
         kind = loop_compute_kind(loop, cache.get(model_id))
         required = GPU_NODE if kind == "gpu" else None
-        requested = loop.get("node_id") or preferred_node
-        pinned = (explicit_nodes or loop.get(MODEL_BINDING_KEY) or loop.get(POLICY_KEY)
+        # New balanced requests contain UI defaults. Explicit mode and previously
+        # bound loops retain their original placement regardless of these hints.
+        frozen = (loop.get(MODEL_BINDING_KEY) or loop.get(POLICY_KEY)
                   or loop.get("dataset_binding") or loop.get("cache_generation"))
-        if balanced and not (pinned and requested):
+        bound = (loop.get("dataset_binding") or {}).get("node_id")
+        if frozen and ((bound and loop.get("node_id") not in (None, bound))
+                       or not (loop.get("node_id") or bound)):
+            raise ValueError("QE_BATCH_FROZEN_NODE_MISMATCH")
+        requested = bound or loop.get("node_id") or preferred_node
+        if balanced and not frozen:
             loop["node_id"] = required
         elif required and requested != required:
             raise ValueError(f"QE_BATCH_MODEL_NODE_MISMATCH: {model_id} requires {required}, got {requested}")

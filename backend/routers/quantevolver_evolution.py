@@ -1872,7 +1872,7 @@ async def _prepare_custom_evo_loop_configs(
             loops_config,
             available_nodes=list(placement_profile.raw["node_bindings"]),
             preferred_node=request_node_id,
-            balanced=True, explicit_nodes=True,
+            balanced=True,
         )
     try:
         loops_config, loop1_node_id, selected_node_ids = resolve_custom_loop_nodes(

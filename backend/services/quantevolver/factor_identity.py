@@ -105,7 +105,7 @@ def version_hex(value):
         raise BindingConflict("cache_generation_invalid") from exc
 
 
-def inspect_source(plan, options, roster):
+def inspect_source(plan, options, roster, *, verify_files=True):
     """Re-open the synchronized *source namespace* on each participant, including the worker."""
     from .factor_compute_preflight import attempt_path, generation_root, published_root, valid_metrics
     from .factor_zero_base import INCIDENT
@@ -171,7 +171,7 @@ def inspect_source(plan, options, roster):
                     or entry.get("window_train_start") != plan["start_date"]
                     or entry.get("window_backtest_end") != plan["backtest_end"]
                     or entry.get("moneyflow_unit_contract_version") != MONEYFLOW_UNIT_CONTRACT_VERSION
-                    or not valid_metrics(root, name, entry, verify_file=True)):
+                    or not valid_metrics(root, name, entry, verify_file=verify_files)):
                 raise BindingConflict("cache_readback_failed", factor=name)
         proof = dict(source_binding_digest=binding, cache_generation=version, source_attempt_id=worker,
                      resumed_from_task_id=options.get("resumed_from_task_id"),
@@ -184,7 +184,7 @@ def inspect_source(plan, options, roster):
         raise BindingConflict("cache_not_readable", generation=version) from exc
 
 
-def cache_plan(payload):
+def cache_plan(payload, *, verify_files=True):
     """Verify before staging or consuming, leaving the target runtime envelope unchanged."""
     plan = payload["monthly_binding"]
     if "logical_binding_digest" in payload or "logical_roster" in payload or "source_cache" in payload:
@@ -194,7 +194,7 @@ def cache_plan(payload):
         return plan
     if payload.get("force") or payload.get("force_recompute"):
         raise BindingConflict("cross_host_force_forbidden")
-    observed, frozen, _ = inspect_source(plan, proof, payload["logical_roster"])
+    observed, frozen, _ = inspect_source(plan, proof, payload["logical_roster"], verify_files=verify_files)
     if (observed != proof or proof["node_id"] != host_binding(plan)["node_id"]
             or proof["base"] != payload.get("cache_generation")
             or proof["resumed_from_task_id"] != payload.get("resumed_from_task_id")

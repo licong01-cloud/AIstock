@@ -140,7 +140,9 @@ def native_observation(node_id, request):
         command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", settings.node1_host, remote]
     else:
         raise AdmissionError("node_probe_unconfigured")
-    result = run_headless(command, input=json.dumps(request).encode(), capture_output=True, timeout=12, check=True)
+    # Full frozen-generation verification streams the factor files as well as the index.
+    timeout = 300 if request.get("cache_ref") else 12
+    result = run_headless(command, input=json.dumps(request).encode(), capture_output=True, timeout=timeout, check=True)
     return json.loads(result.stdout)
 
 
@@ -212,11 +214,17 @@ async def observe_node(node, spec, envelope, options):
         obs.update(native)
         obs["code_match"] = native.get("code_sha256") == code_digest(task)
         handlers = health.get("handlers")
+        if handlers is None and task in CUSTOM:
+            tasks = await client.list_scheduler_tasks()
+            handlers = [row.get("task_type") for row in tasks.get("items", [])
+                        if row.get("status") in ("success", "completed")]
         if handlers is not None:
             obs["handler_available"] = (native["handler_available"] and isinstance(handlers, (list, dict))
                                         and CUSTOM.get(task, task) in handlers)
         if task in CUSTOM:
             from .official_factor_batch_compute_service import OFFICIAL_FACTOR_CACHE_ROOT as cache
+            if task == "correlation_compute" and not ref:
+                obs["cache_error"] = "cache_generation_required"
             resolved = cache.resolve()
             shared = (node_id == LOCAL and os.name == "nt" and native["cache_path"] ==
                       "/mnt/" + resolved.drive[0].lower() + resolved.as_posix()[2:])

@@ -106,10 +106,18 @@ def test_dispatch_route_is_used_and_pins_never_fall_back(monkeypatch):
 
 def test_balanced_batch_honors_explicit_and_frozen_model_pins():
     rows = policy.bind_batch_model_nodes(
-        [{"model_id": "cpu", "node_id": W}, {"model_id": "cpu"}, {"model_id": "gpu"}],
-        available_nodes=[W, R], explicit_nodes=True, balanced=True,
+        [{"model_id": "cpu", "node_id": W}, {"model_id": "cpu", "node_id": R},
+         {"model_id": "gpu", "node_id": W}],
+        available_nodes=[W, R], balanced=False,
         model_lookup=lambda key: {"model_type": "PTNN" if key == "gpu" else "LGBModel"})
     assert [r["node_id"] for r in rows] == [W, R, W]
+    retained = policy.bind_batch_model_nodes(rows, available_nodes=[W, R], balanced=True,
+                                            model_lookup=lambda key: {"model_type": "PTNN" if key == "gpu" else "LGBModel"})
+    assert retained == rows
+    with pytest.raises(ValueError, match="FROZEN_NODE_MISMATCH"):
+        policy.bind_batch_model_nodes([dict(rows[0], dataset_binding={"node_id": R})],
+                                      available_nodes=[W, R], balanced=True,
+                                      model_lookup=lambda _: {"model_type": "LGBModel"})
     with pytest.raises(ValueError, match="MISMATCH"):
         policy.bind_batch_model_nodes([dict(rows[2], node_id=R)], available_nodes=[W, R],
                                      balanced=True, model_lookup=lambda _: {"model_type": "PTNN"})
@@ -163,6 +171,8 @@ def test_606_dual_host_api_identity_and_read_only_history(tmp_path, isolated, ap
     right = api.validate_inputs(request_type(node_id=R))["plan"]
     assert left["eligible_factor_count"] == right["eligible_factor_count"] == 606
     assert left["logical_binding_digest"].encode() == right["logical_binding_digest"].encode()
+    # Also computed by the native Python 3.10.19 smoke for this synthetic fixture.
+    assert left["logical_binding_digest"] == "8120e2fe3d231e520074d196f3a1b96305d3435f6b7216f08f1dd6cda187e46e"
     assert left["legacy_binding_digest"] == left["binding_digest"] != right["binding_digest"]
     assert left["host_runtime_binding"]["factor_data_dir"] != right["host_runtime_binding"]["factor_data_dir"]
     assert checks.generation_root({"binding_digest": INCIDENT["binding"]}) == history.parent.parent
@@ -173,6 +183,26 @@ def test_606_dual_host_api_identity_and_read_only_history(tmp_path, isolated, ap
                                          logical_binding_digest=left["logical_binding_digest"],
                                          cache_generation=uuid4().hex))
     assert denied.value.status_code == 409 and denied.value.detail["error_code"] == "cache_not_synchronized"
+
+
+def test_factor_scheduler_resolves_remote_before_freezing_and_respects_existing_generation(isolated, monkeypatch):
+    decisions = []
+
+    async def choose(task, options):
+        decisions.append(task)
+        return dict(selected_node_id=R)
+
+    monkeypatch.setattr(node_execution, "preflight_task_candidates", choose)
+    monkeypatch.setattr(checks, "current_plan", lambda opts: plan(opts.get("node_id", W)))
+    fresh = checks.batch_inputs({})
+    assert fresh["monthly_binding"]["dataset_binding"]["node_id"] == R
+    assert fresh["host_runtime_binding"]["node_id"] == R
+    pinned = checks.batch_inputs(dict(node_id=W))
+    assert pinned["host_runtime_binding"]["node_id"] == W
+    root, _ = cache(isolated)
+    bound = checks.batch_inputs({}, correlation=True)
+    assert bound["host_runtime_binding"]["node_id"] == W and bound["cache_generation"] == root.parent.name
+    assert decisions == ["official_factor_full_compute"]
 
 
 def test_semantic_drift_invalidates_identity(isolated):
@@ -280,6 +310,34 @@ def test_publication_cannot_replace_same_or_newer_generation(isolated):
     with pytest.raises(ValueError, match="concurrent"):
         checks.publish_generation(plan(W), other, None)
     assert checks.published_root(plan(W)) == root
+
+
+def test_subset_promotion_seals_the_full_cache_identity(isolated):
+    from types import SimpleNamespace
+
+    old, options = cache(isolated)
+    frozen = plan(W)
+    fresh, previous = checks.stage_generation(frozen)
+    assert previous == old
+    before = (old / "_meta.json").read_bytes()
+    entry = json.loads(before)["factors"]["factor_0"]
+    subset = identity.batch_identity(frozen, identity.logical_roster(isolated[:1]))
+    checks.stage_metrics(frozen, fresh, ["factor_0"], [
+        dict(factor_name="factor_0", eval_window=w) for w in EVAL_WINDOWS
+    ], entry["calc_batch_id"], "subset", identity=subset)
+    service = batch.OfficialFactorBatchComputeService()
+    service._monthly, service._generation_dir = frozen, fresh
+    outcome = service._promote_snapshot_if_ready(
+        overall_success=True, cfg=SimpleNamespace(task_id="subset", factor_data_dir=frozen["factor_data_dir"]),
+        eligible_names=["factor_0"], start_date=frozen["start_date"], end_date=frozen["backtest_end"],
+        universe_meta={}, base_cache_manifest={}, qlib_bin_path=None)
+    assert outcome["status"] == "promoted"
+    checks.publish_generation(frozen, fresh, previous)
+    marker = json.loads(checks.attempt_path(frozen, "subset").read_bytes())
+    assert marker["logical_binding_digest"] == subset["logical_binding_digest"] != options["logical_binding_digest"]
+    options["cache_generation"] = fresh.parent.name
+    assert checks.batch_inputs(options, correlation=True)["logical_binding_digest"] == options["logical_binding_digest"]
+    assert (old / "_meta.json").read_bytes() == before
 
 
 def test_native_replica_does_not_accept_an_index_without_values(isolated, tmp_path):

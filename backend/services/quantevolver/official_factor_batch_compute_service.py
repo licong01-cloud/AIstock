@@ -1872,6 +1872,13 @@ class OfficialFactorBatchComputeService:
             if catalog["pending"] or not catalog["ready"]:
                 return {"status": "not_promoted", "reason": "catalog_delta_pending",
                         "pending": catalog["pending"]}
+            # The dispatch/attempt receipt covers the submitted subset. Consumers of a
+            # promoted cache need the identity of the entire validated enabled catalog.
+            if catalog["logical_roster"]:
+                from .factor_identity import batch_identity
+
+                published = batch_identity(self._monthly, catalog["logical_roster"])
+                universe_meta = dict(universe_meta, logical_binding_digest=published["logical_binding_digest"])
         if not all_eligible:
             return {"status": "not_promoted", "reason": "no_official_eligible_factors"}
         meta = self._load_meta()

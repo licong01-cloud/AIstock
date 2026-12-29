@@ -252,7 +252,9 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
         conflict = logical_conflict(cur, payload, task_type, lock=True)
         if conflict:
             raise ComputeConflict(conflict)
-        pinned = cache_plan(payload)
+        # Dispatch has hashed every file before opening the transaction. Recheck the
+        # exact pointer, marker and metric receipts here. The worker re-hashes the files.
+        pinned = cache_plan(payload, verify_files=False)
         if task_type == "correlation_compute":
             current = published_root(pinned)
             if not current or current.parent.name != payload["cache_generation"]:
