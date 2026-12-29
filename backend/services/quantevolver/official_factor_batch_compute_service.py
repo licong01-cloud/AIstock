@@ -271,8 +271,10 @@ class OfficialFactorBatchComputeService:
         if self._generation_dir:
             raise RuntimeError("compute service is scoped to a single generation")
         if isinstance(config, dict) and "monthly_binding" in config:
+            from .factor_identity import cache_plan, canonical_monthly_payload
+
+            config = canonical_monthly_payload(config)
             self._universe_service = verify_worker(config)
-            from .factor_identity import cache_plan
 
             self._monthly = cache_plan(config)
             if config["monthly_binding"]["dataset_binding"]["binding_sha256"] != os.environ.get(

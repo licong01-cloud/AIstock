@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -125,10 +126,75 @@ def accessible(directory):
     return directory.is_dir() and os.access(directory, os.R_OK | os.W_OK | os.X_OK)
 
 
+def scheduler_user_matches(port):
+    """The Results API hosts the scheduler. Match its listening socket UID without connecting."""
+    if not port or os.getuid() != os.geteuid():
+        return False
+    owners = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table, encoding="ascii") as stream:
+                for row in stream:
+                    fields = row.split()
+                    if len(fields) >= 8 and fields[3] == "0A" and fields[1].endswith(f":{port:04X}"):
+                        owners.add(int(fields[7]))
+        except FileNotFoundError:
+            continue
+    return owners == {os.getuid()}
+
+
+def scheduler_storage(state):
+    """Check existing objects or their nearest creatable parent without touching a ledger."""
+    data = state / "scheduler/data"
+    logs = state / "scheduler/logs"
+    if not state.is_dir():
+        return False
+    if any(path.is_symlink() for path in (state / "scheduler", data, logs)):
+        return False
+    for directory in (data, logs):
+        parent = directory
+        while parent != state and not parent.exists():
+            parent = parent.parent
+        if not accessible(parent):
+            return False
+    for name in ("tasks.jsonl", "results.jsonl"):
+        path = data / name
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode) or not mode & 0o222 or not os.access(path, os.R_OK | os.W_OK):
+            return False
+    return True
+
+
+def resolve_cli(search):
+    """Resolve the actual command without running it or importing the worker."""
+    if not search:
+        return None
+    command = shutil.which("rdagent", path=search)
+    if not command:
+        return None
+    cli = Path(command)
+    python = Path(sys.executable)
+    if not cli.is_file() or cli.resolve() != python.with_name("rdagent").resolve():
+        return None
+    with cli.open("rb") as stream:
+        shebang = stream.readline(4096).rstrip()
+        entry = stream.read(4096).splitlines()
+    interpreter = Path(os.fsdecode(shebang[2:]))
+    if (not shebang.startswith(b"#!") or not interpreter.is_absolute() or interpreter.resolve() != python.resolve()
+            or b"from rdagent.app.cli import app" not in entry
+            or not python.is_file() or not os.access(python, os.X_OK)):
+        return None
+    return command
+
+
 def observe_release(request, result):
     task = request["task_type"]
     paths = request.get("paths")
     if not paths:
+        result.update(handler_available=False, storage_writable=False, worker_error="worker_paths_unverified")
         return
     repo = Path(paths["repo_root"])
     result.update(release=repo.name, kernel=platform.release(), python=platform.python_version())
@@ -138,20 +204,20 @@ def observe_release(request, result):
         result["worker_error"] = "worker_release_unreadable"
     if task not in CUSTOM:
         result["code_sha256"] = result.get("release_sha256")
+    if task in COMMANDS or task in CUSTOM:
+        if not scheduler_user_matches(request.get("scheduler_port")):
+            result.update(worker_error="scheduler_user_unverified", storage_writable=False)
+        else:
+            result["storage_writable"] = scheduler_storage(Path(paths["log_root"]).parent)
     if task in COMMANDS:
         # RD-Agent uses state_path("log") for both CLI output and /tasks/.../loops.
         # It does not publish under QE_WORKSPACE_WSL or repo_root/log.
-        cli = Path(sys.executable).with_name("rdagent")
-        result["handler_available"] = cli.is_file() and os.access(cli, os.X_OK)
+        result["cli_path"] = resolve_cli(request.get("search_path"))
+        result["handler_available"] = bool(result["cli_path"])
         log = Path(paths["log_root"])
         workspace = Path(paths["workspace_root"])
-        state = log.parent
-        ledger = state / "scheduler/data/tasks.jsonl"
-        result["storage_writable"] = (ledger.is_file() and os.access(ledger, os.W_OK)
-                                      and all(accessible(p) for p in (
-                                          log, workspace, state / "scheduler/data", state / "scheduler/logs")))
-        result["storage_readable"] = (ledger.is_file() and os.access(ledger, os.R_OK)
-                                      and os.access(log, os.R_OK | os.X_OK))
+        result["storage_writable"] = result["storage_writable"] and accessible(log) and accessible(workspace)
+        result["storage_readable"] = log.is_dir() and os.access(log, os.R_OK | os.X_OK)
         if result["storage_readable"]:
             with os.scandir(log) as entries:
                 next(entries, None)  # Even an empty directory must be listable.
@@ -180,17 +246,23 @@ def observe(request):
         # The native Linux host has neither the WSL runner nor its shared mount.
         return dict(result, worker_error="wsl_runtime_required", handler_available=False,
                     storage_writable=False, isolation_verified=False)
+    if not request.get("paths"):
+        return result
     qe_wsl = task == "qe_evolution" and ROOT is not None
     if task in CUSTOM or qe_wsl:
         from .wsl_runtime_guard import is_wsl_runtime
         from .wsl_custom_compute import workload_kind
 
         if not qe_wsl:
+            if (request.get("runner_root") != str(ROOT) or request.get("interpreter") != sys.executable
+                    or not os.access(sys.executable, os.X_OK)):
+                return dict(result, worker_error="worker_environment_mismatch", handler_available=False)
             handler = ROOT / "backend/scripts" / f"run_{CUSTOM[task]}_wsl.py"
+            result.update(runner_root=str(ROOT), interpreter=sys.executable)
             result["handler_available"] = handler.is_file() and os.access(handler, os.R_OK)
         if not is_wsl_runtime():
             result["worker_error"] = "wsl_runtime_required"
-        elif not shutil.which("systemd-run"):
+        elif not shutil.which("systemd-run", path=request.get("search_path")):
             result["worker_error"] = "isolation_runner_unavailable"
         else:
             try:
@@ -205,7 +277,8 @@ def observe(request):
                 result["worker_error"] = "isolation_capacity_unverified"
     if task in CUSTOM:
         cache = ROOT / "rdagent_assets/factor_values"
-        result.update(cache_path=str(cache), storage_writable=cache.is_dir() and os.access(cache, os.W_OK | os.X_OK))
+        result.update(cache_path=str(cache), storage_writable=result["storage_writable"] and cache.is_dir()
+                      and os.access(cache, os.W_OK | os.X_OK))
         if cache.is_dir():
             stat = cache.stat()
             result["cache_stat"] = [stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns]

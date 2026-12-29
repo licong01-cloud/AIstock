@@ -11,6 +11,7 @@ import posixpath
 import re
 import shlex
 import subprocess
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -199,6 +200,7 @@ def evaluate_candidate(node, spec, evidence):
         ("route_eligible", route), ("executable_verified", execute), ("publish_readback_ready", publish))
         for reason in reasons]
     return dict(node_id=node_id, **spec, hardware=hardware, route_eligible=not route,
+                **({"worker_launch": evidence["worker_launch"]} if not blockers and evidence.get("worker_launch") else {}),
                 executable_verified=not (route or execute), publish_readback_ready=not publish,
                 running_tasks_state=evidence.get("running_tasks_state", "unknown"),
                 readback_source=evidence.get("readback_source"),
@@ -215,8 +217,10 @@ def native_observation(node_id, request):
     except RuntimeError as exc:
         raise AdmissionError("node_probe_configuration_missing") from exc
     module = "backend.services.quantevolver.task_runtime_probe"
-    body = json.dumps(request).encode()
     if node_id == LOCAL:
+        if request["task_type"] in CUSTOM:
+            request = dict(request, runner_root=settings.wsl_project_root, interpreter=settings.wsl_python)
+        body = json.dumps(request).encode()
         command = ["wsl.exe", "-d", settings.wsl_distro, "--cd", settings.wsl_project_root,
                    "--", settings.wsl_python, "-B", "-m", module]
     elif node_id == REMOTE and not settings.node1_host.startswith("-"):
@@ -325,20 +329,36 @@ def registered_handler(task, health, paths, versions, manifest, native, obs):
         if not (isinstance(declared, list) and handler in declared
                 or isinstance(declared, dict) and declared.get(handler) is True):
             return False
-    if paths:
-        expected = WORKER_DIGESTS.get("custom" if task in CUSTOM else task)
-        kernel = (manifest.get("os") or {}).get("release")
-        python = (manifest.get("python") or {}).get("version")
-        if not (expected and native.get("release_sha256") == expected
-                and native.get("release") == posixpath.basename(paths["repo_root"])
-                and kernel and kernel == native.get("kernel")
-                and python and python == versions.get("python_version") == native.get("python")):
-            obs["errors"].append("worker_release_unverified")
-            return False
-    elif "handlers" not in health:
-        obs["errors"].append("handler_registration_unverified")
+    expected = WORKER_DIGESTS.get("custom" if task in CUSTOM else task)
+    kernel = (manifest.get("os") or {}).get("release")
+    python = (manifest.get("python") or {}).get("version")
+    if not (paths and expected and native.get("release_sha256") == expected
+            and native.get("release") == posixpath.basename(paths["repo_root"])
+            and kernel and kernel == native.get("kernel")
+            and python and python == versions.get("python_version") == native.get("python")):
+        obs["errors"].append("worker_release_unverified")
         return False
     return native.get("handler_available") is True
+
+
+def launch_environment(task, node, options, paths):
+    """Bind scheduler defaults to the observed worker. Never send the caller's environment."""
+    from ..dispatch_service import _default_rdagent_conda_path, _normalize_env_overrides
+
+    if task not in COMMANDS and task not in CUSTOM:
+        return {}, None
+    overrides = _normalize_env_overrides(options.get("custom_env"))
+    launch = {"RDAGENT_STATE_ROOT": posixpath.dirname(paths["log_root"])}
+    search = overrides.get("PATH")
+    if task in COMMANDS:
+        default_path = _default_rdagent_conda_path(node)
+        if search is None:
+            search = launch["PATH"] = default_path
+    if (any(overrides.get(key, value) != value for key, value in launch.items())
+            or any(key in overrides for key in ("PYTHONHOME", "PYTHONPATH"))
+            or (search is not None and any(not p.startswith("/") or "\x00" in p for p in search.split(":")))):
+        raise AdmissionError("worker_environment_mismatch")
+    return launch, search
 
 
 async def ordinary_readback(client, task, records, native, obs):
@@ -362,8 +382,7 @@ async def ordinary_readback(client, task, records, native, obs):
         raise AdmissionError("scheduler_success_identity_missing")
     verified, _, meta = await DispatchService()._validate_remote_rdagent_success(
         task=dict(task_type=task, remote_task_id=prior["id"]), client=client, progress=prior)
-    obs["readback_verified"] = bool(meta.get("loop_count"))
-    obs["consumer_ready"] = verified and obs["readback_verified"]
+    obs["consumer_ready"] = obs["readback_verified"] = verified and bool(meta.get("loop_count"))
 
 
 def cutoff_date(value):
@@ -385,7 +404,7 @@ async def observe_node(node, spec, envelope, options):
         return dict(errors=["node_api_unavailable"])
     client = ComputeNodeClient(node["api_base_url"])
     health = await client.probe_health()
-    obs["online"] = health.get("online") is True and health.get("status", "ok") == "ok"
+    obs["online"] = health.get("online") is True and health.get("status") == "ok"
     if not obs["online"]:
         return obs
     manifest, workspace_config = {}, {}
@@ -414,19 +433,38 @@ async def observe_node(node, spec, envelope, options):
             obs["errors"].append("dataset_cutoff_unverified")
         obs["errors"].append(getattr(exc, "reason_code", None) or "snapshot_probe_failed")
     try:
-        paths, versions, records = None, {}, None
-        if health.get("status") == "ok":
-            paths, versions, records = await serving_protocol(client, node, task, workspace_config, obs)
+        paths, versions, records = await serving_protocol(client, node, task, workspace_config, obs)
+        launch, search = launch_environment(task, node, options, paths)
         ref, checksum = None, None
         if task in CUSTOM:
             try:
                 ref, checksum = cache_reference(options)
             except FileNotFoundError:
                 obs["cache_error"] = "cache_not_synchronized"
+        api = urlsplit(node["api_base_url"])
         native = await asyncio.to_thread(native_observation, node_id, dict(
             task_type=task, gpu=bool(spec["required_vram_mb"]), compute_device=spec.get("compute_device"),
-            cache_ref=ref, workspace_base=node.get("workspace_base"), paths=paths))
+            scheduler_port=api.port or (443 if api.scheme == "https" else 80),
+            cache_ref=ref, workspace_base=node.get("workspace_base"), paths=paths, search_path=search,
+        ))
         obs.update(native)
+        if task in COMMANDS and native.get("handler_available") is True:
+            # Do not accept a pre-upgrade probe that merely checked a sibling
+            # executable without resolving the scheduler's search path.
+            if native.get("cli_path") not in {posixpath.join(d, "rdagent") for d in search.split(":")}:
+                raise AdmissionError("worker_environment_mismatch")
+        if task in CUSTOM and node_id == LOCAL and native.get("handler_available") is True:
+            from ..dispatch_service import _normalize_env_overrides
+
+            runner = native.get("runner_root")
+            interpreter = native.get("interpreter")
+            overrides = _normalize_env_overrides(options.get("custom_env"))
+            if (not runner or not interpreter or overrides.get("AISTOCK_REPO_ROOT", runner) != runner
+                    or overrides.get("AISTOCK_SCHEDULER_PYTHON", interpreter) != interpreter):
+                raise AdmissionError("worker_environment_mismatch")
+            launch.update(AISTOCK_REPO_ROOT=runner, AISTOCK_SCHEDULER_PYTHON=interpreter)
+        if options.get("_for_submission"):
+            obs["worker_launch"] = launch
         obs["code_match"] = bool(native.get("code_sha256") and native["code_sha256"] == code_digest(task))
         obs["handler_available"] = registered_handler(task, health, paths, versions, manifest, native, obs)
         if task in CUSTOM or (task == "qe_evolution" and node_id == LOCAL):
@@ -485,8 +523,6 @@ async def observe_node(node, spec, envelope, options):
                 obs["readback_source"] = "completed_qe_loop"
                 obs["consumer_ready"] = obs["readback_verified"] = await qe_readback(node_id)
                 return obs
-            if records is None:
-                records = scheduler_records(await client.list_scheduler_tasks())
             await ordinary_readback(client, task, records, native, obs)
     except AdmissionError as exc:
         obs["errors"].append(exc.detail["error_code"])

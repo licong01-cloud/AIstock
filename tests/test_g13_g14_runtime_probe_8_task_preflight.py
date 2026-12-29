@@ -5,6 +5,7 @@ import asyncio
 from copy import deepcopy
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -50,10 +51,13 @@ def run(task, **kwargs):
 def protocol(tmp_path, monkeypatch):
     state = SimpleNamespace(
         health={"status": "ok"}, rows=[dict(id=None, status="running", task_type="rdagent", command="fin_quant")],
-        metrics=["None"], native={}, requests=[], query=[], cache=tmp_path, loops=[{"ic": 0.0}],
+        metrics=["None"], native={}, requests=[], probes=[], query=[], cache=tmp_path, loops=[{"ic": 0.0}],
         completed=("qe", "qe_Loop1"), qe_metrics={"Rank IC": 0.0}, unavailable=set(),
         nodes={n: dict(node_id=n, api_base_url="http://" + n, status="online", workspace_base="/data/qe",
+                       linux_home="/home/test",
                        capabilities=[*service._TASK_TYPE_COMMANDS, QE]) for n in (W, R)})
+    state.settings = SimpleNamespace(wsl_project_root="/project", wsl_python="/env/bin/python", wsl_distro="test")
+    monkeypatch.setattr(monthly_worker_nodes.MonthlyNodeRuntimeSettings, "from_env", lambda: state.settings)
     monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", tmp_path)
     monkeypatch.setenv("AISTOCK_COMPUTE_NODE_ID", W)
     monkeypatch.setattr(service.DispatchService, "get_node", lambda self, node_id: state.nodes[node_id])
@@ -68,6 +72,7 @@ def protocol(tmp_path, monkeypatch):
 
     state.freeze = freeze
     monkeypatch.setattr(active_task_binding, "freeze_active_dataset_task_binding", freeze)
+    monkeypatch.setattr(service, "freeze_optional_active_dataset_task_binding", freeze)
     conn = MagicMock()
     cursor = conn.__enter__.return_value.cursor.return_value.__enter__.return_value
 
@@ -109,7 +114,7 @@ def protocol(tmp_path, monkeypatch):
             "/tasks/log7/loops": {"loops": state.loops},
         }
         assert path in responses, path
-        return httpx.Response(200, json=responses[path])
+        return httpx.Response(200, content=json.dumps(responses[path]))
 
     client = httpx.AsyncClient
 
@@ -120,6 +125,9 @@ def protocol(tmp_path, monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", direct)
 
     def native(n, req):
+        if req["task_type"] in probe.CUSTOM and n == W:
+            req = dict(req, runner_root=state.settings.wsl_project_root, interpreter=state.settings.wsl_python)
+        state.probes.append(req)
         task = req["task_type"]
         assert req["paths"]["repo_root"] == "/releases/" + RELEASES[n]
         stat = tmp_path.stat()
@@ -131,6 +139,10 @@ def protocol(tmp_path, monkeypatch):
                       cache_path=str(tmp_path), cache_stat=[stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns])
         if req.get("cache_ref") and n == W:
             result["readback_sha256"] = probe.verify_replica(tmp_path, req["cache_ref"])
+        if "runner_root" in req:
+            result.update(runner_root=req["runner_root"], interpreter=req["interpreter"])
+        if task in probe.COMMANDS:
+            result["cli_path"] = "/home/test/miniconda3/envs/rdagent-gpu/bin/rdagent"
         return dict(result, **state.native)
 
     monkeypatch.setattr(admission, "native_observation", native)
@@ -175,6 +187,7 @@ def test_actual_dispatch_branches(protocol, task):
     (dict(storage_readable=False), "publish_readback_unverified"),
     (dict(storage_writable=False), "result_store_unavailable"),
     (dict(release_sha256="stale"), "worker_release_unverified"),
+    (dict(cli_path=None), "worker_environment_mismatch"),
     (dict(kernel="other"), "worker_release_unverified"), (dict(python="3.12"), "worker_release_unverified"),
     (dict(memory_available_mb=None), "memory_available_mb_unverified"),
 ])
@@ -185,10 +198,99 @@ def test_node1_fails_closed(protocol, change, expected):
     assert expected in codes(report["candidates"][0])
 
 
-@pytest.mark.parametrize("path", ["/scheduler/tasks", "/system/metrics", "/_debug/paths"])
-def test_health_alone_never_sufficient(protocol, path):
-    protocol.unavailable.add(path)
-    assert run(FULL, node_id=W)["selected_node_id"] is None
+@pytest.mark.parametrize("task", TYPES)
+@pytest.mark.parametrize("fault", ["status", "/scheduler/tasks", "/system/metrics", "/_debug/paths",
+                                    "release", "revoked"])
+def test_health_alone_never_sufficient(protocol, task, fault):
+    protocol.health["handlers"] = [probe.CUSTOM.get(task, task)]
+    kwargs = dict(node_id=W, compute_device="cpu")
+    if task == CORR:
+        _, options = cache(catalog(3))
+        kwargs.update(binding_digest=options["source_binding_digest"], cache_generation=options["cache_generation"])
+    if fault == "status":
+        protocol.health.pop("status")
+    elif fault == "release":
+        protocol.native.update(release_sha256=None)
+    elif fault == "revoked":
+        protocol.health["handlers"] = {probe.CUSTOM.get(task, task): False}
+    else:
+        protocol.unavailable.add(fault)
+    result = run(task, **kwargs)
+    assert result["selected_node_id"] is None
+    candidate, = result["candidates"]
+    assert not candidate["executable_verified"]
+    if fault == "status" or fault.startswith("/"):
+        assert not protocol.probes
+    else:
+        assert protocol.probes and "handler_unavailable" in codes(candidate)
+
+
+@pytest.mark.parametrize("task,key,value", [
+    ("fin_quant", "PATH", ""), ("fin_quant", "RDAGENT_STATE_ROOT", "/another-state"),
+    ("fin_model", "PYTHONPATH", "/other-release"), (FULL, "AISTOCK_REPO_ROOT", "/missing"),
+    (FULL, "AISTOCK_SCHEDULER_PYTHON", "/other/bin/python"), (FULL, "RDAGENT_STATE_ROOT", "/bad"),
+    ("official_evaluation", "PYTHONHOME", "/other"), (CORR, "AISTOCK_REPO_ROOT", "/bad"),
+])
+def test_launch_conflict_precedes_insert(protocol, task, key, value):
+    kwargs = dict(node_id=W, custom_env={key: value, "API_TOKEN": "private-example"})
+    result = run(task, **kwargs)
+    assert result["selected_node_id"] is None and "worker_environment_mismatch" in codes(result["candidates"][0])
+    with pytest.raises(admission.AdmissionError, match="no_verified_execution_node"):
+        asyncio.run(dispatch._svc.create_and_submit_task(dict(task_type=task, task_name="offline", **kwargs)))
+    assert "private-example" not in str(protocol.probes) + str(result)
+
+
+@pytest.mark.parametrize("task", [FULL, "fin_quant"])
+def test_launch_defaults_are_the_submitted_identity(protocol, monkeypatch, task):
+    insert = Mock(side_effect=RuntimeError("isolated insert"))
+    monkeypatch.setattr(dispatch._svc, "_insert_task", insert)
+    request = dict(task_type=task, task_name="offline", node_id=W, custom_env={"API_TOKEN": "private-example"})
+    with pytest.raises(RuntimeError, match="isolated insert"):
+        asyncio.run(dispatch._svc.create_and_submit_task(request))
+    env = insert.call_args.args[0]["env_overrides"]
+    observed, = protocol.probes
+    assert "private-example" not in str(observed) and "API_TOKEN" not in str(observed)
+    assert env["RDAGENT_STATE_ROOT"] == "/state"
+    if task == FULL:
+        assert observed["runner_root"] == env["AISTOCK_REPO_ROOT"] == "/project"
+        assert observed["interpreter"] == env["AISTOCK_SCHEDULER_PYTHON"] == "/env/bin/python"
+    else:
+        assert observed["search_path"] == env["PATH"] == service._default_rdagent_conda_path(protocol.nodes[W])
+
+
+def test_empty_path_directory_cannot_use_sibling_cli(protocol, monkeypatch):
+    native = admission.native_observation
+    which = Mock(return_value=None)
+    monkeypatch.setattr(probe.shutil, "which", which)
+
+    def resolve(node, req):
+        return dict(native(node, req), handler_available=bool(probe.resolve_cli(req["search_path"])))
+
+    monkeypatch.setattr(admission, "native_observation", resolve)
+    env = {"PATH": "/empty-dir", "PRIVATE_PASSWORD": "not-for-probe"}
+    assert run("fin_quant", node_id=R, custom_env=env)["selected_node_id"] is None
+    which.assert_called_once_with("rdagent", path="/empty-dir")
+    assert "not-for-probe" not in str(protocol.probes)
+
+
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("metric", [None, True, False, float("nan"), float("inf"), -float("inf"), {}, "NaN", "0"])
+def test_corrupt_metric_is_not_success_or_first_run(protocol, typed, metric):
+    protocol.rows.append(dict(id=7, status="success", command="fin_quant", source="scheduler",
+                              task_type="fin_quant" if typed else "rdagent", rdagent_log_dir="log7"))
+    protocol.loops = [dict(ic=metric)]
+    result = run("fin_quant", node_id=R)
+    candidate, = result["candidates"]
+    assert not result["selected_node_id"] and candidate["readback_source"] == "scheduler_success"
+    assert {"publish_readback_unverified", "downstream_consumer_unavailable"} <= codes(candidate)
+
+
+@pytest.mark.parametrize("loop", [dict(ic=0.0), dict(ic=-1), dict(feedback=True, ic={}), dict(is_sota=True)])
+def test_independent_loop_success_evidence(protocol, loop):
+    protocol.rows.append(dict(id=7, status="success", command="fin_factor", task_type="rdagent",
+                              source="scheduler", rdagent_log_dir="log7"))
+    protocol.loops = [loop]
+    assert run("fin_factor", node_id=R)["selected_node_id"] == R
 
 
 def test_no_fallback_from_revocation_or_broken_prior(protocol):
@@ -305,6 +407,23 @@ def test_287_pinned_preflight_no_claim_no_submit(protocol, monkeypatch):
     assert result["legacy_monthly"] and result["pinned"] and result["selected_node_id"] == W
     assert len(result["candidates"]) == 1 and result["candidates"][0]["admitted"]
     verify.assert_awaited_once()
+    protocol.health = dict(handlers=["official_evaluation"])
+    assert run(FULL, payload=payload)["selected_node_id"] is None
+    protocol.health["status"] = "ok"
+    for path in ("/scheduler/tasks", "/system/metrics", "/_debug/paths"):
+        protocol.unavailable.add(path)
+        assert run(FULL, payload=payload)["selected_node_id"] is None
+        protocol.unavailable.clear()
+    protocol.native.update(release_sha256="bad")
+    assert run(FULL, payload=payload)["selected_node_id"] is None
+    protocol.native.clear()
+    protocol.health["handlers"] = []
+    assert run(FULL, payload=payload)["selected_node_id"] is None
+    protocol.health.pop("handlers")
+    protocol.native.update(storage_writable=False)
+    assert run(FULL, payload=payload)["selected_node_id"] is None
+    protocol.native.clear()
+    assert run(FULL, payload=payload, custom_env={"RDAGENT_STATE_ROOT": "/bad"})["selected_node_id"] is None
     protocol.native.update(memory_available_mb=42260)
     result = run(FULL, payload=payload)
     assert result["selected_node_id"] is None and "memory_insufficient" in codes(result["candidates"][0])
@@ -368,6 +487,18 @@ def test_legacy_worker_seals_new_catalog_without_rewriting_attempt(protocol, mon
         checks.batch_inputs(dict(node_id=W, cache_generation=version), correlation=True)
 
 
+def test_wsl_probe_pins_the_trusted_interpreter_and_root(monkeypatch):
+    settings = SimpleNamespace(wsl_project_root="/project", wsl_python="/env/bin/python", wsl_distro="fixture")
+    monkeypatch.setattr(monthly_worker_nodes.MonthlyNodeRuntimeSettings, "from_env", lambda: settings)
+    execute = Mock(return_value=SimpleNamespace(stdout=b'{"handler_available":false}'))
+    monkeypatch.setattr(monthly_subprocess, "run_headless", execute)
+    admission.native_observation(W, dict(task_type=FULL))
+    command, = execute.call_args.args
+    request = json.loads(execute.call_args.kwargs["input"])
+    assert request["runner_root"] == command[command.index("--cd")+1] == "/project"
+    assert request["interpreter"] == command[command.index("--")+1] == "/env/bin/python"
+
+
 def test_remote_uses_native_interpreter_without_legacy_import(monkeypatch):
     settings = SimpleNamespace(node1_python="/opt/python", node1_host="node1", node1_project_root="/legacy")
     monkeypatch.setattr(monthly_worker_nodes.MonthlyNodeRuntimeSettings, "from_env", lambda: settings)
@@ -390,22 +521,116 @@ def test_ssh_error_bounded_and_no_secret_echo(protocol, monkeypatch):
     assert "private diagnostic" not in str(candidate)
 
 
-def test_native_cold_storage_is_real_and_read_only(tmp_path, monkeypatch):
+@pytest.fixture
+def storage(tmp_path, monkeypatch):
     state = tmp_path / "state"
     for name in ("workspace", "log", "scheduler/data", "scheduler/logs"):
         (state / name).mkdir(parents=True)
-    ledger = state / "scheduler/data/tasks.jsonl"
-    ledger.write_bytes(b"{}")
+    python = tmp_path / "python"
+    python.touch()
+    python.chmod(0o755)
     cli = tmp_path / "rdagent"
-    cli.write_bytes(b"cli")
+    cli.write_bytes(b"#!" + os.fsencode(python) + b"\nfrom rdagent.app.cli import app\n")
     cli.chmod(0o755)
-    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
-    monkeypatch.setattr(probe, "release_digest", lambda repo, task: probe.code_digest(task))
+    monkeypatch.setattr(sys, "executable", str(python))
+    if os.name == "nt":  # Windows which() applies PATHEXT even to a POSIX launcher.
+        monkeypatch.setattr(probe.shutil, "which", lambda name, path: str(Path(path) / name))
+    monkeypatch.setattr(probe, "release_digest", lambda repo, task: "release")
+    monkeypatch.setattr(probe, "scheduler_user_matches", lambda port: port == 9234)
     paths = dict(repo_root=str(tmp_path), workspace_root=str(state / "workspace"), log_root=str(state / "log"))
+    return state, dict(task_type="fin_model", paths=paths, search_path=str(tmp_path), scheduler_port=9234)
+
+
+def test_native_cold_storage_is_real_and_read_only(storage, tmp_path):
+    state, request = storage
     result = {}
-    probe.observe_release(dict(task_type="fin_model", paths=paths), result)
+    probe.observe_release(request, result)
     assert result["handler_available"] and result["storage_writable"] and result["storage_readable"]
-    assert not list((state / "log").iterdir()) and ledger.read_bytes() == b"{}"
-    paths["log_root"] = str(tmp_path / "missing")
-    probe.observe_release(dict(task_type="fin_model", paths=paths), result)
+    assert not list((state / "log").iterdir()) and not list((state / "scheduler/data").iterdir())
+    probe.observe_release(dict(request, search_path=str(state)), result)
+    assert not result["handler_available"]
+    probe.observe_release(dict(request, scheduler_port=9235), result)
+    assert not result["storage_writable"] and result["worker_error"] == "scheduler_user_unverified"
+    (tmp_path / "rdagent").write_bytes(b"#!/other/python\nfrom rdagent.app.cli import app\n")
+    request["paths"]["log_root"] = str(tmp_path / "missing")
+    probe.observe_release(request, result)
+    assert not result["handler_available"]
     assert not result["storage_writable"] and not result["storage_readable"]
+
+
+def test_scheduler_account_is_bound_to_exact_listener(monkeypatch):
+    from io import StringIO
+
+    monkeypatch.setattr(os, "getuid", lambda: 1001, raising=False)
+    monkeypatch.setattr(os, "geteuid", lambda: 1001, raising=False)
+    data = {"/proc/net/tcp": "0: 00000000:2328 0 0A 0 0 0 1001\n1: 00000000:2329 0 0A 0 0 0 1002\n",
+            "/proc/net/tcp6": ""}
+    monkeypatch.setattr(probe, "open", lambda path, **kw: StringIO(data[path]), raising=False)
+    assert probe.scheduler_user_matches(9000)
+    assert not probe.scheduler_user_matches(9001)
+    assert not probe.scheduler_user_matches(9002)
+    data["/proc/net/tcp6"] = "0: 00000000:2328 0 0A 0 0 0 1002\n"
+    assert not probe.scheduler_user_matches(9000)
+
+
+@pytest.mark.parametrize("task", list(probe.CUSTOM))
+def test_runner_and_cache_cannot_mask_scheduler_failure(storage, tmp_path, monkeypatch, task):
+    from backend.services.quantevolver import wsl_runtime_guard
+
+    state, request = storage
+    request.update(task_type=task, runner_root=str(tmp_path), interpreter=sys.executable, compute_device="cpu")
+    handler = tmp_path / "backend/scripts" / f"run_{probe.CUSTOM[task]}_wsl.py"
+    handler.parent.mkdir(parents=True)
+    handler.touch()
+    (tmp_path / "rdagent_assets/factor_values").mkdir(parents=True)
+    mem = tmp_path / "meminfo"
+    mem.write_text("MemAvailable: 60000000 kB\nMemTotal: 64000000 kB")
+    monkeypatch.setattr(probe, "ROOT", tmp_path)
+    monkeypatch.setattr(probe, "Path", lambda name: mem if name == "/proc/meminfo" else Path(name))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: range(24), raising=False)
+    monkeypatch.setattr(os, "getuid", lambda: 1001, raising=False)
+    monkeypatch.setattr(probe.shutil, "which", lambda *args, **kw: "/usr/bin/systemd-run")
+    monkeypatch.setattr(probe, "isolation_reason", lambda *args: None)
+    monkeypatch.setattr(probe, "code_digest", lambda _: "matched")
+    monkeypatch.setattr(wsl_runtime_guard, "is_wsl_runtime", lambda: True)
+    proof = probe.observe(request)
+    assert proof["storage_writable"] and proof["handler_available"] and proof["isolation_verified"]
+    for drift in (dict(interpreter="/wrong/python"), dict(runner_root="/missing")):
+        assert not probe.observe(dict(request, **drift))["handler_available"]
+    for name in ("tasks.jsonl", "results.jsonl"):
+        ledger = state / "scheduler/data" / name
+        ledger.touch()
+        ledger.chmod(0o444)
+        try:
+            assert not probe.observe(request)["storage_writable"]
+        finally:
+            ledger.chmod(0o644)
+
+
+@pytest.mark.parametrize("task", [*probe.COMMANDS, *probe.CUSTOM])
+@pytest.mark.parametrize("fault", ["tasks.jsonl", "results.jsonl", "wrong_type", "logs"])
+def test_scheduler_storage_required_even_with_writable_cache(storage, monkeypatch, task, fault):
+    state, request = storage
+    data = state / "scheduler/data"
+    request.update(task_type=task)
+    for name in ("tasks.jsonl", "results.jsonl"):
+        (data / name).write_bytes(b"{}")
+    result = {}
+    probe.observe_release(request, result)
+    assert result["storage_writable"]
+    if fault == "wrong_type":
+        (data / "results.jsonl").unlink()
+        (data / "results.jsonl").mkdir()
+    elif fault == "logs":
+        target = state / "scheduler/logs"
+        access = os.access
+        monkeypatch.setattr(os, "access", lambda path, mode: path != target and access(path, mode))
+    else:
+        (data / fault).chmod(0o444)
+    try:
+        probe.observe_release(request, result)
+        assert not result["storage_writable"]
+        assert all(path.read_bytes() == b"{}" for path in data.iterdir() if path.is_file())
+    finally:
+        if fault.endswith(".jsonl"):
+            (data / fault).chmod(0o644)

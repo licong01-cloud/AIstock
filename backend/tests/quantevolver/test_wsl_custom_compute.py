@@ -1376,6 +1376,59 @@ def test_287_preview_verifies_original_chain_without_claim_or_transaction(failed
     client.create_task.assert_not_awaited()
 
 
+@pytest.mark.parametrize("field", [None, "logical_binding_digest", "logical_roster", "source_cache",
+                                   "host_runtime_binding"])
+def test_287_nullable_identity_through_lock_and_worker(failed_second, field):
+    from backend.services.quantevolver import factor_identity
+
+    root, db, service, client, second, _, _ = failed_second
+    payload = dict(second, task_id="third", resumed_from_task_id="second")
+    if field:
+        payload[field] = None
+    before = deepcopy(payload)
+    source = deepcopy(db.source)
+    request = dict(task_type="official_factor_full_compute", node_id="node", payload=payload, task_name="offline")
+    plan = asyncio.run(service.plan_task(request))
+    assert plan["legacy_monthly"] and plan["selected_node_id"] == "node"
+    asyncio.run(service.create_and_submit_task(request))
+    assert db.rechecks == ["job", "ancestor", "source"]
+    assert [c.args[0] for c in client.get_scheduler_task.await_args_list][-4:] == ["287", "286"] * 2
+    sent, = db.remote
+    assert not set(sent).intersection(factor_identity.OPTIONAL_IDENTITY)
+    assert sent["zero_base"]["ancestors"][0]["worker"] == "worker"
+    assert factor_identity.cache_plan(sent) == factor_identity.cache_plan(before) == second["monthly_binding"]
+    assert db.source == source and payload == before
+    assert not (root.parent / "recovery.2.json").exists()
+
+
+@pytest.mark.parametrize("drift", [
+    {"logical_binding_digest": "e" * 64}, {"logical_roster": {"other": ["different"]}},
+    {"host_runtime_binding": {"node_id": "node", "binding_sha256": "a"*64}},
+    {"source_cache": {"source_attempt_id": "other"}}, {"logical_binding_digest": ""}, {"logical_roster": {}},
+])
+def test_287_drift_cannot_skip_native_ancestors_or_conflicts(failed_second, monkeypatch, drift):
+    from backend.services.quantevolver import factor_compute_preflight as checks, factor_identity
+    from backend.services.quantevolver.task_admission import AdmissionError
+
+    _, db, service, client, second, _, _ = failed_second
+    payload = dict(second, task_id="third", resumed_from_task_id="second", **drift)
+    request = dict(task_type="official_factor_full_compute", node_id="node", payload=payload, task_name="offline")
+    observed = Mock(wraps=checks.active_compute)
+    monkeypatch.setattr(checks, "active_compute", observed)
+    plan = asyncio.run(service.plan_task(request))
+    assert plan["legacy_monthly"] and plan["pinned"] and plan["selected_node_id"] is None
+    assert "legacy_retry_identity_mismatch" in {b["code"] for b in plan["candidates"][0]["blockers"]}
+    observed.assert_called_once()
+    assert not factor_identity.monthly_identity(observed.call_args.args[1])
+    assert [c.args[0] for c in client.get_scheduler_task.await_args_list][-2:] == ["287", "286"]
+    with pytest.raises(AdmissionError, match="no_verified_execution_node"):
+        asyncio.run(service.create_and_submit_task(request))
+    with pytest.raises(factor_identity.BindingConflict):
+        factor_identity.cache_plan(payload)
+    assert not db.transactions and not db.pending and not db.remote
+    client.create_task.assert_not_awaited()
+
+
 def test_286_287_retry_route_and_transaction_race(failed_second, retry_route):
     _assert_retry_race(failed_second, retry_route, 3)
 

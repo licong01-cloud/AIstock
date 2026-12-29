@@ -953,6 +953,7 @@ rules:
       - backend/schedulers/node_health_scheduler.py
       - backend/tests/test_compute_node_client_direct_transport.py
       - backend/tests/test_dispatch_observer_quiet.py
+      - tests/test_g13_g14_remote_first_and_cross_host_identity.py
       - tests/test_g13_g14_runtime_probe_8_task_preflight.py
     primary_module: qe.core
     impact_modules: [platform.api]

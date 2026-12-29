@@ -13,7 +13,7 @@ from .monthly_factor_plan import cache_delta, current_plan, preview
 from .factor_eligibility_service import FactorEligibilityService
 from .factor_identity import (
     BindingConflict, batch_identity, cache_plan, check_request, inspect_source, logical_inputs,
-    logical_roster, verify_metric_contract, version_hex,
+    logical_roster, monthly_identity, verify_metric_contract, version_hex,
 )
 
 from ...data_service.moneyflow_contract import MONEYFLOW_UNIT_CONTRACT_VERSION
@@ -260,7 +260,7 @@ def staging_conflict(payload):
 
 def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=None, *,
                             task_type="official_factor_full_compute"):
-    if payload.get("logical_binding_digest"):
+    if payload.get("logical_binding_digest") or (payload.get("monthly_binding") and monthly_identity(payload)):
         conflict = logical_conflict(cur, payload, task_type, lock=True)
         if conflict:
             raise ComputeConflict(conflict)
@@ -328,8 +328,10 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
         if not source or str(source["task_id"]) != str(payload["resumed_from_task_id"]):
             raise ValueError("unverified retry source")
         config = source["config"]
+        prior = (json.loads(config) if isinstance(config, str) else config)["payload"]
+        if not payload.get("source_cache") and monthly_identity(prior) != monthly_identity(payload):
+            raise BindingConflict("resume_source_mismatch")
         if payload.get("logical_roster"):
-            prior = (json.loads(config) if isinstance(config, str) else config)["payload"]
             if (prior["task_id"] != payload.get("resume_attempt_id")
                     or prior.get("cache_generation") != payload.get("cache_generation")
                     or prior.get("logical_roster") != payload["logical_roster"]

@@ -1,6 +1,8 @@
 {
   "actual": "Eight empty selections and no candidate evaluation on legacy monthly retry.",
   "allowed_write_scope": [
+    "tests/test_g13_g14_remote_first_and_cross_host_identity.py",
+    "backend/services/quantevolver/factor_identity.py",
     "tests/aistock_validation/catalog/file_ownership.yaml",
     "scripts/ci_change_classifier.py",
     "noxfile.py",
@@ -25,6 +27,12 @@
   "created_at": "2026-12-29T09:38:14.694549Z",
   "description": "MSG_72F66BE89FDD4ABD + MSG_5034E239BAB24A63. Health lacks handlers, node1 probe depends on a legacy checkout and the 287 preflight bypasses worker evidence.",
   "events": [
+    {
+      "action": "expand_scope",
+      "actor": "PIPELINE",
+      "note": "Frozen PR 7697 R1-01 and R1-04 explicitly require correcting the cross-host compatibility tests and factor_identity.cache_plan null handling. Register only those two additional paths before R2 edits.",
+      "timestamp": "2026-12-29T10:28:35Z"
+    },
     {
       "action": "expand_scope",
       "actor": "PIPELINE",
@@ -61,6 +69,7 @@
     "actual_changed_files": [
       "backend/services/dispatch_service.py",
       "backend/services/quantevolver/factor_compute_preflight.py",
+      "backend/services/quantevolver/factor_identity.py",
       "backend/services/quantevolver/official_factor_batch_compute_service.py",
       "backend/services/quantevolver/task_admission.py",
       "backend/services/quantevolver/task_runtime_probe.py",
@@ -70,6 +79,7 @@
       "tests/aistock_validation/bugs/.bug_id_allocator.json",
       "tests/aistock_validation/bugs/20261229_BUG-2339-g13-g14-runtime-probe-rejects-all-eight-dispatch-types-and-legacy-retry.json",
       "tests/aistock_validation/catalog/file_ownership.yaml",
+      "tests/test_g13_g14_remote_first_and_cross_host_identity.py",
       "tests/test_g13_g14_runtime_probe_8_task_preflight.py"
     ],
     "added_files": [
@@ -78,6 +88,7 @@
     "changed_files": [
       "backend/services/dispatch_service.py",
       "backend/services/quantevolver/factor_compute_preflight.py",
+      "backend/services/quantevolver/factor_identity.py",
       "backend/services/quantevolver/official_factor_batch_compute_service.py",
       "backend/services/quantevolver/task_admission.py",
       "backend/services/quantevolver/task_runtime_probe.py",
@@ -87,6 +98,7 @@
       "tests/aistock_validation/bugs/.bug_id_allocator.json",
       "tests/aistock_validation/bugs/20261229_BUG-2339-g13-g14-runtime-probe-rejects-all-eight-dispatch-types-and-legacy-retry.json",
       "tests/aistock_validation/catalog/file_ownership.yaml",
+      "tests/test_g13_g14_remote_first_and_cross_host_identity.py",
       "tests/test_g13_g14_runtime_probe_8_task_preflight.py"
     ],
     "changed_files_source": "git_finish",
@@ -207,7 +219,8 @@
     "business_smoke_ref": "http://127.0.0.1:8001/api/v1/dispatch/nodes",
     "database_readback_ref": "not_required",
     "fresh_process_evidence": [
-      "Fresh WSL rdagent-gpu Python 3.10.19 -I -B with network disabled compiled 21 and imported 19 modules from the isolated checkout. Standalone node1 probe smoke with simulated resources rejected WSL-only tasks. Windows direct GET parsed both live node identities and inventories. No service control, database writes or task creation."
+      "Fresh WSL rdagent-gpu Python 3.10.19 -I -B with network disabled compiled 21 and imported 19 modules from the isolated checkout. Standalone node1 probe smoke with simulated resources rejected WSL-only tasks. Windows direct GET parsed both live node identities and inventories. No service control, database writes or task creation.",
+      "R2: Offline WSL Python 3.10.19 -I -B compiled 22 files and imported 21 modules from the isolated checkout. Checked both RD-Agent Git releases (8/8 each), real CLI resolution and temporary scheduler ledgers as uid 1000. Windows-only monthly_worker_nodes transport imports monthly_runtime, whose datetime.UTC is unavailable on Python 3.10."
     ],
     "health_ref": "http://127.0.0.1:8001/api/v1/health",
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
@@ -231,7 +244,8 @@
   "validation_notes": [
     "Eight typed dispatch branches, worker/storage/isolation failures, pinned retry and 606 factors with 3030 metric rows validated offline. Operational regression suite 531 passed, one platform skip.",
     "Additional static file scan: 14 passed, two existing failures at 22c3ffe6d (13 unchanged production files and missing MultiAlphaGroupEditor.tsx). No exemptions added.",
-    "Live GET only. No SSH invocation on node1, deployment, runtime activation, business submission, retry, slot change, systemd change, production database or cache writes."
+    "Live GET only. No SSH invocation on node1, deployment, runtime activation, business submission, retry, slot change, systemd change, production database or cache writes.",
+    "PR 7697 frozen R1-01..05: status and serving evidence, effective launch paths, scheduler UID and both ledgers, source-bound 287 identity, finite loop metrics. Isolated 15-file pytest matrix: 654 passed, one Linux-only timeout skipped on Windows. No online dispatch, activation, retry, slot or memory policy changes."
   ],
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P0",
