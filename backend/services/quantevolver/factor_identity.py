@@ -317,6 +317,7 @@ def cache_plan(payload, *, verify_files=True):
             from .factor_compute_preflight import indexed_source
 
             marker, _, _ = indexed_source(plan, payload.get("resume_attempt_id"), requested=payload["factor_names"],
+                                          source_requested=payload.get("resume_requested"),
                                           verify_files=verify_files)
             if marker["base"] != payload.get("cache_generation"):
                 raise BindingConflict("resume_generation_mismatch")

@@ -220,9 +220,10 @@ def factor_estimates(plan, *, worker_mb=None):
     static = plan.get("static_file_bytes", 0) + plan.get("static_worker_bytes", 0)
     peak = factor_worker_peak(worker_mb=worker_mb)
     read_reserve = _static_reserve(static)
-    # The pre-load estimate includes the entire projected read. After HDF load the
-    # sampled cgroup usage pays for the shared base, but not the first worker's read.
-    base = max(OFFICIAL_BASE, projected + CONTEXT_RESERVE, read_reserve + CONTEXT_RESERVE)
+    # Keep the transient load peak and the first worker's rounded read disjoint.
+    # Older plans include the unrounded read in the projection.
+    shared = plan.get("shared_base_bytes", max(0, projected - static))
+    base = max(OFFICIAL_BASE, max(projected, shared + read_reserve) + CONTEXT_RESERVE)
     return dict(base=base, peak=peak), read_reserve
 
 

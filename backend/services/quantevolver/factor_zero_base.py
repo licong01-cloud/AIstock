@@ -270,9 +270,12 @@ async def _verify_native_failure(client, original, prior, payload, *, source):
         if not prior.get("logical_roster") and not payload.get("source_cache"):
             from .factor_compute_preflight import indexed_source
 
-            marker, _, _ = indexed_source(plan, prior["task_id"], requested=payload["factor_names"])
+            marker, _, _ = indexed_source(plan, prior["task_id"], requested=payload["factor_names"],
+                                          source_requested=prior["factor_names"])
             if marker["base"] != prior.get("cache_generation"):
                 raise ValueError("retry base changed")
+            if not marker.get("publish_only"):
+                payload["resume_requested"] = list(prior["factor_names"])
         return False
     if ((not incident and prior.get("compute_isolation") != CONTRACT)
             or frozen(prior) != frozen(payload) or frozen(task["payload"]) != frozen(prior)):

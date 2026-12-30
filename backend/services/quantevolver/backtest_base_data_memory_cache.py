@@ -118,7 +118,7 @@ def projected_load_plan(factor_data_dir, *, supplemental_data_dir=None):
     shared = hdf_files + hdf_bytes + 2 * gib
     return dict(policy=PROJECTED_POLICY, hdf_file_bytes=hdf_files, hdf_table_bytes=hdf_bytes,
                 static_file_bytes=static_files, static_worker_bytes=static_bytes, static_identity=static_identity,
-                projected_current_bytes=shared + static_files + max(4 * gib, static_bytes))
+                shared_base_bytes=shared, projected_current_bytes=shared + static_files + max(4 * gib, static_bytes))
 
 
 @dataclass

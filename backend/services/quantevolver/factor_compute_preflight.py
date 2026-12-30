@@ -223,7 +223,7 @@ def staging_conflict(payload):
     from .monthly_factor_plan import digest
 
     plan = payload["monthly_binding"]
-    if payload.get("logical_roster") and payload.get("resumed_from_task_id") and not (
+    if payload.get("resumed_from_task_id") and not (
             payload.get("source_cache") or payload.get("zero_base")):
         cache_plan(payload, verify_files=False)
     version = payload.get("cache_generation")
@@ -277,9 +277,18 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
             return
     elif task_type == "correlation_compute":
         return
+    legacy_retry = (payload.get("resumed_from_task_id") and payload.get("monthly_binding")
+                    and not payload.get("zero_base") and not payload.get("logical_roster"))
+    if legacy_retry and source:
+        config = source["config"]
+        prior = (json.loads(config) if isinstance(config, str) else config)["payload"]
+        if (prior["task_id"] != payload.get("resume_attempt_id")
+                or payload.get("resume_requested", prior["factor_names"]) != prior["factor_names"]):
+            raise BindingConflict("resume_source_mismatch")
+        payload = dict(payload, resume_requested=prior["factor_names"])
+        cache_plan(payload)
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("official-compute:" + str(node),))
-    if (payload.get("resumed_from_task_id") and payload.get("monthly_binding")
-            and not payload.get("zero_base") and not payload.get("logical_roster")):
+    if legacy_retry:
         cache_plan(payload, verify_files=False)
     conflict = _submission_conflict(cur, node, payload)
     if conflict:
@@ -575,7 +584,42 @@ def write_index(path, value):
     os.replace(temp, path)
 
 
-def indexed_source(plan, worker, *, requested=None, verify_files=True):
+def _legacy_coverage(source, attempt, source_requested, entries):
+    """An unsealed index cannot prove its own completeness."""
+    from .factor_zero_base import _worker_key
+
+    worker = _worker_key(attempt["task_id"])
+    failed = set(attempt["failed"])
+    receipts = [attempt]
+    latest = source.parent.parent / "incomplete.json"
+    if latest.exists():
+        other = json.loads(latest.read_bytes())
+        # The rolling pointer may already refer to a different generation.
+        if other["task_id"] == worker or other["version"] == attempt["version"]:
+            if any(other[k] != attempt[k] for k in ("task_id", "version", "base", "failed")):
+                raise BindingConflict("cache_coverage_mismatch")
+            receipts.append(other)
+    checkpoint = source / "checkpoints" / f"{worker}.json"
+    if checkpoint.exists():
+        receipt = json.loads(checkpoint.read_bytes())
+        if (receipt["task_id"] != worker or set(receipt["retry_factor_names"]) != failed
+                or not {"requested_factor_names", "completed_factor_names"} <= receipt.keys()
+                or any(item["name"] not in failed for item in receipt.get("failed_factors", []))):
+            raise BindingConflict("cache_coverage_mismatch")
+        receipts.append(receipt)
+    requests = [r["requested_factor_names"] for r in receipts if "requested_factor_names" in r]
+    if source_requested is not None:
+        requests.append(source_requested)
+    completed = [r["completed_factor_names"] for r in receipts if "completed_factor_names" in r]
+    successes = {frozenset(names) - failed for names in requests}
+    successes.update(frozenset(names) for names in completed)
+    if (any(not isinstance(names, list) or len(set(names)) != len(names) for names in requests + completed)
+            or any(not failed <= set(names) for names in requests) or len(successes) > 1
+            or any(names & failed or not names <= entries.keys() for names in successes)):
+        raise BindingConflict("cache_coverage_mismatch")
+
+
+def indexed_source(plan, worker, *, requested=None, source_requested=None, verify_files=True):
     """Verify a retry before copying, including attempts predating logical identity seals."""
     from .monthly_factor_plan import digest
 
@@ -618,6 +662,8 @@ def indexed_source(plan, worker, *, requested=None, verify_files=True):
                 raise BindingConflict("resume_failure_mismatch")
             if "meta_sha256" in attempt and attempt["meta_sha256"] != digest(meta):
                 raise BindingConflict("source_receipt_mismatch")
+            if "meta_sha256" not in attempt and not meta.get("logical_roster"):
+                _legacy_coverage(source, attempt, source_requested, meta["factors"])
             verify_metric_contract(plan, meta, marker=attempt if attempt.get("logical_binding_digest") else None,
                                    published=False)
         if not (source / "single").is_dir():
@@ -630,6 +676,7 @@ def indexed_source(plan, worker, *, requested=None, verify_files=True):
             raise BindingConflict("cache_coverage_mismatch")
         for name, entry in entries.items():
             if name not in failed and (entry["status"] != "ok" or Path(name).name != name
+                                       or not (source / "single" / f"{name}.parquet").is_file()
                                        or not valid_metrics(source, name, entry, verify_file=verify_files)):
                 raise BindingConflict("cache_readback_failed", factor=name)
         return attempt, source, meta
@@ -639,7 +686,7 @@ def indexed_source(plan, worker, *, requested=None, verify_files=True):
         raise BindingConflict("resume_index_unverified") from exc
 
 
-def stage_generation(plan, resume=None, *, frozen_source=None, requested=None):
+def stage_generation(plan, resume=None, *, frozen_source=None, requested=None, source_requested=None):
     version = uuid.uuid4().hex
     root = generation_root(plan) / version / "factor_values"
     previous = published_root(plan)
@@ -647,7 +694,7 @@ def stage_generation(plan, resume=None, *, frozen_source=None, requested=None):
     if previous and not resume:
         verify_publication(plan, previous, verify_files=True)
     if resume:
-        attempt, source, prior_meta = indexed_source(plan, resume, requested=requested)
+        attempt, source, prior_meta = indexed_source(plan, resume, requested=requested, source_requested=source_requested)
         if attempt.get("publish_only"):
             raise BindingConflict("publication_retry_mismatch")
         if frozen_source:

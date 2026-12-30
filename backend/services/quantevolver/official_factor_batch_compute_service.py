@@ -310,7 +310,7 @@ class OfficialFactorBatchComputeService:
                     raise ComputeConflict(conflict)
                 self._generation_dir, previous = stage_generation(
                     self._monthly, resume, frozen_source=config.get("source_cache") or config.get("resume_proof"),
-                    requested=config["factor_names"])
+                    requested=config["factor_names"], source_requested=config.get("resume_requested"))
                 if config.get("cache_generation") != (previous.parent.name if previous else None):
                     raise ValueError("official compute base changed during staging")
             config = {**config, "universe_key": OFFICIAL_FACTOR_UNIVERSE_KEY}

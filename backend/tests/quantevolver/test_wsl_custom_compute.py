@@ -1828,8 +1828,7 @@ def test_288_preview_reads_each_claim_and_rejects_matching_native_tamper(failed_
     assert before == {p: p.read_bytes() for p in root.parent.rglob("*") if p.is_file()}
 
 
-@pytest.mark.parametrize("with_roster", [False, True])
-def test_indexed_286_287_successes_survive_empty_288_in_separate_generation(monkeypatch, tmp_path, with_roster):
+def _legacy_chain(monkeypatch, tmp_path, with_roster, last):
     import pandas as pd
     from uuid import UUID
     from backend.services.quantevolver import factor_compute_preflight as checks
@@ -1869,6 +1868,7 @@ def test_indexed_286_287_successes_survive_empty_288_in_separate_generation(monk
         attempt = json.loads(marker.read_bytes())
         attempt.pop("meta_sha256", None)
         checks.write_index(marker, attempt)
+        checks.write_index(checks.generation_root(plan) / "incomplete.json", attempt)
         meta = json.loads(path.read_bytes())
         meta.pop("producer_task_id", None)
         checks.write_index(path, meta)
@@ -1876,6 +1876,18 @@ def test_indexed_286_287_successes_survive_empty_288_in_separate_generation(monk
         sealed[marker] = marker.read_bytes()
         sealed.update({p: p.read_bytes() for p in root.parent.rglob("*") if p.is_file()})
         prior = task
+        if task == last:
+            return plan, rows, root, versions, sealed
+
+
+@pytest.mark.parametrize("with_roster", [False, True])
+def test_indexed_286_287_successes_survive_empty_288_in_separate_generation(monkeypatch, tmp_path, with_roster):
+    from backend.services.quantevolver import factor_compute_preflight as checks
+
+    plan, rows, root, versions, sealed = _legacy_chain(monkeypatch, tmp_path, with_roster, "288")
+    path = root / "_meta.json"
+    marker = checks.attempt_path(plan, "288")
+    attempt = json.loads(marker.read_bytes())
 
     fresh, _ = checks.stage_generation(plan, "288")
     meta = json.loads((fresh / "_meta.json").read_bytes())
@@ -1934,6 +1946,71 @@ def test_indexed_286_287_successes_survive_empty_288_in_separate_generation(monk
     assert all(hashlib.sha256(p.read_bytes()).digest() == sha for p, sha in before.items())
 
 
+@pytest.mark.parametrize("drift", ["missing", "no_checkpoint", "completed", "requested", "retry",
+                                   "incomplete", "attempt_completed", "incomplete_completed"])
+def test_unsealed_indexed_retry_checks_native_successes_before_copy_and_lock(monkeypatch, tmp_path, drift):
+    from backend.services.quantevolver import factor_compute_preflight as checks
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    plan, _, root, _, _ = _legacy_chain(monkeypatch, tmp_path, False, "287")
+    prior = dict(task_id="287", monthly_binding=plan, factor_names=["b", "c"], definitions={})
+    original = dict(task_id="dispatch", node_id="wsl2-5080", remote_task_id="7", config=dict(payload=prior))
+    native = dict(id="7", status="fail", payload=deepcopy(prior))
+    client = Mock(get_scheduler_task=AsyncMock(return_value=dict(task=native)))
+    payload = dict(monthly_binding=plan, task_id="288", resume_attempt_id="287",
+                   resumed_from_task_id="dispatch", factor_names=["c"])
+    if drift != "no_checkpoint":
+        worker = batch.OfficialFactorBatchComputeService()
+        worker._generation_dir = root
+        worker._write_checkpoint_atomic(
+            task_id="287", status="failed", cfg=batch.BatchComputeConfig(["b", "c"], "fixture", "2026-01-01",
+                                                                         plan["backtest_end"]),
+            requested=["b", "c"], eligible_names=["b", "c"], retry_factor_names=["c"],
+            results=[dict(name="b", success=True), dict(name="c", success=False)],
+            db_result={}, runtime_validation={}, snapshot_promotion={},
+            start_date="2026-01-01", end_date=plan["backtest_end"])
+    assert asyncio.run(recovery.verify_retry(client, original, prior, payload)) == {}
+    assert checks.cache_plan(payload) == plan
+    cursor = Mock()
+    cursor.fetchone.side_effect = [None, dict(task_id="dispatch")]
+    checks.lock_compute_submission(cursor, original["node_id"], payload, original)
+    if drift in ("missing", "no_checkpoint"):
+        path = root / "_meta.json"
+        meta = json.loads(path.read_bytes())
+        del meta["factors"]["b"]
+        checks.write_index(path, meta)
+        (root / "single/b.parquet").unlink()
+        checks.metric_path(root, "b").unlink()
+    elif drift in ("incomplete", "attempt_completed", "incomplete_completed"):
+        path = (checks.attempt_path(plan, "287") if drift == "attempt_completed"
+                else checks.generation_root(plan) / "incomplete.json")
+        change = dict(failed={}) if drift == "incomplete" else dict(completed_factor_names=["c"])
+        checks.write_index(path, dict(json.loads(path.read_bytes()), **change))
+    else:
+        path = root / "checkpoints/287.json"
+        receipt = json.loads(path.read_bytes())
+        receipt[drift + "_factor_names"] = ["c"] if drift == "requested" else []
+        checks.write_index(path, receipt)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    monkeypatch.setattr(checks.shutil, "copytree", Mock(side_effect=AssertionError("unexpected copy")))
+    with pytest.raises(checks.BindingConflict, match="cache_coverage_mismatch"):
+        asyncio.run(recovery.verify_retry(client, original, prior, dict(payload)))
+    assert payload["resume_requested"] == ["b", "c"]
+    for check in (checks.cache_plan, checks.staging_conflict):
+        with pytest.raises(checks.BindingConflict, match="cache_coverage_mismatch"):
+            check(payload)
+    # The transaction must derive coverage independently from the locked source config.
+    payload.pop("resume_requested")
+    cursor = Mock()
+    with pytest.raises(checks.BindingConflict, match="cache_coverage_mismatch"):
+        checks.lock_compute_submission(cursor, original["node_id"], payload, original)
+    cursor.execute.assert_not_called()
+    with pytest.raises(checks.BindingConflict, match="cache_coverage_mismatch"):
+        checks.stage_generation(plan, "287", requested=["c"], **(
+            {"source_requested": prior["factor_names"]} if drift == "no_checkpoint" else {}))
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+
 def test_dispatch_288_rejects_stale_probe_and_projects_only_the_bound_base(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from backend.services.dataset_release import monthly_subprocess
@@ -1980,9 +2057,8 @@ def test_dispatch_288_rejects_stale_probe_and_projects_only_the_bound_base(monke
 
 @pytest.mark.parametrize("device", ["cuda", "gpu"])
 @pytest.mark.parametrize("location", ["top", "payload"])
-@pytest.mark.parametrize("selector,windows,projected", [
-    (None, 14 * G, 20 * G), ("task_type", None, 20 * G), ("handler_task_type", 60 * G, 32 * G),
-])
+@pytest.mark.parametrize("selector", [None, "task_type", "handler_task_type"])
+@pytest.mark.parametrize("windows,projected", [(14 * G, 20 * G), (None, 20 * G), (60 * G, 32 * G)])
 def test_full_batch_rejects_gpu_before_placement_or_load(
         monkeypatch, tmp_path, capsys, device, location, selector, windows, projected):
     from backend.services.dispatch_service import DispatchService
@@ -2028,8 +2104,16 @@ def test_full_batch_rejects_gpu_before_placement_or_load(
     (19 * G, 53 * G - 1, None, False),
     (19 * G, 53 * G, None, True),
     (22_412_748_772, 57_846_228_964 - 1, None, False),
-    (22_412_748_772, 57_846_228_964, None, True),
+    (22_412_748_772, 57_846_228_964, None, False),
+    (22_412_748_772, 57_846_231_040, None, False),
+    (22_412_748_772, 57_846_387_728, None, False),
+    (22_412_748_772, 57_846_387_729, None, True),
+    (22_412_748_772, 59_993_714_688, "14336", False),
+    (22_412_748_772, 59_993_871_376, "14336", False),
+    (22_412_748_772, 59_993_871_377, "14336", True),
     (22_412_748_772, 60 * G, "32768", False),
+    (22_412_748_772, 79_321_224_208, "32768", False),
+    (22_412_748_772, 79_321_224_209, "32768", False),
     (22_412_748_772, 60 * G, "15360", False),
     (22_412_748_772, 60 * G, "14336", True),
     (33_926_344_704, 70 * G, None, False),
@@ -2053,11 +2137,14 @@ def test_batch_probe_and_preload_enforce_identical_envelope(
     monkeypatch.delenv(scope.FACTOR_WORKER_ENV, raising=False)
     plan = dict(projected_current_bytes=projected, static_file_bytes=3_277_479_379,
                 static_worker_bytes=5_384_648_192, static_identity=("fixture",))
+    if projected == 22_412_748_772:
+        plan.update(hdf_file_bytes=6_030_337_007, hdf_table_bytes=5_572_800_546, shared_base_bytes=13_750_621_201)
     launch, _ = task_admission.launch_environment(scope.guard.OFFICIAL, {}, dict(
         custom_env={scope.FACTOR_WORKER_ENV: override}), dict(log_root="/root/log"))
     proof = scope.factor_preflight(plan, snapshot, 1, worker_mb=launch.get(scope.FACTOR_WORKER_ENV))
     assert bool(proof["additional_workers"]) is expected
-    assert proof["estimated_base_bytes"] == max(24 * G, projected + 4 * G)
+    shared = projected - 8_662_127_571
+    assert proof["estimated_base_bytes"] == max(24 * G, shared + 8_662_286_336 + 4 * G)
     if override:
         monkeypatch.setenv(scope.FACTOR_WORKER_ENV, override)
     assert proof == scope.factor_preflight(plan, snapshot, 1)
@@ -2084,6 +2171,35 @@ def test_batch_probe_and_preload_enforce_identical_envelope(
         with pytest.raises(scope.InsufficientHeadroom):
             worker._select_batch_workers(1, batch.ResourceSnapshot(100, 80, 0, 56000))
         assert scope.last_proof["estimated_worker_peak_bytes"] == proof["first_worker_peak_bytes"] == 43_022_024_704
+    # Replay the actual pending allocations against fresh kernel and host samples.
+    for resident in (shared, shared // 4096 * 4096):
+        for context in (0, 4 * G):
+            used = resident + context
+            (job / "memory.current").write_text(str(used))
+            (job.parent / "memory.current").write_text(str(G + used))
+            host.return_value = dict(available=56 * G - used)
+            monkeypatch.setattr(scope, "windows_available", lambda n=used: None if windows is None else windows - n)
+            try:
+                if context:
+                    slots = worker._select_batch_workers(1, batch.ResourceSnapshot(100, 80, 0, 56000))
+                else:
+                    slots = worker._capacity(1, base=scope.CONTEXT_RESERVE,
+                                             peak=scope.factor_worker_peak(worker._projected_worker_bytes))
+            except scope.InsufficientHeadroom:
+                slots = 0
+            assert scope.last_proof["estimated_worker_peak_bytes"] == proof["first_worker_peak_bytes"]
+            needed = resident + 4 * G + proof["first_worker_peak_bytes"] + G
+            assert slots == int(windows is not None and windows >= needed + 16 * G and needed <= 40 * G)
+            if expected:
+                assert slots == 1
+
+
+def test_hdf_transient_peak_can_exceed_first_worker_base():
+    plan = dict(projected_current_bytes=22 * G, shared_base_bytes=17 * G,
+                static_file_bytes=G, static_worker_bytes=G + 1)
+    estimates, reserve = scope.factor_estimates(plan)
+    assert reserve == 2 * G + scope.MIB
+    assert estimates == dict(base=26 * G, peak=12 * G)
 
 
 @pytest.mark.parametrize("bad", ["", "0", "-1", "12.5", "NaN"])
