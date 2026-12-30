@@ -267,6 +267,12 @@ async def _verify_native_failure(client, original, prior, payload, *, source):
         if not legacy or str(original["task_id"]) != LEGACY_RETRY["dispatch"] or remote != LEGACY_RETRY["remote"]:
             raise ValueError("legacy retry identity changed")
     if source and not incident and not legacy and attempt_path(plan, prior["task_id"]).is_file():
+        if not prior.get("logical_roster") and not payload.get("source_cache"):
+            from .factor_compute_preflight import indexed_source
+
+            marker, _, _ = indexed_source(plan, prior["task_id"], requested=payload["factor_names"])
+            if marker["base"] != prior.get("cache_generation"):
+                raise ValueError("retry base changed")
         return False
     if ((not incident and prior.get("compute_isolation") != CONTRACT)
             or frozen(prior) != frozen(payload) or frozen(task["payload"]) != frozen(prior)):

@@ -313,6 +313,13 @@ def cache_plan(payload, *, verify_files=True):
                 if not current or current.parent.name != version_hex(payload["cache_generation"]):
                     raise BindingConflict("cache_generation_mismatch")
                 verify_publication(plan, current, requested=payload["logical_roster"], verify_files=verify_files)
+        elif payload.get("resumed_from_task_id") and not payload.get("zero_base"):
+            from .factor_compute_preflight import indexed_source
+
+            marker, _, _ = indexed_source(plan, payload.get("resume_attempt_id"), requested=payload["factor_names"],
+                                          verify_files=verify_files)
+            if marker["base"] != payload.get("cache_generation"):
+                raise BindingConflict("resume_generation_mismatch")
         return plan
     if payload.get("force") or payload.get("force_recompute"):
         raise BindingConflict("cross_host_force_forbidden")

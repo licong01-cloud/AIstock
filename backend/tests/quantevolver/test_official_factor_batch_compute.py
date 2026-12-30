@@ -1729,3 +1729,49 @@ def test_monthly_projection_matches_eager_values_and_bounds_reads(tmp_path, monk
     path.write_bytes(b"changed")
     with pytest.raises(RuntimeError, match="changed after load"):
         projected.get(path)
+
+
+@pytest.mark.parametrize("phase", ["index", "column"])
+def test_static_replacement_between_stat_and_open_rejected_on_first_read(monkeypatch, tmp_path, phase):
+    import pyarrow.parquet as pq
+
+    index = pd.MultiIndex.from_product([pd.date_range("2026-04-01", periods=2), ["a", "b"]],
+                                       names=["datetime", "instrument"])
+    original = pd.DataFrame({"price": [1., 2., 3., 4.]}, index=index)
+    path = tmp_path / "static_factors.parquet"
+    replacement = tmp_path / "reverse.parquet"
+    for data, target in ((original, path), (original.iloc[::-1], replacement)):
+        data.to_parquet(target, compression=None, write_statistics=False)
+    assert path.stat().st_size == replacement.stat().st_size
+    stamp = path.stat().st_mtime_ns
+    os.utime(replacement, ns=(stamp, stamp))
+    handles = []
+    open_parquet = pq.ParquetFile
+
+    def verified_file(stream, **kwargs):
+        assert os.fstat(stream.fileno()).st_ino == path.stat().st_ino
+        handles.append(stream)
+        return open_parquet(stream, **kwargs)
+
+    monkeypatch.setattr(pq, "ParquetFile", verified_file)
+    args = tmp_path, "2026-04-01", "2026-04-02"
+    if phase == "column":
+        cache = BacktestBaseDataMemoryCache.load_once(*args, project_static=True)
+        pd.testing.assert_frame_equal(cache.get(path, columns=["price"]), original, check_exact=True)
+        assert len(handles) == 2 and handles[0] is not handles[1] and all(f.closed for f in handles)
+
+    open_path = Path.open
+
+    def replace_before_open(self, *args, **kwargs):
+        if self == path and replacement.exists():
+            replacement.replace(path)
+        return open_path(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", replace_before_open)
+    with pytest.raises(RuntimeError, match="changed after load"):
+        if phase == "index":
+            BacktestBaseDataMemoryCache.load_once(*args, project_static=True)
+        else:
+            cache.get(path, columns=["price"])
+    assert not replacement.exists()
+    assert len(handles) == (2 if phase == "column" else 0)

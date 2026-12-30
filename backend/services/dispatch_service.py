@@ -1354,7 +1354,7 @@ class DispatchService:
             raise ValueError("custom task payload 必须为对象")
 
         from .quantevolver.factor_identity import canonical_monthly_payload, monthly_identity
-        from .quantevolver.wsl_custom_compute import CONTRACT
+        from .quantevolver.wsl_custom_compute import CONTRACT, factor_batch, require_factor_cpu
 
         payload = dict(payload, compute_isolation=CONTRACT)
         if payload.get("monthly_binding"):
@@ -1365,9 +1365,10 @@ class DispatchService:
         if task_type == "correlation_compute":
             from .quantevolver.correlation_chunks import device_route
             payload = {**payload, **device_route(data, preserve_constraints=True)}
-        if (task_type == "official_evaluation" and payload.get("monthly_binding")
-                and "official_factor_full_compute" in (payload.get("task_type"), payload.get("handler_task_type"))):
-            task_type = "official_factor_full_compute"
+        if factor_batch(task_type, payload):
+            require_factor_cpu({"compute_device": data.get("compute_device")}, payload)
+            if payload.get("monthly_binding"):
+                task_type = "official_factor_full_compute"
         original = None
         verified_ancestors = None
         retry_id = payload.get("resumed_from_task_id")
@@ -1488,7 +1489,7 @@ class DispatchService:
             scheduler_task_type = "official_evaluation"
             scheduler_payload_payload = dict(payload)
             scheduler_payload_payload.setdefault("task_type", task_type)
-            scheduler_payload_payload.setdefault("handler_task_type", task_type)
+            scheduler_payload_payload["handler_task_type"] = task_type
 
         scheduler_payload = {
             "name": data["task_name"],

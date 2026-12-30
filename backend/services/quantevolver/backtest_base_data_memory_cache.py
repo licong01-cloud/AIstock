@@ -1,9 +1,11 @@
 """Read-once base-data cache for official offline factor computation."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -45,10 +47,35 @@ def _static_layout(reader):
     return names
 
 
+def _file_identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@contextmanager
+def _static_reader(path, expected=None):
+    """Bind the snapshot and every Arrow operation to one process-local descriptor."""
+    import pyarrow.parquet as pq
+
+    changed = "monthly static factors changed after load"
+    # Windows path stat may expose creation time as ctime while fstat uses change time.
+    before = _file_identity(path.stat())[:4]
+    with path.open("rb") as stream:
+        opened = _file_identity(os.fstat(stream.fileno()))
+        if opened[:4] != before or (expected is not None and opened != expected[:5]):
+            raise RuntimeError(changed)
+        with pq.ParquetFile(stream, pre_buffer=False) as reader:
+            schema = hashlib.sha256(reader.schema_arrow.serialize()).hexdigest()
+            identity = (*opened, reader.metadata.num_rows, schema)
+            if expected is not None and identity != expected:
+                raise RuntimeError(changed)
+            yield reader, identity
+        if _file_identity(os.fstat(stream.fileno())) != opened or _file_identity(path.stat())[:4] != before:
+            raise RuntimeError(changed)
+
+
 def projected_load_plan(factor_data_dir, *, supplemental_data_dir=None):
     """Read table headers only. Charge even cold file pages and a full-width worker."""
     import pyarrow as pa
-    import pyarrow.parquet as pq
 
     root = Path(factor_data_dir).expanduser().resolve(strict=True)
     hdf_bytes = hdf_files = static_files = static_bytes = 0
@@ -64,9 +91,8 @@ def projected_load_plan(factor_data_dir, *, supplemental_data_dir=None):
             continue
         if parent not in path.parents:
             raise ValueError("base data path escapes factor_data_dir")
-        size = path.stat().st_size
         if name == _STATIC_DATA_FILE:
-            with pq.ParquetFile(path) as reader:
+            with _static_reader(path) as (reader, static_identity):
                 names = _static_layout(reader)
                 if any(n.startswith(_MARGIN_COLUMN_PREFIX) for n in names) and not (root / _MARGIN_DATA_FILE).is_file():
                     raise FileNotFoundError(_MARGIN_DATA_FILE)
@@ -76,14 +102,14 @@ def projected_load_plan(factor_data_dir, *, supplemental_data_dir=None):
                           else schema.field(n).type.bit_width // 8 for n in names]
                 rows = reader.metadata.num_rows
                 static_bytes = rows * (sum(widths) + 3 * STATIC_GROUP_SIZE * max(widths))
-                static_files = size
+                static_files = static_identity[2]
         else:
             with pd.HDFStore(path, mode="r") as store:
                 key, = store.keys()
                 table = store.get_storer(key).table
                 # Includes raw datetime/instrument and row-id fields, larger than MultiIndex codes.
                 hdf_bytes += int(table.nrows) * int(table.rowsize)
-                hdf_files += size
+                hdf_files += path.stat().st_size
     if not hdf_bytes or not static_bytes:
         raise ValueError("monthly factor base unavailable")
     # Index, PIT and interpreter overhead plus the largest transient HDF decode.
@@ -91,7 +117,7 @@ def projected_load_plan(factor_data_dir, *, supplemental_data_dir=None):
     gib = 1024 ** 3
     shared = hdf_files + hdf_bytes + 2 * gib
     return dict(policy=PROJECTED_POLICY, hdf_file_bytes=hdf_files, hdf_table_bytes=hdf_bytes,
-                static_file_bytes=static_files, static_worker_bytes=static_bytes,
+                static_file_bytes=static_files, static_worker_bytes=static_bytes, static_identity=static_identity,
                 projected_current_bytes=shared + static_files + max(4 * gib, static_bytes))
 
 
@@ -102,12 +128,10 @@ class _StaticProjection:
     index: pd.MultiIndex
     mask: Any
     margin: pd.DataFrame | None
-    identity: tuple[int, int, int]
+    identity: tuple[int, int, int, int, int, int, str]
 
     def read(self, columns):
         """Decode only requested columns in the fork. No Arrow pool or open file crosses fork."""
-        import pyarrow.parquet as pq
-
         if isinstance(columns, str) and columns in self.names and not set(columns).issubset(self.names):
             # The eager get() falls back to df[columns] for a scalar label.
             return self.read([columns])[columns]
@@ -115,9 +139,6 @@ class _StaticProjection:
         unknown = set(requested).difference(self.names)
         if unknown:
             raise KeyError(sorted(unknown))
-        stat = self.path.stat()
-        if (stat.st_ino, stat.st_size, stat.st_mtime_ns) != self.identity:
-            raise RuntimeError("monthly static factors changed after load")
         series = {}
         physical = []
         for name in dict.fromkeys(requested):
@@ -125,7 +146,7 @@ class _StaticProjection:
                 series[name] = self.margin[name].to_numpy(copy=False)
             else:
                 physical.append(name)
-        with pq.ParquetFile(self.path, pre_buffer=False) as reader:
+        with _static_reader(self.path, self.identity) as (reader, _):
             for i in range(0, len(physical), STATIC_GROUP_SIZE):
                 group = physical[i:i + STATIC_GROUP_SIZE]
                 frame = reader.read(columns=group, use_threads=False).to_pandas(
@@ -174,6 +195,7 @@ class BacktestBaseDataMemoryCache:
         parquet_reader: Callable[..., pd.DataFrame] | None = None,
         supplemental_data_dir: str | os.PathLike[str] | None = None,
         project_static: bool = False,
+        static_identity: tuple | None = None,
     ) -> "BacktestBaseDataMemoryCache":
         root = Path(factor_data_dir).expanduser().resolve()
         if not root.is_dir():
@@ -198,7 +220,7 @@ class BacktestBaseDataMemoryCache:
                 raise RuntimeError(f"base data path escapes factor_data_dir: {path}")
             t0 = time.time()
             if project_static and name == _STATIC_DATA_FILE:
-                cache._prepare_static(path, t0)
+                cache._prepare_static(path, t0, static_identity)
                 continue
             if name.endswith(".h5"):
                 df = hdf_reader(path)
@@ -246,15 +268,14 @@ class BacktestBaseDataMemoryCache:
                 rows=original_rows,
                 columns=original_columns,
             )
+        if project_static and cache._static is None:
+            raise RuntimeError("monthly static factors changed after load")
         if not cache.entries:
             raise RuntimeError(f"no allowed base data files found under {root}")
         return cache
 
-    def _prepare_static(self, path, started):
-        import pyarrow.parquet as pq
-
-        stat = path.stat()
-        with pq.ParquetFile(path, pre_buffer=False) as reader:
+    def _prepare_static(self, path, started, expected):
+        with _static_reader(path, expected) as (reader, identity):
             names = _static_layout(reader)
             index = reader.read(columns=[], use_threads=False, use_pandas_metadata=True).to_pandas(
                 use_threads=False).index
@@ -267,12 +288,11 @@ class BacktestBaseDataMemoryCache:
             if _MARGIN_DATA_FILE not in self.entries:
                 raise RuntimeError("static md_* columns require margin_detail.h5 availability projection")
             margin = self.entries[_MARGIN_DATA_FILE].dataframe.reindex(index=sliced, columns=margin_columns)
-        self._static = _StaticProjection(path, names, sliced, mask, margin,
-                                         (stat.st_ino, stat.st_size, stat.st_mtime_ns))
+        self._static = _StaticProjection(path, names, sliced, mask, margin, identity)
         self.read_counts[_STATIC_DATA_FILE] = 1
         self.entries[_STATIC_DATA_FILE] = BaseDataEntry(
             _STATIC_DATA_FILE, path, pd.DataFrame(index=sliced), round(time.time() - started, 3),
-            round(stat.st_size / 1024**2, 3), len(index), len(names))
+            round(identity[2] / 1024**2, 3), len(index), len(names))
 
     def get(self, name_or_path: str | os.PathLike[str], *, columns: Any = None) -> pd.DataFrame:
         name = Path(str(name_or_path)).name

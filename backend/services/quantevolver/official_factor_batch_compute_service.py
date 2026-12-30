@@ -202,7 +202,7 @@ class BatchComputeConfig:
 class OfficialFactorBatchComputeService:
     """Compute official factor values from catalog code_text using backtest data only."""
 
-    _projected_worker_bytes = 0
+    _projected_worker_bytes = None
 
     def __init__(self, event_emitter: Optional[Callable[[dict[str, Any]], None]] = None) -> None:
         self._eligibility_service = FactorEligibilityService()
@@ -270,6 +270,8 @@ class OfficialFactorBatchComputeService:
         from .monthly_factor_plan import preview, verify_worker
 
         assert_wsl_runtime("official_factor_full_compute")
+        if isinstance(config, dict):
+            wsl_custom_compute.require_factor_cpu(config)
         if self._generation_dir:
             raise RuntimeError("compute service is scoped to a single generation")
         if isinstance(config, dict) and "monthly_binding" in config:
@@ -307,7 +309,8 @@ class OfficialFactorBatchComputeService:
                 if conflict:
                     raise ComputeConflict(conflict)
                 self._generation_dir, previous = stage_generation(
-                    self._monthly, resume, frozen_source=config.get("source_cache") or config.get("resume_proof"))
+                    self._monthly, resume, frozen_source=config.get("source_cache") or config.get("resume_proof"),
+                    requested=config["factor_names"])
                 if config.get("cache_generation") != (previous.parent.name if previous else None):
                     raise ValueError("official compute base changed during staging")
             config = {**config, "universe_key": OFFICIAL_FACTOR_UNIVERSE_KEY}
@@ -389,10 +392,8 @@ class OfficialFactorBatchComputeService:
         extra_inputs = {"supplemental_data_dir": cfg.supplemental_data_dir} if cfg.supplemental_data_dir else {}
         if wsl_custom_compute.official_scope():
             plan = projected_load_plan(cfg.factor_data_dir, **extra_inputs)
-            self._projected_worker_bytes = plan["static_file_bytes"] + plan["static_worker_bytes"]
-            estimates["base"] = max(estimates["base"], plan["projected_current_bytes"]
-                                    + wsl_custom_compute.CONTEXT_RESERVE)
-            extra_inputs["project_static"] = True
+            estimates, self._projected_worker_bytes = wsl_custom_compute.factor_estimates(plan)
+            extra_inputs.update(project_static=True, static_identity=plan["static_identity"])
         self._capacity(max(1, int(cfg.workers or 1)), **estimates)
         eligible_index = self._universe_service.build_eligible_index(
             start_date=start_date,
@@ -409,8 +410,8 @@ class OfficialFactorBatchComputeService:
         if wsl_custom_compute.official_scope():
             # Sample H5 separately, before allocating the long close panel and
             # forward matrices. Do not turn a refusal into a metric error.
-            self._capacity(1, base=wsl_custom_compute.CONTEXT_RESERVE + self._projected_worker_bytes,
-                           peak=wsl_custom_compute.FACTOR_PEAK)
+            self._capacity(1, base=wsl_custom_compute.CONTEXT_RESERVE,
+                           peak=wsl_custom_compute.factor_worker_peak(self._projected_worker_bytes))
         resource_after_base = _resource_snapshot()
         self._emit(
             "base_cache_loaded",
@@ -989,7 +990,7 @@ class OfficialFactorBatchComputeService:
 
     def _capacity(self, requested, **estimates):
         try:
-            if self._projected_worker_bytes:
+            if self._projected_worker_bytes is not None:
                 estimates["check_host"] = True
             return wsl_custom_compute.capacity(requested, **estimates)
         except wsl_custom_compute.InsufficientHeadroom:
@@ -998,11 +999,10 @@ class OfficialFactorBatchComputeService:
 
     def _worker_limit(self, requested, snapshot, *, metric=False, running=0, resident_bytes=None):
         # Only called after load_once has returned. Current usage includes the resident base.
-        factor_peak = max(1, _env_int("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", DEFAULT_FACTOR_WORKER_ESTIMATED_MB))
         if wsl_custom_compute.official_scope():
-            factor_peak = max(factor_peak, DEFAULT_FACTOR_WORKER_ESTIMATED_MB)
-            # Even an unqualified read must fit *in addition to* the 12 GiB worker.
-            factor_peak += (self._projected_worker_bytes + 1024**2 - 1) // 1024**2
+            factor_peak = wsl_custom_compute.factor_worker_peak(self._projected_worker_bytes or 0) // 1024**2
+        else:
+            factor_peak = max(1, _env_int(wsl_custom_compute.FACTOR_WORKER_ENV, DEFAULT_FACTOR_WORKER_ESTIMATED_MB))
         if metric:
             maximum = _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_WORKERS", DEFAULT_METRIC_WORKERS)
             peak = _env_int("AISTOCK_OFFICIAL_FACTOR_METRIC_ESTIMATED_WORKER_MB", DEFAULT_METRIC_WORKER_ESTIMATED_MB)

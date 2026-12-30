@@ -125,9 +125,14 @@ def isolation_reason(runtime, kind, *, factor=None, result=None):
         plan = projected_load_plan(factor["directory"], supplemental_data_dir=factor.get("supplemental"))
     snapshot = guard.memory_snapshot(parent["ControlGroup"])
     if factor:
-        from .wsl_custom_compute import factor_preflight
+        from .wsl_custom_compute import FACTOR_WORKER_ENV, factor_preflight
 
-        result["factor_headroom"] = factor_preflight(plan, snapshot, factor["workers"])
+        worker_mb = factor.get("worker_mb")
+        if worker_mb is None and FACTOR_WORKER_ENV not in os.environ:
+            from dotenv import dotenv_values
+
+            worker_mb = dotenv_values(ROOT / ".env").get(FACTOR_WORKER_ENV)
+        result["factor_headroom"] = factor_preflight(plan, snapshot, factor["workers"], worker_mb=worker_mb)
     return guard.admission_reason(records, lease_policy(kind), snapshot)
 
 
@@ -277,7 +282,13 @@ def observe(request):
             try:
                 # The GPU probe may only be checking a VRAM floor. It does not select CUDA.
                 # QE reserves the conservative GPU lease until model selection.
-                kind = "gpu" if qe_wsl else workload_kind(handler.name, {"compute_device": request["compute_device"]})
+                if qe_wsl:
+                    kind = "gpu"
+                else:
+                    policy = {"compute_device": request["compute_device"]}
+                    if task == "official_factor_full_compute" or request.get("factor_base"):
+                        policy["handler_task_type"] = "official_factor_full_compute"
+                    kind = workload_kind(handler.name, policy)
                 extra = {}
                 if request.get("factor_base"):
                     extra = dict(factor=request["factor_base"], result=result)

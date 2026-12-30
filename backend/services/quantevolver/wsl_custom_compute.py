@@ -13,6 +13,8 @@ from . import qe_wsl_workload_guard as guard
 CONTRACT = "qe-custom-scope-v1"
 ROOT = Path("/sys/fs/cgroup")
 GIB = guard.GIB
+MIB = 1024**2
+FACTOR_WORKER_ENV = "AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB"
 PEAK = guard.PEAK_BYTES["cpu"]
 OFFICIAL_PEAK = guard.PEAK_BYTES[guard.OFFICIAL]
 OFFICIAL_BASE = 24 * GIB  # 287 resident + swapped after PIT/H5/Qlib, rounded up
@@ -33,13 +35,31 @@ def current_group():
     return line[3:]
 
 
+def factor_batch(task, payload):
+    return task == guard.OFFICIAL or (task == "official_evaluation" and guard.OFFICIAL in (
+        payload.get("task_type"), payload.get("handler_task_type")))
+
+
+def require_factor_cpu(*policies):
+    """The full batch forks CPU workers, including via the evaluation compatibility runner."""
+    from .correlation_chunks import device_route
+
+    if device_route(*policies)["compute_device"] != "cpu":
+        raise ValueError("official_factor_full_compute_requires_cpu")
+
+
 def workload_kind(runner, payload):
     """Only the actual entrypoint and execution device determine the lease."""
     from .correlation_chunks import device_route
 
+    name = os.path.basename(runner)
+    if name == "run_official_factor_full_compute_wsl.py" or (
+            name == "run_official_evaluation_wsl.py" and factor_batch("official_evaluation", payload)):
+        require_factor_cpu(payload)
+        return guard.OFFICIAL
     if device_route(payload)["compute_device"] == "cuda":
         return "gpu"
-    if os.path.basename(runner) in ("run_official_factor_full_compute_wsl.py", "run_official_evaluation_wsl.py"):
+    if name == "run_official_evaluation_wsl.py":
         return guard.OFFICIAL
     return "cpu"
 
@@ -154,12 +174,12 @@ def windows_available():
     return int(output.strip())
 
 
-def check_windows(proof, *, projected=0):
+def check_windows(proof):
     try:
         available = windows_available()
     except (OSError, ValueError, subprocess.SubprocessError):
         available = None
-    pending = (projected + proof["estimated_base_bytes"] + GIB + proof["swap_in_reserve_bytes"]
+    pending = (proof["estimated_base_bytes"] + GIB + proof["swap_in_reserve_bytes"]
                + proof["pending_running_bytes"])
     peak = proof["estimated_worker_peak_bytes"]
     required = max(WINDOWS_START, WINDOWS_FLOOR + pending + peak)
@@ -178,17 +198,45 @@ def check_windows(proof, *, projected=0):
     return proof
 
 
-def factor_preflight(plan, snapshot, requested):
-    """Simulate the post-load gate on a fresh job in the observed training slice."""
-    current = plan["projected_current_bytes"]
-    job = dict(max=OFFICIAL_PEAK, current=current)
-    parent = dict(max=guard.MEMORY_BYTES, current=snapshot["training_memory"] + current,
+def _static_reserve(size):
+    if type(size) is not int or size < 0:
+        raise ValueError("invalid_official_factor_static_estimate")
+    return (size + MIB - 1) // MIB * MIB
+
+
+def factor_worker_peak(static_bytes=0, *, worker_mb=None):
+    """One official worker, including a full projected read rounded up once to MiB."""
+    if worker_mb is None:
+        worker_mb = os.environ.get(FACTOR_WORKER_ENV, FACTOR_PEAK // MIB)
+    raw = str(worker_mb).strip()
+    if not raw.isdecimal() or int(raw) <= 0:
+        raise ValueError("invalid_official_factor_worker_estimate")
+    return max(FACTOR_PEAK, int(raw) * MIB) + _static_reserve(static_bytes)
+
+
+def factor_estimates(plan, *, worker_mb=None):
+    """Both gates must fit. The projection already includes the static file and full decode."""
+    projected = plan["projected_current_bytes"]
+    static = plan.get("static_file_bytes", 0) + plan.get("static_worker_bytes", 0)
+    peak = factor_worker_peak(worker_mb=worker_mb)
+    read_reserve = _static_reserve(static)
+    # The pre-load estimate includes the entire projected read. After HDF load the
+    # sampled cgroup usage pays for the shared base, but not the first worker's read.
+    base = max(OFFICIAL_BASE, projected + CONTEXT_RESERVE, read_reserve + CONTEXT_RESERVE)
+    return dict(base=base, peak=peak), read_reserve
+
+
+def factor_preflight(plan, snapshot, requested, *, worker_mb=None):
+    """Apply the runner's pre-load envelope to an empty job in the observed slice."""
+    estimates, read_reserve = factor_estimates(plan, worker_mb=worker_mb)
+    job = dict(max=OFFICIAL_PEAK, current=0)
+    parent = dict(max=guard.MEMORY_BYTES, current=snapshot["training_memory"],
                   **{"swap.current": snapshot["training_swap"], "swap.max": guard.SWAP_BYTES})
-    proof = budget(job, parent, max(0, snapshot["available"] - current), requested,
-                   CONTEXT_RESERVE, FACTOR_PEAK)
+    proof = budget(job, parent, snapshot["available"], requested, **estimates)
     proof.update(load_plan=plan, observed_available_bytes=snapshot["available"],
+                 first_worker_peak_bytes=estimates["peak"] + read_reserve,
                  kernel_additional_workers=proof["additional_workers"])
-    return check_windows(proof, projected=current)
+    return check_windows(proof)
 
 
 def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None, running_peak=None,
