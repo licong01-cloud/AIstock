@@ -101,6 +101,12 @@ class _FakeProvider(PaperV2MinuteMarketDataProvider):
         self._suspend = suspend
         self._unknown = set(unknown_symbols)
 
+    def load_statuses(self, *, symbols: list[str], trade_date: date) -> dict:
+        # Keep pre-trade status on the same fixture as the minute bars. Inheriting
+        # the real minute provider otherwise selects a database-backed calendar.
+        assert trade_date == _TRADE_DATE
+        return {symbol: {"suspend_status": {"is_suspended": self._suspend}} for symbol in symbols}
+
     def load_symbol_input(  # type: ignore[override]
         self,
         *,
@@ -161,12 +167,14 @@ def _wire(
         portfolio_id=portfolio_id,
         package_id=manifest.package_id,
     )
+    provider = provider or _FakeProvider(symbol="600000.SH")
     backend = LocalSimBackend(
         portfolio_id=portfolio_id,
         initial_cash=initial_cash,
         data_source=MinuteDataSource.DB_HISTORICAL,
         manifest=manifest,
-        market_data_provider=provider or _FakeProvider(symbol="600000.SH"),
+        market_data_provider=provider,
+        historical_suspension_provider=provider if isinstance(provider, _FakeProvider) else None,
         execution_policy=_explicit_daemon_execution_policy(manifest),
     )
     gateway = SimGateway.from_local_sim(backend)
