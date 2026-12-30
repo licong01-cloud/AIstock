@@ -1,0 +1,367 @@
+{
+  "actual": "486 UNVERIFIED historical references",
+  "allowed_write_scope": [
+    "backend/services/data_integrity/catalog.py",
+    "backend/services/data_integrity/consumers.py",
+    "backend/services/data_integrity/service.py",
+    "backend/services/data_integrity/inputs.py",
+    "backend/services/advisory_forward/input_readiness.py",
+    "backend/services/data_integrity/interval_reference.py",
+    "backend/services/data_integrity/sw_reference_source.py",
+    "backend/tests/test_daily_data_integrity_inputs.py",
+    "tests/aistock_validation/bugs/20261230_BUG-2341-sw2021-interval-reference-readiness-requires-unavailable-daily-snapshots.json",
+    "tests/aistock_validation/bugs/.bug_id_allocator.json"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2341",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2026-12-30T16:58:23.053087Z",
+  "description": "MSG_5691F6F62C55463D. Mutable SW2021 references require a completed current provider scan and verified effective membership over actual input dates. Missing independent historical daily snapshots are not missing interval facts.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20261230-76a13d069363",
+      "timestamp": "2026-12-30T16:58:23.053069Z"
+    },
+    {
+      "action": "scope_update",
+      "actor": "PIPELINE",
+      "note": "Place isolated interval tests inside the existing local_data CI input suite. No additional CI plans.",
+      "timestamp": "2026-12-30T17:08:43.483084+00:00"
+    }
+  ],
+  "evidence_uris": [],
+  "expected": "Consumer projection binds exact validated intervals without rewriting historical ledgers",
+  "file_scope_contract": {
+    "added_files": [
+      "backend/services/data_integrity/interval_reference.py",
+      "backend/services/data_integrity/sw_reference_source.py"
+    ],
+    "changed_files": [
+      "backend/services/data_integrity/catalog.py",
+      "backend/services/data_integrity/consumers.py",
+      "backend/services/data_integrity/service.py",
+      "backend/services/data_integrity/inputs.py",
+      "backend/services/advisory_forward/input_readiness.py",
+      "backend/tests/test_daily_data_integrity_inputs.py"
+    ],
+    "changed_files_source": "planned_intake",
+    "ownership": {
+      "changed_files": [
+        "backend/services/data_integrity/catalog.py",
+        "backend/services/data_integrity/consumers.py",
+        "backend/services/data_integrity/service.py",
+        "backend/services/data_integrity/inputs.py",
+        "backend/services/advisory_forward/input_readiness.py",
+        "backend/services/data_integrity/interval_reference.py",
+        "backend/services/data_integrity/sw_reference_source.py",
+        "backend/tests/test_daily_data_integrity_inputs.py"
+      ],
+      "impacted_modules": [
+        "local_data",
+        "qlib_data",
+        "qe.core",
+        "paper_v2",
+        "platform.api",
+        "platform.db"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/data_integrity/catalog.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/services/data_integrity/consumers.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/services/data_integrity/service.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/services/data_integrity/inputs.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/services/advisory_forward/input_readiness.py",
+          "impact_modules": [
+            "platform.db"
+          ],
+          "primary_module": "platform.api",
+          "risk_level": "high",
+          "rule_id": "platform_api"
+        },
+        {
+          "file": "backend/services/data_integrity/interval_reference.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/services/data_integrity/sw_reference_source.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/tests/test_daily_data_integrity_inputs.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        }
+      ],
+      "risk_levels": [
+        "high"
+      ],
+      "suggested_scope": [
+        "backend/services/data_integrity/catalog.py",
+        "backend/services/data_integrity/consumers.py",
+        "backend/services/data_integrity/service.py",
+        "backend/services/data_integrity/inputs.py",
+        "backend/services/advisory_forward/input_readiness.py",
+        "backend/services/data_integrity/interval_reference.py",
+        "backend/services/data_integrity/sw_reference_source.py",
+        "backend/tests/test_daily_data_integrity_inputs.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/data_integrity/catalog.py",
+      "backend/services/data_integrity/consumers.py",
+      "backend/services/data_integrity/service.py",
+      "backend/services/data_integrity/inputs.py",
+      "backend/services/advisory_forward/input_readiness.py",
+      "backend/services/data_integrity/interval_reference.py",
+      "backend/services/data_integrity/sw_reference_source.py",
+      "backend/tests/test_daily_data_integrity_inputs.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/data_integrity/catalog.py",
+      "backend/services/data_integrity/consumers.py",
+      "backend/services/data_integrity/service.py",
+      "backend/services/data_integrity/inputs.py",
+      "backend/services/advisory_forward/input_readiness.py",
+      "backend/services/data_integrity/interval_reference.py",
+      "backend/services/data_integrity/sw_reference_source.py",
+      "backend/tests/test_daily_data_integrity_inputs.py"
+    ]
+  },
+  "first_seen_at": "2026-12-30T16:58:23.053087Z",
+  "fix_branch": null,
+  "fix_commit": null,
+  "execution_restrictions": [
+    "no_merge"
+  ],
+  "fixed_at": null,
+  "github_issue_number": 7707,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7707",
+  "last_seen_at": "2026-12-30T16:58:23.053087Z",
+  "module": "local_data",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "registry_intake_updates_legacy_observation",
+  "reproduce_command": "n/a",
+  "required_verification": [
+    "l0",
+    "data_sync_autonomy_backend",
+    "platform_api_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "fresh_process_evidence": [
+      "Fresh Python process loaded the worktree DailyIntegrityService, AdvisoryInputReadiness and verify_current. 51 isolated interval cases passed with psycopg2.connect and _connect blocked. The 9-file regression matrix passed 631 tests with zero PostgreSQL connection attempts."
+    ],
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/local-data/overview",
+    "inference_basis": "changed_files",
+    "persistence_basis": "git_tracked_source",
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": false,
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ],
+    "readiness_readback_ref": "http://127.0.0.1:8001/api/v1/local-data/readiness?data_date=2026-12-30&consumer=ADVISORY&binding_id=pkg_r2719_db312fff3648e819243e59b5"
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P0",
+  "status": "open",
+  "suspected_modules": [
+    "local_data"
+  ],
+  "title": "SW2021 interval reference readiness requires unavailable daily snapshots",
+  "trigger_condition": {
+    "fingerprint": "76a13d0693639ae132e30eee",
+    "source_event_id": "FE-20261230-76a13d069363"
+  },
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "local_data",
+        "data_sync_autonomy",
+        "platform_api"
+      ],
+      "plans": [
+        "data_sync_autonomy_backend",
+        "platform_api_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "local_data",
+          "data_sync_autonomy",
+          "platform_api"
+        ],
+        "plans": [
+          "data_sync_autonomy_backend",
+          "platform_api_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

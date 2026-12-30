@@ -3,7 +3,7 @@ from datetime import date
 
 from psycopg2.extras import RealDictCursor
 
-from backend.services.data_integrity.catalog import RULE_VERSION, SCOPE_VERSION, canonical_dataset
+from backend.services.data_integrity.catalog import INTERVAL_REFERENCES, RULE_VERSION, SCOPE_VERSION, canonical_dataset
 from backend.services.data_integrity.contracts import aggregate_day, effective_partition
 from backend.services.data_integrity.inputs import InputReadinessError, ready_binding, verify_current
 from backend.services.data_integrity.service import DailyIntegrityService
@@ -83,11 +83,26 @@ def _package_binding(result, package_id, decision_date):
     datasets = set(binding["dependencies"]["datasets"])
     refs = result["partition_refs"]
     days = {date.fromisoformat(ref["fact_date"]) for ref in refs}
+    if INTERVAL_REFERENCES.intersection(datasets):
+        from backend.services.data_integrity.interval_reference import check_proof
+        if not check_proof(result.get("interval_reference"), refs, sorted(days)):
+            raise InputReadinessError("区间参考数据未绑定决策日同步与历史覆盖凭证")
+
+    def certified(ref):
+        if ref["dataset"] not in datasets:
+            return False
+        if ref["dataset"] in INTERVAL_REFERENCES and ref["fact_date"] < str(decision_date):
+            projection = ref.get("consumer_projection")
+            proof = result["interval_reference"]
+            if projection == {"policy": proof["policy"], "scope_sha256": proof["assignment_sha256"]}:
+                return True
+        return (type(ref.get("data_revision")) is int and ref["data_revision"] >= 0
+                and bool(ref.get("validation_id")))
+
     if (len(days) != binding["dependencies"]["window_trading_days"] or max(days) != decision_date
             or len(refs) != len(days) * len(datasets)
             or len({(ref["dataset"], ref["fact_date"]) for ref in refs}) != len(refs)
-            or any(ref["dataset"] not in datasets or type(ref.get("data_revision")) is not int
-                   or ref["data_revision"] < 0 or not ref.get("validation_id") for ref in refs)):
+            or not all(map(certified, refs))):
         raise InputReadinessError("策略包输入分区或校验凭证不完整")
     return binding
 
@@ -100,7 +115,8 @@ def _wait_probe(result, package_id, daily):
         return None
     gap = result["blockers"][0]
     deps = result["dependencies"]
-    if (gap["dataset"] not in deps["datasets"] or gap["state"] not in {"UNVERIFIED", "ERROR", "INCOMPLETE"}
+    if (gap["dataset"] in INTERVAL_REFERENCES or gap["dataset"] not in deps["datasets"]
+            or gap["state"] not in {"UNVERIFIED", "ERROR", "INCOMPLETE"}
             or gap["fact_date"] > daily["fact_date"]):
         return None
     return {"package_id": package_id, "manifest_sha256": result["manifest_sha256"],
@@ -112,7 +128,8 @@ def _wait_probe(result, package_id, daily):
 def _still_blocked(conn, daily, probe):
     from backend.services.data_integrity.advisory_scope import STOCK_DATASETS
 
-    if (probe.get("catalogue_id") != daily["catalogue_id"] or probe.get("scope_version") != SCOPE_VERSION
+    if (probe["dataset"] in INTERVAL_REFERENCES
+            or probe.get("catalogue_id") != daily["catalogue_id"] or probe.get("scope_version") != SCOPE_VERSION
             or probe.get("rule_version") != RULE_VERSION
             # An incomplete stock partition may now be admissible for a changed PIT pool.
             or (probe["state"] == "INCOMPLETE" and probe["dataset"] in STOCK_DATASETS)):

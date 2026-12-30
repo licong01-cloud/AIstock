@@ -12,7 +12,7 @@ from itertools import islice
 
 from psycopg2.extras import RealDictCursor
 
-from .catalog import CN, obligations
+from .catalog import CN, INTERVAL_REFERENCES, obligations
 from .contracts import CONTRACT_VERSION, aggregate_day, digest, effective_partition
 from .repository import IntegrityRepository, IntegrityRevisionChanged, IntegritySchemaUnavailable, schema_installed
 
@@ -238,6 +238,11 @@ class DailyIntegrityService:
                 except ValueError as exc:
                     return {**base, **project_readiness(None, [], {}, pit_binding=asdict(pit), reason=str(exc))}
                 scope_options = {"input_scope": scope, "members": members}
+            if INTERVAL_REFERENCES.intersection(dependencies.datasets):
+                from .interval_reference import evaluate
+                pins = {r["dataset"]: r for r in rows if r["trade_date"] == day}
+                scope_options["interval_result"] = evaluate(
+                    conn, dates, asdict(pit), pins, scope_options.get("members"))
             result = project_readiness(dependencies, dates, {(r["trade_date"], r["dataset"]): r for r in rows},
                                        pit_binding=asdict(pit), **scope_options)
             if _snapshot:
