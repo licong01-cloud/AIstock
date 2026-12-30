@@ -12,7 +12,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
@@ -68,6 +68,8 @@ from .worker import (
     WorkResourceSpec,
     WorkerAttemptContext,
 )
+
+UTC = timezone.utc
 
 
 MONTHLY_REQUEST_SCHEMA = "dataset_release_monthly_request_v1"

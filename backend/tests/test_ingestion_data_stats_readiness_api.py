@@ -533,3 +533,148 @@ def test_list_data_stats_exposes_recent_window_scope_label(monkeypatch):
     assert item["full_history_count"] is False
     assert "3" in item["stats_scope_label"]
     assert item["stats_scope_label"]
+
+
+class _ResultCursor:
+    """Each execute exposes a new, ordered DB-API result set."""
+
+    def __init__(self, results):
+        self.results = iter(results)
+        self.queries = []
+        self.description_reads = 0
+
+    def execute(self, sql, params=()):
+        self.queries.append((sql, params))
+        if not sql.startswith("SET "):
+            self.columns, self.rows = next(self.results)
+
+    @property
+    def description(self):
+        self.description_reads += 1
+        return [(name,) for name in self.columns]
+
+    def fetchall(self):
+        return self.rows
+
+    def cursor(self):
+        from contextlib import nullcontext
+        return nullcontext(self)
+
+
+def _use_results(monkeypatch, results):
+    from contextlib import nullcontext
+    cursor = _ResultCursor(results)
+    monkeypatch.setattr(ingestion, "get_conn", lambda: nullcontext(cursor))
+    return cursor
+
+
+@pytest.mark.parametrize("rows", [[], [(1,), (2, None, 4), (3, 5, 6, 7)]])
+def test_fetchall_preserves_zip_truncation_and_last_duplicate_column(monkeypatch, rows):
+    columns = ["a", "b", "a"]
+    cursor = _use_results(monkeypatch, [(columns, rows)])
+    assert ingestion._fetchall("SELECT ...") == [dict(zip(columns, row)) for row in rows]
+    assert cursor.description_reads == len(cursor.queries) == 1
+
+
+@pytest.mark.parametrize(("summary", "progress", "total", "done", "success", "failed"), [
+    ({}, 0, 0, 0, 0, 0),
+    ({"stats": {"total_codes": 3, "success_codes": 1}, "failed_codes": 1, "total_days": 8}, 66, 3, 2, 1, 1),
+    ({"total_days": 2, "done_days": 3}, 100, 2, 3, 0, 0),
+    ({"counters": {"total": 5, "done": 1, "success": None}, "progress": "32.9"}, 32, 5, 1, None, 0),
+    ({"counters": {"total": 4, "done": 3, "progress": "bad"}}, 75, 4, 3, 0, 0),
+    ({"counters": {"total": "bad", "done": 3}}, 0, "bad", 3, 0, 0),
+    ({"counters": {"total": 1, "progress": 0}, "progress": 99}, 0, 1, 0, 0, 0),
+])
+def test_job_views_preserve_summary_priority_and_distinct_fallbacks(
+    monkeypatch, summary, progress, total, done, success, failed,
+):
+    from uuid import UUID
+    jid, missing = UUID(int=1), UUID(int=2)
+    summary = dict(summary, rows=9, datasets=["kline_daily_raw"], start="2026-09-01", date="2026-09-30")
+    jobs = (["job_id", "job_type", "created_at", "summary"], [(jid, "full", dt.datetime(2026, 9, 1), summary)])
+    single = _use_results(monkeypatch, [jobs, ([], []), (["message"], [(None,), ("ok",)]), ([], [])])
+    result = ingestion._job_status(jid)
+    assert len(single.queries) == 4
+    expected = {
+        "job_id": str(jid), "job_type": "full", "status": None, "summary": summary,
+        "created_at": "2026-09-01T00:00:00+00:00", "started_at": None, "finished_at": None,
+        "progress": progress, "logs": ["ok"], "error_samples": [],
+        "counters": {"total": total, "done": done, "running": 0, "pending": 0, "failed": failed,
+                     "success": success, "inserted_rows": 9, "success_codes": success or 0},
+        "meta": {"dataset": "kline_daily_raw", "mode": "init", "type": "full", "source": "tdx_api",
+                 "start_date": "2026-09-01", "end_date": "2026-09-30", "exchanges": None,
+                 "freq_minutes": None, "symbols_scope": None},
+    }
+    assert result == expected
+    batch = _use_results(monkeypatch, [
+        jobs, ([], []), ([], []), (["jid", "message"], [(str(jid), None), (str(jid), "ok")]), ([], []),
+    ])
+    assert ingestion._batch_job_statuses([]) == []
+    expected = {**expected, "logs": ["None", "ok"], "counters": {**expected["counters"], "inserted_rows": 0}}
+    ids = [missing, jid, jid]
+    assert ingestion._batch_job_statuses(ids) == [expected, expected]
+    assert len(batch.queries) == batch.description_reads == 5
+    assert all(params == tuple(map(str, ids)) for _, params in batch.queries)
+
+
+def test_batch_progress_keeps_request_and_log_order_with_active_tasks(monkeypatch):
+    from uuid import UUID
+    first, second = UUID(int=1), UUID(int=2)
+    a, b = str(first), str(second)
+    cursor = _use_results(monkeypatch, [
+        (["job_id", "summary"], [(first, {"total_days": 99}), (second, {"rows": 15})]),
+        (["jid", "status", "cnt"], [(a, "success", 2), (a, "queued", 1), (b, "running", 1)]),
+        (["jid", "avg_progress"], [(a, 10), (b, "78.9")]),
+        (["jid", "message"], [(a, "latest"), (b, "active"), (a, "older")]),
+        (["jid", "run_id", "ts_code", "message", "detail"], [(b, 2, "A", "bad", None)]),
+    ])
+    items = ingestion._batch_job_statuses([second, first, second])
+    assert [(item["job_id"], item["progress"]) for item in items] == [(b, 78), (a, 66), (b, 78)]
+    assert items[0]["counters"]["running"] == items[1]["counters"]["pending"] == 1
+    assert items[0]["error_samples"] == [{"run_id": "2", "ts_code": "A", "message": "bad", "detail": None}]
+    assert items[1]["logs"] == ["latest", "older"]
+    assert len(cursor.queries) == 5
+
+
+def test_job_status_missing_and_invalid_totals_keep_failure_contract(monkeypatch):
+    from uuid import UUID
+    jid = UUID(int=1)
+    _use_results(monkeypatch, [([], [])])
+    with pytest.raises(ingestion.HTTPException) as missing:
+        ingestion._job_status(jid)
+    assert (missing.value.status_code, missing.value.detail) == (404, "Job not found")
+    _use_results(monkeypatch, [(["summary"], [({"total_codes": "bad"},)]), ([], [])])
+    with pytest.raises(ValueError, match="invalid literal"):
+        ingestion._job_status(jid)
+
+
+@pytest.mark.parametrize("covered", [[], [1, 4], [4, 1, 1], [1, 2, 3, 4]])
+def test_gap_rows_keep_calendar_order_and_read_metadata_once(monkeypatch, covered):
+    days = [dt.date(2026, 9, day) for day in (1, 2, 3, 4)]
+    rows = [(None, days[i - 1]) for i in covered]
+    cursor = _use_results(monkeypatch, [
+        (["table_name", "date_column"], [("market.example", "trade_date")]),
+        (["cal_date"], [(d,) for d in days]), (["other", "d"], rows),
+    ])
+    actual = ingestion.get_data_gaps("example", str(days[0]), str(days[-1]), True)
+    legacy = [dict(zip(["other", "d"], row)) for row in rows]
+    missing = [d for d in days if d not in {r["d"] for r in legacy}]
+    assert actual == {
+        "data_kind": "example", "table_name": "market.example",
+        "start_date": str(days[0]), "end_date": str(days[-1]), "total_trading_days": 4,
+        "missing_days": len(missing), "covered_days": 4 - len(missing), "symbol_count": None,
+        "missing_ranges": [{"start": str(missing[0]), "end": str(missing[-1]), "days": len(missing)}]
+        if missing else [],
+    }
+    assert len(cursor.queries) == 4
+    assert cursor.description_reads == 2 + bool(rows)
+
+
+def test_gap_rows_keep_missing_date_column_error(monkeypatch):
+    day = dt.date(2026, 9, 1)
+    _use_results(monkeypatch, [
+        (["table_name", "date_column"], [("market.example", "trade_date")]),
+        (["cal_date"], [(day,)]), (["other"], [(day,)]),
+    ])
+    with pytest.raises(KeyError, match="'d'"):
+        ingestion.get_data_gaps("example", str(day), str(day), True)

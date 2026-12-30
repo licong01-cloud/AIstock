@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
 from .attestation import AttestationResult
@@ -36,6 +36,8 @@ from .state_machine import (
     ResolutionSnapshotSpec,
 )
 from .source_rows_codec import validate_rows_envelope
+
+UTC = timezone.utc
 
 
 SOURCE_PROBE_SCHEMA_VERSION = "dataset_release_source_probe_v2"

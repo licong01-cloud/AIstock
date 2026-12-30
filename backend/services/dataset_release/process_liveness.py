@@ -14,12 +14,14 @@ from __future__ import annotations
 import re
 import socket
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Callable, Literal, Mapping, Sequence
 
 import psutil
 
 from .worker import LeaseOwnerSnapshot
+
+UTC = timezone.utc
 
 
 LivenessState = Literal["alive", "dead", "quiescent", "unknown"]

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from calendar import monthrange
-from datetime import UTC, date, datetime, time
+from datetime import date, datetime, time, timezone
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -25,6 +25,8 @@ from .monthly_unified import (
     MonthlyReleaseRequest,
     MonthlyReleaseService,
 )
+
+UTC = timezone.utc
 
 
 _POSIX_ROOT = re.compile(r"^/(?:[^/\\\x00]+/)*[^/\\\x00]+$")

@@ -7,7 +7,14 @@ an exact, separately authorized maintenance action.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import StrEnum
+import enum
+
+if hasattr(enum, "StrEnum"):
+    StrEnum = enum.StrEnum
+else:  # Python 3.10
+    class StrEnum(str, enum.Enum):
+        __str__ = str.__str__
+        __format__ = str.__format__
 
 
 class RetentionClass(StrEnum):

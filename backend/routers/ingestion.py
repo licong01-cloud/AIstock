@@ -112,12 +112,16 @@ def _date_iso(value: Any) -> Optional[str]:
     return str(value)
 
 
+def _fetch_dict_rows(cur: Any) -> List[Dict[str, Any]]:
+    columns = [column[0] for column in cur.description]
+    return [dict(zip(columns, row)) for row in cur.fetchall()]
+
+
 def _fetchall(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, params)
-            cols = [c[0] for c in cur.description]
-            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            rows = _fetch_dict_rows(cur)
     return rows
 
 
@@ -362,8 +366,7 @@ def _refresh_data_stats_backend() -> Dict[str, Any]:
                  ORDER BY data_kind
                 """
             )
-            cols = [c[0] for c in cur.description]
-            configs = [dict(zip(cols, row)) for row in cur.fetchall()]
+            configs = _fetch_dict_rows(cur)
 
     refreshed: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
@@ -773,6 +776,110 @@ def _create_job(job_type: str, summary: Dict[str, Any]) -> uuid.UUID:
     return job_id
 
 
+def _summary_progress(
+    summary: Dict[str, Any], total: int, done: int, success: int, failed: int,
+) -> tuple[int, int, int, int, int]:
+    """Resolve legacy code, day and script counters when no task total is available."""
+    percent = 0
+    stats = summary.get("stats") or {}
+    total_codes = int(summary.get("total_codes") or stats.get("total_codes") or 0)
+    success_codes = int(summary.get("success_codes") or stats.get("success_codes") or 0)
+    failed_codes = int(summary.get("failed_codes") or stats.get("failed_codes") or 0)
+    total_days = int(summary.get("total_days") or 0)
+    done_days = int(summary.get("done_days") or 0)
+    if total_codes > 0:
+        percent = min(100, int(((success_codes + failed_codes) / total_codes) * 100))
+        total = total_codes
+        done = success_codes + failed_codes
+        success = success_codes
+        failed = failed_codes
+    elif total_days > 0:
+        percent = min(100, int((done_days / total_days) * 100))
+        total = total_days
+        done = done_days
+    else:
+        # 兼容纯 Python 脚本（如 adj_factor）写入的 summary.counters / summary.progress
+        counters_from_summary = summary.get("counters") or {}
+        try:
+            total_c = int(counters_from_summary.get("total") or 0)
+            done_c = int(counters_from_summary.get("done") or 0)
+        except Exception:  # noqa: BLE001
+            logging.getLogger(__name__).debug("progress parse fallback: total_c")
+            total_c = 0
+            done_c = 0
+        if total_c > 0:
+            total = total_c
+            done = done_c
+            success = int(counters_from_summary.get("success") or success)
+            failed = int(counters_from_summary.get("failed") or failed)
+            try:
+                # 若脚本已经写入 progress，优先使用；否则按 done/total 计算
+                progress_val = counters_from_summary.get("progress")
+                if progress_val is None:
+                    progress_val = summary.get("progress")
+                if progress_val is not None:
+                    percent = max(0, min(100, int(float(progress_val))))
+                else:
+                    percent = min(100, int((done / total) * 100))
+            except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).debug("progress parse fallback: percent")
+                percent = min(100, int((done / total) * 100)) if total > 0 else 0
+    return total, done, success, failed, percent
+
+
+def _job_status_payload(
+    job: Dict[str, Any], summary: Dict[str, Any], *, percent: int,
+    total: int, done: int, running: int, pending: int, failed: int, success: int,
+    inserted_rows: int, logs: List[str], error_samples: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    stats = summary.get("stats") or {}
+    # 优先合并脚本写入的 counters，以便展示更准确的统计
+    counters_from_summary = summary.get("counters") or {}
+    counters = {
+        "total": counters_from_summary.get("total", total),
+        "done": counters_from_summary.get("done", done),
+        "running": counters_from_summary.get("running", running),
+        "pending": counters_from_summary.get("pending", pending),
+        "failed": counters_from_summary.get("failed", failed),
+        "success": counters_from_summary.get("success", success),
+        "inserted_rows": counters_from_summary.get("inserted_rows", inserted_rows),
+        "success_codes": int(summary.get("success_codes") or stats.get("success_codes") or 0),
+    }
+
+    dataset = _infer_dataset(summary)
+    mode = _infer_mode(job.get("job_type"), summary)
+    source = _infer_source(dataset)
+    date_range = _infer_date_range(summary)
+
+    meta = {
+        "dataset": dataset,
+        "mode": mode,
+        "type": job.get("job_type"),
+        "source": source,
+        "start_date": date_range["start_date"],
+        "end_date": date_range["end_date"],
+        # 直接透传常见过滤条件，便于前端展示更详细的任务说明
+        "exchanges": summary.get("exchanges"),
+        "freq_minutes": summary.get("freq_minutes"),
+        "symbols_scope": summary.get("symbols_scope"),
+    }
+
+    return {
+        "job_id": str(job.get("job_id")),
+        "job_type": job.get("job_type"),
+        "status": job.get("status"),
+        "created_at": _isoformat(job.get("created_at")),
+        "started_at": _isoformat(job.get("started_at")),
+        "finished_at": _isoformat(job.get("finished_at")),
+        "summary": summary,
+        "progress": percent,
+        "counters": counters,
+        "logs": logs,
+        "error_samples": error_samples,
+        "meta": meta,
+    }
+
+
 def _job_status(job_id: uuid.UUID) -> Dict[str, Any]:
     rows = _fetchall(
         """
@@ -831,49 +938,7 @@ def _job_status(job_id: uuid.UUID) -> Dict[str, Any]:
                 avg_progress = 0
             percent = max(percent, min(100, avg_progress))
     else:
-        stats = summary.get("stats") or {}
-        total_codes = int(summary.get("total_codes") or stats.get("total_codes") or 0)
-        success_codes = int(summary.get("success_codes") or stats.get("success_codes") or 0)
-        failed_codes = int(summary.get("failed_codes") or stats.get("failed_codes") or 0)
-        total_days = int(summary.get("total_days") or 0)
-        done_days = int(summary.get("done_days") or 0)
-        if total_codes > 0:
-            percent = min(100, int(((success_codes + failed_codes) / total_codes) * 100))
-            total = total_codes
-            done = success_codes + failed_codes
-            success = success_codes
-            failed = failed_codes
-        elif total_days > 0:
-            percent = min(100, int((done_days / total_days) * 100))
-            total = total_days
-            done = done_days
-        else:
-            # 兼容纯 Python 脚本（如 adj_factor）写入的 summary.counters / summary.progress
-            counters_from_summary = summary.get("counters") or {}
-            try:
-                total_c = int(counters_from_summary.get("total") or 0)
-                done_c = int(counters_from_summary.get("done") or 0)
-            except Exception:  # noqa: BLE001
-                logging.getLogger(__name__).debug("progress parse fallback: total_c")
-                total_c = 0
-                done_c = 0
-            if total_c > 0:
-                total = total_c
-                done = done_c
-                success = int(counters_from_summary.get("success") or success)
-                failed = int(counters_from_summary.get("failed") or failed)
-                try:
-                    # 若脚本已经写入 progress，优先使用；否则按 done/total 计算
-                    progress_val = counters_from_summary.get("progress")
-                    if progress_val is None:
-                        progress_val = summary.get("progress")
-                    if progress_val is not None:
-                        percent = max(0, min(100, int(float(progress_val))))
-                    else:
-                        percent = min(100, int((done / total) * 100))
-                except Exception:  # noqa: BLE001
-                    logging.getLogger(__name__).debug("progress parse fallback: percent")
-                    percent = min(100, int((done / total) * 100)) if total > 0 else 0
+        total, done, success, failed, percent = _summary_progress(summary, total, done, success, failed)
 
     log_rows = _fetchall(
         """
@@ -912,51 +977,11 @@ def _job_status(job_id: uuid.UUID) -> Dict[str, Any]:
     stats = summary.get("stats") or {}
     inserted_rows = int(summary.get("inserted_rows") or summary.get("rows") or stats.get("inserted_rows") or 0)
 
-    # 优先合并脚本写入的 counters，以便展示更准确的统计
-    counters_from_summary = summary.get("counters") or {}
-    counters = {
-        "total": counters_from_summary.get("total", total),
-        "done": counters_from_summary.get("done", done),
-        "running": counters_from_summary.get("running", running),
-        "pending": counters_from_summary.get("pending", pending),
-        "failed": counters_from_summary.get("failed", failed),
-        "success": counters_from_summary.get("success", success),
-        "inserted_rows": counters_from_summary.get("inserted_rows", inserted_rows),
-        "success_codes": int(summary.get("success_codes") or stats.get("success_codes") or 0),
-    }
-
-    dataset = _infer_dataset(summary)
-    mode = _infer_mode(job.get("job_type"), summary)
-    source = _infer_source(dataset)
-    date_range = _infer_date_range(summary)
-
-    meta = {
-        "dataset": dataset,
-        "mode": mode,
-        "type": job.get("job_type"),
-        "source": source,
-        "start_date": date_range["start_date"],
-        "end_date": date_range["end_date"],
-        # 直接透传常见过滤条件，便于前端展示更详细的任务说明
-        "exchanges": summary.get("exchanges"),
-        "freq_minutes": summary.get("freq_minutes"),
-        "symbols_scope": summary.get("symbols_scope"),
-    }
-
-    return {
-        "job_id": str(job.get("job_id")),
-        "job_type": job.get("job_type"),
-        "status": job.get("status"),
-        "created_at": _isoformat(job.get("created_at")),
-        "started_at": _isoformat(job.get("started_at")),
-        "finished_at": _isoformat(job.get("finished_at")),
-        "summary": summary,
-        "progress": percent,
-        "counters": counters,
-        "logs": logs,
-        "error_samples": error_samples,
-        "meta": meta,
-    }
+    return _job_status_payload(
+        job, summary, percent=percent, total=total, done=done, running=running,
+        pending=pending, failed=failed, success=success, inserted_rows=inserted_rows,
+        logs=logs, error_samples=error_samples,
+    )
 
 
 def _batch_job_statuses(job_ids: List[uuid.UUID]) -> List[Dict[str, Any]]:
@@ -980,8 +1005,7 @@ def _batch_job_statuses(job_ids: List[uuid.UUID]) -> List[Dict[str, Any]]:
                 f" FROM market.ingestion_jobs WHERE job_id IN ({ph})",
                 id_tuple,
             )
-            cols = [c[0] for c in cur.description]
-            jobs_raw = [dict(zip(cols, r)) for r in cur.fetchall()]
+            jobs_raw = _fetch_dict_rows(cur)
             job_map = {str(j["job_id"]): j for j in jobs_raw}
 
             # Q2: task 统计 (按 job_id + status 分组)
@@ -992,8 +1016,7 @@ def _batch_job_statuses(job_ids: List[uuid.UUID]) -> List[Dict[str, Any]]:
                 f" GROUP BY job_id, status",
                 id_tuple,
             )
-            task_cols = [c[0] for c in cur.description]
-            task_rows = [dict(zip(task_cols, r)) for r in cur.fetchall()]
+            task_rows = _fetch_dict_rows(cur)
             task_map: Dict[str, Dict[str, int]] = {}
             for r in task_rows:
                 task_map.setdefault(r["jid"], {})[(r["status"] or "").lower()] = int(r["cnt"])
@@ -1006,8 +1029,7 @@ def _batch_job_statuses(job_ids: List[uuid.UUID]) -> List[Dict[str, Any]]:
                 f" GROUP BY job_id",
                 id_tuple,
             )
-            avg_cols = [c[0] for c in cur.description]
-            avg_rows = [dict(zip(avg_cols, r)) for r in cur.fetchall()]
+            avg_rows = _fetch_dict_rows(cur)
             avg_progress_map = {r["jid"]: float(r["avg_progress"] or 0) for r in avg_rows}
 
             # Q4: logs (每个 job 最新 5 条)
@@ -1020,8 +1042,7 @@ def _batch_job_statuses(job_ids: List[uuid.UUID]) -> List[Dict[str, Any]]:
                 f") sub WHERE rn <= 5",
                 id_tuple,
             )
-            log_cols = [c[0] for c in cur.description]
-            log_rows = [dict(zip(log_cols, r)) for r in cur.fetchall()]
+            log_rows = _fetch_dict_rows(cur)
             log_map: Dict[str, List[str]] = {}
             for r in log_rows:
                 log_map.setdefault(r["jid"], []).append(str(r["message"]))
@@ -1038,8 +1059,7 @@ def _batch_job_statuses(job_ids: List[uuid.UUID]) -> List[Dict[str, Any]]:
                 f") sub WHERE rn <= 20",
                 id_tuple,
             )
-            err_cols = [c[0] for c in cur.description]
-            err_rows = [dict(zip(err_cols, r)) for r in cur.fetchall()]
+            err_rows = _fetch_dict_rows(cur)
             error_map: Dict[str, List[Dict]] = {}
             for r in err_rows:
                 error_map.setdefault(r["jid"], []).append({
@@ -1049,7 +1069,7 @@ def _batch_job_statuses(job_ids: List[uuid.UUID]) -> List[Dict[str, Any]]:
                     "detail": r["detail"],
                 })
 
-    # 组装结果 (保持与 _job_status() 完全一致的输出格式)
+    # Preserve request order and duplicates. Unlike single-job reads, batch rows ignore summary.rows.
     items = []
     for jid_str in id_strs:
         job = job_map.get(jid_str)
@@ -1058,7 +1078,6 @@ def _batch_job_statuses(job_ids: List[uuid.UUID]) -> List[Dict[str, Any]]:
         summary = _json_load(job.get("summary")) or {}
         stats_by_status = task_map.get(jid_str, {})
 
-        # --- 计算 counters & percent (与 _job_status 逻辑完全一致) ---
         total = sum(stats_by_status.values())
         success = stats_by_status.get("success", 0)
         failed = stats_by_status.get("failed", 0)
@@ -1073,95 +1092,16 @@ def _batch_job_statuses(job_ids: List[uuid.UUID]) -> List[Dict[str, Any]]:
             else:
                 percent = max(0, min(100, int(avg_progress_map.get(jid_str, 0))))
         else:
-            stats = summary.get("stats") or {}
-            total_codes = int(summary.get("total_codes") or stats.get("total_codes") or 0)
-            success_codes = int(summary.get("success_codes") or stats.get("success_codes") or 0)
-            failed_codes = int(summary.get("failed_codes") or stats.get("failed_codes") or 0)
-            total_days = int(summary.get("total_days") or 0)
-            done_days = int(summary.get("done_days") or 0)
-            if total_codes > 0:
-                percent = min(100, int(((success_codes + failed_codes) / total_codes) * 100))
-                total = total_codes
-                done = success_codes + failed_codes
-                success = success_codes
-                failed = failed_codes
-            elif total_days > 0:
-                percent = min(100, int((done_days / total_days) * 100))
-                total = total_days
-                done = done_days
-            else:
-                counters_from_summary = summary.get("counters") or {}
-                try:
-                    total_c = int(counters_from_summary.get("total") or 0)
-                    done_c = int(counters_from_summary.get("done") or 0)
-                except Exception:  # noqa: BLE001
-                    logging.getLogger(__name__).debug("progress parse fallback: total_c")
-                    total_c = 0
-                    done_c = 0
-                if total_c > 0:
-                    total = total_c
-                    done = done_c
-                    success = int(counters_from_summary.get("success") or success)
-                    failed = int(counters_from_summary.get("failed") or failed)
-                    try:
-                        progress_val = counters_from_summary.get("progress")
-                        if progress_val is None:
-                            progress_val = summary.get("progress")
-                        if progress_val is not None:
-                            percent = max(0, min(100, int(float(progress_val))))
-                        else:
-                            percent = min(100, int((done / total) * 100))
-                    except Exception:  # noqa: BLE001
-                        logging.getLogger(__name__).debug("progress parse fallback: percent")
-                        percent = min(100, int((done / total) * 100)) if total > 0 else 0
+            total, done, success, failed, percent = _summary_progress(summary, total, done, success, failed)
 
         inserted_rows = int(
             summary.get("inserted_rows") or (summary.get("stats") or {}).get("inserted_rows") or 0
         )
-        counters_from_summary = summary.get("counters") or {}
-        counters = {
-            "total": counters_from_summary.get("total", total),
-            "done": counters_from_summary.get("done", done),
-            "running": counters_from_summary.get("running", running),
-            "pending": counters_from_summary.get("pending", pending),
-            "failed": counters_from_summary.get("failed", failed),
-            "success": counters_from_summary.get("success", success),
-            "inserted_rows": counters_from_summary.get("inserted_rows", inserted_rows),
-            "success_codes": int(
-                summary.get("success_codes") or (summary.get("stats") or {}).get("success_codes") or 0
-            ),
-        }
-
-        dataset = _infer_dataset(summary)
-        mode = _infer_mode(job.get("job_type"), summary)
-        source = _infer_source(dataset)
-        date_range = _infer_date_range(summary)
-        meta = {
-            "dataset": dataset,
-            "mode": mode,
-            "type": job.get("job_type"),
-            "source": source,
-            "start_date": date_range["start_date"],
-            "end_date": date_range["end_date"],
-            "exchanges": summary.get("exchanges"),
-            "freq_minutes": summary.get("freq_minutes"),
-            "symbols_scope": summary.get("symbols_scope"),
-        }
-
-        items.append({
-            "job_id": str(job.get("job_id")),
-            "job_type": job.get("job_type"),
-            "status": job.get("status"),
-            "created_at": _isoformat(job.get("created_at")),
-            "started_at": _isoformat(job.get("started_at")),
-            "finished_at": _isoformat(job.get("finished_at")),
-            "summary": summary,
-            "progress": percent,
-            "counters": counters,
-            "logs": log_map.get(jid_str, []),
-            "error_samples": error_map.get(jid_str, []),
-            "meta": meta,
-        })
+        items.append(_job_status_payload(
+            job, summary, percent=percent, total=total, done=done, running=running,
+            pending=pending, failed=failed, success=success, inserted_rows=inserted_rows,
+            logs=log_map.get(jid_str, []), error_samples=error_map.get(jid_str, []),
+        ))
 
     return items
 
@@ -2869,9 +2809,10 @@ def get_data_gaps(
             
             sql, params = _data_gap_presence_query(data_kind, table_name, date_column, start, end)
             cur.execute(sql, params)
-            data_rows = [dict(zip([c[0] for c in cur.description], r)) for r in cur.fetchall()]
-    
-    data_days = {r["d"] for r in data_rows}
+            data_rows = cur.fetchall()
+            columns = [column[0] for column in cur.description] if data_rows else []
+
+    data_days = {dict(zip(columns, row))["d"] for row in data_rows}
 
     # 5) 求差集并压缩为连续缺失区间
     missing_days: List[dt.date] = [d for d in trading_days if d not in data_days]
