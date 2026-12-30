@@ -2345,7 +2345,7 @@ def test_simulation_retry_failure_evidence_normalizes_unsupported_context_before
     assert entry["last_error"]["context"]["unsupported"] == {
         "schema_version": "simulation_scheduler_retry_unsupported_evidence_v1",
         "type": (
-            "test_lifecycle_scheduler."
+            f"{__name__}."
             "test_simulation_retry_failure_evidence_normalizes_unsupported_context_before_hashing."
             "<locals>.UnsupportedContextValue"
         ),
