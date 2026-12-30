@@ -67,6 +67,7 @@ class LocalSimValuationCoordinator:
         execution: Any,
         observed_positions: dict[str, PositionLot] | None,
         observed_account: Any | None,
+        recovery: Any | None = None,
         valuation_as_of_time: datetime | None,
     ) -> tuple[Any, dict[str, Any]]:
         """Complete one pending valuation without creating a new generation."""
@@ -357,6 +358,7 @@ class LocalSimValuationCoordinator:
             observed = datetime.now(UTC).isoformat()
             pending = self._runtime_repository.update_simulation_daily_run(
                 run.run_id,
+                **({"expected_run": recovery.expected_run, "recovery": recovery} if recovery is not None else {}),
                 status=type(run.status).INTRADAY_RUNNING,
                 payload_patch={
                     "local_sim_valuation_pending_v1": {
@@ -395,6 +397,8 @@ class LocalSimValuationCoordinator:
                     "local_sim_failed_run_recovery_failure_v1",
                 ),
             )
+            if recovery is not None:
+                recovery.expected_run = pending.model_copy(deep=True)
             return pending, {}
 
         market_value = sum(int(position.quantity) * marks[position.symbol] for position in positions.values())
@@ -526,6 +530,8 @@ class LocalSimValuationCoordinator:
                 run_id=run.run_id,
                 receipt=receipt,
             )
+            if recovery is not None:
+                recovery.check(projected_run)
             paper_repository.readback_local_sim_projection(
                 run_id=run.run_id,
                 portfolio_id=account_snapshot.portfolio_id,
@@ -565,6 +571,7 @@ class LocalSimValuationCoordinator:
                     ),
                     apply_paper_projection=apply_valuation_projection,
                     readback=readback_valuation_projection,
+                    recovery=recovery,
                     on_staged=mark_projection_staged,
                 )
             )
@@ -590,7 +597,11 @@ class LocalSimValuationCoordinator:
                 "attempt_count": attempt_count,
                 "max_attempts": LOCAL_SIM_PROJECTION_MAX_ATTEMPTS,
             }
-            if projection_committed:
+            if recovery is not None:
+                recovery.record_projection_error(
+                    self._runtime_repository, exc=exc, error=error, committed=projection_committed,
+                )
+            elif projection_committed:
                 self._runtime_repository.mark_local_sim_projection_readback_retryable(
                     run_id=run.run_id,
                     outbox_id=outbox.outbox_id,
