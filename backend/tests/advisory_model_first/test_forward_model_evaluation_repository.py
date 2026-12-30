@@ -143,6 +143,62 @@ def test_forward_model_evaluation_repository_is_idempotent_and_rejects_payload_d
     assert excinfo.value.reason_code == REASON_MODEL_EVALUATION_IDENTITY_CONFLICT
 
 
+def test_partial_evaluation_rolls_back_header_and_retry_can_commit_outcome() -> None:
+    state = {}
+
+    class Transaction(_Connection):
+        autocommit = True
+        fail_once = True
+
+        def rollback(self):
+            assert not self.autocommit
+            self.state.clear()
+
+        def commit(self):
+            assert not self.autocommit
+            self.state["committed"] = True
+
+        def cursor(self, **kwargs):
+            assert not self.autocommit
+            cursor = super().cursor(**kwargs)
+            execute = cursor.execute
+
+            def write(sql, params=()):
+                if self.fail_once and "INSERT INTO app.advisory_forward_model_observation_outcome" in sql:
+                    self.fail_once = False
+                    assert self.state["evaluation"]
+                    raise RuntimeError("interrupted outcome")
+                execute(sql, params)
+
+            cursor.execute = write
+            return cursor
+
+    conn = Transaction(state)
+    repository = AdvisoryForwardPGRepository(conn_factory=lambda: conn)
+    params = dict(evaluation=_evaluation(), outcomes=[_outcome()], unresolved_observation_ids=[])
+    with pytest.raises(RuntimeError, match="interrupted outcome"):
+        repository.commit_model_evaluation(**params)
+    assert conn.autocommit and not state
+    repository.commit_model_evaluation(**params)
+    assert conn.autocommit and state["committed"]
+    assert state["evaluation_insert_count"] == state["outcome_insert_count"] == 1
+
+
+def test_rank_gap_lookup_requires_unpublished_attempt_and_pinned_successful_selection():
+    state = {}
+    repository = AdvisoryForwardPGRepository(conn_factory=lambda: _Connection(state))
+    assert not repository.model_rank_gap_candidates(
+        program_id="program", program_version=1, binding_version_id="binding",
+        package_id="pkg", manifest_sha256="a" * 64, after=date(2026, 8, 31), before=date(2026, 9, 2),
+    )
+    sql = state["sql"][-1]
+    assert sql.startswith("SELECT") and "f.published_at IS NULL" in sql
+    assert "s.status='SUCCEEDED'" in sql and "e.manifest_sha256=%(manifest)s" in sql
+    assert "f.binding_version_id=%(binding)s" in sql and "f.program_version=%(version)s" in sql
+    assert "e.cutoff_date=f.decision_as_of_trade_date" in sql and "s.trade_date=f.target_trade_date" in sql
+    assert "f.target_trade_date>%(after)s AND f.target_trade_date<%(before)s" in sql
+
+
 def test_pending_mature_query_is_bounded_by_distinct_program() -> None:
     state: dict = {}
     repository = AdvisoryForwardPGRepository(conn_factory=lambda: _Connection(state))

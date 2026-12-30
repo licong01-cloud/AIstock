@@ -678,11 +678,12 @@ class AdvisoryForwardPGRepository:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
                     """
-                    SELECT forward.forward_run_id, forward.program_id,
+                    SELECT forward.forward_run_id, forward.program_id, forward.program_version,
                            forward.binding_version_id, forward.decision_as_of_trade_date,
                            forward.target_trade_date, forward.selection_run_id,
                            forward.review_run_id, forward.list_version_id,
                            observation.observation_id, observation.status,
+                           observation.package_id, observation.manifest_sha256,
                            observation.maturity_trade_date,
                            observation.model_descriptor_sha256, observation.bundle_id,
                            observation.prediction_payload_json, observation.payload_sha256
@@ -695,6 +696,48 @@ class AdvisoryForwardPGRepository:
                     ORDER BY forward.target_trade_date, forward.forward_run_id
                     """,
                     (program_id, on_or_before),
+                )
+                return [dict(row) for row in cur.fetchall()]
+
+    def model_rank_gap_candidates(
+        self, *, program_id: str, program_version: int, binding_version_id: str,
+        package_id: str, manifest_sha256: str, after: date, before: date,
+    ) -> list[dict[str, Any]]:
+        """Read archived Selection evidence for superseded, unpublished attempts only."""
+        with self._conn_factory() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT f.forward_run_id, f.decision_as_of_trade_date, f.target_trade_date,
+                           s.run_id AS selection_run_id, e.evidence_id, e.artifact_hash,
+                           e.evidence_payload_json
+                    FROM app.advisory_forward_run f
+                    JOIN selection.run s ON s.trade_date=f.target_trade_date
+                      AND s.status='SUCCEEDED' AND s.mode='single_package'
+                      AND s.data_source='DB_HISTORICAL'
+                      AND s.package_ids=jsonb_build_array(%(package)s::text)
+                    JOIN selection.daily_selection_evidence e
+                      ON e.evidence_id=s.runtime_config->'daily_selection_evidence'
+                                              ->'evidence_ids_by_package'->>%(package)s
+                     AND e.artifact_hash=s.runtime_config->'daily_selection_evidence'
+                                              ->'artifact_hash_by_package'->>%(package)s
+                     AND e.package_id=%(package)s AND e.manifest_sha256=%(manifest)s
+                     AND e.target_trade_date=f.target_trade_date
+                     AND e.cutoff_date=f.decision_as_of_trade_date
+                     AND e.data_source=s.data_source AND e.source_type='live_qe_model_inference_v1'
+                     AND e.candidate_count=40
+                    WHERE f.program_id=%(program)s AND f.program_version=%(version)s
+                      AND f.binding_version_id=%(binding)s
+                      AND f.target_trade_date>%(after)s AND f.target_trade_date<%(before)s
+                      AND f.publication_status IN ('WAITING_DATA','FAILED')
+                      AND f.published_at IS NULL AND f.selection_run_id IS NULL
+                      AND f.last_error_json#>>'{context,package_id}'=%(package)s
+                      AND NOT EXISTS (SELECT 1 FROM app.advisory_forward_model_observation o
+                                      WHERE o.forward_run_id=f.forward_run_id)
+                    ORDER BY f.target_trade_date, s.run_id
+                    """,
+                    {"program": program_id, "version": program_version, "binding": binding_version_id,
+                     "package": package_id, "manifest": manifest_sha256, "after": after, "before": before},
                 )
                 return [dict(row) for row in cur.fetchall()]
 
@@ -747,7 +790,9 @@ class AdvisoryForwardPGRepository:
         unresolved_observation_ids: Sequence[str],
     ) -> dict[str, Any]:
         payload_hash = evaluation.payload_sha256()
-        with self._conn_factory() as conn:
+        # Keep the epoch lock, evaluation, outcomes and READY transitions atomic.
+        # An autocommitted header alone would suppress every subsequent retry.
+        with self._publication_connection() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 epoch_lock_key = (
                     "advisory_forward_model_evaluation:"

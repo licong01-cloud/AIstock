@@ -19,6 +19,7 @@ from backend.services.advisory_forward.evaluation import (
     AdvisoryForwardEvaluationMarketSource,
     build_forward_model_evaluation,
 )
+from backend.services.advisory_forward.rank_recovery import recover_rank_contexts
 from backend.services.advisory_forward.repository import (
     OPEN_PASSED,
     RETRYABLE_MODEL_OBSERVATION_REASON_CODES,
@@ -476,6 +477,12 @@ class AdvisoryForwardService:
             )
             for row in rank_contexts
         }
+        rank_contexts = recover_rank_contexts(
+            contexts=rank_contexts,
+            selection_runs=selection_runs,
+            repository=self.repository,
+            get_run=self.program_service.selection_service.get_run,
+        )
         symbols = sorted(
             {
                 str(item.symbol).strip().upper()

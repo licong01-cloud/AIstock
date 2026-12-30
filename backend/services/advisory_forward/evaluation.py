@@ -277,6 +277,9 @@ def build_forward_model_evaluation(
             context={
                 "expected_targets": [item.isoformat() for item in expected_targets],
                 "actual_targets": [item.isoformat() for item in actual_targets],
+                "missing_targets": [
+                    item.isoformat() for item in sorted(set(expected_targets) - set(actual_targets))
+                ],
             },
         )
     ranking_records: list[dict[str, Any]] = []
@@ -284,8 +287,23 @@ def build_forward_model_evaluation(
     selection_identity: list[dict[str, Any]] = []
     required_market_keys: set[tuple[pd.Timestamp, str]] = set()
     observation_by_target = {row["target_trade_date"]: row for row in ordered}
-    for context_row in contexts:
+    recovered_ranks = []
+    for index, context_row in enumerate(contexts):
         selection_run_id = str(context_row.get("selection_run_id") or "")
+        if context_row["decision_as_of_trade_date"] != market.trading_calendar[index].date():
+            raise _sequence_incomplete(
+                "forward evaluation decision is not the preceding trading day",
+                context={"selection_run_id": selection_run_id},
+            )
+        if context_row.get("rank_evidence_id"):
+            recovered_ranks.append({
+                "forward_run_id": context_row["forward_run_id"],
+                "target_trade_date": context_row["target_trade_date"].isoformat(),
+                "decision_as_of_trade_date": context_row["decision_as_of_trade_date"].isoformat(),
+                "selection_run_id": selection_run_id,
+                "evidence_id": context_row["rank_evidence_id"],
+                "artifact_hash": context_row["payload_sha256"],
+            })
         run = selection_runs.get(selection_run_id)
         if run is None:
             raise _sequence_incomplete(
@@ -509,6 +527,8 @@ def build_forward_model_evaluation(
         "episodes": episode_records,
         "metrics": metrics,
     }
+    if recovered_ranks:
+        result_payload["recovered_rank_contexts"] = recovered_ranks
     evaluation = AdvisoryForwardModelEvaluationV1(
         evaluation_id=evaluation_id,
         program_id=contract["program_id"],
