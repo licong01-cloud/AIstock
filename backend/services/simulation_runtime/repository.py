@@ -2857,6 +2857,18 @@ class SimulationRuntimeRepository:
                 require_no_economic_effects(current.run_payload_json, economic_fact_counts(cur, run.run_id),
                                             now=datetime.now(UTC), check_retry_claims=False)
 
+    def next_local_sim_economic_run(self, run: SimulationDailyRun) -> SimulationDailyRun | None:
+        rows = self._fetch_rows(
+            """SELECT d.* FROM paper_v2.simulation_daily_run d
+               WHERE d.strategy_id = %s AND d.broker_backend = 'local_sim' AND d.trade_date > %s
+                 AND (d.run_payload_json ? 'local_sim_projection_outbox_v1'
+                      OR d.run_payload_json ? 'local_sim_economic_generation'
+                      OR EXISTS (SELECT 1 FROM paper_v2.run r WHERE r.run_id = d.run_id))
+               ORDER BY d.trade_date, d.created_at, d.run_id LIMIT 1""",
+            (run.strategy_id, run.trade_date),
+        )
+        return self._daily_run_from_row(rows[0]) if rows else None
+
     def get_latest_local_sim_economic_run(self, *, strategy_id, portfolio_id, before_or_on):
         rows = self._fetch_rows(
             """SELECT d.* FROM paper_v2.simulation_daily_run d
@@ -4163,6 +4175,14 @@ class InMemorySimulationRuntimeRepository:
     ) -> SimulationDailyRun | None:
         run_id = self.daily_run_key_index.get((strategy_id, binding_id, trade_date))
         return self.daily_runs[run_id] if run_id else None
+
+    def next_local_sim_economic_run(self, run: SimulationDailyRun) -> SimulationDailyRun | None:
+        rows = (r for r in self.daily_runs.values()
+                if r.strategy_id == run.strategy_id and r.broker_backend == SimulationBrokerBackend.LOCAL_SIM
+                and r.trade_date > run.trade_date
+                and (LOCAL_SIM_PROJECTION_OUTBOX_PAYLOAD_KEY in r.run_payload_json
+                     or LOCAL_SIM_ECONOMIC_GENERATION_PAYLOAD_KEY in r.run_payload_json))
+        return min(rows, key=lambda r: (r.trade_date, r.created_at, r.run_id), default=None)
 
     def get_latest_local_sim_economic_run(self, *, strategy_id, portfolio_id, before_or_on):
         rows = [r for r in self.daily_runs.values()

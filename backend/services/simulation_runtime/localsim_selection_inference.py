@@ -538,7 +538,11 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
                     owned.callback(dataset.close)
                 if dataset is not None and dataset.identity != route["file_binding_hash"]:
                     raise ValueError("LocalSIM file reader differs from the frozen prediction route")
-            return self._run_prediction_workspaces(scope, clocks, dataset, workspaces)
+            from .selection_progress import node_completed
+
+            result = self._run_prediction_workspaces(scope, clocks, dataset, workspaces)
+            node_completed()
+            return result
 
     def _run_prediction_workspaces(self, scope, clocks, dataset, workspaces):
         first = next(iter(workspaces.values()))

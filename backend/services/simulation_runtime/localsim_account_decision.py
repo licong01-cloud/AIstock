@@ -23,6 +23,7 @@ from backend.services.trading_core.errors import DataUnavailableError, RuntimeCo
 
 from .localsim_input_source_plan import current_source_plan, day_route, freeze_replay_plan
 from .localsim_file_inputs import current_file_dataset
+from .selection_progress import node_completed
 from .models import SimulationBrokerBackend
 
 ROLE_STRATEGY_FAMILY = "r2719"
@@ -175,6 +176,7 @@ class LocalSimAccountDecisionService:
             main = {symbol: value for symbol, value in main.items() if symbol in allowed}
             if not main:
                 raise DataUnavailableError("Account decision has no scores within the execution-day PIT universe")
+        node_completed()
         ranking = sorted(main, key=lambda symbol: (-main[symbol], symbol))
         profile = manifest.source_evidence["r2719"]["accounts"][_strategy_config(release)["dividend_settlement"]]["original_profile"]
         top = [SelectionCandidate(symbol=stock, rank=i, score=main[stock])

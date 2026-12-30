@@ -147,6 +147,8 @@ from .miniqmt_quote_activation import (
     build_miniqmt_quote_ingress_activation_from_env,
 )
 from .miniqmt_daily_limit_authority import MiniQMTDailyLimitAuthorityProvider
+from .localsim_historical_settlement import CARRIER as SETTLEMENT_CARRIER, has_settlement
+from .selection_progress import SelectionProgress
 from .repository import (
     SIMULATION_SCHEDULER_RETRY_CLAIMS_PAYLOAD_KEY,
     SIMULATION_SCHEDULER_RETRY_CONTROL_PAYLOAD_KEY,
@@ -210,6 +212,7 @@ _HISTORICAL_LOCALSIM_RECOVERY_TERMINAL_CARRIER_FIELDS = (
     "localsim_historical_failed_terminal_active_recovery_v1",
     "localsim_historical_valuation_recovery_v1",
     "localsim_historical_pit_admission_failure_v1",
+    SETTLEMENT_CARRIER,
 )
 
 logger = logging.getLogger("aistock.simulation_runtime.scheduler")
@@ -1591,7 +1594,7 @@ class ProductionSimulationRunContextProvider:
                 context={"portfolio_id": portfolio_id, "binding_id": binding.binding_id},
             )
         try:
-            from backend.services.simulation_execution.localsim import LocalSimBackend
+            from .localsim_scheduler_backend import SchedulerLocalSimBackend
             from .localsim_native_context import LocalSimNativeAccountContext, fee_model_from_localsim_profile
             from .localsim_position_controls import release_manual_buy_blacklist
 
@@ -1600,7 +1603,7 @@ class ProductionSimulationRunContextProvider:
                 trade_date=trade_date,
                 as_of_time=as_of_time,
             )
-            return LocalSimBackend(
+            return SchedulerLocalSimBackend(
                 portfolio_id=portfolio_id,
                 initial_cash=float(getattr(portfolio, "initial_cash", binding.capital_allocation)),
                 initial_available_cash=cash,
@@ -3021,6 +3024,7 @@ class _SelectionInferenceInFlight:
     started_monotonic: float
     started_at: str
     context: dict[str, Any]
+    progress: SelectionProgress
     timed_out: bool = False
 
 
@@ -3101,7 +3105,7 @@ class SimulationLifecycleScheduler:
             if selection_inference_timeout_seconds is not None
             else self._selection_inference_timeout_seconds_from_env()
         )
-        if self._selection_inference_timeout_seconds <= 0:
+        if not math.isfinite(self._selection_inference_timeout_seconds) or self._selection_inference_timeout_seconds <= 0:
             raise ValueError("selection_inference_timeout_seconds must be positive")
         max_workers = (
             int(selection_inference_max_workers)
@@ -4042,6 +4046,7 @@ class SimulationLifecycleScheduler:
                         "started_at": entry.started_at,
                         "elapsed_seconds": round(max(0.0, now - entry.started_monotonic), 3),
                         "timeout_seconds": self._selection_inference_timeout_seconds,
+                        **entry.progress.snapshot(now),
                         "timed_out": entry.timed_out,
                         "done": entry.future.done(),
                     }
@@ -4416,8 +4421,9 @@ class SimulationLifecycleScheduler:
         stage: str,
         run: SimulationDailyRun,
         raise_on_error: bool,
-        func: Callable[[], dict[str, Any] | None],
+        func: Callable[..., dict[str, Any] | None],
         as_of_time: datetime | None,
+        use_claimed_run: bool = False,
     ) -> dict[str, Any] | None:
         retry_key = f"{_SIMULATION_RECOVERY_RETRY_KEY_PREFIX}{stage}"
         source_fingerprint = self._simulation_retry_source_fingerprint(run=run, retry_key=retry_key)
@@ -4461,7 +4467,12 @@ class SimulationLifecycleScheduler:
                 retry_entry=retry_decision.retry_entry,
             )
         try:
-            result = func()
+            if use_claimed_run:
+                # Status settlement must compare the exact post-claim row, including
+                # its lease. A different lifecycle state no longer belongs to this sweep.
+                result = func(retry_decision.run) if retry_decision.run.status == run.status else None
+            else:
+                result = func()
             if retry_decision.claim_token is not None:
                 self.repository.clear_simulation_retry_control(
                     run_id=run.run_id,
@@ -7259,7 +7270,8 @@ class SimulationLifecycleScheduler:
                 # present but not dict-shaped fall through so the isolated path keeps
                 # failing loud with the typed invalid-carrier error.
                 if any(
-                    isinstance(run.run_payload_json.get(carrier_field), dict)
+                    (has_settlement(run) if carrier_field == SETTLEMENT_CARRIER
+                     else isinstance(run.run_payload_json.get(carrier_field), dict))
                     for carrier_field in _HISTORICAL_LOCALSIM_RECOVERY_TERMINAL_CARRIER_FIELDS
                 ):
                     continue
@@ -7272,8 +7284,9 @@ class SimulationLifecycleScheduler:
                     stage="STALE_LOCALSIM_FAILED_RUN_RECOVERY",
                     run=run,
                     raise_on_error=raise_on_error,
-                    func=lambda run=run: self._terminalize_historical_localsim_durable_run_if_safe(
-                        run=run,
+                    use_claimed_run=True,
+                    func=lambda claimed: self._terminalize_historical_localsim_durable_run_if_safe(
+                        run=claimed,
                         scheduler_trade_date=trade_date,
                         as_of_time=as_of_time,
                     ),
@@ -7430,14 +7443,23 @@ class SimulationLifecycleScheduler:
                     "plan_id": run.execution_plan_id,
                 },
             ) from exc
+        successor = self.repository.next_local_sim_economic_run(run)
         if outbox.status != LocalSimProjectionOutboxStatus.PROJECTED:
+            if successor is not None:
+                raise DataUnavailableError(
+                    "Later LocalSIM economics prevent historical reprojection",
+                    context={"reason_code": "LOCALSIM_HISTORICAL_SUCCESSOR_CONFLICT", "run_id": run.run_id,
+                             "successor_run_id": successor.run_id},
+                )
             return self._recover_historical_localsim_pending_valuation(
                 run=run, outbox=outbox, scheduler_trade_date=scheduler_trade_date,
             )
         for carrier_field in _HISTORICAL_LOCALSIM_RECOVERY_TERMINAL_CARRIER_FIELDS:
             if carrier_field not in run.run_payload_json:
                 continue
-            if not isinstance(run.run_payload_json[carrier_field], dict):
+            if not isinstance(run.run_payload_json[carrier_field], dict) or (
+                carrier_field == SETTLEMENT_CARRIER and not has_settlement(run)
+            ):
                 raise DataUnavailableError(
                     "Historical LocalSim recovery failure carrier is invalid",
                     context={
@@ -7477,6 +7499,13 @@ class SimulationLifecycleScheduler:
                 SimulationDailyRunStatus.FAILED_TERMINAL,
             }:
                 return None
+            if successor is not None:
+                self._assert_local_sim_plan_uses_twap(binding=binding, plan=plan)
+                return self._seal_superseded_local_sim(
+                    run=run, plan=plan, binding=binding, release=runtime_release, outbox=outbox,
+                    states=states, successor=successor, scheduler_trade_date=scheduler_trade_date,
+                    as_of_time=as_of_time,
+                )
             try:
                 self._assert_local_sim_plan_uses_twap(binding=binding, plan=plan)
             except RuntimeConfigInvalidError as exc:
@@ -7507,6 +7536,10 @@ class SimulationLifecycleScheduler:
             )
         if run.status == SimulationDailyRunStatus.FAILED_TERMINAL:
             return None
+        context = self._load_existing_plan_context(
+            runtime_release=runtime_release, binding=binding, plan=plan,
+            trade_date=run.trade_date, as_of_time=as_of_time,
+        )
         self._readback_local_sim_recovery_generation(
             binding=binding,
             run=run,
@@ -7516,7 +7549,29 @@ class SimulationLifecycleScheduler:
             as_of_time=as_of_time,
             outbox=outbox,
             states=states,
+            context=context,
         )
+        paper = self._paper_repository_for_local_sim(binding=binding, run=run, context=context)
+        if self._localsim_post_close_terminal_status(run)[0] == SimulationDailyRunStatus.SUCCEEDED:
+            from .localsim_historical_settlement import commit_status, conflict, projection_proof
+
+            economic = paper.get_run(run.run_id)
+            if economic.portfolio_id != plan.portfolio_id or economic.trade_date != run.trade_date:
+                raise conflict(run, "terminal account")
+            if economic.status == RunStatus.RUNNING:
+                if not states or any(item.portfolio_id != plan.portfolio_id for item in states):
+                    raise conflict(run, "terminal states")
+                return commit_status(self.repository, paper, run=run, portfolio_id=plan.portfolio_id, evidence={
+                    "schema_version": "localsim_historical_settlement_v1",
+                    "reason_code": "LOCALSIM_HISTORICAL_COMMITTED_DAY_RECONCILED",
+                    "original": projection_proof(run, plan, outbox, terminal=True),
+                    "scheduler_trade_date": scheduler_trade_date.isoformat(),
+                    "previous_status": run.status.value, "prior_close_committed": True,
+                    "broker_replayed": False, "projection_replayed": False,
+                    "verified_at": self._scheduler_time(as_of_time).isoformat(),
+                })
+            if economic.status != RunStatus.SUCCEEDED:
+                raise conflict(run, "terminal paper status")
         recovery_evidence = {
             "schema_version": "localsim_historical_durable_terminalization_v1",
             "reason_code": "LOCALSIM_HISTORICAL_DURABLE_GENERATION_RECOVERED",
@@ -7562,6 +7617,66 @@ class SimulationLifecycleScheduler:
             }
         )
         return terminalized
+
+    def _seal_superseded_local_sim(
+        self, *, run, plan, binding, release, outbox, states, successor, scheduler_trade_date, as_of_time,
+    ) -> dict[str, Any]:
+        from .localsim_historical_settlement import commit_status, conflict, projection_proof, verify_carry
+
+        if successor.trade_date > scheduler_trade_date or not successor.execution_plan_id:
+            raise conflict(run, "successor date or plan")
+        later_plan = self.repository.get_execution_plan(successor.execution_plan_id)
+        later_binding = self.repository.get_simulation_release_binding(successor.binding_id)
+        later_release = self.repository.get_strategy_runtime_release(successor.release_id)
+        self._validate_historical_localsim_recovery_identity(
+            run=successor, plan=later_plan, binding=later_binding, runtime_release=later_release,
+        )
+        if (later_plan.portfolio_id != plan.portfolio_id
+                or later_binding.broker_account_id != binding.broker_account_id
+                or later_binding.account_group_id != binding.account_group_id):
+            raise conflict(run, "successor ledger")
+        self._assert_local_sim_plan_uses_twap(binding=later_binding, plan=later_plan)
+        later_outbox = LocalSimProjectionOutboxV1.model_validate(
+            successor.run_payload_json.get("local_sim_projection_outbox_v1"),
+        )
+        original = projection_proof(run, plan, outbox, terminal=False)
+        later = projection_proof(successor, later_plan, later_outbox, terminal=True)
+        self._validate_local_sim_post_close_state_closure(successor)
+        later_states = tuple(self.repository.list_local_sim_execution_states(successor.run_id, authoritative=True))
+        if (not later_states or any(not item.is_terminal for item in later_states)
+                or any(item.portfolio_id != plan.portfolio_id for item in (*states, *later_states))):
+            raise conflict(run, "successor states")
+        # Both reads are run-scoped. Never restore, terminalize orders or replay
+        # a projection using positions from a later session.
+        context = self._load_existing_plan_context(
+            runtime_release=release, binding=binding, plan=plan, trade_date=run.trade_date,
+            as_of_time=datetime.combine(run.trade_date, _POST_CLOSE_RECONCILE_TIME, tzinfo=SCHEDULER_TZ),
+        )
+        for day, frozen_plan, owner, runtime, box, items in (
+            (run, plan, binding, release, outbox, states),
+            (successor, later_plan, later_binding, later_release, later_outbox, later_states),
+        ):
+            self._readback_local_sim_recovery_generation(
+                run=day, plan=frozen_plan, binding=owner, runtime_release=runtime,
+                outbox=box, states=items, trade_date=day.trade_date, as_of_time=as_of_time, context=context,
+            )
+        paper = self._paper_repository_for_local_sim(binding=binding, run=run, context=context)
+        carry = verify_carry(run, successor, plan.portfolio_id, paper.list_fills_for_run(successor.run_id))
+        evidence = {
+            "schema_version": "localsim_historical_settlement_v1",
+            "reason_code": "LOCALSIM_HISTORICAL_INCOMPLETE_DAY_SEALED",
+            "original": original, "successor": later, "carry": carry,
+            "scheduler_trade_date": scheduler_trade_date.isoformat(),
+            "previous_status": run.status.value, "account_group_id": binding.account_group_id,
+            "active_states": [{"state_id": item.state_id, "sequence": item.sequence,
+                               "state_hash": item.state_hash, "remaining_quantity": item.remaining_quantity}
+                              for item in states if not item.is_terminal],
+            "prior_close_committed": False, "residual_release": "UNKNOWN",
+            "broker_replayed": False, "projection_replayed": False,
+            "verified_at": self._scheduler_time(as_of_time).isoformat(),
+        }
+        return commit_status(self.repository, paper, run=run, successor=successor,
+                             portfolio_id=plan.portfolio_id, evidence=evidence)
 
     def _cross_day_localsim_buy_blocks(self, *, binding, release, trade_date: date) -> dict[str, Any]:
         from .localsim_native_context import is_native_account_binding
@@ -7964,6 +8079,18 @@ class SimulationLifecycleScheduler:
         binding: SimulationReleaseBinding,
         runtime_release: StrategyRuntimeRelease,
     ) -> None:
+        # Historical execution_plan rows never stored the optional group.
+        # Resolve it only for a single native account. The signed payloads
+        # below must agree with both their columns and the frozen daily run.
+        config = binding.binding_config_json
+        native_id = (config.get("metadata") or {}).get("localsim_account_id")
+        group = run.account_group_id
+        plan_group = plan.account_group_id
+        if native_id and run.strategy_slot_id is None and binding.account_group_id == native_id:
+            if group is None:
+                group = native_id
+            if plan_group is None:
+                plan_group = native_id
         expected = {
             "strategy_id": run.strategy_id,
             "package_id": run.package_id,
@@ -7972,7 +8099,7 @@ class SimulationLifecycleScheduler:
             "release_hash": run.release_hash,
             "binding_id": run.binding_id,
             "binding_hash": run.binding_hash,
-            "account_group_id": run.account_group_id,
+            "account_group_id": group,
             "strategy_slot_id": run.strategy_slot_id,
             "trade_date": run.trade_date.isoformat(),
             "execution_plan_id": run.execution_plan_id,
@@ -7987,7 +8114,7 @@ class SimulationLifecycleScheduler:
             "release_hash": plan.release_hash,
             "binding_id": plan.binding_id,
             "binding_hash": plan.binding_hash,
-            "account_group_id": plan.account_group_id,
+            "account_group_id": plan_group,
             "strategy_slot_id": plan.strategy_slot_id,
             "trade_date": plan.target_trade_date.isoformat(),
             "execution_plan_id": plan.plan_id,
@@ -7999,6 +8126,31 @@ class SimulationLifecycleScheduler:
             for field in expected
             if expected[field] != actual[field]
         }
+        if run.broker_backend != SimulationBrokerBackend.LOCAL_SIM:
+            drift["run.broker_backend"] = {"expected": "local_sim", "actual": run.broker_backend.value}
+        if native_id:
+            account = run.strategy_id
+            native_fields = {
+                "binding.broker_account_id": (account, binding.broker_account_id),
+                "binding.localsim_account_id": (account, native_id),
+                "binding.account_group_id": (account, binding.account_group_id),
+                "plan.portfolio_id": (account, plan.portfolio_id),
+                "plan.selection_evidence_id": (run.selection_evidence_id, plan.selection_evidence_id),
+                "plan.selection_evidence_hash": (run.selection_artifact_hash, plan.selection_evidence_hash),
+            }
+            for field in ("strategy_id", "broker_account_id", "account_group_id"):
+                native_fields[f"binding_config.{field}"] = (account, config.get(field))
+            for field, wanted in {
+                "strategy_id": account, "portfolio_id": account, "package_id": run.package_id,
+                "binding_id": run.binding_id, "binding_hash": run.binding_hash,
+                "release_id": run.release_id, "release_hash": run.release_hash,
+            }.items():
+                native_fields[f"plan_payload.{field}"] = (wanted, plan.plan_payload_json.get(field))
+            if plan.plan_payload_json.get("account_group_id") is not None:
+                native_fields["plan_payload.account_group_id"] = (account, plan.plan_payload_json["account_group_id"])
+            for field, (wanted, observed) in native_fields.items():
+                if observed != wanted:
+                    drift[field] = {"expected": wanted, "actual": observed}
         release_drift = {
             "package_id": runtime_release.package_id,
             "manifest_sha256": runtime_release.manifest_sha256,
@@ -12325,8 +12477,12 @@ class SimulationLifecycleScheduler:
                     runtime_config=runtime_config,
                 )
                 from .localsim_file_inputs import capture_file_input_worker
+                progress = SelectionProgress(
+                    queued=now, timeout=self._selection_inference_timeout_seconds,
+                    local_sim=getattr(binding, "broker_backend", None) == SimulationBrokerBackend.LOCAL_SIM,
+                )
                 future = self._selection_inference_executor.submit(
-                    capture_file_input_worker(self._run_selection_sync, worker_id="selection"),
+                    progress.run, capture_file_input_worker(self._run_selection_sync, worker_id="selection"),
                     binding=binding,
                     runtime_release=runtime_release,
                     trade_date=trade_date,
@@ -12335,6 +12491,7 @@ class SimulationLifecycleScheduler:
                     created_by=created_by,
                 )
                 entry = _SelectionInferenceInFlight(
+                    progress=progress,
                     key=key,
                     future=future,
                     started_monotonic=now,
@@ -12351,10 +12508,16 @@ class SimulationLifecycleScheduler:
                 future = entry.future
             else:
                 elapsed = now - entry.started_monotonic
-                if elapsed >= self._selection_inference_timeout_seconds:
+                timing = entry.progress.snapshot(now)
+                if (timing["expired_budget"] and timing["worker_phase"] != "FINISHED"
+                        and (not entry.timed_out or not entry.progress.local_sim)):
+                    # The thread still owns its evidence and may yet succeed. Emit
+                    # one failure, then rejoin it until its actual result is known.
                     entry.timed_out = True
-                    raise self._selection_inference_timeout_error(entry, elapsed_seconds=elapsed)
-                raise self._selection_inference_pending_error(entry, elapsed_seconds=elapsed)
+                    raise self._selection_inference_timeout_error(entry, elapsed_seconds=elapsed, timing=timing)
+                raise self._selection_inference_pending_error(entry, elapsed_seconds=elapsed, timing=timing)
+        logger.info("Selection worker finished binding=%s date=%s timing=%s",
+                    binding.binding_id, trade_date, entry.progress.snapshot(now))
         return future.result()
 
     @staticmethod
@@ -12501,11 +12664,14 @@ class SimulationLifecycleScheduler:
         entry: _SelectionInferenceInFlight,
         *,
         elapsed_seconds: float,
+        timing: dict[str, Any],
     ) -> DataUnavailableError:
         return DataUnavailableError(
             "simulation scheduler selection inference is running asynchronously; tick will continue",
             context={
                 **entry.context,
+                **timing,
+                "timed_out": entry.timed_out,
                 "reason_code": "SIMULATION_SELECTION_INFERENCE_IN_PROGRESS",
                 "failure_stage": "SELECTION_INFERENCE",
                 "started_at": entry.started_at,
@@ -12519,11 +12685,13 @@ class SimulationLifecycleScheduler:
         entry: _SelectionInferenceInFlight,
         *,
         elapsed_seconds: float,
+        timing: dict[str, Any],
     ) -> ArtifactGenerationFailedError:
         return ArtifactGenerationFailedError(
             "simulation scheduler selection inference timed out; tick remains non-blocking",
             context={
                 **entry.context,
+                **timing,
                 "reason_code": "SIMULATION_SELECTION_INFERENCE_TIMEOUT",
                 "failure_stage": "SELECTION_INFERENCE",
                 "started_at": entry.started_at,
