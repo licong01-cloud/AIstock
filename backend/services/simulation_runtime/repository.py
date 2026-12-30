@@ -2994,7 +2994,7 @@ class SimulationRuntimeRepository:
         with self._conn_factory() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT run_payload_json FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE",
+                    "SELECT * FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE",
                     (run_id,),
                 )
                 row = cur.fetchone()
@@ -3014,11 +3014,17 @@ class SimulationRuntimeRepository:
                         UPDATE paper_v2.simulation_daily_run
                         SET run_payload_json = %s, updated_at = now()
                         WHERE run_id = %s
+                        RETURNING *
                         """,
                         (psycopg2.extras.Json(next_payload), run_id),
                     )
-        readback = self.get_simulation_daily_run(run_id)
-        _simulation_retry_state(readback.run_payload_json)
+                    row = cur.fetchone()
+                    if row is None:
+                        raise DataUnavailableError("simulation retry claim was not written", context={"run_id": run_id})
+                # Freeze the version written under the claim lock. A post-commit
+                # SELECT could silently adopt an unrelated writer's newer row.
+                readback = self._daily_run_from_row(row)
+                _simulation_retry_state(readback.run_payload_json)
         return SimulationRetryAttemptDecision(
             run=readback,
             should_execute=should_execute,
@@ -4277,7 +4283,7 @@ class InMemorySimulationRuntimeRepository:
             self.daily_runs[run_id] = current
         _simulation_retry_state(current.run_payload_json)
         return SimulationRetryAttemptDecision(
-            run=current,
+            run=current.model_copy(deep=True),
             should_execute=should_execute,
             reason=reason,
             retry_entry=deepcopy(retry_entry),

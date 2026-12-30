@@ -4308,6 +4308,7 @@ def test_scheduler_auto_generated_selection_timeout_does_not_freeze_other_bindin
 
         selection.release.set()
         assert selection.completed.wait(timeout=1.0)
+        scheduler._selection_inference_executor.submit(lambda: None).result(timeout=2)
         completed = scheduler.run_once(
             trade_date=TRADE_DATE,
             data_source="DB_HISTORICAL",
@@ -4316,11 +4317,13 @@ def test_scheduler_auto_generated_selection_timeout_does_not_freeze_other_bindin
         )
         completed_by_binding_id = {item.binding_id: item for item in completed.results}
         completed_slow = completed_by_binding_id[slow_binding.binding_id]
-        assert completed_slow.status == "PLANNED"
-        assert completed_slow.run.status == SimulationDailyRunStatus.PLANNING_EXECUTION
-        assert "selection_inference_pending" not in completed_slow.run.run_payload_json
-        assert "pre_run_failure" not in completed_slow.run.run_payload_json
-        assert "submit_failure" not in completed_slow.run.run_payload_json
+        assert completed_slow.error["context"]["reason_code"] == "SIMULATION_SELECTION_INFERENCE_TIMEOUT"
+        assert completed_slow.error["context"]["expired_budget"] == "NO_PROGRESS"
+        assert completed_slow.run.status == SimulationDailyRunStatus.FAILED_RETRYABLE
+        assert completed_slow.run.execution_plan_id is None
+        assert completed_by_binding_id[fast_binding.binding_id].status == "REUSED_EXISTING_PLAN"
+        assert selection.calls.count(slow_release.package_id) == 1
+        assert not scheduler._selection_inference_inflight and not scheduler._selection_inference_completed
     finally:
         selection.release.set()
         scheduler.shutdown_selection_inference(wait=True)

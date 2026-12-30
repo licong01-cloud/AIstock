@@ -478,6 +478,9 @@ def read_failed_daily_evidence_archive(root, ref, *, release, trade_date, source
 
 
 def _persist_owned_evidence(repository, evidence, payload, scope):
+    from .selection_progress import check_budget
+
+    check_budget()
     digest = canonical_json_sha256(payload)
     prepared = DailySelectionEvidence.model_validate({**evidence,
         "evidence_id": f"dse_{digest[:16]}", "artifact_hash": digest, "evidence_payload_json": payload})
@@ -485,6 +488,7 @@ def _persist_owned_evidence(repository, evidence, payload, scope):
     # native row, including after a crash between commit and checkpoint.
     _atomic_json(scope.root / "evidence" / (hashlib.sha256(prepared.package_id.encode()).hexdigest() + ".json"),
                  prepared.model_dump(mode="json"))
+    check_budget()
     stored = repository.save_daily_selection_evidence(prepared)
     _require_owned_evidence(stored, prepared, scope.run_id)
     scope.completed_prefix.append({"stage": "native_daily_evidence_transaction", "package_id": stored.package_id,

@@ -23,6 +23,7 @@ from typing import Any
 from uuid import uuid4
 
 from backend.infra.wsl_qlib_runner import win_to_wsl_path
+from .selection_progress import check_budget, node_completed
 from backend.services.canonical_equity_pit import PitAuthorityStatus
 from backend.services.canonical_pit_inference_boundary import (
     InferencePitMode, manifest_inference_pit_identity, resolve_inference_pit_identity,
@@ -509,6 +510,7 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
         return canonical_json_sha256([[pin[k] for k in fields] for pin in pins])
 
     def _run_workspaces(self, workspaces, *, trade_date: date, cutoff_date: date | None):
+        check_budget()
         from backend.data_service.frozen_dataset import FrozenDataset
         from backend.services.advisory_historical_range.input_source_plan import resolve_prediction_source
         from .localsim_file_inputs import current_file_dataset
@@ -538,8 +540,7 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
                     owned.callback(dataset.close)
                 if dataset is not None and dataset.identity != route["file_binding_hash"]:
                     raise ValueError("LocalSIM file reader differs from the frozen prediction route")
-            from .selection_progress import node_completed
-
+            check_budget()
             result = self._run_prediction_workspaces(scope, clocks, dataset, workspaces)
             node_completed()
             return result
@@ -637,6 +638,7 @@ class LocalSimSharedInferenceProvider(WslStrategyPackageInferenceProvider):
                    + self._build_env_exports(historical_read_only=True)
                    + " PGOPTIONS='-c default_transaction_read_only=on' PYTHONDONTWRITEBYTECODE=1 python "
                    + " ".join(self._quote(arg) for arg in arguments))
+        check_budget()
         started = time.perf_counter()
         try:
             completed = subprocess.run(["wsl", "-d", self.distro, "bash", "-lc", command], capture_output=True,

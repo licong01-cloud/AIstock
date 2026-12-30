@@ -1,9 +1,13 @@
 """In-memory LocalSIM regression cases. No live selection, broker or database."""
 
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
-from datetime import datetime, time, timedelta
+from dataclasses import asdict, replace
+from datetime import datetime, time, timedelta, timezone
+from decimal import Decimal
 from threading import Event, RLock
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import psycopg2
 import pytest
@@ -103,25 +107,18 @@ def _failed(repo, run):
     )
 
 
-def _pair():
-    scheduler, repo, paper, original = _day(DAY, finish=False)
+def _pair(day=DAY):
+    scheduler, repo, paper, original = _day(day, finish=False)
     failed = _failed(repo, original)
     prior = original.run_payload_json["local_sim_persistence"]
     positions = original.run_payload_json["local_sim_projection_outbox_v1"]["projection_payload"]["positions"]
     _, later_repo, later_paper, later = _day(
-        NEXT,
+        day + timedelta(days=1),
         finish=True,
         cash=prior["cash"],
         positions={v["symbol"]: native.PositionLot.model_validate(v) for v in positions},
     )
-    # Import a separately committed session, modelling a restart that skipped the failed close.
-    for name in ("bindings", "releases", "execution_plans", "daily_runs", "daily_run_key_index"):
-        getattr(repo, name).update(getattr(later_repo, name))
-    for name, records in vars(later_paper).items():
-        if isinstance(records, dict):
-            getattr(paper, name).update(records)
-        elif isinstance(records, list):
-            getattr(paper, name).extend(records)
+    _import_sessions(repo, paper, later_repo, later_paper)
     later = repo.update_simulation_daily_run(
         later.run_id,
         payload_patch={
@@ -137,6 +134,38 @@ def _pair():
         },
     )
     return scheduler, repo, paper, failed, later
+
+
+def _import_sessions(repo, paper, later_repo, later_paper):
+    # Import separately committed sessions, modelling a restart that skipped the failed close.
+    for name in ("bindings", "releases", "execution_plans", "daily_runs", "daily_run_key_index"):
+        getattr(repo, name).update(getattr(later_repo, name))
+    for name, records in vars(later_paper).items():
+        if isinstance(records, dict):
+            getattr(paper, name).update(records)
+        elif isinstance(records, list):
+            getattr(paper, name).extend(records)
+
+
+def test_three_crossed_december_sessions_are_sealed_once_with_all_generations():
+    # Exercise the three calendar pairs with the isolated native TWAP writer.
+    pairs = [_pair(DAY.replace(month=12, day=d)) for d in (15, 21, 29)]
+    scheduler, repo, paper, first, _ = pairs[0]
+    for _, other, ledger, *_ in pairs[1:]:
+        _import_sessions(repo, paper, other, ledger)
+    today = first.trade_date.replace(day=30)
+    scan = dict(trade_date=today, broker_backend=LOCAL, strategy_id=first.strategy_id,
+                limit=10, as_of_time=datetime.combine(today, time(15, 10)), raise_on_error=True)
+    untouched = deepcopy((paper.positions, paper.fills, paper.cash_entries, paper.snapshots))
+    results = scheduler._terminalize_stale_localsim_failed_runs(**scan)
+    assert len(results) == 3 and all(row["status"] == "FAILED_TERMINAL" for row in results)
+    assert scheduler._terminalize_stale_localsim_failed_runs(**scan) == []
+    for *_, old, later in pairs:
+        evidence = repo.daily_runs[old.run_id].run_payload_json[CARRIER]
+        assert evidence["successor"]["run_id"] == later.run_id
+        assert evidence["successor"]["verified_fill_count"] == len(paper.fills[later.run_id]) == 6
+        assert repo.daily_runs[later.run_id] == later
+    assert untouched == (paper.positions, paper.fills, paper.cash_entries, paper.snapshots)
 
 
 def _close(scheduler, run):
@@ -212,6 +241,74 @@ def test_committed_terminal_snapshot_repairs_only_lagging_status():
     assert _close(scheduler, saved) is None
 
 
+@pytest.mark.parametrize("status", [Status.INTRADAY_RUNNING, Status.RECONCILING, Status.SUBMITTING])
+@pytest.mark.parametrize("race", [None, "new_fact", "wrong_token", "lease_changed"])
+def test_active_sweep_owns_the_claimed_version(monkeypatch, status, race):
+    scheduler, repo, paper, original = _day(DAY, finish=True)
+    key = original.run_id
+    repo.update_simulation_daily_run(key, status=status)
+    paper.runs[key] = paper.runs[key].model_copy(update={"status": RunStatus.RUNNING, "completed_at": None})
+    scan = dict(trade_date=NEXT, broker_backend=LOCAL, strategy_id=original.strategy_id,
+                limit=10, as_of_time=datetime.combine(NEXT, time(15, 10)), raise_on_error=True)
+    claim = repo.claim_simulation_retry_attempt
+
+    def take(**kwargs):
+        decision = claim(**kwargs)
+        assert decision.should_execute and decision.claim_token
+        if race == "new_fact":
+            repo.update_simulation_daily_run(key, payload_patch={"third_party": 123})
+        if race == "lease_changed":
+            renewed = claim(**{**kwargs, "as_of_time": kwargs["as_of_time"] + timedelta(days=1)})
+            assert renewed.claim_token != decision.claim_token
+        if race == "wrong_token":
+            return replace(decision, claim_token="0" * 64)
+        return decision
+
+    monkeypatch.setattr(repo, "claim_simulation_retry_attempt", take)
+    if race:
+        with pytest.raises(DataUnavailableError) as caught:
+            scheduler._terminalize_stale_localsim_active_runs(**scan)
+        assert caught.value.context["reason_code"] == "LOCALSIM_HISTORICAL_SUCCESSOR_CONFLICT"
+        assert repo.daily_runs[key].status == status and paper.runs[key].status == RunStatus.RUNNING
+        assert CARRIER not in repo.daily_runs[key].run_payload_json
+        if race == "new_fact":
+            assert repo.daily_runs[key].run_payload_json["third_party"] == 123
+        if race == "lease_changed":
+            assert "simulation_scheduler_retry_claims_v1" in repo.daily_runs[key].run_payload_json
+        return
+    (result,) = scheduler._terminalize_stale_localsim_active_runs(**scan)
+    assert result["previous_status"] == status.value and result["status"] == "SUCCEEDED"
+    assert repo.daily_runs[key].status == Status.SUCCEEDED and paper.runs[key].status == RunStatus.SUCCEEDED
+    assert repo.daily_runs[key].run_payload_json[CARRIER]["prior_close_committed"]
+    assert "simulation_scheduler_retry_claims_v1" not in repo.daily_runs[key].run_payload_json
+    assert scheduler._terminalize_stale_localsim_active_runs(**scan) == []
+
+
+def test_postgres_claim_returns_the_locked_version_without_an_unlocked_reread():
+    from backend.services.simulation_runtime.repository import SimulationRuntimeRepository
+
+    _, _, _, day = _day(DAY, finish=True)
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    repo = SimulationRuntimeRepository(conn_factory=lambda: nullcontext(conn))
+    row = day.model_dump(mode="python")
+
+    def execute(sql, params):
+        if sql.startswith("SELECT"):
+            assert "FOR UPDATE" in sql and "SELECT *" in sql
+            cursor.fetchone.return_value = row
+        else:
+            assert "UPDATE paper_v2.simulation_daily_run" in sql and "RETURNING *" in sql
+            cursor.fetchone.return_value = dict(row, run_payload_json=params[0].adapted,
+                                                updated_at=day.updated_at + timedelta(seconds=1))
+
+    cursor.execute.side_effect = execute
+    decision = repo.claim_simulation_retry_attempt(run_id=day.run_id, retry_key="test", source_fingerprint="1" * 64,
+                                                   as_of_time=day.updated_at, lease_seconds=60)
+    assert decision.run.updated_at == day.updated_at + timedelta(seconds=1)
+    assert decision.claim_token and cursor.execute.call_count == 2
+
+
 @pytest.mark.parametrize(
     "fault", ["basis", "positions", "projection", "concurrent", "not_terminal", "receipt", "rollback"]
 )
@@ -245,11 +342,74 @@ def test_cross_day_failure_preserves_both_runs(monkeypatch, fault):
     assert before == (repo.daily_runs, paper.runs, paper.snapshots)
 
 
-@pytest.mark.parametrize("miss", [None, "run", "simulation_daily_run"])
-def test_status_sql_is_bound_to_old_day_only_and_checks_each_write(monkeypatch, miss):
-    from contextlib import nullcontext
-    from unittest.mock import MagicMock
+@pytest.mark.parametrize("which", ["original", "successor"])
+@pytest.mark.parametrize("fault", ["portfolio_id", "quantity", "avg_cost", "trade_date", "price", "metadata",
+                                   "order_id", "cash", "extra", "missing_prefix", "prelock"])
+def test_settlement_rejects_changed_economic_details(monkeypatch, which, fault):
+    scheduler, repo, paper, run, later = _pair()
+    key = (run if which == "original" else later).run_id
+    positions, fills, cash = paper.positions[key], paper.fills[key], paper.cash_entries[key]
+    if fault in ("portfolio_id", "quantity", "avg_cost", "trade_date"):
+        changes = {"portfolio_id": "other", "quantity": positions[0].quantity + 1,
+                   "avg_cost": positions[0].avg_cost + 1, "trade_date": DAY - timedelta(days=1)}
+        positions[0] = positions[0].model_copy(update={fault: changes[fault]})
+    elif fault in ("price", "metadata", "order_id"):
+        changes = {"price": fills[0].price + 1, "metadata": {"algo_code": "other"}, "order_id": "other"}
+        fills[0] = fills[0].model_copy(update={fault: changes[fault]})
+    elif fault == "cash":
+        cash[0] = replace(cash[0], notional=cash[0].notional + 1)
+    elif fault == "extra":
+        fills.append(fills[0].model_copy(update={"fill_id": "extra"}))
+        cash.append(replace(cash[0], fill_id="extra"))
+    elif fault == "missing_prefix":
+        del fills[0], cash[0]
+    else:
+        transaction = paper.local_sim_economic_transaction
 
+        @contextmanager
+        def drift(run_id):
+            fills[0] = fills[0].model_copy(update={"price": fills[0].price + 1})
+            with transaction(run_id) as conn:
+                yield conn
+
+        monkeypatch.setattr(paper, "local_sim_economic_transaction", drift)
+    before = deepcopy((repo.daily_runs, paper.runs, paper.snapshots, paper.positions, paper.fills, paper.cash_entries))
+    if fault == "prelock":
+        before[4][key][0].price += 1
+    early_readback = fault == "missing_prefix" and which == "original"
+    with pytest.raises(InvalidStateTransitionError if early_readback else DataUnavailableError) as caught:
+        _close(scheduler, run)
+    assert caught.value.context["reason_code"] == (
+        "LOCALSIM_ECONOMIC_FACT_READBACK_FAILED" if early_readback else "LOCALSIM_HISTORICAL_SUCCESSOR_CONFLICT"
+    )
+    assert before == (repo.daily_runs, paper.runs, paper.snapshots, paper.positions, paper.fills, paper.cash_entries)
+    assert CARRIER not in repo.daily_runs[run.run_id].run_payload_json
+
+
+def _sql_facts(paper, day, table):
+    run_id = day.run_id
+    if table == "positions":
+        payload = day.run_payload_json["local_sim_projection_outbox_v1"]["projection_payload"]
+        marks = {mark["symbol"]: mark["price"] for mark in payload["marks"]}
+        return [dict(item.model_dump(), run_id=run_id, trade_date=day.trade_date, market_price=marks[item.symbol],
+                     market_value=item.quantity * marks[item.symbol], metadata={"position_trade_date": item.trade_date.isoformat()})
+                for item in paper.positions[run_id]]
+    if table == "fills":
+        tz = timezone(timedelta(hours=8))
+        return [dict(item.model_dump(), run_id=run_id, trade_time=item.trade_time.replace(tzinfo=tz),
+                     bar_time=item.bar_time.replace(tzinfo=tz), intended_price=None, fill_market_context=None)
+                for item in paper.fills[run_id]]
+    assert table == "cash_ledger"
+    rows = [dict(asdict(item), run_id=run_id) for item in paper.cash_entries[run_id]]
+    for row in rows:
+        for key in ("notional", "fee", "cash_delta", "cash_after"):
+            row[key] = row[key].quantize(Decimal("0.000001"))
+    return rows
+
+
+@pytest.mark.parametrize("miss", [None, "run", "simulation_daily_run", "positions", "fills", "cash_ledger",
+                                  "session_date", "lot_date", "market_price", "market_value", "price", "cash_delta"])
+def test_status_sql_is_bound_to_old_day_only_and_checks_each_write(monkeypatch, miss):
     scheduler, repo, paper, run, later = _pair()
     conn = MagicMock()
     cursor = conn.cursor.return_value.__enter__.return_value
@@ -258,9 +418,29 @@ def test_status_sql_is_bound_to_old_day_only_and_checks_each_write(monkeypatch, 
 
     def execute(sql, params):
         if sql.strip().startswith("SELECT"):
-            reads.append(params[0])
             assert "FOR UPDATE" in sql
             day = repo.get_simulation_daily_run(params[0])
+            table = sql.split("FROM paper_v2.")[1].split()[0]
+            reads.append((day.run_id, table))
+            if table != "simulation_daily_run":
+                assert "WHERE run_id = %s" in sql
+                rows = _sql_facts(paper, day, table)
+                if table == miss and day == later:
+                    rows[0]["run_id"] = run.run_id
+                if table == "positions" and day == run:
+                    if miss == "session_date":
+                        rows[0]["trade_date"] = later.trade_date
+                    elif miss == "lot_date":
+                        rows[0]["metadata"]["position_trade_date"] = later.trade_date.isoformat()
+                    elif miss in ("market_price", "market_value"):
+                        rows[0][miss] += 1
+                if table == "fills" and day == later and miss == "price":
+                    rows[0]["price"] += 1
+                if table == "cash_ledger" and day == later and miss == "cash_delta":
+                    rows[0]["cash_delta"] += Decimal("0.000001")
+                cursor.fetchall.return_value = rows
+                return
+            assert "FOR UPDATE OF d, r, s" in sql
             snap = paper.snapshots[day.run_id]
             cursor.fetchone.return_value = dict(
                 day=day,
@@ -288,8 +468,13 @@ def test_status_sql_is_bound_to_old_day_only_and_checks_each_write(monkeypatch, 
             _close(scheduler, run)
     else:
         assert _close(scheduler, run)["status"] == "FAILED_TERMINAL"
-    assert reads == [run.run_id, later.run_id]
-    assert writes == (["run"] if miss == "run" else ["run", "simulation_daily_run"])
+    days = (run,) if miss in ("session_date", "lot_date", "market_price", "market_value") else (run, later)
+    assert reads == [(run.run_id, "simulation_daily_run"), (later.run_id, "simulation_daily_run")] + [
+        (day.run_id, table) for day in days for table in ("positions", "fills", "cash_ledger")]
+    if miss not in (None, "run", "simulation_daily_run"):
+        assert not writes
+    else:
+        assert writes == (["run"] if miss == "run" else ["run", "simulation_daily_run"])
 
 
 def test_legacy_null_group_requires_the_frozen_native_binding():
@@ -380,15 +565,12 @@ def test_selection_progress_excludes_queue_and_only_verified_nodes_renew(monkeyp
     monkeypatch.setattr(selection_progress, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     tracker = selection_progress.SelectionProgress(queued=0, timeout=600, local_sim=True)
     assert tracker.snapshot(1230)["expired_budget"] is None
-    assert tracker.snapshot(3600)["expired_budget"] == "QUEUE"
 
     def worker():
         for _ in range(10):
             clock[0] += 240
             assert tracker.snapshot(clock[0])["expired_budget"] is None
             selection_progress.node_completed()
-        assert tracker.snapshot(clock[0] + 600)["expired_budget"] == "NO_PROGRESS"
-        assert tracker.snapshot(4830)["expired_budget"] == "EXECUTION"
 
     tracker.run(worker)
     selection_progress.node_completed()
@@ -398,56 +580,192 @@ def test_selection_progress_excludes_queue_and_only_verified_nodes_renew(monkeyp
     assert stats["expired_budget"] is None
 
 
-@pytest.mark.parametrize("fail", [True, False])
-def test_real_timeout_rejoins_one_future_until_result_or_worker_error(monkeypatch, fail):
+@pytest.fixture
+def selection_pool(monkeypatch):
+    from backend.services.simulation_runtime import scheduler as module
+
+    now = [0.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(selection_progress, "time", clock)
+    monkeypatch.setattr(module, "monotonic_time", clock)
     release, binding, _, repo = native._release_and_bindings()
-    scheduler = Scheduler(repository=repo, selection_service=native.FakeSelectionService(release))
-    started, finish = Event(), Event()
-    calls = []
-    sentinel = object()
-
-    def worker(**kwargs):
-        calls.append(kwargs["binding"].binding_id)
-        started.set()
-        assert finish.wait(5)
-        if fail:
-            raise ValueError("selection integrity failure")
-        return sentinel
-
-    monkeypatch.setattr(scheduler, "_run_selection_sync", worker)
+    scheduler = Scheduler(repository=repo, selection_service=native.FakeSelectionService(release),
+                          selection_inference_timeout_seconds=600, selection_inference_max_workers=1)
     monkeypatch.setattr(scheduler, "_authoritative_selection_artifact_exists", lambda **kw: False)
 
-    def dispatch():
+    def dispatch(day=DAY):
         return scheduler._run_auto_generated_selection_nonblocking(
             binding=binding,
             runtime_release=release,
-            trade_date=DAY,
+            trade_date=day,
             data_source="DB_HISTORICAL",
             runtime_config={},
             created_by="unit-test",
         )
 
     try:
+        yield scheduler, dispatch, now
+    finally:
+        scheduler.shutdown_selection_inference()
+
+
+@pytest.mark.parametrize("poll", [True, False, "timer"])
+def test_queue_deadline_prevents_worker_start_even_without_poll(monkeypatch, selection_pool, poll):
+    scheduler, dispatch, now = selection_pool
+    release = Event()
+    pool = scheduler._selection_inference_executor
+    blocker = pool.submit(release.wait, 5)
+    worker = MagicMock()
+    monkeypatch.setattr(scheduler, "_run_selection_sync", worker)
+    timers = []
+    if poll == "timer":
+        def make_timer(delay, callback):
+            timers.append((delay, callback))
+            return MagicMock()
+
+        monkeypatch.setattr("threading.Timer", make_timer)
+    try:
+        with pytest.raises(DataUnavailableError):
+            dispatch()
+        entry = next(iter(scheduler._selection_inference_inflight.values()))
+        now[0] = 3600
+        if poll:
+            if poll == "timer":
+                timers[0][1]()
+                assert entry.future.cancelled() and not scheduler._selection_inference_inflight
+            with pytest.raises(ArtifactGenerationFailedError) as timeout:
+                dispatch()
+            assert entry.future.cancelled()
+        else:
+            release.set()
+            assert isinstance(entry.future.exception(timeout=2), selection_progress.SelectionBudgetExpired)
+            with pytest.raises(ArtifactGenerationFailedError) as timeout:
+                dispatch()
+        assert timeout.value.context["expired_budget"] == "QUEUE"
+        assert timeout.value.context["worker_started_at"] is None
+        assert not scheduler._selection_inference_inflight and not scheduler._selection_inference_completed
+    finally:
+        release.set()
+    assert blocker.result(timeout=2)
+    pool.submit(lambda: None).result(timeout=2)
+    worker.assert_not_called()
+
+
+@pytest.mark.parametrize("boundary", ["complete", "start"])
+@pytest.mark.parametrize("budget", ["NO_PROGRESS", "EXECUTION"])
+def test_verified_node_boundary_stops_before_further_inference(monkeypatch, budget, boundary):
+    from backend.services.simulation_runtime.localsim_selection_inference import LocalSimSharedInferenceProvider
+
+    now = [0.0]
+    monkeypatch.setattr(selection_progress, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    tracker = selection_progress.SelectionProgress(queued=0, timeout=600, local_sim=True)
+    advanced = []
+
+    def worker():
+        if budget == "EXECUTION":
+            for _ in range(7):
+                now[0] += 500
+                selection_progress.node_completed()
+            now[0] = 3600
+        else:
+            now[0] = 600
+        if boundary == "complete":
+            selection_progress.node_completed()
+        else:
+            LocalSimSharedInferenceProvider._run_workspaces(None, {}, trade_date=DAY, cutoff_date=None)
+        advanced.append("unexpected")
+
+    with pytest.raises(selection_progress.SelectionBudgetExpired) as caught:
+        tracker.run(worker)
+    assert caught.value.context["expired_budget"] == budget
+    assert not advanced and tracker.nodes == (7 if budget == "EXECUTION" else 0)
+    assert tracker.snapshot(5000)["worker_phase"] == "FINISHED"
+
+
+@pytest.mark.parametrize("finish_kind", ["late_result", "late_error", "late_node"])
+def test_running_timeout_keeps_owner_and_reports_both_stages(monkeypatch, selection_pool, finish_kind):
+    scheduler, dispatch, now = selection_pool
+    started, finish = Event(), Event()
+    calls = []
+
+    def worker(**kwargs):
+        calls.append(kwargs["trade_date"])
+        started.set()
+        assert finish.wait(5)
+        if finish_kind == "late_error":
+            raise ValueError("selection integrity failure")
+        if finish_kind == "late_node":
+            selection_progress.node_completed()
+            pytest.fail("advanced a node after timeout")
+        return object()
+
+    monkeypatch.setattr(scheduler, "_run_selection_sync", worker)
+    try:
         with pytest.raises(DataUnavailableError):
             dispatch()
         assert started.wait(2)
         entry = next(iter(scheduler._selection_inference_inflight.values()))
-        entry.progress.last -= 601
-        with pytest.raises(ArtifactGenerationFailedError) as timeout:
-            dispatch()
-        assert timeout.value.context["expired_budget"] == "NO_PROGRESS"
-        with pytest.raises(DataUnavailableError) as pending:
-            dispatch()
-        assert pending.value.context["timed_out"] is True
-        assert pending.value.context["worker_phase"] == "RUNNING"
-        finish.set()
-        entry.future.exception(timeout=3)
-        if fail:
-            with pytest.raises(ValueError, match="integrity"):
+        monkeypatch.setattr(scheduler, "_authoritative_selection_artifact_exists", lambda **kw: True)
+        for instant, budget in [(600, "NO_PROGRESS"), (601, "NO_PROGRESS"), (3600, "EXECUTION")]:
+            now[0] = instant
+            with pytest.raises(ArtifactGenerationFailedError) as timeout:
                 dispatch()
-        else:
-            assert dispatch() is sentinel
-        assert calls == [binding.binding_id] and not scheduler._selection_inference_inflight
+            assert timeout.value.context["expired_budget"] == budget
+            assert timeout.value.context["worker_phase"] == "RUNNING"
+            assert scheduler._selection_inference_inflight[entry.key] is entry
+        assert timeout.value.context["expired_budgets"] == ["NO_PROGRESS", "EXECUTION"]
     finally:
         finish.set()
-        scheduler.shutdown_selection_inference()
+    entry.future.exception(timeout=3)
+    if finish_kind == "late_error":
+        with pytest.raises(ValueError, match="integrity"):
+            dispatch()
+    else:
+        with pytest.raises(ArtifactGenerationFailedError) as caught:
+            dispatch()
+        assert caught.value.context["expired_budget"] == "EXECUTION"
+        assert caught.value.context["worker_phase"] == "FINISHED"
+    assert calls == [DAY] and not scheduler._selection_inference_inflight and not scheduler._selection_inference_completed
+
+
+@pytest.mark.parametrize("kind", ["success", "timeout", "failure"])
+def test_unpolled_completion_reaped_across_days(monkeypatch, selection_pool, caplog, kind):
+    scheduler, dispatch, now = selection_pool
+    finish = Event()
+    started = Event()
+    calls = []
+    timers = []
+
+    def timer(delay, callback):
+        timers.append((delay, callback))
+        return MagicMock()
+
+    def worker(**kwargs):
+        calls.append(kwargs["trade_date"])
+        started.set()
+        assert finish.wait(5)
+        if kind == "failure":
+            raise ValueError("late error")
+        return object()
+
+    monkeypatch.setattr("threading.Timer", timer)
+    monkeypatch.setattr(scheduler, "_run_selection_sync", worker)
+    try:
+        with pytest.raises(DataUnavailableError):
+            dispatch()
+        assert started.wait(2)
+        if kind != "success":
+            now[0] = 601
+    finally:
+        finish.set()
+    scheduler._selection_inference_executor.submit(lambda: None).result(timeout=2)
+    assert scheduler._selection_inference_status()["in_flight_count"] == 0
+    assert len(scheduler._selection_inference_completed) == 1
+    if kind != "success":
+        assert "NO_PROGRESS" in caplog.text
+        assert ("ValueError" if kind == "failure" else "ArtifactGenerationFailedError") in caplog.text
+    (delay, expire), = timers
+    now[0] += delay + 86400
+    expire()
+    assert scheduler._selection_completion_timer is None and not scheduler._selection_inference_completed
+    assert calls == [DAY]

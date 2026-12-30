@@ -148,13 +148,14 @@ from .miniqmt_quote_activation import (
 )
 from .miniqmt_daily_limit_authority import MiniQMTDailyLimitAuthorityProvider
 from .localsim_historical_settlement import CARRIER as SETTLEMENT_CARRIER, has_settlement
-from .selection_progress import SelectionProgress
+from .selection_progress import SelectionBudgetExpired, SelectionProgress
 from .repository import (
     SIMULATION_SCHEDULER_RETRY_CLAIMS_PAYLOAD_KEY,
     SIMULATION_SCHEDULER_RETRY_CONTROL_PAYLOAD_KEY,
     InMemorySimulationRuntimeRepository,
     SimulationRuntimeRepository,
     inspect_simulation_retry_backoff,
+    simulation_retry_claim_token,
     simulation_retry_json_safe_evidence,
 )
 from backend.services.simulation_signal.strategy_package_selection import (
@@ -3025,7 +3026,13 @@ class _SelectionInferenceInFlight:
     started_at: str
     context: dict[str, Any]
     progress: SelectionProgress
-    timed_out: bool = False
+
+
+@dataclass
+class _SelectionCompletion:
+    expires: float
+    value: Any
+    error: BaseException | None
 
 
 @dataclass
@@ -3120,6 +3127,8 @@ class SimulationLifecycleScheduler:
         )
         self._selection_inference_lock = threading.RLock()
         self._selection_inference_inflight: dict[tuple[Any, ...], _SelectionInferenceInFlight] = {}
+        self._selection_inference_completed: dict[tuple[Any, ...], _SelectionCompletion] = {}
+        self._selection_completion_timer: threading.Timer | None = None
         self._historical_prediction_batches: dict[tuple[str, str], tuple[tuple[date, ...], Future]] = {}
         self._selection_inference_shutdown = False
         self._binding_tick_lock = threading.RLock()
@@ -4030,9 +4039,105 @@ class SimulationLifecycleScheduler:
         shutdown()
 
     def shutdown_selection_inference(self, *, wait: bool = True) -> None:
-        self._selection_inference_executor.shutdown(wait=wait, cancel_futures=not wait)
         with self._selection_inference_lock:
             self._selection_inference_shutdown = True
+            self._selection_inference_completed.clear()
+            if self._selection_completion_timer is not None:
+                self._selection_completion_timer.cancel()
+                self._selection_completion_timer = None
+        self._selection_inference_executor.shutdown(wait=wait, cancel_futures=not wait)
+
+    def _schedule_selection_expiry(self, delay: float) -> None:
+        # Deadlines are monotonic within the pool (same limit for every
+        # LocalSIM entry). Only the first outstanding deadline needs a timer.
+        if self._selection_completion_timer is None and not self._selection_inference_shutdown:
+            timer = threading.Timer(delay, lambda: self._expire_selection_completions(timer))
+            timer.daemon = True
+            self._selection_completion_timer = timer
+            timer.start()
+
+    def _expire_selection_completions(self, timer: threading.Timer) -> None:
+        # A saturated pool and an abandoned day must both drain without a tick.
+        with self._selection_inference_lock:
+            if self._selection_completion_timer is not timer:
+                return
+            now = monotonic_time.monotonic()
+            completed = self._selection_inference_completed
+            deadlines = []
+            for entry in list(self._selection_inference_inflight.values()):
+                if not entry.progress.local_sim:
+                    continue
+                timing = entry.progress.snapshot(now)
+                if timing["expired_budget"] == "QUEUE":
+                    entry.future.cancel()  # callback hands off the timeout under this RLock
+                elif timing["worker_phase"] == "QUEUED":
+                    deadlines.append(entry.progress.queued + entry.progress.limit)
+            for key in [key for key, item in completed.items() if item.expires <= now]:
+                del completed[key]
+            self._selection_completion_timer = None
+            deadlines.extend(item.expires for item in completed.values())
+            if deadlines:
+                self._schedule_selection_expiry(max(0, min(deadlines) - monotonic_time.monotonic()))
+
+    def _finish_selection_inference(self, key, future):
+        with self._selection_inference_lock:
+            entry = self._selection_inference_inflight.get(key)
+            if entry is None or entry.future is not future:
+                return
+            now = monotonic_time.monotonic()
+            timing = entry.progress.snapshot(now)
+            error = None
+            value = None
+            try:
+                value = future.result()
+            except BaseException as exc:  # Preserve the worker failure even without another tick.
+                error = exc.with_traceback(None)
+            if timing["expired_budget"] and (error is None or isinstance(error, SelectionBudgetExpired)
+                                              or future.cancelled()):
+                error = self._selection_inference_timeout_error(
+                    entry, elapsed_seconds=entry.progress.end - entry.started_monotonic, timing=timing,
+                )
+                value = None
+            self._selection_inference_inflight.pop(key)
+            if error is not None:
+                # Keep provider messages/command lines out of operational logs.
+                context = getattr(error, "context", None)
+                reason = context.get("reason_code") if isinstance(context, dict) else None
+                logger.error("LocalSIM selection failed context=%s timing=%s error_type=%s reason=%s",
+                             entry.context, timing, type(error).__name__, reason)
+            else:
+                logger.info("LocalSIM selection finished context=%s timing=%s", entry.context, timing)
+            if not self._selection_inference_shutdown:
+                self._selection_inference_completed[key] = _SelectionCompletion(now + entry.progress.limit, value, error)
+                self._schedule_selection_expiry(entry.progress.limit)
+
+    def _consume_selection_inference(self, key):
+        """Called with the scheduler lock. The callback and a racing tick share one handoff."""
+        entry = self._selection_inference_inflight.get(key)
+        if entry is not None:
+            now = monotonic_time.monotonic()
+            timing = entry.progress.snapshot(now)
+            if timing["expired_budget"] == "QUEUE":
+                # If already dequeued, the latched deadline stops run() under
+                # the same progress lock before it can call the worker.
+                entry.future.cancel()
+            if not entry.future.done():
+                elapsed = now - entry.started_monotonic
+                if timing["expired_budget"]:
+                    raise self._selection_inference_timeout_error(entry, elapsed_seconds=elapsed, timing=timing)
+                raise self._selection_inference_pending_error(entry, elapsed_seconds=elapsed, timing=timing)
+            if not entry.progress.local_sim:
+                self._selection_inference_inflight.pop(key)
+                return entry.future.result()
+            self._finish_selection_inference(key, entry.future)
+        outcome = self._selection_inference_completed.pop(key)
+        if (not self._selection_inference_completed and not self._selection_inference_inflight
+                and self._selection_completion_timer is not None):
+            self._selection_completion_timer.cancel()
+            self._selection_completion_timer = None
+        if outcome.error is not None:
+            raise outcome.error
+        return outcome.value
 
     def _selection_inference_status(self) -> dict[str, Any]:
         now = monotonic_time.monotonic()
@@ -4040,14 +4145,15 @@ class SimulationLifecycleScheduler:
             shutdown = self._selection_inference_shutdown
             in_flight = []
             for entry in self._selection_inference_inflight.values():
+                timing = entry.progress.snapshot(now)
                 in_flight.append(
                     {
                         **entry.context,
                         "started_at": entry.started_at,
                         "elapsed_seconds": round(max(0.0, now - entry.started_monotonic), 3),
                         "timeout_seconds": self._selection_inference_timeout_seconds,
-                        **entry.progress.snapshot(now),
-                        "timed_out": entry.timed_out,
+                        **timing,
+                        "timed_out": bool(timing["expired_budget"]),
                         "done": entry.future.done(),
                     }
                 )
@@ -4470,7 +4576,14 @@ class SimulationLifecycleScheduler:
             if use_claimed_run:
                 # Status settlement must compare the exact post-claim row, including
                 # its lease. A different lifecycle state no longer belongs to this sweep.
-                result = func(retry_decision.run) if retry_decision.run.status == run.status else None
+                claimed = retry_decision.run
+                if (claimed.run_id != run.run_id or not retry_decision.claim_token
+                        or simulation_retry_claim_token(claimed.run_payload_json, retry_key=retry_key)
+                        != retry_decision.claim_token):
+                    from .localsim_historical_settlement import conflict
+
+                    raise conflict(run, "recovery claim ownership")
+                result = func(claimed) if claimed.status == run.status else None
             else:
                 result = func()
             if retry_decision.claim_token is not None:
@@ -7167,8 +7280,9 @@ class SimulationLifecycleScheduler:
                     stage="STALE_LOCALSIM_TERMINALIZATION",
                     run=run,
                     raise_on_error=raise_on_error,
-                    func=lambda run=run: self._terminalize_stale_localsim_run(
-                        run=run,
+                    use_claimed_run=True,
+                    func=lambda claimed: self._terminalize_stale_localsim_run(
+                        run=claimed,
                         scheduler_trade_date=trade_date,
                         as_of_time=as_of_time,
                     ),
@@ -7621,7 +7735,7 @@ class SimulationLifecycleScheduler:
     def _seal_superseded_local_sim(
         self, *, run, plan, binding, release, outbox, states, successor, scheduler_trade_date, as_of_time,
     ) -> dict[str, Any]:
-        from .localsim_historical_settlement import commit_status, conflict, projection_proof, verify_carry
+        from .localsim_historical_settlement import commit_status, conflict, projection_proof
 
         if successor.trade_date > scheduler_trade_date or not successor.execution_plan_id:
             raise conflict(run, "successor date or plan")
@@ -7661,11 +7775,10 @@ class SimulationLifecycleScheduler:
                 outbox=box, states=items, trade_date=day.trade_date, as_of_time=as_of_time, context=context,
             )
         paper = self._paper_repository_for_local_sim(binding=binding, run=run, context=context)
-        carry = verify_carry(run, successor, plan.portfolio_id, paper.list_fills_for_run(successor.run_id))
         evidence = {
             "schema_version": "localsim_historical_settlement_v1",
             "reason_code": "LOCALSIM_HISTORICAL_INCOMPLETE_DAY_SEALED",
-            "original": original, "successor": later, "carry": carry,
+            "original": original, "successor": later,
             "scheduler_trade_date": scheduler_trade_date.isoformat(),
             "previous_status": run.status.value, "account_group_id": binding.account_group_id,
             "active_states": [{"state_id": item.state_id, "sequence": item.sequence,
@@ -12422,6 +12535,18 @@ class SimulationLifecycleScheduler:
         runtime_config: dict[str, Any],
         created_by: str,
     ) -> StrategyPackageSelectionResult:
+        key = self._selection_inference_key(
+            binding=binding, trade_date=trade_date, data_source=data_source, runtime_config=runtime_config,
+        )
+        # A worker can publish an artifact before exiting. Do not bypass its
+        # failure or start another selection via the synchronous fast paths.
+        local_sim = getattr(binding, "broker_backend", None) == SimulationBrokerBackend.LOCAL_SIM
+        if local_sim:
+            with self._selection_inference_lock:
+                if not self._selection_inference_shutdown and (
+                    key in self._selection_inference_inflight or key in self._selection_inference_completed
+                ):
+                    return self._consume_selection_inference(key)
         if self._has_prepared_historical_selection(binding, trade_date):
             return self._run_selection_sync(
                 binding=binding, runtime_release=runtime_release, trade_date=trade_date,
@@ -12444,13 +12569,6 @@ class SimulationLifecycleScheduler:
                 created_by=created_by,
             )
 
-        key = self._selection_inference_key(
-            binding=binding,
-            trade_date=trade_date,
-            data_source=data_source,
-            runtime_config=runtime_config,
-        )
-        now = monotonic_time.monotonic()
         with self._selection_inference_lock:
             if self._selection_inference_shutdown:
                 raise RuntimeConfigInvalidError(
@@ -12468,7 +12586,7 @@ class SimulationLifecycleScheduler:
                     },
                 )
             entry = self._selection_inference_inflight.get(key)
-            if entry is None:
+            if entry is None and (not local_sim or key not in self._selection_inference_completed):
                 context = self._selection_inference_context(
                     binding=binding,
                     runtime_release=runtime_release,
@@ -12477,9 +12595,10 @@ class SimulationLifecycleScheduler:
                     runtime_config=runtime_config,
                 )
                 from .localsim_file_inputs import capture_file_input_worker
+                now = monotonic_time.monotonic()
                 progress = SelectionProgress(
                     queued=now, timeout=self._selection_inference_timeout_seconds,
-                    local_sim=getattr(binding, "broker_backend", None) == SimulationBrokerBackend.LOCAL_SIM,
+                    local_sim=local_sim,
                 )
                 future = self._selection_inference_executor.submit(
                     progress.run, capture_file_input_worker(self._run_selection_sync, worker_id="selection"),
@@ -12499,26 +12618,14 @@ class SimulationLifecycleScheduler:
                     context=context,
                 )
                 self._selection_inference_inflight[key] = entry
+                if progress.local_sim:
+                    future.add_done_callback(lambda done: self._finish_selection_inference(key, done))
+                    self._schedule_selection_expiry(progress.limit)
                 logger.warning(
                     "Simulation scheduler dispatched auto-generated selection inference off tick thread: %s",
                     context,
                 )
-            if entry.future.done():
-                self._selection_inference_inflight.pop(key, None)
-                future = entry.future
-            else:
-                elapsed = now - entry.started_monotonic
-                timing = entry.progress.snapshot(now)
-                if (timing["expired_budget"] and timing["worker_phase"] != "FINISHED"
-                        and (not entry.timed_out or not entry.progress.local_sim)):
-                    # The thread still owns its evidence and may yet succeed. Emit
-                    # one failure, then rejoin it until its actual result is known.
-                    entry.timed_out = True
-                    raise self._selection_inference_timeout_error(entry, elapsed_seconds=elapsed, timing=timing)
-                raise self._selection_inference_pending_error(entry, elapsed_seconds=elapsed, timing=timing)
-        logger.info("Selection worker finished binding=%s date=%s timing=%s",
-                    binding.binding_id, trade_date, entry.progress.snapshot(now))
-        return future.result()
+            return self._consume_selection_inference(key)
 
     @staticmethod
     def _selection_artifact_auto_generation_enabled(runtime_config: dict[str, Any]) -> bool:
@@ -12671,7 +12778,7 @@ class SimulationLifecycleScheduler:
             context={
                 **entry.context,
                 **timing,
-                "timed_out": entry.timed_out,
+                "timed_out": bool(timing["expired_budget"]),
                 "reason_code": "SIMULATION_SELECTION_INFERENCE_IN_PROGRESS",
                 "failure_stage": "SELECTION_INFERENCE",
                 "started_at": entry.started_at,
@@ -12692,6 +12799,7 @@ class SimulationLifecycleScheduler:
             context={
                 **entry.context,
                 **timing,
+                "timed_out": True,
                 "reason_code": "SIMULATION_SELECTION_INFERENCE_TIMEOUT",
                 "failure_stage": "SELECTION_INFERENCE",
                 "started_at": entry.started_at,
