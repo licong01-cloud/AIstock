@@ -16,9 +16,12 @@ from backend.services.advisory_forward.models import (
 )
 from backend.services.advisory_forward.repository import AdvisoryForwardPGRepository
 from backend.services.advisory_forward.rank_recovery import REASON_SEQUENCE_INCOMPLETE, retained_input_sha256
+from backend.services.data_integrity.inputs import verify_capture
+from backend.services.selection_center.runtime_profile import validate_runtime_profile_binding
 from backend.services.strategy_package.runtime_variant import canonical_json_sha256
 from backend.tests.advisory_model_first.test_forward_model_evaluation_recovery import (
-    GAPS, MANIFEST, PACKAGE, _replace_gap_inputs, _selection, history as history,
+    GAPS, MANIFEST, PACKAGE, _assert_only_september_first_missing, _first_exit_signal, _replace_gap_inputs,
+    _selection, history as history,
 )
 
 
@@ -245,6 +248,99 @@ def _locked_inputs(run, source):
                        reason=c.reason, source=c.source) for c in run.excluded_results.get(PACKAGE, [])],
     )
     return state, anchor, evaluation
+
+
+def _locked_history(history):
+    state, anchors = {"sources": {}}, []
+    for row in history.receipts.values():
+        run = history.selections[row["selection_run_id"]]
+        locked, anchor, _ = _locked_inputs(run, deepcopy(row))
+        state["sources"][run.run_id] = locked
+        anchors.append(anchor)
+    return state, anchors, AdvisoryForwardPGRepository(conn_factory=lambda: _Connection(state))
+
+
+@pytest.mark.parametrize(("daily", "as_of", "fault", "exit_day"), [
+    (False, {}, "uninspected_tail", "2026-09-22"),
+    (False, {}, None, "2026-09-01"),
+    (True, {}, "uninspected_tail", "2026-09-22"),
+    (True, {GAPS[0]: None}, "uninspected_tail", "2026-09-22"),
+    (True, dict.fromkeys(GAPS), "uninspected_tail", "2026-09-22"),
+    (True, dict.fromkeys(GAPS), None, "2026-09-01"),
+    (True, {GAPS[0]: "2026-08-31"}, "restore", "2026-09-22"),
+    (True, {}, "terminal", "2026-09-01"),
+])
+def test_retained_st_and_rolling_pit_recover_and_commit(history, daily, as_of, fault, exit_day):
+    run = _replace_gap_inputs(history, daily=daily, displaced=True, fault=fault, as_of_by_day=as_of)
+    _first_exit_signal(history)
+    for day, row in history.receipts.items():
+        parent = row["retained_config"]
+        for config in (parent, parent["package_runtime_configs"][PACKAGE]):
+            validate_runtime_profile_binding(config)
+            if daily:
+                binding = config["selection_artifact_config"]["input_readiness_by_package"][PACKAGE]
+                capture = row["score_artifact"]["metadata"]["artifact_input_context"]["input_capture"]
+                assert capture["pit_identity"]["mode"] == "canonical_v2_rolling_runtime"
+                assert capture["pit_identity"].get("universe_as_of", "omit") == as_of.get(day, "omit")
+                verify_capture(binding, capture)
+    if exit_day == "2026-09-01":
+        exclusion, = run.excluded_results[PACKAGE]
+        assert exclusion.symbol == "000001.SZ" and exclusion.context["reason_codes"] == ["st_pit_not_eligible"]
+        event = exclusion.context["source_events"][0]["known_target_events"][0]
+        assert event["known_date"] == "2026-08-31" and event["action_date"] == exit_day
+        assert event["event_kind"] == ("delisting_confirmed" if fault == "terminal" else "st_negative")
+    else:
+        assert not run.excluded_results[PACKAGE] and run.aggregate_results[0].symbol == "000001.SZ"
+    assert history.service.run_once()["results"][0]["status"] == "MODEL_EVALUATION_READY"
+    saved = history.repo.committed
+    evaluation = saved["evaluation"]
+    daily_rows = evaluation.result_payload_json["daily"]
+    assert (len(daily_rows), evaluation.observation_count, len(saved["outcomes"])) == (28, 26, 7)
+    assert [r["entered_count"] for r in daily_rows if date.fromisoformat(r["target_trade_date"]) in GAPS] == [0, 0]
+    first = next(o for o in saved["outcomes"] if o.observation_id == "obs_2026-08-25")
+    episode = next(e for e in first.outcome_payload_json["episodes"] if e["instrument"] == "000001.SZ")
+    assert episode["exit_trade_date"] == exit_day
+    state, _, repository = _locked_history(history)
+    repository.commit_model_evaluation(**saved)
+    assert sum("FOR SHARE" in sql for sql in state["sql"]) == 8
+    assert state["evaluation_insert_count"] == 1 and state["outcome_insert_count"] == 7
+
+
+@pytest.mark.parametrize(("daily", "as_of", "fault"), [
+    (False, {}, "flip"), (True, {}, "flip"), (True, dict.fromkeys(GAPS), "flip"),
+    (True, {GAPS[0]: "2026-09-01"}, "uninspected_tail"),
+    (True, {GAPS[0]: "bad-date"}, "uninspected_tail"),
+    (True, {GAPS[0]: None}, "frozen_null"),
+    *((True, {}, fault) for fault in (
+        "no_blocker", "bad_action", "no_reason", "false_reason", "false_buy", "expired_span", "late_event",
+        "wrong_rule", "wrong_generation", "null_end", "null_fact", "null_data", "null_visible",
+        "stale_action", "restore_only", "unknown_action",
+    )),
+])
+def test_inconsistent_st_or_capture_fails_recovery_and_locked_commit(history, daily, as_of, fault):
+    _replace_gap_inputs(history, daily=daily, displaced=True, fault=fault, as_of_by_day=as_of)
+    _first_exit_signal(history)
+    state, anchors, repository = _locked_history(history)
+    _assert_only_september_first_missing(history)
+    assert history.repo.committed is None
+
+    # Reach the write boundary independently with all seven outcomes. Bind the
+    # probe to the invalid rows' own digests so an identity mismatch cannot mask a bad decision.
+    _replace_gap_inputs(history, daily=daily, displaced=True)
+    _first_exit_signal(history)
+
+    def commit(evaluation, outcomes, **kwargs):
+        assert len(outcomes) == 7
+        payload = dict(evaluation.result_payload_json, recovered_rank_contexts=anchors)
+        return repository.commit_model_evaluation(
+            evaluation=replace(evaluation, result_payload_json=payload), outcomes=outcomes, **kwargs,
+        )
+
+    history.repo.commit_model_evaluation = commit
+    history.repo.failure = None
+    _assert_only_september_first_missing(history)
+    assert sum("FOR SHARE" in sql for sql in state["sql"]) == 8
+    assert not any(sql.startswith(("INSERT", "UPDATE")) for sql in state["sql"])
 
 
 @pytest.mark.parametrize("missing", [(), GAPS[:1], GAPS[1:], GAPS])

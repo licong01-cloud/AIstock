@@ -13,14 +13,30 @@ from backend.services.advisory_forward.evaluation import REASON_MARKET_UNAVAILAB
 from backend.services.advisory_forward.errors import REASON_MODEL_EVALUATION_IDENTITY_CONFLICT
 from backend.services.advisory_forward.input_readiness import _package_binding
 from backend.services.advisory_forward.service import AdvisoryForwardService
+from backend.services.canonical_equity_pit import (
+    CANONICAL_PIT_AUTHORITY_ID,
+    CANONICAL_PIT_RULE_VERSION,
+    CANONICAL_PIT_UNIVERSE_KEY,
+    PitAuthorityStatus,
+    PitConsumerBinding,
+    canonical_rule_parameters_digest,
+)
+from backend.services.canonical_pit_inference_boundary import resolve_inference_pit_identity
+from backend.services.data_integrity.advisory_scope import scope_identity
 from backend.services.data_integrity.contracts import digest as input_digest
 from backend.services.data_integrity.inputs import verify_capture
+from backend.services.selection_center.canonical_pit_runtime import (
+    CANONICAL_PIT_RUNTIME_LEASE_KEY,
+    SelectionPitRuntimeLease,
+    migrate_runtime_config_to_canonical_pointer,
+)
 from backend.services.selection_center.models import SelectionCandidate, SelectionRun
-from backend.services.selection_center.risk_policy import RiskDecision, StockRiskPolicyService
+from backend.services.selection_center.risk_policy import StPitRiskDecisionProvider, StockRiskPolicyService
 from backend.services.selection_center.runtime_profile import (
     attach_activation_runtime_profile_binding,
     attach_default_runtime_profile_binding,
     normalize_selection_runtime_config,
+    parse_selection_runtime_profile,
     runtime_profile_config_sha256,
     validate_runtime_profile_binding,
 )
@@ -56,18 +72,33 @@ IDENTITY = dict(
 )
 
 
-def _daily_binding(decision):
+def _live_pit(decision):
+    binding = PitConsumerBinding(
+        authority_id=CANONICAL_PIT_AUTHORITY_ID, authority_status=PitAuthorityStatus.ACTIVE_CANONICAL,
+        universe_key=CANONICAL_PIT_UNIVERSE_KEY, rule_version=CANONICAL_PIT_RULE_VERSION,
+        rule_parameters_digest=canonical_rule_parameters_digest(), activation_generation=1,
+        activation_envelope_digest="a" * 64, expected_source_commit="b" * 40, state_source_digest="c" * 64,
+        coverage_start=date(2026, 8, 1), coverage_end=decision,
+    )
+    return resolve_inference_pit_identity(None, version_tag="live", live_binding=binding)
+
+
+def _daily_binding(decision, members=None):
     day = str(decision)
+    pit = {"universe_key": "canonical", "rule_version": "v2"}
+    if members:
+        pit = SelectionPitRuntimeLease.from_binding(_live_pit(decision).binding).as_dict()
+        del pit["schema_version"]
     return _package_binding(dict(
         state="READY", consumer_ready=True, prediction_ready=True, blockers=[], consumer="ADVISORY",
         binding_id=PACKAGE, manifest_sha256=MANIFEST, data_date=day, fact_date=day,
         dependencies=dict(datasets=["kline_daily_raw"], window_trading_days=1),
         partition_refs=[dict(dataset="kline_daily_raw", fact_date=day, data_revision=1, validation_id="v1")],
-        global_pit={"universe_key": "canonical", "rule_version": "v2"},
+        global_pit=pit, **({"input_scope": scope_identity(members, decision)} if members else {}),
     ), PACKAGE, decision)
 
 
-def _capture(decision, binding, fault):
+def _capture(decision, binding, fault, as_of="omit"):
     day = str(decision)
     ref = dict(dataset="kline_daily_raw", fact_date=day, data_revision=1)
     capture = dict(schema_version="aistock_input_capture_v1", start=day, end=day, partition_refs=[ref],
@@ -85,6 +116,10 @@ def _capture(decision, binding, fault):
     future = "2026-09-01"
     if fault in ("end", "start"):
         capture[fault] = future
+    elif fault == "null_end":
+        capture["end"] = None
+    elif fault == "null_fact":
+        ref["fact_date"] = None
     elif fault in ("fact_date", "trade_date", "as_of"):
         ref[fault] = future
     elif fault == "clock":
@@ -93,6 +128,16 @@ def _capture(decision, binding, fault):
     capture.update(external_fallback_allowed=False, pit_identity={"universe_key": "canonical", "rule_version": "v2"})
     if binding:
         capture["readiness_binding_sha256"] = binding["binding_sha256"]
+        if "input_scope" in binding:
+            identity = _live_pit(decision).as_dict()
+            assert "universe_as_of" in identity and identity["universe_as_of"] is None
+            if as_of == "omit":
+                del identity["universe_as_of"]
+            elif as_of is not None:
+                identity["universe_as_of"] = as_of
+            if fault == "frozen_null":
+                identity["mode"] = "canonical_v2_frozen_candidate"
+            capture.update(pit_identity=identity, universe_sha256=binding["input_scope"]["universe_sha256"])
     if fault == "revision_digest":
         capture["input_revision_sha256"] = "a" * 64
     elif fault == "wrong_digest":
@@ -104,7 +149,7 @@ def _capture(decision, binding, fault):
     return capture
 
 
-def _score_artifact(run, decision, candidates, *, multi=False, fault=None, raw_scores=None):
+def _score_artifact(run, decision, candidates, *, multi=False, fault=None, raw_scores=None, as_of="omit"):
     # Use the producer's actual input-context, source revision and v2 header hashes.
     members = [c.symbol for c in candidates]
     inputs = {
@@ -124,7 +169,7 @@ def _score_artifact(run, decision, candidates, *, multi=False, fault=None, raw_s
     config = deepcopy(run.runtime_config["selection_artifact_config"])
     binding = config.get("input_readiness_by_package", {}).get(PACKAGE)
     if binding or fault in ("end", "start", "fact_date", "trade_date", "as_of", "clock", "trade_only"):
-        clock["input_capture"] = _capture(decision, binding, fault)
+        clock["input_capture"] = _capture(decision, binding, fault, as_of)
     components = {}
     source_type = "live_qe_model_inference_v1"
     if multi:
@@ -191,8 +236,62 @@ def _score_artifact(run, decision, candidates, *, multi=False, fault=None, raw_s
     return StrategyPackageSelectionArtifactRepository._with_digest(artifact).model_dump(mode="json")
 
 
+def _st_decisions(config, pool, target, blocked, visible, fault):
+    def spans(symbols, day, key, *, rule_version):
+        return [(s, date(2026, 8, 1), day, "ipo_252td", "generation_end", rule_version, {}) for s in symbols]
+
+    def events(symbols, day, trade_date, lease):
+        if target not in GAPS or fault in ("uninspected_tail", "flip", "expired_span", "false_reason"):
+            return []
+        kinds = {
+            "restore": ["st_negative", "st_restore"],
+            "terminal": ["delisting_confirmed", "st_restore"],
+        }.get(fault, ["st_negative"])
+        return [(blocked, k, trade_date, "market.stock_st_events", day, None, k == "delisting_confirmed", {})
+                for k in kinds]
+
+    decisions = StPitRiskDecisionProvider(span_loader=spans, target_event_loader=events).evaluate(
+        symbols=[c.symbol for c in pool], trade_date=target, profile=parse_selection_runtime_profile(config).risk_policy,
+    )
+    original = decisions[blocked]
+    source = original.source_events[0]
+    if visible:
+        source["visible_trade_date"] = visible
+    if fault == "flip":
+        assert original.can_buy and not original.reason_codes and not source["known_target_events"]
+        assert (source["eligible_start"], source["eligible_end"]) == ("2026-08-01", "2026-08-31")
+        decisions[blocked] = original.model_copy(update={"can_buy": False})
+    elif fault == "expired_span":
+        source["eligible_end"] = "2026-08-28"
+    elif fault == "false_reason":
+        original.reason_codes = ["st_pit_not_eligible"]
+    elif fault == "no_blocker":
+        source["known_target_events"] = []
+    elif fault == "bad_action":
+        source["action"] = ["force_exit"]
+    elif fault == "no_reason":
+        original.reason_codes = []
+    elif fault == "null_visible":
+        source["visible_trade_date"] = None
+    elif fault == "wrong_generation":
+        source["activation_generation"] += 1
+    elif fault == "late_event":
+        source["known_target_events"][0]["known_date"] = str(target)
+    elif fault == "stale_action":
+        source["known_target_events"][0]["action_date"] = source["visible_trade_date"]
+    elif fault == "restore_only":
+        source["known_target_events"][0]["event_kind"] = "st_restore"
+    elif fault == "unknown_action":
+        source["known_target_events"][0]["event_kind"] = "unknown"
+    elif fault == "wrong_rule":
+        source["known_target_events"][0]["rule_version"] = "wrong"
+    elif fault == "false_buy":
+        original.can_buy = True
+    return decisions
+
+
 def _selection(decision, target, *, displaced=False, visible=None, multi=False, fault=None,
-               daily=False, activation=False, risk=True):
+               daily=False, activation=False, risk=True, as_of_by_day=None):
     candidates = [SelectionCandidate(**vars(c)) for c in _selection_runs()["selection_0"].aggregate_results]
     if target in GAPS:
         tail_score = candidates[-1].score if fault == "tied" else 0.5
@@ -216,9 +315,18 @@ def _selection(decision, target, *, displaced=False, visible=None, multi=False, 
             cutoff_date=cutoff, fixed_cutoff=True, cutoff_policy="FIXED_CUTOFF", pit_mode=pit["pit_mode"]
         ),
     ))
+    if risk:
+        settings = migrate_runtime_config_to_canonical_pointer(settings)
+        settings[CANONICAL_PIT_RUNTIME_LEASE_KEY] = SelectionPitRuntimeLease.from_binding(
+            _live_pit(decision).binding
+        ).as_dict()
+        settings["selection_price_mode"] = "DAILY_DB_ONLY"
     if daily:
         binding_day = date(2026, 8, 28) if fault == "stale" else decision
-        settings["selection_artifact_config"]["input_readiness_by_package"] = {PACKAGE: _daily_binding(binding_day)}
+        binding = _daily_binding(binding_day, [c.symbol for c in candidates] if risk else None)
+        if fault == "null_data":
+            binding["data_date"] = None
+        settings["selection_artifact_config"]["input_readiness_by_package"] = {PACKAGE: binding}
     if activation:
         snapshot = dict(profile_version_id="profile1", activation_id="active1",
                         config_sha256=runtime_profile_config_sha256(settings))
@@ -234,16 +342,9 @@ def _selection(decision, target, *, displaced=False, visible=None, multi=False, 
         advisory_date_context={"target_trade_date": day, "selection_as_of_trade_date": cutoff},
     )
     blocked = "000001.SZ" if displaced else "000040.SZ"
-    decisions = {
-        c.symbol: RiskDecision(
-            symbol=c.symbol, can_buy=target not in GAPS or c.symbol != blocked,
-            source_events=[dict(source_table="market.stock_universe_pit_spans",
-                                visible_trade_date=(visible or cutoff) if c.symbol == blocked else cutoff)],
-        ) for c in candidates
-    }
     raw_scores = None
     pool = candidates
-    if not risk:
+    if target in GAPS:
         producer = StrategyPackageSelectionArtifactService()
         producer._load_reference_prices = lambda symbols, _: dict.fromkeys(symbols, 10.0)
         raw_scores = producer._scores_from_live_result(
@@ -252,17 +353,15 @@ def _selection(decision, target, *, displaced=False, visible=None, multi=False, 
             include_reference_price=True, universe_count=len(candidates),
         )
         pool = [SelectionCandidate(**item) for item in raw_scores]
-        decisions = {}
-    elif fault == "uninspected_tail":
-        decisions[blocked].can_buy = True
+    decisions = _st_decisions(config, pool, target, blocked, visible, fault) if risk else {}
     if fault == "drop":
         pool = pool[1:]
     params = dict(trade_date=target, package_id=PACKAGE, manifest_sha256=MANIFEST, top_k=40)
     selected, excluded = StockRiskPolicyService().apply_to_candidates(
         candidates=pool, decisions=decisions, **params,
     )
-    if not risk or fault == "uninspected_tail":
-        selected = list(TradabilityFilter().select_top_k_with_receipt(candidates=selected, **params).candidates)
+    tradability = TradabilityFilter(suspend_provider=SimpleNamespace(get_suspended_symbols=lambda *_: {}))
+    selected = list(tradability.filter_candidates_with_receipt(candidates=selected, enabled=risk, **params).candidates)
     if fault == "erase":
         excluded = []
     elif fault == "overlap":
@@ -313,7 +412,8 @@ def _selection(decision, target, *, displaced=False, visible=None, multi=False, 
         evidence_payload_json=evidence.model_dump(mode="json")["evidence_payload_json"],
         excluded_count=evidence.excluded_count, evidence_created_at=now + timedelta(seconds=2),
         retained_config=run.runtime_config, run_created_at=run.created_at, run_completed_at=run.completed_at,
-        score_artifact=_score_artifact(run, decision, candidates, multi=multi, fault=fault, raw_scores=raw_scores),
+        score_artifact=_score_artifact(run, decision, candidates, multi=multi, fault=fault, raw_scores=raw_scores,
+                                       as_of=(as_of_by_day or {}).get(target, "omit")),
     )
 
 

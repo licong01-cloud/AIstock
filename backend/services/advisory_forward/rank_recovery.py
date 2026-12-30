@@ -16,6 +16,7 @@ from backend.services.advisory_forward.errors import (
     REASON_MODEL_EVALUATION_IDENTITY_CONFLICT,
     AdvisoryForwardModelEvaluationError,
 )
+from backend.services.canonical_pit_inference_boundary import InferencePitMode
 from backend.services.data_integrity.contracts import digest as input_digest
 from backend.services.data_integrity.inputs import InputReadinessError, ready_binding, verify_capture
 from backend.services.selection_center.canonical_pit_runtime import (
@@ -46,6 +47,10 @@ from backend.services.trading_core.errors import DataUnavailableError, HMMRuntim
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _SHA = re.compile("[0-9a-f]{64}")
 _READINESS = "input_readiness_by_package"
+_ST_ACTION_ORDER = {
+    "delist_event": 0, "delisted": 0, "paused_listing": 0, "delisting_confirmed": 0,
+    "st_negative": 1, "st_restore": 2,
+}
 REASON_SEQUENCE_INCOMPLETE = "ADVISORY_FORWARD_MODEL_EVALUATION_SEQUENCE_INCOMPLETE"
 _INVALID_RECORD = (ValueError, TypeError, KeyError, OverflowError, RuntimeConfigInvalidError,
                    HMMRuntimeUnavailableError, InputReadinessError)
@@ -85,7 +90,10 @@ def _visible(value: Any, cutoff: date, target: date, *, context: bool = False) -
         # This is distinct from the visibility/effective clocks of its inputs.
         if (key == "target_trade_date" or (context and key == "trade_date")) and fact == target.isoformat():
             continue
-        if key == "action_date" and value.get("known_date") and fact == target.isoformat():
+        if key == "action_date" and value.get("known_date") and (
+            fact == target.isoformat() or (value.get("source_table") == "market.stock_universe_pit_events"
+                                            and cutoff < date.fromisoformat(fact) <= target)
+        ):
             continue  # canonical known-target action, known_date is still checked
         if key.endswith("_dates") and (not isinstance(fact, list) or any(
             (day := _local_day(item)) is None or day > cutoff for item in fact
@@ -124,15 +132,25 @@ def _partition_versions(refs: list, start: str, end: str) -> dict:
     return versions
 
 
-def _capture_matches(capture: dict, binding: dict | None, clock: Mapping, cutoff: date) -> bool:
+def _capture_matches(capture: dict, binding: dict | None, clock: Mapping, cutoff: date, lease) -> bool:
     day = cutoff.isoformat()
     if (not isinstance(capture, dict) or capture.get("end") != day
             or date.fromisoformat(capture["start"]).isoformat() != capture["start"] or capture["start"] > day
             or capture.get("universe_sha256", clock["universe_input_hash"]) != clock["universe_input_hash"]
             or capture.get("external_fallback_allowed", False) is not False
             or capture.get("model_compute_in_transaction", False) is not False
-            or not isinstance(capture.get("pit_identity", {}), dict)
-            or not _visible(capture, cutoff, cutoff)):
+            or not isinstance(capture.get("pit_identity", {}), dict)):
+        return False
+    # Only the rolling identity has an optional snapshot date. Keep the original
+    # capture (including explicit nulls) for verify_capture and all digest checks.
+    pit = capture.get("pit_identity", {}).copy()
+    if pit.get("mode") == InferencePitMode.ROLLING_RUNTIME:
+        if not lease or any(pit.get(k) != v for k, v in lease.items() if k != "schema_version"):
+            return False
+        as_of = pit.pop("universe_as_of", None)
+        if as_of is not None and (date.fromisoformat(as_of).isoformat() != as_of or as_of > day):
+            return False
+    if not _visible({**capture, "pit_identity": pit}, cutoff, cutoff):
         return False
     if "input_revision_sha256" in capture:
         # capture_inputs hashes the snapshot before inference adds PIT, universe and readiness.
@@ -210,7 +228,7 @@ def _input_context_matches(score: SelectionScoreArtifact, config: dict, clock: d
             return False
         if "input_capture" in context:
             capture = context["input_capture"]
-            if not _capture_matches(capture, binding, clock, cutoff):
+            if not _capture_matches(capture, binding, clock, cutoff, lease):
                 return False
             if context.get("window_start_date", capture["start"]) != capture["start"]:
                 return False
@@ -275,7 +293,45 @@ def _source_reads_match(score: SelectionScoreArtifact, clock: Mapping, reads: li
     )
 
 
-def _risk_decision(event: dict, symbol: str, risk: dict, *, blocked: bool) -> RiskDecision:
+def _check_st_decision(decision: RiskDecision, risk: dict, run: SelectionRun, cutoff: str) -> None:
+    """Reconstruct the candidate decision from the D universe and D-known actions on T."""
+    lease = run.runtime_config[CANONICAL_PIT_RUNTIME_LEASE_KEY]
+    observed = date.fromisoformat(cutoff)
+    source, = decision.source_events
+    if (source.get("source_table") != StPitRiskDecisionProvider.source_name
+            or source.get("visible_trade_date") != cutoff or source.get("target_trade_date") != run.trade_date.isoformat()
+            or type(source.get("activation_generation")) is not int
+            or any(source.get(k) != lease[k] for k in ("authority_id", "activation_generation", "universe_key", "rule_version"))):
+        raise ValueError("ST evidence differs from the frozen PIT authority or session")
+    # Canonical order is action day, then terminal, negative, restore.
+    terminal = blocked = False
+    previous = (observed, 0)
+    for event in source["known_target_events"]:
+        action, priority = date.fromisoformat(event["action_date"]), _ST_ACTION_ORDER[event["event_kind"]]
+        if (event.get("source_table") != "market.stock_universe_pit_events"
+                or not observed < action <= run.trade_date or (action, priority) < previous
+                or date.fromisoformat(event["known_date"]) > observed
+                or any(event.get(k) != lease[k] for k in ("universe_key", "rule_version"))
+                or any(event.get(k, decision.symbol) != decision.symbol for k in ("symbol", "ts_code"))):
+            raise ValueError("invalid known ST action")
+        previous = (action, priority)
+        terminal = terminal or priority == 0
+        blocked = terminal or event["event_kind"] == "st_negative"
+    actions = sorted(risk["hard_actions"])
+    if blocked:
+        if (source.get("event_type") != "st_pit_not_eligible" or source.get("risk_level") != "P0_BLOCK"
+                or source.get("action") != actions or "eligible_start" in source or "eligible_end" in source):
+            raise ValueError("inconsistent ST exclusion")
+    elif (not date.fromisoformat(source["eligible_start"]) <= observed <= date.fromisoformat(source["eligible_end"])
+          or any(k in source for k in ("event_type", "risk_level", "action"))):
+        raise ValueError("missing ST eligibility at cutoff")
+    if decision != RiskDecision(symbol=decision.symbol, source_events=[source],
+                                can_buy=not blocked or "block_buy" not in actions,
+                                reason_codes=["st_pit_not_eligible"] if blocked else []):
+        raise ValueError("ST decision contradicts retained facts")
+
+
+def _risk_decision(event: dict, symbol: str, risk: dict, run: SelectionRun, cutoff: str, *, blocked: bool) -> RiskDecision:
     if not isinstance(event, dict):
         raise ValueError("missing risk context")
     decision = RiskDecision.model_validate(
@@ -288,11 +344,10 @@ def _risk_decision(event: dict, symbol: str, risk: dict, *, blocked: bool) -> Ri
     if not risk.get("enabled"):
         if decision != RiskDecision(symbol=symbol):
             raise ValueError("disabled risk policy cannot change the roster")
-    elif (not decision.source_events or (blocked and "block_buy" not in risk["hard_actions"])
-          or ("st_pit" in risk["providers"] and not any(
-              e.get("source_table") == StPitRiskDecisionProvider.source_name for e in decision.source_events
-          ))):
+    elif not decision.source_events or (blocked and "block_buy" not in risk["hard_actions"]):
         raise ValueError("unproven risk policy decision")
+    elif "st_pit" in risk["providers"]:
+        _check_st_decision(decision, risk, run, cutoff)
     if (decision.score_multiplier != 1 or decision.score_delta or decision.rank_penalty
             or decision.max_weight_multiplier is not None):
         if not risk.get("score_overlay", {}).get("enabled") or "event_signal_policy" not in risk["providers"]:
@@ -381,7 +436,7 @@ def _matches_score_rows(score: SelectionScoreArtifact, run: SelectionRun, packag
             return False
         if candidate or (exclusion and exclusion.reason == "risk_policy_block_buy"):
             event = candidate.component_scores.get("event_risk") if candidate else exclusion.context
-            decisions[symbol] = _risk_decision(event, symbol, risk, blocked=not candidate)
+            decisions[symbol] = _risk_decision(event, symbol, risk, run, cutoff, blocked=not candidate)
             if exclusion:
                 blocks[symbol] = exclusion
         elif not _tradability_exclusion(exclusion, profile, identity, cutoff):
