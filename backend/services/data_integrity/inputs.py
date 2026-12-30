@@ -6,6 +6,7 @@ import json
 from psycopg2.extras import RealDictCursor
 
 from backend.db.pg_pool import capture_read_snapshot
+from .catalog import INTERVAL_REFERENCES
 from .contracts import digest
 from .repository import schema_installed
 from backend.services.trading_core.errors import DataUnavailableError
@@ -41,6 +42,8 @@ def ready_binding(readiness):
         body["consumer"] = "ADVISORY"
     if "input_scope" in readiness:
         body["input_scope"] = readiness["input_scope"]
+    if "interval_reference" in readiness:
+        body["interval_reference"] = readiness["interval_reference"]
     body = json.loads(json.dumps(body, default=str))
     body["partition_refs"] = [{**{key: ref.get(key) for key in ("dataset", "fact_date", "data_revision")},
         **({"consumer_projection": {key: ref["consumer_projection"][key]
@@ -73,6 +76,22 @@ def verify_partition_refs(expected, actual, *, input_scope=None):
             raise InputReadinessError("冻结输入内容已修订", context={"dataset": ref["dataset"], "fact_date": ref["fact_date"]})
 
 
+def _verify_interval_anchors(binding, actual):
+    if not INTERVAL_REFERENCES.intersection(binding["dependencies"]["datasets"]):
+        return
+    from .interval_reference import check_proof
+    from .catalog import RULE_VERSION, SCOPE_VERSION
+    from .contracts import effective_partition
+    end = binding["data_date"]
+    dates = sorted({ref["fact_date"] for ref in binding["partition_refs"]})
+    anchors = [{**r, "fact_date": str(r.get("trade_date", r.get("fact_date")))} for r in actual or ()
+               if r["dataset"] in INTERVAL_REFERENCES and str(r.get("trade_date", r.get("fact_date"))) == end]
+    if (not dates or dates[-1] != end or not check_proof(binding.get("interval_reference"), anchors, dates)
+            or any(effective_partition(r, scope_version=SCOPE_VERSION, rule_version=RULE_VERSION)["state"] != "VALID"
+                   for r in anchors)):
+        raise InputReadinessError("区间参考数据决策日校验凭证已失效")
+
+
 def verify_capture(binding, capture):
     check_binding(binding)
     dates = [r["fact_date"] for r in binding["partition_refs"]]
@@ -82,6 +101,7 @@ def verify_capture(binding, capture):
             or capture.get("external_fallback_allowed") is not False):
         raise InputReadinessError("实际读取窗口或数据库快照与就绪绑定不符")
     verify_partition_refs(binding["partition_refs"], capture.get("partition_refs"), input_scope=binding.get("input_scope"))
+    _verify_interval_anchors(binding, capture.get("partition_refs"))
     if binding.get("input_scope") is not None and (
             capture.get("universe_sha256") != binding["input_scope"].get("universe_sha256")):
         raise InputReadinessError("实际读取股票范围与荐股 PIT 输入范围不符")
@@ -162,11 +182,20 @@ def verify_current(conn, bindings, *, lock=False):
             date.fromisoformat(binding["data_date"]), list(binding["dependencies"]["datasets"]), lock=lock)
         scope = binding.get("input_scope")
         verify_partition_refs(refs, actual, input_scope=scope)
+        _verify_interval_anchors(binding, actual)
+        members = None
         if scope is not None:
             from .advisory_scope import resolve_scope
-            current_scope, _members = resolve_scope(conn, pit, date.fromisoformat(binding["data_date"]))
+            current_scope, members = resolve_scope(conn, pit, date.fromisoformat(binding["data_date"]))
             if current_scope != scope:
                 raise InputReadinessError("荐股 PIT 输入范围已改变")
+        if INTERVAL_REFERENCES.intersection(binding["dependencies"]["datasets"]):
+            from .interval_reference import evaluate
+            dates = sorted({date.fromisoformat(ref["fact_date"]) for ref in refs})
+            pins = {r["dataset"]: r for r in actual if str(r["trade_date"]) == binding["data_date"]}
+            proof, gaps = evaluate(conn, dates, pit, pins, members, lock=lock)
+            if gaps or proof != binding["interval_reference"]:
+                raise InputReadinessError("区间参考数据来源或历史覆盖已改变", context={"blockers": gaps})
 
 
 def partition_pins(conn, start: date, end: date, datasets=None, *, lock=False):

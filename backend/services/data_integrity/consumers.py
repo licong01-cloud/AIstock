@@ -8,7 +8,7 @@ import json
 import re
 from typing import Mapping, Sequence
 
-from .catalog import RULE_VERSION, SCOPE_VERSION, canonical_dataset
+from .catalog import INTERVAL_REFERENCES, RULE_VERSION, SCOPE_VERSION, canonical_dataset
 from .contracts import digest, effective_partition
 from .dependency_source import DependencyUnknown, factor_fields, factor_window, field_sources
 from .frozen_metadata import dataset_sequence_length
@@ -147,11 +147,18 @@ def package_dependencies(manifest, asset_store) -> ConsumerDependencies:
 
 def project_readiness(dependencies: ConsumerDependencies | None, dates: Sequence[date], partitions: Mapping,
                       *, pit_binding: Mapping | None, reason: str | None = None,
-                      input_scope: Mapping | None = None, members=None):
+                      input_scope: Mapping | None = None, members=None, interval_result=None):
     refs, blockers = [], []
     if dependencies is None or not dependencies.datasets or not dates or not pit_binding:
         return {"consumer_ready": False, "prediction_ready": False, "state": "UNKNOWN",
                 "reason": reason or "dependency_window_or_global_pit_unresolved", "partition_refs": []}
+    interval = None
+    if INTERVAL_REFERENCES.intersection(dependencies.datasets):
+        interval, gaps = interval_result or (None, [])
+        if not interval or not INTERVAL_REFERENCES.issubset(dependencies.datasets) or gaps:
+            interval = None
+            blockers.extend(gaps or [{"dataset": "sw_index_member", "fact_date": str(dates[-1]),
+                                      "state": "UNVERIFIED", "reason": "interval_proof_missing"}])
     for day in dates:
         for dataset in dependencies.datasets:
             row = partitions.get((day, canonical_dataset(dataset)))
@@ -160,7 +167,14 @@ def project_readiness(dependencies: ConsumerDependencies | None, dates: Sequence
             if not effective["source_complete"] and input_scope is not None and members is not None:
                 from .advisory_scope import partition_projection
                 projection = partition_projection(row, input_scope, members)
-            if not effective["source_complete"] and projection is None:
+            historical = dataset in INTERVAL_REFERENCES and day < dates[-1]
+            if (historical and interval and effective["state"] == "UNVERIFIED"
+                    and (row or {}).get("validation_status", "UNVERIFIED") == "UNVERIFIED"):
+                # This is a consumer-only reference. Retain unknown raw ledger
+                # fields and do not mask a genuine source failure.
+                projection = {"policy": interval["policy"], "scope_sha256": interval["assignment_sha256"]}
+            if (not effective["source_complete"] and projection is None
+                    or dataset in INTERVAL_REFERENCES and day == dates[-1] and effective["state"] != "VALID"):
                 blockers.append({"dataset": dataset, "fact_date": str(day), "state": effective["state"]})
             # Include every requested content partition even when its quality
             # ledger is absent. The monitor stays UNKNOWN/WAITING; a consumer
@@ -169,6 +183,13 @@ def project_readiness(dependencies: ConsumerDependencies | None, dates: Sequence
                 ("data_revision", "validation_id", "scope_version", "rule_version")},
                 **({"consumer_projection": projection} if projection is not None else {})})
     scope_fields = {"input_scope": dict(input_scope)} if input_scope is not None else {}
+    if interval:
+        from .interval_reference import check_proof
+        if check_proof(interval, refs, dates):
+            scope_fields["interval_reference"] = interval
+        else:
+            blockers.append({"dataset": "sw_index_member", "fact_date": str(dates[-1]),
+                             "state": "UNVERIFIED", "reason": "interval_proof_identity_mismatch"})
     quality = {"outside_scope_gap_count": sum(len(r.get("consumer_projection", {}).get("outside_scope", [])) for r in refs),
                "missing_chip_key_count": sum(len(r.get("consumer_projection", {}).get("missing_as_nan", [])) for r in refs),
                "source_completeness_unchanged": True} if input_scope is not None else None

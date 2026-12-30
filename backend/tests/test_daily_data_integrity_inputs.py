@@ -1,7 +1,9 @@
 from contextlib import contextmanager
-from datetime import date
+from copy import deepcopy
+from datetime import date, datetime, timedelta
 
 import pandas as pd
+import psycopg2
 import pytest
 import ast
 from pathlib import Path
@@ -9,6 +11,18 @@ from pathlib import Path
 from backend.services.advisory_historical_range.inference_inputs import InferenceInputSession
 from backend.services.data_integrity.release import pin_payload, release_day
 from backend.services.data_integrity.writes import fact_day
+from backend.data_service.qe_data_service import _asof_l2_codes
+from backend.services.advisory_forward.input_readiness import _package_binding, _still_blocked
+from backend.services.data_integrity import interval_reference as window
+from backend.services.data_integrity import sw_reference_source as source
+from backend.services.data_integrity.catalog import CN, RULE_VERSION, SCOPE_VERSION
+from backend.services.data_integrity.consumers import ConsumerDependencies, project_readiness
+from backend.services.data_integrity.contracts import digest
+from backend.services.data_integrity.inputs import InputReadinessError, verify_capture
+from backend.services.data_integrity.provider import provider_scan
+from backend.services.industry_code_map import build_sw_l2_code_map, encode_l2_codes
+from backend.services.sw_industry_history_store import _resolve_observed_handoff, source_fact
+from backend.services.tushare_dataset_specs import SW_INDEX_CLASSIFY, SW_INDEX_MEMBER
 
 
 @pytest.mark.parametrize('relative', (
@@ -672,3 +686,493 @@ def compute_factor(data):
     source += '    '*11 + 'value = data[key9]\n'
     with pytest.raises(ValueError, match="budget"):
         factor_fields(source, {"open": set(), "close": set(), "high": set(), "low": set()})
+
+
+# Mutable interval references. No provider or PostgreSQL calls.
+DAYS = [date(2026, 8, 12), date(2026, 8, 13), date(2026, 8, 14)]
+FIRST, SWITCH, DAY = DAYS
+TIME = datetime(2026, 8, 14, 18, tzinfo=CN)
+STOCK = "000001.SZ"
+C, M = source.CLASSIFY, source.MEMBER
+PIT = {"universe_key": "canonical", "rule_version": "v2", "coverage_start": FIRST, "coverage_end": DAY}
+
+
+@pytest.fixture
+def no_postgres(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected PostgreSQL connection")
+
+    monkeypatch.setattr(psycopg2, "connect", forbidden)
+    monkeypatch.setattr(psycopg2, "_connect", forbidden)
+
+
+def _fact(row, stamp=TIME):
+    return {**source_fact(source.SOURCE, "SW2021", row,
+                         {"l2_code": row["l2_code"], "is_new": row["is_new"]}), "observed_at": stamp}
+
+
+class Evidence:
+    def __init__(self):
+        self.classes = [dict(index_code=code, level=level, industry_code=industry, parent_code=parent, src="SW2021")
+                        for code, level, industry, parent in [
+                            ("801010.SI", "L1", "110000", "0"),
+                            ("801011.SI", "L2", "110100", "110000"), ("801012.SI", "L2", "110200", "110000"),
+                            ("850101.SI", "L3", "110101", "110100"), ("850201.SI", "L3", "110201", "110200")]]
+        self.members = [
+            dict(ts_code=STOCK, l1_code="801010.SI", l2_code="801011.SI", l3_code="850101.SI",
+                 is_new="N", in_date=FIRST, out_date=FIRST),
+            dict(ts_code=STOCK, l1_code="801010.SI", l2_code="801012.SI", l3_code="850201.SI",
+                 is_new="Y", in_date=SWITCH, out_date=None)]
+        self.set_window(DAYS, {STOCK: FIRST})
+        self.history = []
+        self.jobs, self.audits, self.pins = {}, {}, {}
+        self.refresh()
+
+    def set_window(self, dates, starts):
+        self.dates = dates
+        self.spans = [dict(ts_code=s, eligible_start=start, eligible_end=dates[-1]) for s, start in starts.items()]
+        self.actual = [dict(ts_code=s, offsets=[(d - dates[0]).days for d in dates if d >= start])
+                       for s, start in starts.items()]
+
+    def refresh(self):
+        day = self.dates[-1]
+        stamp = datetime.combine(day, TIME.timetz())
+        self.facts = [_fact(row, stamp) for row in self.members]
+        codes = sorted(r["index_code"] for r in self.classes if r["level"] == "L2")
+        for spec, data, parameters, batches in [
+            (SW_INDEX_CLASSIFY, self.classes, [{}], 1),
+            (SW_INDEX_MEMBER, self.members, {"requested_codes": codes, "skip_date_params": True}, len(codes)),
+        ]:
+            name = spec.name
+            scan = provider_scan(spec, data, parameters=parameters)
+            stats = dict(dataset=name, job_id=name, mode="init", inserted_rows=len(data),
+                         success_batches=batches, total_batches=batches, failed_batches=0)
+            self.jobs[name] = dict(job_id=name, created_at=stamp, finished_at=stamp, status="success",
+                                   summary=dict(dataset=name, mode="init", end_date=str(day), stats=stats))
+            self.audits[name] = dict(dataset=name, job_id=name, data_source="tushare", trade_date=day,
+                status="success", quality_status="ok", row_count=len(data), written_rows=len(data), refreshed_at=stamp,
+                metadata=dict(mode=spec.query_mode.value, provider_scan=scan, integrity_observed_revision=1))
+            self.pins[name] = dict(dataset=name, trade_date=day, validation_status="VALID", validation_id="v-"+name,
+                data_revision=1, validated_revision=1, rule_version=RULE_VERSION, scope_version=SCOPE_VERSION,
+                metadata={"validation": {"checks": {"provider": "tushare", "scan_sha256": scan["scan_sha256"],
+                                                    "physical_rows": len(data)}}})
+
+    def read(self, conn, sql, params=()):
+        assert conn is self and sql.startswith("SELECT") and sql.count("%s") == len(params)
+        if "market.sw_industry_source_fact_v1" in sql:
+            return [fact for fact in self.facts if fact["source_id"] in params[0]]
+        for table, data in [
+            ("dataset_date_refresh_audit", list(self.audits.values())), ("ingestion_jobs", list(self.jobs.values())),
+            ("sw_index_classify", self.classes), ("sw_index_member", self.members),
+            ("sector_data", self.actual),
+            ("sw_industry_classification_history_v1", self.history),
+            ("stock_universe_pit_spans", self.spans),
+        ]:
+            if "market." + table in sql:
+                return data
+        raise AssertionError(sql)
+
+    def project(self):
+        first, day = self.dates[0], self.dates[-1]
+        pit = dict(PIT, coverage_start=first, coverage_end=day)
+        interval = window.evaluate(self, self.dates, pit, self.pins, {s["ts_code"] for s in self.spans})
+        ledger = {(day, name): row for name, row in self.pins.items()}
+        if first < day:
+            ledger[first, M] = dict(self.pins[M], trade_date=first, validation_status="UNVERIFIED",
+                                    metadata={"validation": {"reason": "historical_reference_snapshot_not_retained"}})
+        deps = ConsumerDependencies((C, M), ("l2_code_id",), len(self.dates), "example")
+        result = project_readiness(deps, self.dates, ledger, pit_binding=pit, interval_result=interval)
+        return dict(result, consumer="ADVISORY", binding_id="any-package", manifest_sha256="a"*64,
+                    fact_date=str(day), data_date=str(day))
+
+
+@pytest.fixture
+def evidence(monkeypatch, no_postgres):
+    data = Evidence()
+    monkeypatch.setattr(window, "rows", data.read)
+    monkeypatch.setattr(source, "rows", data.read)
+    return data
+
+
+def test_exact_interval_projection_preserves_unknown_ledger_and_binds_real_reader(evidence):
+    result = evidence.project()
+    assert result["state"] == "READY" and result["blockers"] == []
+    assert result["partition_refs"][0]["validation_id"] is None
+    assert result["partition_refs"][0]["data_revision"] is None
+    assert not result["historical_first_availability_claimed"]
+    proof = result["interval_reference"]
+    assert proof["first_visible_at"] is None and proof["stock_dates"] == 3
+    codes = _asof_l2_codes(pd.Series(DAYS), pd.Series([STOCK]*3), pd.DataFrame(evidence.members))
+    assert codes == ["801011.SI", "801012.SI", "801012.SI"]
+    assert proof["assignment_sha256"] == digest([(STOCK, codes[0], 1), (STOCK, codes[1], 6)])
+    binding = _package_binding(result, "any-package", DAY)
+    assert binding == _package_binding(evidence.project(), "any-package", DAY)
+    capture = dict(start=str(FIRST), end=str(DAY), partition_refs=list(evidence.pins.values()),
+                   pit_identity={**PIT, "coverage_start": str(FIRST), "coverage_end": str(DAY)},
+                   snapshot_kind="REPEATABLE_READ_READ_ONLY", external_fallback_allowed=False)
+    verify_capture(binding, capture)
+    evidence.pins[M]["validation_status"] = "UNVERIFIED"
+    with pytest.raises(InputReadinessError):
+        verify_capture(binding, capture)
+    assert not _still_blocked(None, {}, {"dataset": M})
+    assert not _still_blocked(None, {}, {"dataset": C})
+
+
+def _blocked(evidence, reason, symbol, day):
+    result = evidence.project()
+    assert result["state"] == "WAITING" and "interval_reference" not in result
+    gap = result["blockers"][0]
+    assert (gap["reason"], gap["ts_code"], gap["fact_date"]) == (reason, symbol, str(day))
+    with pytest.raises(InputReadinessError):
+        _package_binding(result, "any-package", evidence.dates[-1])
+    return gap
+
+
+@pytest.mark.parametrize("same_l2", [False, True])
+@pytest.mark.parametrize("targets,y_start,n_start,n_end,affected", [
+    ((13, 14, 17), 12, 15, 16, 17),  # Only the weekend is nested.
+    ((12, 13, 14), 7, 8, 9, 12),     # The expired anchor wins before the window.
+    ((13, 14, 17), 14, 13, 14, 14),  # Both endpoints are inclusive.
+])
+def test_calendar_overlap_blocks_reader_shadow(evidence, targets, y_start, n_start, n_end, affected, same_l2):
+    days = [DAY.replace(day=d) for d in targets]
+    evidence.set_window(days, {STOCK: days[0]})
+    ended, current = evidence.members
+    ended.update(in_date=DAY.replace(day=n_start), out_date=DAY.replace(day=n_end))
+    current.update(in_date=DAY.replace(day=y_start))
+    if same_l2:
+        ended.update(l2_code=current["l2_code"], l3_code=current["l3_code"])
+    evidence.refresh()
+    if y_start < n_start:
+        codes = _asof_l2_codes(pd.Series(days), pd.Series([STOCK] * len(days)), pd.DataFrame(evidence.members))
+        encoded = encode_l2_codes(codes, build_sw_l2_code_map([current["l2_code"]]))
+        index = targets.index(affected)
+        assert codes[index] is None and encoded[index] == -1
+    _blocked(evidence, "overlapping_membership", STOCK, DAY.replace(day=affected))
+
+
+def test_asof_expired_anchor_does_not_cover_first_day(evidence):
+    evidence.members[0].update(in_date=FIRST.replace(day=7), out_date=FIRST.replace(day=9))
+    evidence.refresh()
+    _blocked(evidence, "no_effective_membership", STOCK, FIRST)
+
+
+def test_asof_rejects_tied_starts_even_before_the_window(evidence):
+    for row in evidence.members:
+        row["in_date"] = FIRST.replace(day=7)
+    evidence.members[0]["out_date"] = FIRST.replace(day=9)
+    evidence.refresh()
+    _blocked(evidence, "overlapping_membership", STOCK, FIRST)
+
+
+def test_asof_closed_handoff_across_weekend(evidence):
+    days = [SWITCH, DAY, DAY.replace(day=17)]
+    evidence.set_window(days, {STOCK: SWITCH})
+    evidence.members[0].update(in_date=SWITCH, out_date=DAY)
+    evidence.members[1].update(in_date=days[-1])
+    evidence.refresh()
+    codes = _asof_l2_codes(pd.Series(days), pd.Series([STOCK] * 3), pd.DataFrame(evidence.members))
+    assert codes == ["801011.SI", "801011.SI", "801012.SI"]
+    result = evidence.project()
+    assert result["state"] == "READY" and result["blockers"] == []
+    assert result["interval_reference"]["assignment_sha256"] == digest([(STOCK, codes[0], 3), (STOCK, codes[2], 4)])
+
+
+def test_asof_encoder_must_recognize_consumed_code(evidence):
+    evidence.members[1]["l2_code"] = evidence.classes[2]["index_code"] = " "
+    evidence.refresh()
+    _blocked(evidence, "unmapped_l2_code", STOCK, SWITCH)
+
+
+@pytest.mark.parametrize("days,multiple", [
+    ((29,), False), ((29, 30), False), ((29, 30), True), ((30,), False), ((30,), True),
+])
+def test_sw2021_boundary_uses_consumption_not_member_start(evidence, days, multiple):
+    dates = [date(2021, 7, d) for d in days]
+    start = date(1991, 4, 3)
+    ended, active = evidence.members
+    ended.update(in_date=date(1990, 1, 1), out_date=start - timedelta(days=1))
+    active.update(in_date=start)
+    starts = {STOCK: dates[-1] if multiple else dates[0]}
+    if multiple:
+        evidence.members.append(dict(active, ts_code="000002.SZ"))
+        starts["000002.SZ"] = dates[0]
+    evidence.set_window(dates, starts)
+    evidence.refresh()
+    if days[0] == 29:
+        gap = _blocked(evidence, "before_taxonomy_effective_date", "000002.SZ" if multiple else STOCK, dates[0])
+        assert gap["taxonomy_version"] == "SW2021" and gap["effective_from"] == "2021-07-30"
+    else:
+        result = evidence.project()
+        assert result["state"] == "READY" and result["blockers"] == []
+        assert result["interval_reference"]["stock_dates"] == len(starts)
+        _package_binding(result, "any-package", dates[-1])
+
+
+def test_sw2021_rejects_pre_boundary_proof_at_binding(evidence):
+    result = evidence.project()
+    legacy_dates = [date(2021, 7, 29), SWITCH, DAY]
+    for ref in result["partition_refs"]:
+        if ref["fact_date"] == str(FIRST):
+            ref["fact_date"] = str(legacy_dates[0])
+    result["interval_reference"]["dates_sha256"] = digest(legacy_dates)
+    with pytest.raises(InputReadinessError):
+        _package_binding(result, "any-package", DAY)
+
+
+@pytest.fixture
+def handoff(evidence):
+    from backend.tests.test_sw_industry_history_store import observed_handoff
+
+    raw = observed_handoff()
+    accepted, facts = _resolve_observed_handoff(raw, "801081.SI")
+    days = [date(2026, 9, 24), date(2026, 9, 28)]
+    evidence.set_window(days, {"688691.SH": days[0]})
+    evidence.classes = [dict(index_code=code, level=level, industry_code=industry, parent_code=parent, src="SW2021")
+                        for code, level, industry, parent in [
+                            ("801080.SI", "L1", "270000", "0"), ("801081.SI", "L2", "270100", "270000"),
+                            ("850816.SI", "L3", "270106", "270100"), ("850814.SI", "L3", "270104", "270100")]]
+    evidence.members = [dict(r, in_date=date.fromisoformat(r["in_date"]),
+                             out_date=date.fromisoformat(r["out_date"]) if r["out_date"] else None) for r in accepted]
+    evidence.refresh()
+    stamp = evidence.jobs[M]["finished_at"] - timedelta(hours=1)
+    evidence.facts = [dict(f, observed_at=stamp) for f in [*map(_fact, raw), *facts]]
+    return evidence
+
+
+def test_verified_handoff_uses_persisted_official_fact(handoff):
+    assert handoff.facts[2]["fact_sha256"] == "89f5b44df48c8233a9e66eb9b7b10f8779f7f76d69f47cce90664063ac4ddb5e"
+    result = handoff.project()
+    assert result["state"] == "READY" and result["blockers"] == []
+    assert result["interval_reference"]["assignment_sha256"] == digest([
+        ("688691.SH", "801081.SI", 1), ("688691.SH", "801081.SI", 2)])
+    _package_binding(result, "any-package", handoff.dates[-1])
+
+
+@pytest.mark.parametrize("damage,reason", [
+    ("missing", "handoff_official_fact_unproven"), ("zero", "handoff_official_fact_unproven"),
+    ("digest", "handoff_official_fact_unproven"), ("row_digest", "handoff_official_fact_unproven"),
+    ("stockcode", "handoff_producer_mismatch"), ("beginningdate", "handoff_producer_mismatch"),
+    ("index_code", "handoff_producer_mismatch"), ("http_body_sha256", "handoff_producer_mismatch"),
+    ("manual_date", "handoff_producer_mismatch"), ("original_y", "handoff_producer_mismatch"),
+    ("missing_y", "handoff_tushare_parents_unproven"), ("missing_n", "handoff_tushare_parents_unproven"),
+    ("parent_digest", "handoff_tushare_parents_unproven"), ("duplicate_y", "handoff_producer_mismatch"),
+    ("resolution_digest", "handoff_fact_unproven"), ("early", "handoff_observed_before_parent"),
+    ("late_y", "handoff_observed_before_parent"), ("late_n", "handoff_observed_before_parent"),
+    ("late_official", "handoff_observed_before_parent"),
+])
+def test_handoff_requires_exact_parents_and_observation_order(handoff, damage, reason):
+    ended, active, official, correction = handoff.facts
+    request = correction["payload"]["request"]
+    if damage == "missing":
+        handoff.facts.remove(official)
+    elif damage == "zero":
+        request["official_fact_sha256"] = "0" * 64
+    elif damage == "digest":
+        official["payload"]["request"]["index_code"] = "850816"
+    elif damage == "row_digest":
+        official["source_sha256"] = "0" * 64
+    elif damage in {"stockcode", "beginningdate", "index_code", "http_body_sha256"}:
+        if damage in {"stockcode", "beginningdate"}:
+            official["payload"]["row"][damage] = "688690" if damage == "stockcode" else "2026-09-29T08:00:00+08:00"
+        else:
+            official["payload"]["request"][damage] = "850816" if damage == "index_code" else "1" * 64
+        official.update(source_fact(**official["payload"]))
+        request["official_fact_sha256"] = official["fact_sha256"]
+    elif damage == "manual_date":
+        correction["payload"]["row"]["in_date"] = "20260927"
+        handoff.members[1]["in_date"] = date(2026, 9, 27)
+        facts = handoff.facts
+        handoff.refresh()
+        handoff.facts = facts
+    elif damage == "original_y":
+        active["payload"]["row"]["in_date"] = "20260925"
+        active.update(source_fact(**active["payload"]))
+        request["tushare_row_sha256"] = sorted([active["source_sha256"], ended["source_sha256"]])
+    elif damage in {"missing_y", "missing_n"}:
+        handoff.facts.remove(active if damage == "missing_y" else ended)
+    elif damage == "parent_digest":
+        active["fact_sha256"] = "0" * 64
+    elif damage == "duplicate_y":
+        request["tushare_row_sha256"] = [active["source_sha256"]] * 2
+    elif damage == "early":
+        correction["observed_at"] -= timedelta(days=2)
+    elif damage.startswith("late_"):
+        parent = {"late_y": active, "late_n": ended, "late_official": official}[damage]
+        parent["observed_at"] += timedelta(microseconds=1)
+    # Re-sign mutations so only checking the resolution's own hash cannot pass.
+    correction.update(source_fact(**correction["payload"]))
+    if damage == "resolution_digest":
+        correction["fact_sha256"] = "0" * 64
+    _blocked(handoff, reason, "688691.SH", handoff.dates[-1])
+
+
+@pytest.mark.parametrize("dataset", [C, M])
+@pytest.mark.parametrize("damage,reason", [
+    ("stale", "decision_partition_not_valid"), ("unverified", "decision_partition_not_valid"),
+    ("failed", "latest_full_sync_unproven"), ("latest", "latest_full_sync_unproven"),
+    ("stale_job", "latest_full_sync_unproven"), ("partial", "latest_full_sync_unproven"),
+    ("write_count", "latest_full_sync_unproven"), ("truncated", "decision_source_scan_unbound_or_incomplete"),
+    ("bad_hash", "invalid_provider_scan"), ("incomplete", "invalid_provider_scan"),
+    ("different_provider", "decision_source_scan_unbound_or_incomplete"),
+    ("empty", "empty_physical_reference"),
+])
+def test_decision_gate_and_full_acquisition(evidence, dataset, damage, reason):
+    job = evidence.jobs[dataset]
+    audit = evidence.audits[dataset]
+    scan = audit["metadata"]["provider_scan"]
+    if damage == "stale":
+        evidence.pins[dataset]["data_revision"] += 1
+    elif damage == "unverified":
+        evidence.pins[dataset]["validation_status"] = "UNVERIFIED"
+    elif damage == "failed":
+        job["status"] = "failed"
+    elif damage == "latest":
+        job["job_id"] = "another"
+    elif damage == "stale_job":
+        job["created_at"] -= timedelta(days=1)
+    elif damage == "partial":
+        job["summary"]["stats"]["success_batches"] -= 1
+    elif damage == "write_count":
+        audit["written_rows"] -= 1
+    elif damage == "truncated":
+        audit["metadata"]["pagination_complete"] = False
+    elif damage == "bad_hash":
+        scan["entries"].pop()
+    elif damage == "incomplete":
+        scan["complete"] = False
+    elif damage == "different_provider":
+        audit["data_source"] = "seed"
+    else:
+        (evidence.classes if dataset == C else evidence.members).clear()
+    result = evidence.project()
+    assert result["state"] == "WAITING" and result["blockers"][0]["reason"] == reason
+    assert result["blockers"][0]["dataset"] == dataset
+    with pytest.raises(InputReadinessError):
+        _package_binding(result, "any-package", DAY)
+
+
+@pytest.mark.parametrize("damage,reason", [
+    ("only_y", "full_current_and_ended_scan_unproven"), ("missing_n", "sw2021_source_fact_unproven"),
+    ("wrong_version", "taxonomy_version_mismatch"), ("mapping", "taxonomy_path_not_closed"),
+    ("missing_l3", "taxonomy_path_not_closed"), ("partial_l2", "decision_source_scan_unbound_or_incomplete"),
+    ("overlap", "overlapping_membership"), ("reversed", "invalid_effective_interval"),
+    ("visible", "future_reference_visibility"), ("revision", "future_reference_visibility"),
+    ("observed", "sw2021_source_fact_unproven"), ("future_start", "no_effective_membership"),
+    ("gap", "no_effective_membership"), ("physical", "missing_or_invalid_physical_keys"),
+    ("sector_gap", "sector_input_missing"), ("history", "sector_history_conflict"),
+])
+def test_never_backfill_or_hide_ambiguity(evidence, damage, reason):
+    if damage == "only_y":
+        evidence.members.pop(0)
+    elif damage == "wrong_version":
+        evidence.classes[0]["src"] = "SW2014"
+    elif damage == "mapping":
+        evidence.classes[3]["parent_code"] = "110200"
+    elif damage == "missing_l3":
+        evidence.classes.pop()
+    elif damage == "overlap":
+        evidence.members[0]["out_date"] = SWITCH
+    elif damage == "reversed":
+        evidence.members[0]["out_date"] = FIRST - timedelta(days=1)
+    elif damage == "visible":
+        evidence.members[0]["first_visible_at"] = TIME
+    elif damage == "revision":
+        evidence.classes[0]["revision_visible_at"] = TIME
+    elif damage == "future_start":
+        evidence.members[1]["in_date"] = DAY + timedelta(days=1)
+    elif damage == "gap":
+        evidence.members[1]["in_date"] = DAY
+    elif damage == "sector_gap":
+        evidence.actual[0]["offsets"].remove(1)
+    elif damage == "history":
+        evidence.history.append(dict(ts_code=STOCK, published_l2_code="801011.SI",
+                                     parent="110000", effective_from=FIRST, effective_to=DAY))
+    evidence.refresh()
+    if damage == "missing_n":
+        evidence.facts.pop(0)
+    elif damage == "partial_l2":
+        evidence.audits[M]["metadata"]["provider_scan"]["parameters"]["requested_codes"].pop()
+    elif damage == "observed":
+        evidence.facts[0]["observed_at"] += timedelta(days=1)
+    elif damage == "physical":
+        evidence.members.pop(0)
+    result = evidence.project()
+    gap = result["blockers"][0]
+    assert result["state"] == "WAITING" and gap["reason"] == reason
+    if damage in ("overlap", "future_start", "gap", "sector_gap", "history"):
+        assert gap["ts_code"] == STOCK and gap["fact_date"] == str(SWITCH)
+
+
+def test_binding_rejects_missing_or_relabelled_coverage(evidence):
+    ready = evidence.project()
+    for key in ("dates_sha256", "assignment_sha256", "sources"):
+        altered = deepcopy(ready)
+        altered["interval_reference"][key] = None
+        with pytest.raises(InputReadinessError):
+            _package_binding(altered, "any-package", DAY)
+
+
+def test_later_revision_of_same_primary_key_invalidates_old_y_fact(evidence):
+    evidence.facts[1]["observed_at"] -= timedelta(hours=1)
+    evidence.facts.append(_fact(dict(evidence.members[1], is_new="N", out_date=SWITCH)))
+    assert evidence.project()["blockers"][0]["reason"] == "sw2021_source_fact_unproven"
+
+
+def test_interval_proof_cannot_replace_real_historical_failure_or_another_dataset(evidence):
+    ledger = {(DAY, name): row for name, row in evidence.pins.items()}
+    ledger[FIRST, C] = dict(evidence.pins[C], trade_date=FIRST, validation_status="ERROR")
+    proof = window.evaluate(evidence, DAYS, PIT, evidence.pins, {STOCK})
+    result = project_readiness(ConsumerDependencies((C, M, "stock_basic"), (), 3, "deps"),
+                               DAYS, ledger, pit_binding=PIT, interval_result=proof)
+    assert result["state"] == "WAITING"
+    assert [(b["dataset"], b["state"]) for b in result["blockers"]] == [
+        (C, "ERROR"), ("stock_basic", "UNVERIFIED"), ("stock_basic", "UNVERIFIED"), ("stock_basic", "UNVERIFIED")]
+
+
+def test_publish_recomputes_physical_coverage_even_with_same_audit_revision(evidence, monkeypatch):
+    from dataclasses import asdict, replace
+    from unittest.mock import MagicMock
+
+    from backend.services import canonical_equity_pit as pit
+    from backend.services.data_integrity import inputs
+    from backend.tests.selection_center.test_canonical_pit_runtime import _binding
+
+    current = replace(_binding(generation=1, active=True), coverage_start=FIRST, coverage_end=DAY)
+    monkeypatch.setattr(pit.CanonicalPitAuthorityResolver, "resolve_live_binding", lambda _: current)
+    monkeypatch.setattr(inputs, "partition_pins", lambda *_a, **_kw: list(evidence.pins.values()))
+    monkeypatch.setattr(inputs, "require_advisory_assets", lambda *_: None)
+    evidence.cursor = MagicMock()
+    evidence.cursor.return_value.__enter__.return_value.fetchone.return_value = ("a"*64, "ACTIVE", {})
+    ready = dict(evidence.project(), global_pit=asdict(current))
+    bindings = {"any-package": _package_binding(ready, "any-package", DAY)}
+    inputs.verify_current(evidence, bindings, lock=True)
+    evidence.actual[0]["offsets"].remove(1)
+    with pytest.raises(InputReadinessError) as err:
+        inputs.verify_current(evidence, bindings, lock=True)
+    assert err.value.context["blockers"][0]["reason"] == "sector_input_missing"
+
+
+@pytest.mark.parametrize("dataset", ["adj_factor", "kline_daily_raw", "daily_basic", "cyq_perf", "suspend_d", "sector_data"])
+def test_unrelated_forward_is_idempotent(dataset, monkeypatch, no_postgres):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from backend.services.advisory_forward.input_readiness import AdvisoryInputReadiness
+    from backend.services.advisory_forward.service import AdvisoryForwardService
+    from backend.tests.advisory_model_first.test_forward_boundaries import _Calendar, _Programs, _Repository, _program
+    from backend.tests.advisory_model_first.test_forward_daily_sync_gate import Ledger, PACKAGE, PAST, TARGET, _row
+
+    monkeypatch.setattr(window, "read_source", lambda *_: pytest.fail("unrelated SW query"))
+    ledger, repo = Ledger(), _Repository()
+    ledger.datasets[PACKAGE] = (dataset,)
+    ledger.rows[PAST, dataset] = _row(dataset, PAST)
+    repo.commit_publication = Mock(wraps=repo.commit_publication)
+    repo.get = lambda _: {"forward_run": repo.run, "model_observation": {"status": "UNAVAILABLE"}}
+    service = AdvisoryForwardService(repository=repo, program_service=_Programs(_program("plan")),
+        input_readiness=AdvisoryInputReadiness(ledger), model_service=SimpleNamespace(model_root=lambda: ""),
+        calendar=_Calendar(), now_provider=lambda: ledger.now)
+    for status in ("PUBLISHED", "IDEMPOTENT_REPLAY"):
+        assert service._publish("plan", decision_date=DAY, target_date=TARGET)["status"] == status
+    assert ledger.reads == [PACKAGE]
+    repo.commit_publication.assert_called_once()

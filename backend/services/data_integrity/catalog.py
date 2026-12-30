@@ -15,7 +15,10 @@ CN = ZoneInfo("Asia/Shanghai")
 SCOPE_VERSION = "full_provider_fact_scope_v1"
 RULE_VERSION = "existing_dataset_quality_contracts_v1"
 ALIASES = {"stock_moneyflow_ts": "moneyflow_ts"}
-REFERENCE = frozenset({"stock_basic", "sw_index_member", "sw_index_classify", "etf_basic_snapshots"})
+# A single versioned taxonomy and its effective intervals are one contract.
+# Daily monitoring remains unchanged. Consumers must prove the entire pair.
+INTERVAL_REFERENCES = frozenset({"sw_index_member", "sw_index_classify"})
+REFERENCE = INTERVAL_REFERENCES | {"stock_basic", "etf_basic_snapshots"}
 EVENT = frozenset({"suspend_d", "stock_st", "stock_st_events", "dividend", "anns_metadata",
                    "tushare_forecast_raw", "tushare_express_raw", "tushare_fina_indicator_raw"})
 
