@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Any, Protocol
 
@@ -288,6 +288,7 @@ class LocalSimProjectionCommitRequest:
     apply_paper_projection: Callable[[], None]
     readback: Callable[[LocalSimProjectionReceiptV1], Any]
     on_staged: Callable[[], None] | None = None
+    recovery: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -313,9 +314,13 @@ class LocalSimProjector:
     def commit(self, request: LocalSimProjectionCommitRequest) -> LocalSimProjectionCommitResult:
         if self._paper_repository is None:
             raise RuntimeError("LocalSim projection commit requires a Paper projection repository")
+        # For historical valuation, lock and CAS the daily run before the first
+        # paper write. Publish its RETURNING version only after both stores commit.
+        staged = replace(request.recovery) if request.recovery is not None else None
         with self._runtime_repository.local_sim_economic_transaction_scope():
             with self._paper_repository.local_sim_economic_transaction(request.run_id) as connection:
-                request.apply_paper_projection()
+                if staged is None:
+                    request.apply_paper_projection()
                 receipt = self._runtime_repository.stage_local_sim_projection_commit(
                     connection=connection,
                     run_id=request.run_id,
@@ -325,7 +330,12 @@ class LocalSimProjector:
                     projection_result=request.projection_result,
                     payload_patch=request.payload_patch,
                     payload_unset=request.payload_unset,
+                    **({"recovery": staged} if staged is not None else {}),
                 )
+                if staged is not None:
+                    request.apply_paper_projection()
+        if staged is not None:
+            request.recovery.expected_run = staged.expected_run
         if request.on_staged is not None:
             request.on_staged()
         projected = request.readback(receipt)
@@ -336,11 +346,14 @@ class LocalSimProjector:
         *,
         run_id: str,
         project_valuation_pending: Callable[[Any, LocalSimProjectionOutboxV1], None] | None,
+        recovery: Any | None = None,
         project_outbox: Callable[[str], None],
     ) -> None:
         """Validate and dispatch exactly one committed outbox generation."""
 
         run = self._runtime_repository.get_simulation_daily_run(run_id)
+        if recovery is not None:
+            recovery.check(run)
         raw = run.run_payload_json.get("local_sim_projection_outbox_v1")
         if raw is None:
             return

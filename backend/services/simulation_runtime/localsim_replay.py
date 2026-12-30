@@ -289,7 +289,9 @@ class LocalSimReplayCoordinator:
                 # Persist bounded operational facts, never provider stdout or environment contents.
                 for key in (
                     "reason_code", "failure_stage", "thread_isolated", "started_at",
-                    "elapsed_seconds", "timeout_seconds",
+                    "elapsed_seconds", "timeout_seconds", "worker_phase", "worker_started_at",
+                    "queue_seconds", "execution_seconds", "since_progress_seconds", "completed_nodes",
+                    "execution_limit_seconds", "expired_budget", "expired_budgets",
                 ):
                     if key in error_context:
                         failure_context[key] = error_context[key]

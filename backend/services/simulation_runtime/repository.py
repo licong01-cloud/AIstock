@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
+from functools import wraps
 import math
+from threading import RLock
 from typing import Any, Callable, Iterable, Iterator
 
 import psycopg2.extras
@@ -650,20 +652,75 @@ def inspect_simulation_retry_backoff(
     )
 
 
-def simulation_retry_claim_token(payload: dict[str, Any], *, retry_key: str) -> str | None:
+def _simulation_retry_lease(payload: dict[str, Any], *, retry_key: str) -> tuple[str | None, str | None]:
     retry_key = _retry_required_text(retry_key, field="retry_key")
     control, claims_control = _simulation_retry_state(payload)
     claims = claims_control["claims"] if claims_control is not None else {}
     claim = claims.get(retry_key)
     if claim is not None:
-        return str(claim["claim_token"])
+        return str(claim["claim_token"]), claim["lease_until"]
     entries = control["entries"] if control is not None else {}
     entry = entries.get(retry_key)
-    if entry is None:
-        return None
-    if entry.get("last_attempt_at") is not None and entry.get("attempt_lease_until") is not None:
-        return str(entry["entry_sha256"])
-    return None
+    if entry and entry.get("last_attempt_at") is not None and entry.get("attempt_lease_until") is not None:
+        return str(entry["entry_sha256"]), entry["attempt_lease_until"]
+    return None, None
+
+
+def simulation_retry_claim_token(payload: dict[str, Any], *, retry_key: str) -> str | None:
+    return _simulation_retry_lease(payload, retry_key=retry_key)[0]
+
+
+class LocalSimValuationConflict(DataUnavailableError):
+    """A valuation writer has lost its daily run or recovery lease."""
+
+    def __init__(self, run: SimulationDailyRun, detail: str) -> None:
+        super().__init__("Historical LocalSIM valuation ownership changed", context={
+            "reason_code": "LOCALSIM_HISTORICAL_SUCCESSOR_CONFLICT", "run_id": run.run_id, "detail": detail,
+        })
+
+
+@dataclass
+class LocalSimValuationRecovery:
+    """Advance only from the exact version written by this recovery attempt."""
+
+    expected_run: SimulationDailyRun
+    retry_key: str
+    expected_claim_token: str
+    clock: Callable[[], datetime]
+
+    def check(self, current: SimulationDailyRun | None) -> None:
+        if current is None or current != self.expected_run:
+            raise LocalSimValuationConflict(self.expected_run, "concurrent run change")
+        token, until = _simulation_retry_lease(current.run_payload_json, retry_key=self.retry_key)
+        if not until or not token or token != self.expected_claim_token:
+            raise LocalSimValuationConflict(current, "recovery claim ownership")
+        if self.clock() >= _retry_time(until, field="lease_until"):
+            raise LocalSimValuationConflict(current, "recovery lease expired")
+
+    def update(self, repository, **changes) -> SimulationDailyRun:
+        updated = repository.update_simulation_daily_run(
+            self.expected_run.run_id, expected_run=self.expected_run, recovery=self, **changes,
+        )
+        self.expected_run = updated.model_copy(deep=True)
+        return updated
+
+    def record_projection_error(
+        self, repository, *, exc: Exception, error: dict[str, Any], committed: bool,
+    ) -> None:
+        if isinstance(exc, LocalSimValuationConflict):
+            raise exc
+        run = self.expected_run
+        status = SimulationDailyRunStatus.FAILED_RETRYABLE
+        if committed:
+            patch = {LOCAL_SIM_PROJECTION_READBACK_FAILURE_PAYLOAD_KEY: error}
+        else:
+            if error["reason_code"] == "LOCALSIM_PROJECTION_RETRYABLE":
+                merge = _merge_local_sim_projection_retryable
+            else:
+                merge = _merge_local_sim_projection_terminal
+                status = SimulationDailyRunStatus.FAILED_TERMINAL
+            patch = merge(run_id=run.run_id, payload=run.run_payload_json, outbox_id=error["outbox_id"], error=error)
+        self.update(repository, status=status, payload_patch={**patch, "last_stage": status.value})
 
 
 def _record_retry_failure_payload(
@@ -2064,6 +2121,24 @@ class SimulationRuntimeRepository:
     def local_sim_economic_transaction_scope(self) -> Iterator[None]:
         yield
 
+    @contextmanager
+    def _retry_transaction(self) -> Iterator[Any]:
+        # get_conn defaults to autocommit. A retry lease must keep its SELECT
+        # FOR UPDATE lock through the write, including failure/clear paths.
+        with self._conn_factory() as conn:
+            if not conn.autocommit:
+                yield conn  # the supplying transaction owns commit/rollback
+                return
+            conn.autocommit = False
+            try:
+                yield conn
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.autocommit = True
+
     def save_strategy_runtime_release(self, release: StrategyRuntimeRelease) -> StrategyRuntimeRelease:
         existing_by_hash = self.get_strategy_runtime_release_by_hash(release.release_hash or "")
         if existing_by_hash is not None:
@@ -2857,6 +2932,18 @@ class SimulationRuntimeRepository:
                 require_no_economic_effects(current.run_payload_json, economic_fact_counts(cur, run.run_id),
                                             now=datetime.now(UTC), check_retry_claims=False)
 
+    def next_local_sim_economic_run(self, run: SimulationDailyRun) -> SimulationDailyRun | None:
+        rows = self._fetch_rows(
+            """SELECT d.* FROM paper_v2.simulation_daily_run d
+               WHERE d.strategy_id = %s AND d.broker_backend = 'local_sim' AND d.trade_date > %s
+                 AND (d.run_payload_json ? 'local_sim_projection_outbox_v1'
+                      OR d.run_payload_json ? 'local_sim_economic_generation'
+                      OR EXISTS (SELECT 1 FROM paper_v2.run r WHERE r.run_id = d.run_id))
+               ORDER BY d.trade_date, d.created_at, d.run_id LIMIT 1""",
+            (run.strategy_id, run.trade_date),
+        )
+        return self._daily_run_from_row(rows[0]) if rows else None
+
     def get_latest_local_sim_economic_run(self, *, strategy_id, portfolio_id, before_or_on):
         rows = self._fetch_rows(
             """SELECT d.* FROM paper_v2.simulation_daily_run d
@@ -2922,8 +3009,12 @@ class SimulationRuntimeRepository:
         execution_plan: ExecutionPlan | None = None,
         payload_patch: dict[str, Any] | None = None,
         payload_unset: Iterable[str] | None = None,
+        expected_run: SimulationDailyRun | None = None,
+        recovery: LocalSimValuationRecovery | None = None,
     ) -> SimulationDailyRun:
-        current = self.get_simulation_daily_run(run_id)
+        if recovery is not None:
+            expected_run = recovery.expected_run
+        current = expected_run or self.get_simulation_daily_run(run_id)
         merged_payload = {**current.run_payload_json, **(payload_patch or {})}
         merged_payload = preserve_tca_sidecar(current.run_payload_json, merged_payload)
         for key in payload_unset or ():
@@ -2942,8 +3033,21 @@ class SimulationRuntimeRepository:
                 "run_payload_json": merged_payload,
             }
         )
-        with self._conn_factory() as conn:
-            with conn.cursor() as cur:
+        with (self._retry_transaction() if expected_run is not None else self._conn_factory()) as conn:
+            if expected_run is not None:
+                from .localsim_historical_settlement import conflict
+
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as locked:
+                    locked.execute(
+                        "SELECT * FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE", (run_id,),
+                    )
+                    row = locked.fetchone()
+                    actual = self._daily_run_from_row(row) if row else None
+                    if recovery is not None:
+                        recovery.check(actual)
+                    elif actual != expected_run:
+                        raise conflict(expected_run, "concurrent run change")
+            with (conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) if recovery else conn.cursor()) as cur:
                 cur.execute(
                     """
                     UPDATE paper_v2.simulation_daily_run
@@ -2955,7 +3059,7 @@ class SimulationRuntimeRepository:
                         run_payload_json = %s,
                         updated_at = now()
                     WHERE run_id = %s
-                    """,
+                    """ + (" RETURNING *" if recovery is not None else ""),
                     (
                         updated.status.value,
                         updated.selection_evidence_id,
@@ -2966,7 +3070,39 @@ class SimulationRuntimeRepository:
                         run_id,
                     ),
                 )
+                if recovery is not None:
+                    return self._checked_daily_run_write(cur, updated, recovery=recovery)
+                if expected_run is not None and cur.rowcount != 1:
+                    raise conflict(expected_run, "simulation CAS")
         return self.get_simulation_daily_run(run_id)
+
+    def _write_retry_payload(self, cur, current: SimulationDailyRun, payload: dict[str, Any]) -> SimulationDailyRun:
+        if payload == current.run_payload_json:
+            return current
+        cur.execute(
+            """
+            UPDATE paper_v2.simulation_daily_run
+            SET run_payload_json = %s, updated_at = now()
+            WHERE run_id = %s
+            RETURNING *
+            """,
+            (psycopg2.extras.Json(payload), current.run_id),
+        )
+        result = self._checked_daily_run_write(cur, current.model_copy(update={"run_payload_json": payload}))
+        _simulation_retry_state(result.run_payload_json)
+        return result
+
+    def _checked_daily_run_write(
+        self, cur, expected: SimulationDailyRun, *, recovery: LocalSimValuationRecovery | None = None,
+    ) -> SimulationDailyRun:
+        row = cur.fetchone()
+        if row is not None:
+            written = self._daily_run_from_row(row)
+            if written == expected.model_copy(update={"updated_at": written.updated_at}):
+                return written
+        if recovery is not None:
+            raise LocalSimValuationConflict(recovery.expected_run, "valuation write version mismatch")
+        raise DataUnavailableError("simulation daily run write did not match", context={"run_id": expected.run_id})
 
     def claim_simulation_retry_attempt(
         self,
@@ -2979,10 +3115,10 @@ class SimulationRuntimeRepository:
     ) -> SimulationRetryAttemptDecision:
         if type(lease_seconds) is not int or lease_seconds <= 0:
             raise ValueError("lease_seconds must be a positive integer")
-        with self._conn_factory() as conn:
+        with self._retry_transaction() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT run_payload_json FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE",
+                    "SELECT * FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE",
                     (run_id,),
                 )
                 row = cur.fetchone()
@@ -2996,17 +3132,7 @@ class SimulationRuntimeRepository:
                     as_of_time=as_of_time,
                     lease_seconds=lease_seconds,
                 )
-                if next_payload != current_payload:
-                    cur.execute(
-                        """
-                        UPDATE paper_v2.simulation_daily_run
-                        SET run_payload_json = %s, updated_at = now()
-                        WHERE run_id = %s
-                        """,
-                        (psycopg2.extras.Json(next_payload), run_id),
-                    )
-        readback = self.get_simulation_daily_run(run_id)
-        _simulation_retry_state(readback.run_payload_json)
+                readback = self._write_retry_payload(cur, self._daily_run_from_row(row), next_payload)
         return SimulationRetryAttemptDecision(
             run=readback,
             should_execute=should_execute,
@@ -3028,6 +3154,7 @@ class SimulationRuntimeRepository:
         base_delay_seconds: int,
         max_delay_seconds: int,
         expected_claim_token: str | None = None,
+        recovery: LocalSimValuationRecovery | None = None,
     ) -> SimulationDailyRun:
         if (
             type(base_delay_seconds) is not int
@@ -3036,17 +3163,20 @@ class SimulationRuntimeRepository:
             or max_delay_seconds < base_delay_seconds
         ):
             raise ValueError("retry delay bounds are invalid")
-        with self._conn_factory() as conn:
+        with self._retry_transaction() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT run_payload_json FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE",
+                    "SELECT * FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE",
                     (run_id,),
                 )
                 row = cur.fetchone()
                 if row is None:
                     raise DataUnavailableError("simulation daily run does not exist", context={"run_id": run_id})
+                current = self._daily_run_from_row(row)
+                if recovery is not None:
+                    recovery.check(current)
                 next_payload, _ = _record_retry_failure_payload(
-                    payload=dict(row.get("run_payload_json") or {}),
+                    payload=current.run_payload_json,
                     retry_key=retry_key,
                     source_fingerprint=source_fingerprint,
                     failure_fingerprint=failure_fingerprint,
@@ -3057,17 +3187,7 @@ class SimulationRuntimeRepository:
                     max_delay_seconds=max_delay_seconds,
                     expected_claim_token=expected_claim_token,
                 )
-                cur.execute(
-                    """
-                    UPDATE paper_v2.simulation_daily_run
-                    SET run_payload_json = %s, updated_at = now()
-                    WHERE run_id = %s
-                    """,
-                    (psycopg2.extras.Json(next_payload), run_id),
-                )
-        readback = self.get_simulation_daily_run(run_id)
-        _simulation_retry_state(readback.run_payload_json)
-        return readback
+                return self._write_retry_payload(cur, current, next_payload)
 
     def clear_simulation_retry_control(
         self,
@@ -3075,18 +3195,22 @@ class SimulationRuntimeRepository:
         run_id: str,
         retry_key: str,
         expected_claim_token: str | None = None,
+        recovery: LocalSimValuationRecovery | None = None,
     ) -> SimulationDailyRun:
         retry_key = _retry_required_text(retry_key, field="retry_key")
-        with self._conn_factory() as conn:
+        with self._retry_transaction() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT run_payload_json FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE",
+                    "SELECT * FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE",
                     (run_id,),
                 )
                 row = cur.fetchone()
                 if row is None:
                     raise DataUnavailableError("simulation daily run does not exist", context={"run_id": run_id})
-                current_payload = dict(row.get("run_payload_json") or {})
+                current = self._daily_run_from_row(row)
+                if recovery is not None:
+                    recovery.check(current)
+                current_payload = current.run_payload_json
                 control, claims_control = _simulation_retry_state(current_payload)
                 entries = dict(control["entries"]) if control is not None else {}
                 claims = dict(claims_control["claims"]) if claims_control is not None else {}
@@ -3117,17 +3241,8 @@ class SimulationRuntimeRepository:
                     claims.pop(retry_key, None)
                     next_payload = _retry_control_payload_with_entries(current_payload, entries)
                     next_payload = _retry_claims_payload_with_claims(next_payload, claims)
-                    cur.execute(
-                        """
-                        UPDATE paper_v2.simulation_daily_run
-                        SET run_payload_json = %s, updated_at = now()
-                        WHERE run_id = %s
-                        """,
-                        (psycopg2.extras.Json(next_payload), run_id),
-                    )
-        readback = self.get_simulation_daily_run(run_id)
-        _simulation_retry_state(readback.run_payload_json)
-        return readback
+                    return self._write_retry_payload(cur, current, next_payload)
+                return current
 
     def list_local_sim_execution_states(
         self, run_id: str, *, authoritative: bool = False
@@ -3275,14 +3390,17 @@ class SimulationRuntimeRepository:
         projection_result: dict[str, Any],
         payload_patch: dict[str, Any],
         payload_unset: Iterable[str] = (),
+        recovery: LocalSimValuationRecovery | None = None,
     ) -> LocalSimProjectionReceiptV1:
         if connection is None:
             raise RuntimeError("PostgreSQL LocalSIM projection commit requires the owning transaction connection")
         with connection.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute(
-                "SELECT run_payload_json FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE", (run_id,)
-            )
+            if recovery is not None and connection.autocommit:
+                raise RuntimeError("LocalSIM valuation requires the owning transaction")
+            cur.execute("SELECT * FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE", (run_id,))
             row = cur.fetchone()
+            if recovery is not None:
+                recovery.check(self._daily_run_from_row(row) if row else None)
             if row is None:
                 raise DataUnavailableError("simulation daily run does not exist", context={"run_id": run_id})
             current_payload = dict(row.get("run_payload_json") or {})
@@ -3301,9 +3419,15 @@ class SimulationRuntimeRepository:
                 merged.pop(str(key), None)
             merged = preserve_tca_sidecar(current_payload, merged)
             cur.execute(
-                "UPDATE paper_v2.simulation_daily_run SET status = %s, run_payload_json = %s, updated_at = now() WHERE run_id = %s",
+                "UPDATE paper_v2.simulation_daily_run SET status = %s, run_payload_json = %s, updated_at = now() "
+                "WHERE run_id = %s" + (" RETURNING *" if recovery is not None else ""),
                 (final_status.value, psycopg2.extras.Json(merged), run_id),
             )
+            if recovery is not None:
+                recovery.expected_run = self._checked_daily_run_write(
+                    cur, recovery.expected_run.model_copy(update={"status": final_status, "run_payload_json": merged}),
+                    recovery=recovery,
+                )
         return receipt
 
     def mark_local_sim_projection_retryable(
@@ -3786,6 +3910,14 @@ class SimulationRuntimeRepository:
         )
 
 
+def _locked_daily_runs(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._daily_runs_lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
 class InMemorySimulationRuntimeRepository:
     def __init__(self) -> None:
         self.releases: dict[str, StrategyRuntimeRelease] = {}
@@ -3796,17 +3928,19 @@ class InMemorySimulationRuntimeRepository:
         self.daily_selection_hash_index: dict[str, str] = {}
         self.execution_plans: dict[str, ExecutionPlan] = {}
         self.execution_plan_hash_index: dict[str, str] = {}
+        self._daily_runs_lock = RLock()
         self.daily_runs: dict[str, SimulationDailyRun] = {}
         self.daily_run_key_index: dict[tuple[str, str, Any], str] = {}
 
     @contextmanager
     def local_sim_economic_transaction_scope(self) -> Iterator[None]:
-        snapshot = deepcopy(self.daily_runs)
-        try:
-            yield
-        except Exception:
-            self.daily_runs = snapshot
-            raise
+        with self._daily_runs_lock:
+            snapshot = deepcopy(self.daily_runs)
+            try:
+                yield
+            except Exception:
+                self.daily_runs = snapshot
+                raise
 
     def save_strategy_runtime_release(self, release: StrategyRuntimeRelease) -> StrategyRuntimeRelease:
         if release.release_hash in self.release_hash_index:
@@ -4121,6 +4255,7 @@ class InMemorySimulationRuntimeRepository:
         plan_id = self.execution_plan_hash_index.get(plan_hash)
         return self.execution_plans[plan_id] if plan_id else None
 
+    @_locked_daily_runs
     def save_simulation_daily_run(self, run: SimulationDailyRun) -> SimulationDailyRun:
         existing = self.get_simulation_daily_run_by_key(
             strategy_id=run.strategy_id,
@@ -4148,12 +4283,14 @@ class InMemorySimulationRuntimeRepository:
         self.daily_run_key_index[(run.strategy_id, run.binding_id, run.trade_date)] = run.run_id
         return run
 
+    @_locked_daily_runs
     def get_simulation_daily_run(self, run_id: str) -> SimulationDailyRun:
         try:
             return self.daily_runs[run_id]
         except KeyError as exc:
             raise DataUnavailableError("simulation daily run does not exist", context={"run_id": run_id}) from exc
 
+    @_locked_daily_runs
     def get_simulation_daily_run_by_key(
         self,
         *,
@@ -4164,6 +4301,16 @@ class InMemorySimulationRuntimeRepository:
         run_id = self.daily_run_key_index.get((strategy_id, binding_id, trade_date))
         return self.daily_runs[run_id] if run_id else None
 
+    @_locked_daily_runs
+    def next_local_sim_economic_run(self, run: SimulationDailyRun) -> SimulationDailyRun | None:
+        rows = (r for r in self.daily_runs.values()
+                if r.strategy_id == run.strategy_id and r.broker_backend == SimulationBrokerBackend.LOCAL_SIM
+                and r.trade_date > run.trade_date
+                and (LOCAL_SIM_PROJECTION_OUTBOX_PAYLOAD_KEY in r.run_payload_json
+                     or LOCAL_SIM_ECONOMIC_GENERATION_PAYLOAD_KEY in r.run_payload_json))
+        return min(rows, key=lambda r: (r.trade_date, r.created_at, r.run_id), default=None)
+
+    @_locked_daily_runs
     def get_latest_local_sim_economic_run(self, *, strategy_id, portfolio_id, before_or_on):
         rows = [r for r in self.daily_runs.values()
                 if r.strategy_id == strategy_id and r.broker_backend == SimulationBrokerBackend.LOCAL_SIM
@@ -4171,6 +4318,7 @@ class InMemorySimulationRuntimeRepository:
                 and (r.run_payload_json["local_sim_projection_outbox_v1"].get("projection_payload") or {}).get("portfolio_id") == portfolio_id]
         return max(rows, key=lambda r: (r.trade_date, r.updated_at, r.created_at, r.run_id), default=None)
 
+    @_locked_daily_runs
     def list_simulation_daily_runs(
         self,
         *,
@@ -4201,6 +4349,7 @@ class InMemorySimulationRuntimeRepository:
         rows.sort(key=lambda item: (item.trade_date, item.updated_at, item.created_at, item.run_id), reverse=True)
         return rows[:limit]
 
+    @_locked_daily_runs
     def update_simulation_daily_run(
         self,
         run_id: str,
@@ -4210,8 +4359,16 @@ class InMemorySimulationRuntimeRepository:
         execution_plan: ExecutionPlan | None = None,
         payload_patch: dict[str, Any] | None = None,
         payload_unset: Iterable[str] | None = None,
+        expected_run: SimulationDailyRun | None = None,
+        recovery: LocalSimValuationRecovery | None = None,
     ) -> SimulationDailyRun:
         current = self.get_simulation_daily_run(run_id)
+        if recovery is not None:
+            recovery.check(current)
+        if expected_run is not None and current != expected_run:
+            from .localsim_historical_settlement import conflict
+
+            raise conflict(expected_run, "concurrent run change")
         merged_payload = {**current.run_payload_json, **(payload_patch or {})}
         merged_payload = preserve_tca_sidecar(current.run_payload_json, merged_payload)
         for key in payload_unset or ():
@@ -4230,9 +4387,12 @@ class InMemorySimulationRuntimeRepository:
                 "run_payload_json": merged_payload,
             }
         )
+        if recovery is not None:
+            updated = updated.model_copy(update={"updated_at": datetime.now(UTC)})
         self.daily_runs[run_id] = updated
-        return updated
+        return updated.model_copy(deep=True) if recovery is not None else updated
 
+    @_locked_daily_runs
     def claim_simulation_retry_attempt(
         self,
         *,
@@ -4257,13 +4417,14 @@ class InMemorySimulationRuntimeRepository:
             self.daily_runs[run_id] = current
         _simulation_retry_state(current.run_payload_json)
         return SimulationRetryAttemptDecision(
-            run=current,
+            run=current.model_copy(deep=True),
             should_execute=should_execute,
             reason=reason,
             retry_entry=deepcopy(retry_entry),
             claim_token=claim_token,
         )
 
+    @_locked_daily_runs
     def record_simulation_retry_failure(
         self,
         *,
@@ -4277,6 +4438,7 @@ class InMemorySimulationRuntimeRepository:
         base_delay_seconds: int,
         max_delay_seconds: int,
         expected_claim_token: str | None = None,
+        recovery: LocalSimValuationRecovery | None = None,
     ) -> SimulationDailyRun:
         if (
             type(base_delay_seconds) is not int
@@ -4286,6 +4448,8 @@ class InMemorySimulationRuntimeRepository:
         ):
             raise ValueError("retry delay bounds are invalid")
         current = self.get_simulation_daily_run(run_id)
+        if recovery is not None:
+            recovery.check(current)
         next_payload, _ = _record_retry_failure_payload(
             payload=current.run_payload_json,
             retry_key=retry_key,
@@ -4299,19 +4463,23 @@ class InMemorySimulationRuntimeRepository:
             expected_claim_token=expected_claim_token,
         )
         updated = current.model_copy(update={"run_payload_json": next_payload, "updated_at": datetime.now(UTC)})
-        self.daily_runs[run_id] = updated
         _simulation_retry_state(updated.run_payload_json)
-        return updated
+        self.daily_runs[run_id] = updated
+        return updated.model_copy(deep=True)
 
+    @_locked_daily_runs
     def clear_simulation_retry_control(
         self,
         *,
         run_id: str,
         retry_key: str,
         expected_claim_token: str | None = None,
+        recovery: LocalSimValuationRecovery | None = None,
     ) -> SimulationDailyRun:
         retry_key = _retry_required_text(retry_key, field="retry_key")
         current = self.get_simulation_daily_run(run_id)
+        if recovery is not None:
+            recovery.check(current)
         control, claims_control = _simulation_retry_state(current.run_payload_json)
         entries = dict(control["entries"]) if control is not None else {}
         claims = dict(claims_control["claims"]) if claims_control is not None else {}
@@ -4338,14 +4506,15 @@ class InMemorySimulationRuntimeRepository:
                 },
             )
         if retry_key not in entries and retry_key not in claims:
-            return current
+            return current.model_copy(deep=True)
         entries.pop(retry_key, None)
         claims.pop(retry_key, None)
         next_payload = _retry_control_payload_with_entries(current.run_payload_json, entries)
         next_payload = _retry_claims_payload_with_claims(next_payload, claims)
         updated = current.model_copy(update={"run_payload_json": next_payload, "updated_at": datetime.now(UTC)})
+        _simulation_retry_state(updated.run_payload_json)
         self.daily_runs[run_id] = updated
-        return updated
+        return updated.model_copy(deep=True)
 
     def list_local_sim_execution_states(
         self, run_id: str, *, authoritative: bool = False
@@ -4366,6 +4535,7 @@ class InMemorySimulationRuntimeRepository:
         states.sort(key=lambda item: (item.intent_id, item.algo_instance_id, item.state_id))
         return states
 
+    @_locked_daily_runs
     def commit_local_sim_execution_states(
         self,
         *,
@@ -4398,6 +4568,7 @@ class InMemorySimulationRuntimeRepository:
                 )
         return [readback[state.state_id] for state in incoming]
 
+    @_locked_daily_runs
     def stage_local_sim_economic_commit(
         self,
         *,
@@ -4452,6 +4623,7 @@ class InMemorySimulationRuntimeRepository:
         )
         return run
 
+    @_locked_daily_runs
     def stage_local_sim_projection_commit(
         self,
         *,
@@ -4463,8 +4635,11 @@ class InMemorySimulationRuntimeRepository:
         projection_result: dict[str, Any],
         payload_patch: dict[str, Any],
         payload_unset: Iterable[str] = (),
+        recovery: LocalSimValuationRecovery | None = None,
     ) -> LocalSimProjectionReceiptV1:
         current = self.get_simulation_daily_run(run_id)
+        if recovery is not None:
+            recovery.check(current)
         merged, receipt = _merge_local_sim_projection_success(
             run_id=run_id,
             payload=current.run_payload_json,
@@ -4482,8 +4657,11 @@ class InMemorySimulationRuntimeRepository:
         self.daily_runs[run_id] = current.model_copy(
             update={"status": final_status, "run_payload_json": merged, "updated_at": datetime.now(UTC)}
         )
+        if recovery is not None:
+            recovery.expected_run = self.daily_runs[run_id].model_copy(deep=True)
         return receipt
 
+    @_locked_daily_runs
     def mark_local_sim_projection_retryable(
         self, *, run_id: str, outbox_id: str, error: dict[str, Any]
     ) -> SimulationDailyRun:
@@ -4502,6 +4680,7 @@ class InMemorySimulationRuntimeRepository:
         self.daily_runs[run_id] = updated
         return updated
 
+    @_locked_daily_runs
     def mark_local_sim_projection_terminal(
         self, *, run_id: str, outbox_id: str, error: dict[str, Any]
     ) -> SimulationDailyRun:
@@ -4545,6 +4724,7 @@ class InMemorySimulationRuntimeRepository:
             )
         return run
 
+    @_locked_daily_runs
     def mark_local_sim_projection_readback_retryable(
         self, *, run_id: str, outbox_id: str, error: dict[str, Any]
     ) -> SimulationDailyRun:
@@ -4564,6 +4744,7 @@ class InMemorySimulationRuntimeRepository:
             },
         )
 
+    @_locked_daily_runs
     def clear_local_sim_projection_readback_failure(
         self, *, run_id: str, outbox_id: str, final_status: SimulationDailyRunStatus
     ) -> SimulationDailyRun:
@@ -4581,6 +4762,7 @@ class InMemorySimulationRuntimeRepository:
             payload_unset=("local_sim_projection_readback_failure", "submit_failure", "local_sim_retry_diagnostics"),
         )
 
+    @_locked_daily_runs
     def merge_run_tca_capture_sidecar(
         self,
         *,
