@@ -13,6 +13,7 @@ import psycopg2.extras
 
 from backend.db.pg_pool import get_conn
 from backend.services.advisory_forward.errors import AdvisoryForwardModelEvaluationError
+from backend.services.advisory_forward.rank_recovery import check_rank_history, rank_conflict
 from backend.services.advisory_forward.models import (
     AdvisoryForwardModelEvaluationV1,
     AdvisoryForwardModelObservationOutcomeV1,
@@ -231,6 +232,7 @@ def build_forward_model_evaluation(
     as_of_trade_date: date,
     existing_outcome_observation_ids: set[str] | None = None,
     existing_outcome_count: int = 0,
+    rank_history: Sequence[Mapping[str, Any]] = (),
 ) -> AdvisoryForwardEvaluationBuild:
     ordered = sorted(
         observations, key=lambda row: (row["target_trade_date"], row["observation_id"])
@@ -295,15 +297,6 @@ def build_forward_model_evaluation(
                 "forward evaluation decision is not the preceding trading day",
                 context={"selection_run_id": selection_run_id},
             )
-        if context_row.get("rank_evidence_id"):
-            recovered_ranks.append({
-                "forward_run_id": context_row["forward_run_id"],
-                "target_trade_date": context_row["target_trade_date"].isoformat(),
-                "decision_as_of_trade_date": context_row["decision_as_of_trade_date"].isoformat(),
-                "selection_run_id": selection_run_id,
-                "evidence_id": context_row["rank_evidence_id"],
-                "artifact_hash": context_row["payload_sha256"],
-            })
         run = selection_runs.get(selection_run_id)
         if run is None:
             raise _sequence_incomplete(
@@ -384,6 +377,21 @@ def build_forward_model_evaluation(
                 ],
             }
         )
+        if context_row.get("rank_evidence_id"):
+            recovered_ranks.append({
+                "forward_run_id": context_row["forward_run_id"],
+                "target_trade_date": target.isoformat(),
+                "decision_as_of_trade_date": decision.isoformat(),
+                "selection_run_id": selection_run_id,
+                "evidence_id": context_row["rank_evidence_id"],
+                "artifact_hash": context_row["payload_sha256"],
+                "score_artifact_id": context_row["score_artifact_id"],
+                "input_sha256": context_row["input_sha256"],
+                "rank_sha256": canonical_json_sha256(selection_identity[-1]["top40"]),
+            })
+    if recovered_ranks and (existing_outcome_count or existing_outcome_observation_ids) and not rank_history:
+        raise rank_conflict(first_observation_id=ordered[0]["observation_id"])
+    check_rank_history(recovered_ranks, as_of_trade_date, rank_history)
     available_market_keys = set(market.daily.index)
     missing_market_keys = sorted(required_market_keys - available_market_keys)
     if missing_market_keys:

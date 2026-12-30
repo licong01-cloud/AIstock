@@ -2,15 +2,26 @@
 
 from copy import deepcopy
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
 from backend.services.advisory_forward.evaluation import REASON_MARKET_UNAVAILABLE, REASON_SEQUENCE_INCOMPLETE
+from backend.services.advisory_forward.errors import REASON_MODEL_EVALUATION_IDENTITY_CONFLICT
 from backend.services.advisory_forward.service import AdvisoryForwardService
+from backend.services.selection_center.models import SelectionCandidate, SelectionRun
+from backend.services.selection_center.risk_policy import RiskDecision, StockRiskPolicyService
+from backend.services.selection_center.runtime_profile import normalize_selection_runtime_config
+from backend.services.simulation_signal.strategy_package_selection import StrategyPackageSelectionService
 from backend.services.strategy_package.runtime_variant import canonical_json_sha256
+from backend.services.strategy_package.selection_artifact import (
+    SelectionScoreArtifact,
+    StrategyPackageSelectionArtifactRepository,
+    build_selection_artifact_v2_provenance,
+    selection_artifact_runtime_hash_v2,
+)
 from backend.tests.advisory_model_first.test_forward_model_evaluation import (
     POLICY,
     PROGRAM_ID,
@@ -33,17 +44,75 @@ IDENTITY = dict(
 )
 
 
-def _selection(decision, target, *, displaced=False):
-    run = _selection_runs()["selection_0"]
-    run.run_id = f"selection_{target}"
-    run.trade_date = target
-    run.data_source = "DB_HISTORICAL"
-    run.package_ids = [PACKAGE]
-    run.manifest_sha256_by_package = {PACKAGE: MANIFEST}
+def _score_artifact(run, decision, candidates, *, multi=False, fault=None):
+    # Use the producer's actual input-context, source revision and v2 header hashes.
+    members = [c.symbol for c in candidates]
+    inputs = {
+        "pit_universe": members, "trading_calendar": [str(decision), str(run.trade_date)],
+        "market_history": [[c.symbol, c.score] for c in candidates],
+        "fundamental_moneyflow": [[c.symbol, c.rank] for c in candidates],
+    }
+    reads = [dict(source_role=role, dataset_id=role, row_count=len(data), partition_ref=str(decision),
+                  first_observed_at=run.created_at, content_hash=canonical_json_sha256(data))
+             for role, data in inputs.items()]
+    clock = dict(
+        requested_trade_date=str(run.trade_date), effective_trade_date=str(decision),
+        score_trade_date=str(decision), pit_mode="PREVIOUS_TRADING_DAY_CLOSE",
+        calendar_version="market.trading_calendar.v1", calendar_source="market.trading_calendar",
+        calendar_hash=canonical_json_sha256(inputs["trading_calendar"]), universe_input_hash=canonical_json_sha256(members),
+    )
+    config = deepcopy(run.runtime_config["selection_artifact_config"])
+    source_type = "live_qe_model_inference_v1"
+    if multi:
+        source_type = "live_multi_alpha_inference_v1"
+        config.update(multi_alpha_final_topk=40, multi_alpha_provider_version="multi_alpha_live_selection_provider_v3")
+        clock["per_leg_window_lineage"] = {
+            leg: dict(window_start_date=str(decision), required_window=1, window_resolution="calendar",
+                      window_lineage_hash=clock["calendar_hash"]) for leg in ("a1", "a2")
+        }
+        reads = [dict(r, leg_id=leg) for leg in clock["per_leg_window_lineage"] for r in reads]
+    reads.append(dict(source_role="reference_price", dataset_id="market.kline_daily_raw", row_count=len(members),
+                      content_hash=canonical_json_sha256(members), first_observed_at=run.created_at,
+                      partition_ref=str(decision)))
+    if fault == "missing_leg_read":
+        reads = [r for r in reads if r.get("leg_id") != "a2" or r["source_role"] != "market_history"]
+    if fault == "future_partition":
+        reads[1]["partition_ref"] = f"{decision}:{run.trade_date}"
+    if fault == "wrong_members":
+        reads[0]["content_hash"] = canonical_json_sha256(members[:-1])
+    scores = [dict(symbol=c.symbol, rank=c.rank, score=c.score) for c in candidates]
+    if fault == "different_scores":
+        scores[0]["score"] += 0.01
+    provenance = build_selection_artifact_v2_provenance(
+        result=SimpleNamespace(universe_count=len(scores), scores=scores, input_context=clock, source_read_receipts=reads),
+        requested_trade_date=run.trade_date, cutoff_date=decision, include_reference_price=True,
+        asset_closure=[{"manifest_sha256": MANIFEST}], asset_closure_status="COMPLETE", asset_reason_codes=[],
+        provider_semantics={"provider_semantics_id": "strategy_package_live_inference_v2"},
+    )
+    artifact = SelectionScoreArtifact(
+        artifact_id=f"ssa_{run.trade_date}", package_id=PACKAGE, manifest_sha256=MANIFEST,
+        trade_date=run.trade_date, data_source=run.data_source, created_at=run.created_at + timedelta(seconds=1),
+        runtime_config_hash=selection_artifact_runtime_hash_v2({"selection_artifact_config": config}),
+        scores_json=scores, score_count=len(scores), universe_count=len(scores), top_score_symbol=members[0],
+        artifact_contract_version="selection_score_artifact_v2",
+        artifact_input_context_hash=provenance.artifact_input_context_hash,
+        source_revision_set_hash=provenance.source_revision_set_hash, asset_closure_hash=provenance.asset_closure_hash,
+        metadata=dict(
+            source_type=source_type, authority_scope="authoritative_selection",
+            provider_version=config.get("multi_alpha_provider_version", "v2"),
+            candidate_outcome="CANDIDATES_PRESENT", provider_semantics_id=provenance.provider_semantics_id,
+            provider_semantics_hash=provenance.provider_semantics_hash, artifact_input_context=provenance.artifact_input_context,
+            source_read_receipts=provenance.source_read_receipts,
+        ),
+    )
+    return StrategyPackageSelectionArtifactRepository._with_digest(artifact).model_dump(mode="json")
+
+
+def _selection(decision, target, *, displaced=False, visible=None, multi=False, fault=None):
+    candidates = [SelectionCandidate(**vars(c)) for c in _selection_runs()["selection_0"].aggregate_results]
     if target in GAPS:
-        run.aggregate_results[-1].symbol = "000099.SZ"
-        if displaced:
-            run.aggregate_results[0].symbol = "000040.SZ"
+        candidates.append(SelectionCandidate(symbol="000099.SZ", rank=41, score=0.5))
+    now = datetime.combine(decision, time(9, 10), tzinfo=UTC)
     cutoff, day = decision.isoformat(), target.isoformat()
     pit = dict(
         pit_mode="PREVIOUS_TRADING_DAY_CLOSE",
@@ -55,14 +124,15 @@ def _selection(decision, target, *, displaced=False):
         score_trade_date=cutoff,
         reference_price_trade_date=cutoff,
     )
-    settings = dict(
-        runtime_profile={"selection": {"top_k": 40}},
+    settings = normalize_selection_runtime_config(dict(
+        runtime_profile={"selection": {"top_k": 40}, "risk_policy": {"enabled": True}},
         selection_artifact_config=dict(
             cutoff_date=cutoff, fixed_cutoff=True, cutoff_policy="FIXED_CUTOFF", pit_mode=pit["pit_mode"]
         ),
-    )
+    ))
     profile_hash = canonical_json_sha256(settings)
-    binding = {"config_sha256": profile_hash}
+    binding = {"config_sha256": profile_hash, "source": "generated_effective_runtime_config",
+               "profile_version_id": "generated_runtime_profile_v1"}
     config = dict(
         **settings,
         point_in_time_context=pit,
@@ -70,22 +140,31 @@ def _selection(decision, target, *, displaced=False):
         runtime_profile_binding=binding,
         advisory_date_context={"target_trade_date": day, "selection_as_of_trade_date": cutoff},
     )
-    payload = dict(
-        **settings,
-        schema_version="daily_selection_evidence_v1",
-        package_id=PACKAGE,
-        manifest_sha256=MANIFEST,
-        data_source=run.data_source,
-        source_type="live_qe_model_inference_v1",
-        runtime_profile_hash=profile_hash,
-        runtime_profile_binding=binding,
-        point_in_time_context=pit,
-        target_trade_date=day,
-        cutoff_date=cutoff,
-        selected_candidates=[vars(item).copy() for item in run.aggregate_results],
+    blocked = "000001.SZ" if displaced else "000040.SZ"
+    decisions = {
+        c.symbol: RiskDecision(
+            symbol=c.symbol, can_buy=target not in GAPS or c.symbol != blocked,
+            source_events=[dict(source_table="market.stock_universe_pit_spans",
+                                visible_trade_date=(visible or cutoff) if c.symbol == blocked else cutoff)],
+        ) for c in candidates
+    }
+    selected, excluded = StockRiskPolicyService().apply_to_candidates(
+        candidates=candidates, decisions=decisions, trade_date=target, package_id=PACKAGE, manifest_sha256=MANIFEST, top_k=40,
     )
-    digest = canonical_json_sha256(payload)
-    evidence_id = f"dse_{digest[:16]}"
+    run = SelectionRun(
+        run_id=f"selection_{target}", trade_date=target, data_source="DB_HISTORICAL", mode="single_package",
+        status="SUCCEEDED", package_ids=[PACKAGE], manifest_sha256_by_package={PACKAGE: MANIFEST},
+        package_results={PACKAGE: selected}, aggregate_results=deepcopy(selected), excluded_results={PACKAGE: excluded},
+        created_at=now, completed_at=now + timedelta(seconds=3),
+    )
+    if target not in GAPS:
+        run.runtime_config = dict(**config, top_k=40, package_runtime_configs={PACKAGE: deepcopy(config)})
+        return SelectionRun.model_validate_json(run.model_dump_json()), None
+    evidence = StrategyPackageSelectionService()._build_evidence(
+        package_id=PACKAGE, manifest_sha256=MANIFEST, trade_date=target, data_source=run.data_source,
+        runtime_config=config, selected=selected, excluded=excluded, runtime_release=None, created_by="selection_center",
+    )
+    digest, evidence_id = evidence.artifact_hash, evidence.evidence_id
     run.runtime_config = dict(
         **config,
         top_k=40,
@@ -95,14 +174,19 @@ def _selection(decision, target, *, displaced=False):
             "artifact_hash_by_package": {PACKAGE: digest},
         },
     )
+    run = SelectionRun.model_validate_json(run.model_dump_json())
     return run, dict(
+        program_version=IDENTITY["program_version"], binding_version_id=IDENTITY["binding_version_id"],
         forward_run_id=f"attempt_{day}",
         selection_run_id=run.run_id,
         decision_as_of_trade_date=decision,
         target_trade_date=target,
         evidence_id=evidence_id,
         artifact_hash=digest,
-        evidence_payload_json=deepcopy(payload),
+        evidence_payload_json=evidence.model_dump(mode="json")["evidence_payload_json"],
+        excluded_count=evidence.excluded_count, evidence_created_at=now + timedelta(seconds=2),
+        retained_config=run.runtime_config, run_created_at=run.created_at, run_completed_at=run.completed_at,
+        score_artifact=_score_artifact(run, decision, candidates, multi=multi, fault=fault),
     )
 
 
@@ -216,7 +300,7 @@ def test_aug25_refresh_recovers_both_rank_days_without_publishing_or_adding_entr
     assert len(history.calls) == 4 and repo.committed["evaluation"] is evaluation
 
 
-def test_recovered_rank_confirms_an_exit_but_cannot_replace_the_position(history):
+def _first_exit_signal(history):
     # The holding left the Top40 on 08-31. The recovered 09-01 ranking
     # supplies the second confirmation required by the frozen policy.
     prior = next(r for r in history.repo.rows if r["target_trade_date"] == date(2026, 8, 31))
@@ -224,6 +308,10 @@ def test_recovered_rank_confirms_an_exit_but_cannot_replace_the_position(history
     prediction = deepcopy(prior["prediction_payload_json"])
     prediction["candidates"][0]["symbol"] = "000099.SZ"
     prior.update(prediction_payload_json=prediction, payload_sha256=canonical_json_sha256(prediction))
+
+
+def test_recovered_rank_confirms_an_exit_but_cannot_replace_the_position(history):
+    _first_exit_signal(history)
     run, row = _selection(date(2026, 8, 31), GAPS[0], displaced=True)
     history.selections[run.run_id] = run
     history.receipts[GAPS[0]] = row
@@ -270,14 +358,9 @@ def test_aug25_no_partial_evaluation_on_missing_or_untrusted_selection(history, 
 def test_aug25_retry_deduplicates_only_identical_rank_evidence(history, conflict):
     other = deepcopy(history.receipts[GAPS[0]])
     run = deepcopy(history.selections[other["selection_run_id"]])
-    run.run_id = other["selection_run_id"] = "another_selection"
     if conflict:
-        run.aggregate_results[0].score = 2.0
-        other["evidence_payload_json"]["selected_candidates"][0]["score"] = 2.0
-        digest = canonical_json_sha256(other["evidence_payload_json"])
-        refs = run.runtime_config["daily_selection_evidence"]
-        refs["artifact_hash_by_package"][PACKAGE] = other["artifact_hash"] = digest
-        refs["evidence_ids_by_package"][PACKAGE] = other["evidence_id"] = f"dse_{digest[:16]}"
+        run, other = _selection(date(2026, 8, 31), GAPS[0], displaced=True)
+    run.run_id = other["selection_run_id"] = "another_selection"
     history.selections[run.run_id] = run
     history.receipts["duplicate"] = other
     result = history.service.run_once()["results"][0]
@@ -297,3 +380,178 @@ def test_aug25_market_gap_still_blocks_recovered_rank_day(history):
         {"trade_date": "2026-09-01", "symbol": "000099.SZ"}
     ]
     assert history.repo.committed is None
+
+
+def _assert_only_september_first_missing(history):
+    prior = history.repo.committed
+    result = history.service.run_once()["results"][0]
+    assert result["status"] == "WAITING_DATA" and result["reason_code"] == REASON_SEQUENCE_INCOMPLETE
+    assert history.repo.failure["error"]["context"]["missing_targets"] == ["2026-09-01"]
+    assert history.repo.committed is prior
+
+
+def test_late_st_exclusion_rejected_even_with_original_receipts_and_valid_dse_hash(history):
+    _first_exit_signal(history)
+    run, row = _selection(date(2026, 8, 31), GAPS[0], displaced=True, visible="2026-09-01")
+    exclusion = row["evidence_payload_json"]["excluded_candidates"][0]
+    assert exclusion["symbol"] == "000001.SZ" and exclusion["reason"] == "risk_policy_block_buy"
+    assert exclusion["context"]["source_events"][0]["visible_trade_date"] == "2026-09-01"
+    assert canonical_json_sha256(row["evidence_payload_json"]) == row["artifact_hash"]
+    history.selections[run.run_id] = run
+    history.receipts[GAPS[0]] = row
+    _assert_only_september_first_missing(history)
+
+
+@pytest.mark.parametrize("fault", [None, "missing_leg_read", "future_partition", "wrong_members", "different_scores"])
+def test_multi_alpha_rechecks_input_versions_even_when_all_artifact_hashes_are_valid(history, fault):
+    for day in GAPS:
+        run, row = _selection(history.receipts[day]["decision_as_of_trade_date"], day,
+                              multi=True, fault=fault if day == GAPS[0] else None)
+        history.selections[run.run_id] = run
+        history.receipts[day] = row
+    if fault is None:
+        assert history.service.run_once()["results"][0]["status"] == "MODEL_EVALUATION_READY"
+        assert len(history.repo.committed["outcomes"]) == 7
+    else:
+        _assert_only_september_first_missing(history)
+
+
+@pytest.mark.parametrize("fault", [
+    "missing_inputs", "late_run", "late_evidence", "revision", "universe", "feature_time",
+    "excluded_effective", "selected_risk", "eligibility_time", "unknown_visibility", "bad_event",
+])
+def test_pit_proof_or_visibility_failure_preserves_the_gap(history, fault):
+    row = history.receipts[GAPS[0]]
+    run = history.selections[row["selection_run_id"]]
+    payload = row["evidence_payload_json"]
+    source = row["score_artifact"]["metadata"]
+    if fault == "missing_inputs":
+        del row["score_artifact"]
+    elif fault == "late_run":
+        row["run_completed_at"] = run.completed_at = datetime(2026, 12, 30, 10, 5, tzinfo=UTC)
+    elif fault == "late_evidence":
+        row["evidence_created_at"] = datetime(2026, 8, 31, 16, tzinfo=UTC)
+    elif fault == "revision":
+        source["source_read_receipts"][0]["content_hash"] = "b" * 64
+    elif fault == "universe":
+        source["artifact_input_context"]["universe_input_hash"] = "a" * 64
+    elif fault == "feature_time":
+        read = next(r for r in source["source_read_receipts"] if r["source_role"] == "market_history")
+        read["first_observed_at"] = "2026-08-31T16:00:00Z"  # 09-01 Shanghai; excluded from revision hash
+    else:
+        events = run.excluded_results[PACKAGE][0].context["source_events"]
+        if fault == "excluded_effective":
+            events[0]["effective_date"] = "2026-09-01"
+        elif fault == "selected_risk":
+            run.package_results[PACKAGE][-1].component_scores["event_risk"]["source_events"][0].update(
+                risk_observed_at="2026-09-01T00:00:01+08:00",
+            )
+            run.aggregate_results[-1] = deepcopy(run.package_results[PACKAGE][-1])
+        elif fault == "eligibility_time":
+            events[0]["metadata"] = {"eligibility": {"available_at": "2026-09-01T00:00:00+08:00"}}
+        elif fault == "unknown_visibility":
+            del events[0]["visible_trade_date"]
+        elif fault == "bad_event":
+            events.append("bad")
+        payload["excluded_candidates"] = [x.model_dump(mode="json") for x in run.excluded_results[PACKAGE]]
+        payload["selected_candidates"] = [x.model_dump(mode="json") for x in run.package_results[PACKAGE]]
+        refs = run.runtime_config["daily_selection_evidence"]
+        refs["artifact_hash_by_package"][PACKAGE] = row["artifact_hash"] = canonical_json_sha256(payload)
+        refs["evidence_ids_by_package"][PACKAGE] = row["evidence_id"] = "dse_" + row["artifact_hash"][:16]
+    _assert_only_september_first_missing(history)
+
+
+@pytest.mark.parametrize(("path", "bad"), [
+    (("package_runtime_configs",), ["bad"]),
+    (("runtime_profile_binding",), ["bad"]),
+    (("package_runtime_configs", PACKAGE), "bad"),
+    (("package_runtime_configs", PACKAGE, "runtime_profile_binding"), ["bad"]),
+    (("package_runtime_configs", PACKAGE, "selection_artifact_config"), "bad"),
+    (("package_runtime_configs", PACKAGE, "qe_backtest_runtime_contract"), [1]),
+    (("daily_selection_evidence",), "bad"),
+    (("daily_selection_evidence", "artifact_hash_by_package"), ["bad"]),
+    (("daily_selection_evidence", "evidence_ids_by_package"), False),
+])
+def test_invalid_nested_config_keeps_precise_missing_day(history, path, bad):
+    row = history.receipts[GAPS[0]]
+    run = history.selections[row["selection_run_id"]]
+    parent = run.runtime_config
+    for key in path[:-1]:
+        parent = parent[key]
+    parent[path[-1]] = bad
+    history.selections[run.run_id] = SelectionRun.model_validate_json(run.model_dump_json())
+    _assert_only_september_first_missing(history)
+
+
+def test_candidate_io_failure_is_not_a_missing_day(history):
+    def read(run_id):
+        if run_id == history.receipts[GAPS[0]]["selection_run_id"]:
+            raise OSError("selection storage unavailable")
+        return history.selections[run_id]
+
+    history.service.program_service.selection_service.get_run = read
+    result = history.service.run_once()["results"][0]
+    assert result["status"] == "FAILED" and result["reason_code"] == "ADVISORY_FORWARD_MODEL_EVALUATION_FAILED"
+    assert history.repo.failure["error"]["message"] == "selection storage unavailable"
+    assert history.repo.committed is None
+
+
+@pytest.mark.parametrize("change", ["same", "duplicate", "replaced", "new_run", "lost", "unverifiable"])
+def test_watermark_advance_pins_first_adopted_gap_and_keeps_old_exit(history, change):
+    _first_exit_signal(history)
+    repo, market = history.repo, history.market
+    final_day = repo.rows.pop()
+    history.service.evaluation_market_source.load = lambda **kw: replace(
+        market, trading_calendar=market.trading_calendar[:-1],
+        daily=market.daily.loc[:'2026-10-08'], benchmark_daily=market.benchmark_daily.loc[:'2026-10-08'],
+    )
+    first = history.service.run_once()["results"][0]
+    assert first["status"] == "MODEL_EVALUATION_READY" and first["as_of_trade_date"] == "2026-10-08"
+    previous = repo.committed
+    head = previous["evaluation"]
+    saved = {o.observation_id: o for o in previous["outcomes"]}
+    assert len(saved) == 6
+    old = saved["obs_2026-08-25"]
+    old_hash = old.payload_sha256()
+    position = next(e for e in old.outcome_payload_json["episodes"] if e["instrument"] == "000001.SZ")
+    assert position["exit_trade_date"] == "2026-09-22"
+    anchors = deepcopy(head.result_payload_json["recovered_rank_contexts"])
+    assert all(len(a["rank_sha256"]) == len(a["input_sha256"]) == 64 for a in anchors)
+    if change == "unverifiable":
+        del anchors[0]["rank_sha256"]
+    repo.get_model_evaluation = lambda **kw: (
+        {"evaluation_id": head.evaluation_id} if kw["as_of_trade_date"] == head.as_of_trade_date else
+        {"rank_history": [dict(evaluation_id=head.evaluation_id, as_of_trade_date=head.as_of_trade_date,
+                               recovered_rank_contexts=anchors)]}
+    )
+    repo.model_outcome_observation_ids = lambda **kw: set(saved)
+    if change == "lost":
+        del history.receipts[GAPS[0]]
+    if change in {"replaced", "new_run", "duplicate"}:
+        run, row = _selection(date(2026, 8, 31), GAPS[0], displaced=change == "replaced")
+        run.run_id = row["selection_run_id"] = "earlier_sorted_retry"
+        history.selections[run.run_id] = run
+        if change == "duplicate":
+            history.receipts["original"] = history.receipts[GAPS[0]]
+        history.receipts[GAPS[0]] = row
+    calls = len(history.calls)
+    retry = history.service.run_once()["results"][0]
+    assert retry["status"] == "MODEL_EVALUATION_IDEMPOTENT_REPLAY" and retry["evaluation_id"] == head.evaluation_id
+    assert len(history.calls) == calls and repo.committed is previous
+    repo.rows.append(final_day)
+    history.service.evaluation_market_source.load = lambda **kw: market
+    if change == "lost":
+        _assert_only_september_first_missing(history)
+    else:
+        result = history.service.run_once()["results"][0]
+        if change in {"same", "duplicate"}:
+            assert result["status"] == "MODEL_EVALUATION_READY" and result["as_of_trade_date"] == "2026-10-09"
+            current = repo.committed["evaluation"]
+            assert current.matured_outcome_count == 7 and len(repo.committed["outcomes"]) == 1
+            assert repo.committed["outcomes"][0].observation_id not in saved
+            assert current.result_payload_json["recovered_rank_contexts"] == anchors
+            assert position in current.result_payload_json["episodes"]
+        else:
+            assert result["status"] == "FAILED" and result["reason_code"] == REASON_MODEL_EVALUATION_IDENTITY_CONFLICT
+            assert repo.committed is previous
+    assert old.payload_sha256() == old_hash

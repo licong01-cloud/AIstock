@@ -461,8 +461,9 @@ class AdvisoryForwardService:
             model_descriptor_sha256=descriptor,
             first_observation_id=str(observations[0]["observation_id"]),
             as_of_trade_date=evaluation_as_of,
+            include_rank_history=True,
         )
-        if existing is not None:
+        if existing is not None and existing.get("evaluation_id"):
             return {
                 "program_id": program_id,
                 "observation_id": pending["observation_id"],
@@ -471,6 +472,7 @@ class AdvisoryForwardService:
                 "stage": "MODEL_EVALUATION",
                 "as_of_trade_date": evaluation_as_of.isoformat(),
             }
+        history = existing["rank_history"] if existing is not None else ()
         selection_runs = {
             str(row["selection_run_id"]): self.program_service.selection_service.get_run(
                 str(row["selection_run_id"])
@@ -482,6 +484,7 @@ class AdvisoryForwardService:
             selection_runs=selection_runs,
             repository=self.repository,
             get_run=self.program_service.selection_service.get_run,
+            history=history,
         )
         symbols = sorted(
             {
@@ -510,6 +513,7 @@ class AdvisoryForwardService:
             as_of_trade_date=evaluation_as_of,
             existing_outcome_observation_ids=existing_outcome_ids,
             existing_outcome_count=len(existing_outcome_ids),
+            rank_history=history,
         )
         committed = self.repository.commit_model_evaluation(
             evaluation=built.evaluation,

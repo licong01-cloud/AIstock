@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date
 
@@ -14,6 +15,9 @@ from backend.services.advisory_forward.models import (
     AdvisoryForwardModelObservationOutcomeV1,
 )
 from backend.services.advisory_forward.repository import AdvisoryForwardPGRepository
+from backend.services.advisory_forward.rank_recovery import retained_input_sha256
+from backend.services.strategy_package.runtime_variant import canonical_json_sha256
+from backend.tests.advisory_model_first.test_forward_model_evaluation_recovery import GAPS, _selection
 
 
 class _Cursor:
@@ -31,8 +35,16 @@ class _Cursor:
         normalized = " ".join(sql.split())
         self.state.setdefault("sql", []).append(normalized)
         self.row = None
+        self.rows = self.state.get("rows", [])
         if normalized.startswith("SELECT * FROM app.advisory_forward_model_evaluation"):
             self.row = self.state.get("evaluation")
+        elif normalized.startswith("SELECT evaluation_id, as_of_trade_date,"):
+            self.state["epoch"] = params
+            self.rows = self.state.get("history", [])
+        elif "FOR SHARE OF f, s, e, a" in normalized:
+            self.row = self.state.get("source")
+        elif normalized.startswith("SELECT symbol, rank, score FROM selection.aggregate_result"):
+            self.rows = self.state["ranks"]
         elif normalized.startswith("SELECT evaluation_id, schema_version, program_id"):
             self.row = self.state.get("metrics_evaluation")
         elif normalized.startswith("INSERT INTO app.advisory_forward_model_evaluation"):
@@ -50,7 +62,7 @@ class _Cursor:
         return self.row
 
     def fetchall(self):
-        return self.state.get("rows", [])
+        return self.rows
 
 
 class _Connection:
@@ -197,6 +209,74 @@ def test_rank_gap_lookup_requires_unpublished_attempt_and_pinned_successful_sele
     assert "f.binding_version_id=%(binding)s" in sql and "f.program_version=%(version)s" in sql
     assert "e.cutoff_date=f.decision_as_of_trade_date" in sql and "s.trade_date=f.target_trade_date" in sql
     assert "f.target_trade_date>%(after)s AND f.target_trade_date<%(before)s" in sql
+    assert "JOIN strategy_pkg.selection_score_artifact" in sql and "to_jsonb(a) AS score_artifact" in sql
+    assert "a.manifest_sha256=e.manifest_sha256" in sql and "a.trade_date=e.target_trade_date" in sql
+    for field in ("s.created_at", "s.completed_at", "e.created_at", "a.created_at"):
+        assert f"({field} AT TIME ZONE 'Asia/Shanghai')::date=" in sql
+
+
+@pytest.mark.parametrize("race", [
+    "same", "lost", "changed_source", "rank_changed", "prior_replaced", "prior_missing", "prior_corrupt",
+    "prior_input_changed", "prior_rank_changed", "prior_extra", "older_conflict",
+])
+def test_commit_rechecks_frozen_overlap_and_selection_under_epoch_lock(race):
+    run, source = _selection(date(2026, 8, 31), GAPS[0])
+    ranks = [dict(symbol=c.symbol, rank=c.rank, score=c.score) for c in run.aggregate_results]
+    anchor = dict(
+        forward_run_id=source["forward_run_id"], selection_run_id=run.run_id, evidence_id=source["evidence_id"],
+        target_trade_date="2026-09-01", decision_as_of_trade_date="2026-08-31",
+        artifact_hash=source["artifact_hash"], input_sha256=retained_input_sha256(source),
+        score_artifact_id=source["score_artifact"]["artifact_id"], rank_sha256=canonical_json_sha256(ranks),
+    )
+    evaluation = replace(_evaluation(), as_of_trade_date=date(2026, 10, 9),
+                         result_payload_json={"recovered_rank_contexts": [anchor]})
+    prior = deepcopy(anchor)
+    head = dict(evaluation_id="first", as_of_trade_date=date(2026, 10, 8), recovered_rank_contexts=[prior])
+    state = {"history": [head], "source": source, "ranks": ranks}
+    repository = AdvisoryForwardPGRepository(conn_factory=lambda: _Connection(state))
+    read = repository.get_model_evaluation(
+        program_id=evaluation.program_id, model_descriptor_sha256=evaluation.model_descriptor_sha256,
+        first_observation_id=evaluation.first_observation_id, as_of_trade_date=evaluation.as_of_trade_date,
+        include_rank_history=True,
+    )
+    assert read["rank_history"] == [head]
+    assert state["epoch"] == (evaluation.program_id, evaluation.model_descriptor_sha256, evaluation.first_observation_id)
+    if race == "lost":
+        state["source"] = None
+    elif race == "changed_source":
+        source["retained_config"]["top_k"] = 39
+    elif race == "rank_changed":
+        ranks[0]["score"] = -1.0
+    elif race == "prior_replaced":
+        prior["selection_run_id"] = "other"
+    elif race == "prior_missing":
+        head["recovered_rank_contexts"] = []
+    elif race == "prior_corrupt":
+        head["recovered_rank_contexts"] = None
+    elif race == "prior_input_changed":
+        prior["input_sha256"] = "f" * 64
+    elif race == "prior_rank_changed":
+        prior["rank_sha256"] = "a" * 64
+    elif race == "prior_extra":
+        head["recovered_rank_contexts"].append(
+            dict(prior, target_trade_date="2026-09-07", decision_as_of_trade_date="2026-09-04")
+        )
+    elif race == "older_conflict":
+        state["history"].insert(0, dict(head, as_of_trade_date=date(2026, 10, 7),
+                                        recovered_rank_contexts=[dict(prior, forward_run_id="different")]))
+    params = dict(evaluation=evaluation, outcomes=[_outcome()], unresolved_observation_ids=[])
+    if race == "same":
+        repository.commit_model_evaluation(**params)
+        assert state["evaluation_insert_count"] == state["outcome_insert_count"] == 1
+        assert any("FOR SHARE OF f, s, e, a" in sql for sql in state["sql"])
+        assert any("ORDER BY rank FOR SHARE" in sql for sql in state["sql"])
+    else:
+        with pytest.raises(AdvisoryForwardModelEvaluationError) as exc:
+            repository.commit_model_evaluation(**params)
+        assert exc.value.reason_code == REASON_MODEL_EVALUATION_IDENTITY_CONFLICT
+        assert not any(sql.startswith(("INSERT", "UPDATE")) for sql in state["sql"])
+    epoch_lock = next(i for i, sql in enumerate(state["sql"]) if "pg_advisory_xact_lock" in sql)
+    assert any("recovered_rank_contexts" in sql and "FOR UPDATE" in sql for sql in state["sql"][epoch_lock + 1:])
 
 
 def test_pending_mature_query_is_bounded_by_distinct_program() -> None:

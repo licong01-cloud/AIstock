@@ -20,6 +20,7 @@ from backend.services.advisory_forward.errors import (
     AdvisoryForwardActiveEpisodeStateConflictError,
     AdvisoryForwardModelEvaluationError,
 )
+from backend.services.advisory_forward.rank_recovery import check_rank_history, rank_conflict, retained_input_sha256
 from backend.services.advisory_program import (
     ACTION_EXIT,
     PRICE_BASIS_NEXT_OPEN,
@@ -47,6 +48,105 @@ RETRYABLE_MODEL_OBSERVATION_REASON_CODES = frozenset(
 )
 LATE_PUBLICATION_REASON = "ADVISORY_FORWARD_LATE_PUBLICATION_NOT_ENTERED"
 OPEN_PASSED = "SKIPPED_TARGET_OPEN_PASSED"
+
+
+# The original run, daily evidence and raw score inputs must all have been
+# retained on D-1. A later inference with a backdated cutoff cannot qualify.
+_RANK_INPUT_SELECT = """
+    SELECT f.forward_run_id, f.decision_as_of_trade_date, f.target_trade_date,
+           f.program_version, f.binding_version_id,
+           s.run_id AS selection_run_id, s.created_at AS run_created_at,
+           s.completed_at AS run_completed_at, s.runtime_config AS retained_config,
+           e.evidence_id, e.artifact_hash, e.evidence_payload_json,
+           e.excluded_count, e.created_at AS evidence_created_at, to_jsonb(a) AS score_artifact
+    FROM app.advisory_forward_run f
+    JOIN selection.run s ON s.trade_date=f.target_trade_date
+      AND s.status='SUCCEEDED' AND s.mode='single_package' AND s.data_source='DB_HISTORICAL'
+      AND (s.created_at AT TIME ZONE 'Asia/Shanghai')::date=f.decision_as_of_trade_date
+      AND (s.completed_at AT TIME ZONE 'Asia/Shanghai')::date=f.decision_as_of_trade_date
+    JOIN selection.daily_selection_evidence e
+      ON e.evidence_id=s.runtime_config->'daily_selection_evidence'->'evidence_ids_by_package'->>e.package_id
+     AND e.artifact_hash=s.runtime_config->'daily_selection_evidence'->'artifact_hash_by_package'->>e.package_id
+     AND s.package_ids=jsonb_build_array(e.package_id)
+     AND e.target_trade_date=f.target_trade_date AND e.cutoff_date=f.decision_as_of_trade_date
+     AND (e.created_at AT TIME ZONE 'Asia/Shanghai')::date=e.cutoff_date
+     AND e.data_source=s.data_source AND e.source_type='live_qe_model_inference_v1'
+     AND e.candidate_count=40
+    JOIN strategy_pkg.selection_score_artifact a
+      ON a.package_id=e.package_id AND a.manifest_sha256=e.manifest_sha256
+     AND a.trade_date=e.target_trade_date AND a.data_source=e.data_source
+     AND a.status='SUCCEEDED' AND a.artifact_contract_version='selection_score_artifact_v2'
+     AND (a.created_at AT TIME ZONE 'Asia/Shanghai')::date=e.cutoff_date
+    WHERE f.publication_status IN ('WAITING_DATA','FAILED')
+      AND f.published_at IS NULL AND f.selection_run_id IS NULL
+      AND f.last_error_json#>>'{context,package_id}'=e.package_id
+      AND NOT EXISTS (SELECT 1 FROM app.advisory_forward_model_observation o
+                      WHERE o.forward_run_id=f.forward_run_id)
+      AND NOT EXISTS (
+          SELECT 1 FROM selection.package_result p WHERE p.run_id=s.run_id AND (
+              p.package_id<>e.package_id OR p.manifest_sha256<>e.manifest_sha256
+              OR jsonb_typeof(p.component_scores)<>'object'
+              OR (p.created_at AT TIME ZONE 'Asia/Shanghai')::date<>e.cutoff_date
+          )
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM selection.aggregate_result r WHERE r.run_id=s.run_id AND (
+              jsonb_typeof(r.explanation)<>'object'
+              OR (r.created_at AT TIME ZONE 'Asia/Shanghai')::date<>e.cutoff_date
+          )
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM selection.excluded_result x WHERE x.run_id=s.run_id AND (
+              x.package_id<>e.package_id OR x.manifest_sha256<>e.manifest_sha256
+              OR jsonb_typeof(x.context)<>'object'
+              OR (x.created_at AT TIME ZONE 'Asia/Shanghai')::date<>e.cutoff_date
+          )
+      )
+"""
+
+
+def _rank_history(cur, epoch: tuple, *, lock: bool = False) -> list[dict]:
+    cur.execute(
+        """
+        SELECT evaluation_id, as_of_trade_date,
+               COALESCE(result_payload_json->'recovered_rank_contexts', '[]'::jsonb) AS recovered_rank_contexts
+        FROM app.advisory_forward_model_evaluation
+        WHERE program_id=%s AND model_descriptor_sha256=%s AND first_observation_id=%s
+        ORDER BY as_of_trade_date
+        """ + (" FOR UPDATE" if lock else ""),
+        epoch,
+    )
+    return [dict(row) for row in cur.fetchall()]
+
+
+def _lock_rank_inputs(cur, program_id: str, recovered: list[dict]) -> None:
+    """Selection deletion does not participate in the evaluation epoch lock."""
+    for anchor in recovered:
+        cur.execute(
+            _RANK_INPUT_SELECT + """
+            AND f.program_id=%s AND f.forward_run_id=%s AND s.run_id=%s
+            AND e.evidence_id=%s AND a.artifact_id=%s FOR SHARE OF f, s, e, a
+            """,
+            (program_id, anchor["forward_run_id"], anchor["selection_run_id"],
+             anchor["evidence_id"], anchor["score_artifact_id"]),
+        )
+        row = cur.fetchone()
+        if (
+            not row or row["target_trade_date"].isoformat() != anchor["target_trade_date"]
+            or row["decision_as_of_trade_date"].isoformat() != anchor["decision_as_of_trade_date"]
+            or row["artifact_hash"] != anchor["artifact_hash"]
+            or canonical_json_sha256(row["evidence_payload_json"]) != anchor["artifact_hash"]
+            or retained_input_sha256(row) != anchor["input_sha256"]
+        ):
+            raise rank_conflict(target_trade_date=anchor["target_trade_date"])
+        cur.execute(
+            "SELECT symbol, rank, score FROM selection.aggregate_result WHERE run_id=%s ORDER BY rank FOR SHARE",
+            (anchor["selection_run_id"],),
+        )
+        ranks = [{"symbol": r["symbol"].upper(), "rank": r["rank"], "score": float(r["score"])}
+                 for r in cur.fetchall()]
+        if canonical_json_sha256(ranks) != anchor["rank_sha256"]:
+            raise rank_conflict(target_trade_date=anchor["target_trade_date"])
 
 
 def publication_timing(published_at: datetime, target_date: date) -> dict[str, Any]:
@@ -707,33 +807,11 @@ class AdvisoryForwardPGRepository:
         with self._conn_factory() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    """
-                    SELECT f.forward_run_id, f.decision_as_of_trade_date, f.target_trade_date,
-                           s.run_id AS selection_run_id, e.evidence_id, e.artifact_hash,
-                           e.evidence_payload_json
-                    FROM app.advisory_forward_run f
-                    JOIN selection.run s ON s.trade_date=f.target_trade_date
-                      AND s.status='SUCCEEDED' AND s.mode='single_package'
-                      AND s.data_source='DB_HISTORICAL'
-                      AND s.package_ids=jsonb_build_array(%(package)s::text)
-                    JOIN selection.daily_selection_evidence e
-                      ON e.evidence_id=s.runtime_config->'daily_selection_evidence'
-                                              ->'evidence_ids_by_package'->>%(package)s
-                     AND e.artifact_hash=s.runtime_config->'daily_selection_evidence'
-                                              ->'artifact_hash_by_package'->>%(package)s
-                     AND e.package_id=%(package)s AND e.manifest_sha256=%(manifest)s
-                     AND e.target_trade_date=f.target_trade_date
-                     AND e.cutoff_date=f.decision_as_of_trade_date
-                     AND e.data_source=s.data_source AND e.source_type='live_qe_model_inference_v1'
-                     AND e.candidate_count=40
-                    WHERE f.program_id=%(program)s AND f.program_version=%(version)s
+                    _RANK_INPUT_SELECT + """
+                      AND e.package_id=%(package)s AND e.manifest_sha256=%(manifest)s
+                      AND f.program_id=%(program)s AND f.program_version=%(version)s
                       AND f.binding_version_id=%(binding)s
                       AND f.target_trade_date>%(after)s AND f.target_trade_date<%(before)s
-                      AND f.publication_status IN ('WAITING_DATA','FAILED')
-                      AND f.published_at IS NULL AND f.selection_run_id IS NULL
-                      AND f.last_error_json#>>'{context,package_id}'=%(package)s
-                      AND NOT EXISTS (SELECT 1 FROM app.advisory_forward_model_observation o
-                                      WHERE o.forward_run_id=f.forward_run_id)
                     ORDER BY f.target_trade_date, s.run_id
                     """,
                     {"program": program_id, "version": program_version, "binding": binding_version_id,
@@ -767,7 +845,9 @@ class AdvisoryForwardPGRepository:
         model_descriptor_sha256: str,
         first_observation_id: str,
         as_of_trade_date: date,
+        include_rank_history: bool = False,
     ) -> dict[str, Any] | None:
+        """On an exact miss, optionally return only the epoch's rank anchors for replay."""
         with self._conn_factory() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
@@ -780,7 +860,9 @@ class AdvisoryForwardPGRepository:
                     (program_id, model_descriptor_sha256, first_observation_id, as_of_trade_date),
                 )
                 row = cur.fetchone()
-                return dict(row) if row else None
+                if row or not include_rank_history:
+                    return dict(row) if row else None
+                return {"rank_history": _rank_history(cur, (program_id, model_descriptor_sha256, first_observation_id))}
 
     def commit_model_evaluation(
         self,
@@ -826,6 +908,15 @@ class AdvisoryForwardPGRepository:
                             context={"evaluation_id": existing["evaluation_id"]},
                         )
                     return dict(existing)
+                history = _rank_history(
+                    cur, (evaluation.program_id, evaluation.model_descriptor_sha256, evaluation.first_observation_id),
+                    lock=True,
+                )
+                recovered = evaluation.result_payload_json.get("recovered_rank_contexts", [])
+                check_rank_history(recovered, evaluation.as_of_trade_date, history)
+                if recovered and evaluation.matured_outcome_count > len(outcomes) and not history:
+                    raise rank_conflict(first_observation_id=evaluation.first_observation_id)
+                _lock_rank_inputs(cur, evaluation.program_id, recovered)
                 cur.execute(
                     """
                     INSERT INTO app.advisory_forward_model_evaluation (
