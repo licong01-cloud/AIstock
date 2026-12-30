@@ -6,19 +6,31 @@ from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 
 import pandas as pd
+import psycopg2
 import pytest
 
 from backend.services.advisory_forward.evaluation import REASON_MARKET_UNAVAILABLE, REASON_SEQUENCE_INCOMPLETE
 from backend.services.advisory_forward.errors import REASON_MODEL_EVALUATION_IDENTITY_CONFLICT
+from backend.services.advisory_forward.input_readiness import _package_binding
 from backend.services.advisory_forward.service import AdvisoryForwardService
+from backend.services.data_integrity.contracts import digest as input_digest
+from backend.services.data_integrity.inputs import verify_capture
 from backend.services.selection_center.models import SelectionCandidate, SelectionRun
 from backend.services.selection_center.risk_policy import RiskDecision, StockRiskPolicyService
-from backend.services.selection_center.runtime_profile import normalize_selection_runtime_config
+from backend.services.selection_center.runtime_profile import (
+    attach_activation_runtime_profile_binding,
+    attach_default_runtime_profile_binding,
+    normalize_selection_runtime_config,
+    runtime_profile_config_sha256,
+    validate_runtime_profile_binding,
+)
+from backend.services.selection_center.tradability import TradabilityFilter
 from backend.services.simulation_signal.strategy_package_selection import StrategyPackageSelectionService
 from backend.services.strategy_package.runtime_variant import canonical_json_sha256
 from backend.services.strategy_package.selection_artifact import (
     SelectionScoreArtifact,
     StrategyPackageSelectionArtifactRepository,
+    StrategyPackageSelectionArtifactService,
     build_selection_artifact_v2_provenance,
     selection_artifact_runtime_hash_v2,
 )
@@ -44,7 +56,55 @@ IDENTITY = dict(
 )
 
 
-def _score_artifact(run, decision, candidates, *, multi=False, fault=None):
+def _daily_binding(decision):
+    day = str(decision)
+    return _package_binding(dict(
+        state="READY", consumer_ready=True, prediction_ready=True, blockers=[], consumer="ADVISORY",
+        binding_id=PACKAGE, manifest_sha256=MANIFEST, data_date=day, fact_date=day,
+        dependencies=dict(datasets=["kline_daily_raw"], window_trading_days=1),
+        partition_refs=[dict(dataset="kline_daily_raw", fact_date=day, data_revision=1, validation_id="v1")],
+        global_pit={"universe_key": "canonical", "rule_version": "v2"},
+    ), PACKAGE, decision)
+
+
+def _capture(decision, binding, fault):
+    day = str(decision)
+    ref = dict(dataset="kline_daily_raw", fact_date=day, data_revision=1)
+    capture = dict(schema_version="aistock_input_capture_v1", start=day, end=day, partition_refs=[ref],
+                   ledger_available=True, snapshot_kind="REPEATABLE_READ_READ_ONLY", model_compute_in_transaction=False)
+    if fault == "trade_only":
+        ref["trade_date"] = ref.pop("fact_date")
+    if fault == "duplicate_ref":
+        capture["partition_refs"].append(deepcopy(ref))
+    if fault == "wrong_revision_type":
+        ref["data_revision"] = True
+    if fault == "different_revision":
+        ref["data_revision"] = 2
+    if fault == "missing_ref":
+        capture["partition_refs"] = []
+    future = "2026-09-01"
+    if fault in ("end", "start"):
+        capture[fault] = future
+    elif fault in ("fact_date", "trade_date", "as_of"):
+        ref[fault] = future
+    elif fault == "clock":
+        ref["metadata"] = {"validation": {"available_at": "2026-08-31T16:00:00Z"}}
+    capture["input_revision_sha256"] = input_digest(capture)
+    capture.update(external_fallback_allowed=False, pit_identity={"universe_key": "canonical", "rule_version": "v2"})
+    if binding:
+        capture["readiness_binding_sha256"] = binding["binding_sha256"]
+    if fault == "revision_digest":
+        capture["input_revision_sha256"] = "a" * 64
+    elif fault == "wrong_digest":
+        capture["readiness_binding_sha256"] = "0" * 64
+    elif fault == "pit":
+        capture["pit_identity"]["universe_key"] = "another"
+    elif binding and not fault:
+        verify_capture(binding, capture)
+    return capture
+
+
+def _score_artifact(run, decision, candidates, *, multi=False, fault=None, raw_scores=None):
     # Use the producer's actual input-context, source revision and v2 header hashes.
     members = [c.symbol for c in candidates]
     inputs = {
@@ -62,6 +122,10 @@ def _score_artifact(run, decision, candidates, *, multi=False, fault=None):
         calendar_hash=canonical_json_sha256(inputs["trading_calendar"]), universe_input_hash=canonical_json_sha256(members),
     )
     config = deepcopy(run.runtime_config["selection_artifact_config"])
+    binding = config.get("input_readiness_by_package", {}).get(PACKAGE)
+    if binding or fault in ("end", "start", "fact_date", "trade_date", "as_of", "clock", "trade_only"):
+        clock["input_capture"] = _capture(decision, binding, fault)
+    components = {}
     source_type = "live_qe_model_inference_v1"
     if multi:
         source_type = "live_multi_alpha_inference_v1"
@@ -71,6 +135,15 @@ def _score_artifact(run, decision, candidates, *, multi=False, fault=None):
                       window_lineage_hash=clock["calendar_hash"]) for leg in ("a1", "a2")
         }
         reads = [dict(r, leg_id=leg) for leg in clock["per_leg_window_lineage"] for r in reads]
+        if fault in ("leg_capture", "leg_changed", "leg_missing"):
+            capture = clock.pop("input_capture")
+            legs = {leg: {"input_context": dict(**clock, **window, input_capture=deepcopy(capture))}
+                    for leg, window in clock["per_leg_window_lineage"].items()}
+            if fault == "leg_changed":
+                legs["a2"]["input_context"]["input_capture"] = _capture(decision, binding, "different_revision")
+            if fault == "leg_missing":
+                del legs["a2"]["input_context"]["input_capture"]
+            components = {"component_artifacts": legs}
     reads.append(dict(source_role="reference_price", dataset_id="market.kline_daily_raw", row_count=len(members),
                       content_hash=canonical_json_sha256(members), first_observed_at=run.created_at,
                       partition_ref=str(decision)))
@@ -80,9 +153,19 @@ def _score_artifact(run, decision, candidates, *, multi=False, fault=None):
         reads[1]["partition_ref"] = f"{decision}:{run.trade_date}"
     if fault == "wrong_members":
         reads[0]["content_hash"] = canonical_json_sha256(members[:-1])
-    scores = [dict(symbol=c.symbol, rank=c.rank, score=c.score) for c in candidates]
+    scores = raw_scores or [dict(symbol=c.symbol, rank=c.rank, score=c.score) for c in candidates]
     if fault == "different_scores":
         scores[0]["score"] += 0.01
+    if multi:
+        leg_ids = list(clock["per_leg_window_lineage"])
+        combined = canonical_json_sha256(scores[:-1] if fault == "wrong_combined" else scores)
+        combined_proof = dict(
+            combined_score_artifact_sha256=combined, weights=dict.fromkeys(leg_ids, 0.5),
+            component_score_artifact_sha256={leg: canonical_json_sha256([leg, scores]) for leg in leg_ids},
+        )
+        parity = dict(parent_package_id=PACKAGE, parent_manifest_sha256=MANIFEST, leg_ids=leg_ids, **combined_proof)
+        components.update(multi_alpha_parent_parity=parity, multi_alpha_parent_parity_hash=canonical_json_sha256(parity),
+                          **combined_proof)
     provenance = build_selection_artifact_v2_provenance(
         result=SimpleNamespace(universe_count=len(scores), scores=scores, input_context=clock, source_read_receipts=reads),
         requested_trade_date=run.trade_date, cutoff_date=decision, include_reference_price=True,
@@ -102,16 +185,18 @@ def _score_artifact(run, decision, candidates, *, multi=False, fault=None):
             provider_version=config.get("multi_alpha_provider_version", "v2"),
             candidate_outcome="CANDIDATES_PRESENT", provider_semantics_id=provenance.provider_semantics_id,
             provider_semantics_hash=provenance.provider_semantics_hash, artifact_input_context=provenance.artifact_input_context,
-            source_read_receipts=provenance.source_read_receipts,
+            source_read_receipts=provenance.source_read_receipts, **components,
         ),
     )
     return StrategyPackageSelectionArtifactRepository._with_digest(artifact).model_dump(mode="json")
 
 
-def _selection(decision, target, *, displaced=False, visible=None, multi=False, fault=None):
+def _selection(decision, target, *, displaced=False, visible=None, multi=False, fault=None,
+               daily=False, activation=False, risk=True):
     candidates = [SelectionCandidate(**vars(c)) for c in _selection_runs()["selection_0"].aggregate_results]
     if target in GAPS:
-        candidates.append(SelectionCandidate(symbol="000099.SZ", rank=41, score=0.5))
+        tail_score = candidates[-1].score if fault == "tied" else 0.5
+        candidates.append(SelectionCandidate(symbol="000099.SZ", rank=41, score=tail_score))
     now = datetime.combine(decision, time(9, 10), tzinfo=UTC)
     cutoff, day = decision.isoformat(), target.isoformat()
     pit = dict(
@@ -125,19 +210,27 @@ def _selection(decision, target, *, displaced=False, visible=None, multi=False, 
         reference_price_trade_date=cutoff,
     )
     settings = normalize_selection_runtime_config(dict(
-        runtime_profile={"selection": {"top_k": 40}, "risk_policy": {"enabled": True}},
+        runtime_profile={"selection": {"top_k": 40}, "risk_policy": {"enabled": risk},
+                         "tradability": {"exclude_suspended": risk}},
         selection_artifact_config=dict(
             cutoff_date=cutoff, fixed_cutoff=True, cutoff_policy="FIXED_CUTOFF", pit_mode=pit["pit_mode"]
         ),
     ))
-    profile_hash = canonical_json_sha256(settings)
-    binding = {"config_sha256": profile_hash, "source": "generated_effective_runtime_config",
-               "profile_version_id": "generated_runtime_profile_v1"}
+    if daily:
+        binding_day = date(2026, 8, 28) if fault == "stale" else decision
+        settings["selection_artifact_config"]["input_readiness_by_package"] = {PACKAGE: _daily_binding(binding_day)}
+    if activation:
+        snapshot = dict(profile_version_id="profile1", activation_id="active1",
+                        config_sha256=runtime_profile_config_sha256(settings))
+        settings["runtime_profile_activation"] = snapshot
+        settings = attach_activation_runtime_profile_binding(settings, activation=snapshot)
+    else:
+        settings = attach_default_runtime_profile_binding(settings)
+    validate_runtime_profile_binding(settings)
     config = dict(
         **settings,
         point_in_time_context=pit,
         st_pit_authoritative=True,
-        runtime_profile_binding=binding,
         advisory_date_context={"target_trade_date": day, "selection_as_of_trade_date": cutoff},
     )
     blocked = "000001.SZ" if displaced else "000040.SZ"
@@ -148,9 +241,43 @@ def _selection(decision, target, *, displaced=False, visible=None, multi=False, 
                                 visible_trade_date=(visible or cutoff) if c.symbol == blocked else cutoff)],
         ) for c in candidates
     }
+    raw_scores = None
+    pool = candidates
+    if not risk:
+        producer = StrategyPackageSelectionArtifactService()
+        producer._load_reference_prices = lambda symbols, _: dict.fromkeys(symbols, 10.0)
+        raw_scores = producer._scores_from_live_result(
+            [dict(symbol=c.symbol, rank=c.rank, score=c.score) for c in candidates],
+            package_id=PACKAGE, manifest_sha256=MANIFEST, trade_date=decision, topk=40,
+            include_reference_price=True, universe_count=len(candidates),
+        )
+        pool = [SelectionCandidate(**item) for item in raw_scores]
+        decisions = {}
+    elif fault == "uninspected_tail":
+        decisions[blocked].can_buy = True
+    if fault == "drop":
+        pool = pool[1:]
+    params = dict(trade_date=target, package_id=PACKAGE, manifest_sha256=MANIFEST, top_k=40)
     selected, excluded = StockRiskPolicyService().apply_to_candidates(
-        candidates=candidates, decisions=decisions, trade_date=target, package_id=PACKAGE, manifest_sha256=MANIFEST, top_k=40,
+        candidates=pool, decisions=decisions, **params,
     )
+    if not risk or fault == "uninspected_tail":
+        selected = list(TradabilityFilter().select_top_k_with_receipt(candidates=selected, **params).candidates)
+    if fault == "erase":
+        excluded = []
+    elif fault == "overlap":
+        excluded[0].symbol = selected[0].symbol
+    elif fault == "extra_overlap":
+        excluded.append(excluded[0].model_copy(update={"symbol": selected[0].symbol}))
+    elif fault == "duplicate":
+        excluded.append(deepcopy(excluded[0]))
+    elif fault == "unknown_reason":
+        excluded[0].reason = "made_up"
+    elif fault == "wrong_rank":
+        excluded[0].rank += 1
+    elif fault == "unverified_adjustment":
+        selected[0].component_scores["event_risk"]["score_delta"] = 1.0
+        selected[0].score += 1.0
     run = SelectionRun(
         run_id=f"selection_{target}", trade_date=target, data_source="DB_HISTORICAL", mode="single_package",
         status="SUCCEEDED", package_ids=[PACKAGE], manifest_sha256_by_package={PACKAGE: MANIFEST},
@@ -186,7 +313,7 @@ def _selection(decision, target, *, displaced=False, visible=None, multi=False, 
         evidence_payload_json=evidence.model_dump(mode="json")["evidence_payload_json"],
         excluded_count=evidence.excluded_count, evidence_created_at=now + timedelta(seconds=2),
         retained_config=run.runtime_config, run_created_at=run.created_at, run_completed_at=run.completed_at,
-        score_artifact=_score_artifact(run, decision, candidates, multi=multi, fault=fault),
+        score_artifact=_score_artifact(run, decision, candidates, multi=multi, fault=fault, raw_scores=raw_scores),
     )
 
 
@@ -390,6 +517,113 @@ def _assert_only_september_first_missing(history):
     assert history.repo.committed is prior
 
 
+def _replace_gap_inputs(history, *, fault=None, **options):
+    for day in GAPS:
+        decision = history.receipts[day]["decision_as_of_trade_date"]
+        prior = next(row for row in history.repo.rows if row["target_trade_date"] == decision)
+        published, _ = _selection(prior["decision_as_of_trade_date"], decision, **options)
+        history.selections[published.run_id] = published
+        run, row = _selection(decision, day, fault=fault if day == GAPS[0] else None, **options)
+        history.selections[run.run_id] = run
+        history.receipts[day] = row
+    return history.selections[history.receipts[GAPS[0]]["selection_run_id"]]
+
+
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize("risk", [False, True])
+@pytest.mark.parametrize("activation", [False, True])
+def test_daily_inputs_bound_at_both_levels_recover_only_ranks(history, multi, risk, activation):
+    _replace_gap_inputs(history, multi=multi, risk=risk, daily=True, activation=activation)
+    _first_exit_signal(history)
+    for day, row in history.receipts.items():
+        parent = row["retained_config"]
+        for config in (parent, parent["package_runtime_configs"][PACKAGE]):
+            validate_runtime_profile_binding(config)
+            binding = config["selection_artifact_config"]["input_readiness_by_package"][PACKAGE]
+            assert binding["data_date"] == str(row["decision_as_of_trade_date"])
+            verify_capture(binding, row["score_artifact"]["metadata"]["artifact_input_context"]["input_capture"])
+        if not risk:
+            assert row["excluded_count"] == 0 and row["score_artifact"]["score_count"] == 41
+    assert history.service.run_once()["results"][0]["status"] == "MODEL_EVALUATION_READY"
+    saved = history.repo.committed
+    payload = saved["evaluation"].result_payload_json
+    assert saved["evaluation"].observation_count == len(history.repo.rows) == 26
+    assert len(saved["outcomes"]) == 7 and len(payload["daily"]) == 28
+    assert [r["entered_count"] for r in payload["daily"] if date.fromisoformat(r["target_trade_date"]) in GAPS] == [0, 0]
+    assert next(r for r in payload["episodes"] if r["instrument"] == "000001.SZ")["exit_trade_date"] == "2026-09-22"
+
+
+@pytest.mark.parametrize(("fault", "risk"), [
+    ("erase", True), ("overlap", True), ("extra_overlap", True), ("duplicate", True), ("wrong_rank", True),
+    ("unknown_reason", True), ("drop", False), ("drop", True), ("tied", False), ("unverified_adjustment", False),
+])
+@pytest.mark.parametrize("multi", [False, True])
+def test_unproven_top40_displacement_cannot_confirm_exit(history, fault, risk, multi):
+    _replace_gap_inputs(history, fault=fault, risk=risk, multi=multi, displaced=True)
+    _first_exit_signal(history)
+    row = history.receipts[GAPS[0]]
+    assert canonical_json_sha256(row["evidence_payload_json"]) == row["artifact_hash"]
+    assert len(row["evidence_payload_json"]["selected_candidates"]) == 40
+    _assert_only_september_first_missing(history)
+
+
+def test_risk_enabled_does_not_require_exclusions_below_the_cut(history):
+    run = _replace_gap_inputs(history, fault="uninspected_tail")
+    assert not run.excluded_results[PACKAGE]
+    assert history.receipts[GAPS[0]]["score_artifact"]["score_count"] == 41
+    assert history.service.run_once()["results"][0]["status"] == "MODEL_EVALUATION_READY"
+
+
+@pytest.mark.parametrize("fault", ["end", "start", "fact_date", "trade_date", "as_of", "clock"])
+def test_legacy_capture_cannot_hide_future_partitions(history, fault):
+    _replace_gap_inputs(history, fault=fault)
+    _assert_only_september_first_missing(history)
+
+
+@pytest.mark.parametrize("fault", [
+    "stale", "missing_ref", "duplicate_ref", "different_revision", "wrong_revision_type",
+    "revision_digest", "wrong_digest", "pit", "leg_changed", "leg_missing",
+])
+def test_capture_must_match_dated_input_identity(history, fault):
+    _replace_gap_inputs(history, daily=True, multi=fault.startswith("leg_"), fault=fault)
+    _assert_only_september_first_missing(history)
+
+
+@pytest.mark.parametrize(("daily", "fault"), [(False, "trade_only"), (True, "trade_only"), (True, "leg_capture")])
+def test_producer_partition_dates_and_per_leg_captures_are_supported(history, daily, fault):
+    _replace_gap_inputs(history, daily=daily, multi=fault == "leg_capture", fault=fault)
+    assert history.service.run_once()["results"][0]["status"] == "MODEL_EVALUATION_READY"
+    assert len(history.repo.committed["outcomes"]) == 7
+
+
+def test_mutation_after_recovery_is_rejected_before_replay(history):
+    def load(**kwargs):
+        history.selections[history.receipts[GAPS[0]]["selection_run_id"]].aggregate_results[0].score += 1
+        return history.market
+
+    history.service.evaluation_market_source.load = load
+    _assert_only_september_first_missing(history)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("runtime_profile_activation", ["bad"]), ("runtime_profile_activation", "bad"),
+    ("runtime_profile_activation.config_sha256", ["bad"]), ("runtime_profile_activation.profile_version_id", "other"),
+    ("runtime_profile_binding.config_sha256", ["bad"]), ("hmm", ["bad"]), ("risk_policy", "bad"),
+    ("tradability", []), ("selection", "bad"), ("daily_strategy_params", []),
+    ("metadata", "bad"), ("model", []), ("risk_policy.score_overlay", ["bad"]),
+])
+@pytest.mark.parametrize("child", [False, True])
+def test_persisted_config_shapes_are_validated_before_normalization(history, child, field, value):
+    run = _replace_gap_inputs(history, activation=field.startswith("runtime_profile_activation"))
+    config = run.runtime_config["package_runtime_configs"][PACKAGE] if child else run.runtime_config
+    path = field.split(".")
+    for key in path[:-1]:
+        config = config.setdefault(key, {})
+    config[path[-1]] = value
+    history.selections[run.run_id] = SelectionRun.model_validate_json(run.model_dump_json())
+    _assert_only_september_first_missing(history)
+
+
 def test_late_st_exclusion_rejected_even_with_original_receipts_and_valid_dse_hash(history):
     _first_exit_signal(history)
     run, row = _selection(date(2026, 8, 31), GAPS[0], displaced=True, visible="2026-09-01")
@@ -402,7 +636,9 @@ def test_late_st_exclusion_rejected_even_with_original_receipts_and_valid_dse_ha
     _assert_only_september_first_missing(history)
 
 
-@pytest.mark.parametrize("fault", [None, "missing_leg_read", "future_partition", "wrong_members", "different_scores"])
+@pytest.mark.parametrize("fault", [
+    None, "missing_leg_read", "future_partition", "wrong_members", "different_scores", "wrong_combined",
+])
 def test_multi_alpha_rechecks_input_versions_even_when_all_artifact_hashes_are_valid(history, fault):
     for day in GAPS:
         run, row = _selection(history.receipts[day]["decision_as_of_trade_date"], day,
@@ -483,10 +719,11 @@ def test_invalid_nested_config_keeps_precise_missing_day(history, path, bad):
     _assert_only_september_first_missing(history)
 
 
-def test_candidate_io_failure_is_not_a_missing_day(history):
+@pytest.mark.parametrize("error", [OSError, psycopg2.OperationalError])
+def test_candidate_io_failure_is_not_a_missing_day(history, error):
     def read(run_id):
         if run_id == history.receipts[GAPS[0]]["selection_run_id"]:
-            raise OSError("selection storage unavailable")
+            raise error("selection storage unavailable")
         return history.selections[run_id]
 
     history.service.program_service.selection_service.get_run = read

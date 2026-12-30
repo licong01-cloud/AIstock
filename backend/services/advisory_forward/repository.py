@@ -20,7 +20,13 @@ from backend.services.advisory_forward.errors import (
     AdvisoryForwardActiveEpisodeStateConflictError,
     AdvisoryForwardModelEvaluationError,
 )
-from backend.services.advisory_forward.rank_recovery import check_rank_history, rank_conflict, retained_input_sha256
+from backend.services.advisory_forward.rank_recovery import (
+    REASON_SEQUENCE_INCOMPLETE,
+    check_rank_history,
+    locked_selection_matches,
+    rank_conflict,
+    retained_input_sha256,
+)
 from backend.services.advisory_program import (
     ACTION_EXIT,
     PRICE_BASIS_NEXT_OPEN,
@@ -57,6 +63,7 @@ _RANK_INPUT_SELECT = """
            f.program_version, f.binding_version_id,
            s.run_id AS selection_run_id, s.created_at AS run_created_at,
            s.completed_at AS run_completed_at, s.runtime_config AS retained_config,
+           s.mode, s.status, s.data_source, s.package_ids, e.package_id, e.manifest_sha256,
            e.evidence_id, e.artifact_hash, e.evidence_payload_json,
            e.excluded_count, e.created_at AS evidence_created_at, to_jsonb(a) AS score_artifact
     FROM app.advisory_forward_run f
@@ -121,6 +128,7 @@ def _rank_history(cur, epoch: tuple, *, lock: bool = False) -> list[dict]:
 
 def _lock_rank_inputs(cur, program_id: str, recovered: list[dict]) -> None:
     """Selection deletion does not participate in the evaluation epoch lock."""
+    missing = []
     for anchor in recovered:
         cur.execute(
             _RANK_INPUT_SELECT + """
@@ -140,13 +148,34 @@ def _lock_rank_inputs(cur, program_id: str, recovered: list[dict]) -> None:
         ):
             raise rank_conflict(target_trade_date=anchor["target_trade_date"])
         cur.execute(
-            "SELECT symbol, rank, score FROM selection.aggregate_result WHERE run_id=%s ORDER BY rank FOR SHARE",
+            """SELECT symbol, rank, score, explanation AS component_scores
+               FROM selection.aggregate_result WHERE run_id=%s ORDER BY rank FOR SHARE""",
             (anchor["selection_run_id"],),
         )
+        aggregate = cur.fetchall()
         ranks = [{"symbol": r["symbol"].upper(), "rank": r["rank"], "score": float(r["score"])}
-                 for r in cur.fetchall()]
+                 for r in aggregate]
         if canonical_json_sha256(ranks) != anchor["rank_sha256"]:
             raise rank_conflict(target_trade_date=anchor["target_trade_date"])
+        cur.execute(
+            """SELECT package_id, manifest_sha256, symbol, rank, score, component_scores
+               FROM selection.package_result WHERE run_id=%s ORDER BY rank FOR SHARE""",
+            (anchor["selection_run_id"],),
+        )
+        packages = cur.fetchall()
+        cur.execute(
+            """SELECT package_id, manifest_sha256, symbol, raw_rank, score, reason, source, context
+               FROM selection.excluded_result WHERE run_id=%s ORDER BY raw_rank FOR SHARE""",
+            (anchor["selection_run_id"],),
+        )
+        if not locked_selection_matches(row, packages, aggregate, cur.fetchall()):
+            missing.append(anchor["target_trade_date"])
+    if missing:
+        raise AdvisoryForwardModelEvaluationError(
+            "retained Selection inputs no longer prove the recovered Top40",
+            reason_code=REASON_SEQUENCE_INCOMPLETE,
+            context={"missing_targets": sorted(missing)},
+        )
 
 
 def publication_timing(published_at: datetime, target_date: date) -> dict[str, Any]:

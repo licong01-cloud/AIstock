@@ -15,9 +15,11 @@ from backend.services.advisory_forward.models import (
     AdvisoryForwardModelObservationOutcomeV1,
 )
 from backend.services.advisory_forward.repository import AdvisoryForwardPGRepository
-from backend.services.advisory_forward.rank_recovery import retained_input_sha256
+from backend.services.advisory_forward.rank_recovery import REASON_SEQUENCE_INCOMPLETE, retained_input_sha256
 from backend.services.strategy_package.runtime_variant import canonical_json_sha256
-from backend.tests.advisory_model_first.test_forward_model_evaluation_recovery import GAPS, _selection
+from backend.tests.advisory_model_first.test_forward_model_evaluation_recovery import (
+    GAPS, MANIFEST, PACKAGE, _replace_gap_inputs, _selection, history as history,
+)
 
 
 class _Cursor:
@@ -42,9 +44,14 @@ class _Cursor:
             self.state["epoch"] = params
             self.rows = self.state.get("history", [])
         elif "FOR SHARE OF f, s, e, a" in normalized:
-            self.row = self.state.get("source")
-        elif normalized.startswith("SELECT symbol, rank, score FROM selection.aggregate_result"):
-            self.rows = self.state["ranks"]
+            self.locked = self.state["sources"][params[2]] if "sources" in self.state else self.state
+            self.row = self.locked.get("source")
+        elif normalized.startswith("SELECT symbol, rank, score, explanation AS component_scores"):
+            self.rows = self.locked["ranks"]
+        elif normalized.startswith("SELECT package_id, manifest_sha256, symbol, rank, score"):
+            self.rows = self.locked["packages"]
+        elif normalized.startswith("SELECT package_id, manifest_sha256, symbol, raw_rank, score"):
+            self.rows = self.locked["excluded"]
         elif normalized.startswith("SELECT evaluation_id, schema_version, program_id"):
             self.row = self.state.get("metrics_evaluation")
         elif normalized.startswith("INSERT INTO app.advisory_forward_model_evaluation"):
@@ -215,24 +222,91 @@ def test_rank_gap_lookup_requires_unpublished_attempt_and_pinned_successful_sele
         assert f"({field} AT TIME ZONE 'Asia/Shanghai')::date=" in sql
 
 
+def _locked_inputs(run, source):
+    identity = dict(package_id=PACKAGE, manifest_sha256=MANIFEST)
+    source.update(identity, mode=run.mode.value, status=run.status.value, package_ids=run.package_ids,
+                  data_source=run.data_source)
+    ranks = [dict(symbol=c.symbol, rank=c.rank, score=c.score) for c in run.aggregate_results]
+    anchor = dict(
+        forward_run_id=source["forward_run_id"], selection_run_id=run.run_id, evidence_id=source["evidence_id"],
+        target_trade_date=str(run.trade_date), decision_as_of_trade_date=str(source["decision_as_of_trade_date"]),
+        artifact_hash=source["artifact_hash"], input_sha256=retained_input_sha256(source),
+        score_artifact_id=source["score_artifact"]["artifact_id"], rank_sha256=canonical_json_sha256(ranks),
+    )
+    evaluation = replace(_evaluation(), as_of_trade_date=date(2026, 10, 9),
+                         result_payload_json={"recovered_rank_contexts": [anchor]})
+    state = dict(
+        source=source,
+        ranks=[dict(r, component_scores=deepcopy(c.component_scores))
+               for r, c in zip(ranks, run.aggregate_results, strict=True)],
+        packages=[dict(identity, rank=c.rank, symbol=c.symbol, score=c.score, component_scores=deepcopy(c.component_scores))
+                  for c in run.package_results[PACKAGE]],
+        excluded=[dict(identity, raw_rank=c.rank, symbol=c.symbol, score=c.score, context=deepcopy(c.context),
+                       reason=c.reason, source=c.source) for c in run.excluded_results.get(PACKAGE, [])],
+    )
+    return state, anchor, evaluation
+
+
+@pytest.mark.parametrize("missing", [(), GAPS[:1], GAPS[1:], GAPS])
+def test_service_commit_validates_both_locked_days_before_inserting(history, missing):
+    _replace_gap_inputs(history, daily=True, activation=True, multi=True, displaced=True)
+    state = {"sources": {}}
+    for day, source in history.receipts.items():
+        run = history.selections[source["selection_run_id"]]
+        locked, _, _ = _locked_inputs(run, deepcopy(source))
+        if day in missing:
+            locked["excluded"].clear()  # disappeared after discovery, source and aggregate hashes unchanged
+        state["sources"][run.run_id] = locked
+    repository = AdvisoryForwardPGRepository(conn_factory=lambda: _Connection(state))
+    history.repo.commit_model_evaluation = repository.commit_model_evaluation
+    result = history.service.run_once()["results"][0]
+    if missing:
+        assert result["status"] == "WAITING_DATA" and result["reason_code"] == REASON_SEQUENCE_INCOMPLETE
+        assert history.repo.failure["error"]["context"]["missing_targets"] == list(map(str, missing))
+        assert not any(sql.startswith(("INSERT", "UPDATE")) for sql in state["sql"])
+    else:
+        assert result["status"] == "MODEL_EVALUATION_READY"
+        assert state["evaluation_insert_count"] == 1 and state["outcome_insert_count"] == 7
+
+
+@pytest.mark.parametrize("fault", [
+    "erase", "overlap", "drop", "lost_exclusion", "other_exclusion", "package_drift", "aggregate_drift",
+    "stale", "different_revision", "end", "bad_config",
+])
+def test_commit_rejects_unproven_top40_before_any_write_even_with_matching_hashes(fault):
+    run, source = _selection(date(2026, 8, 31), GAPS[0], displaced=True, fault=fault, risk=fault != "drop",
+                             daily=fault in ("stale", "different_revision"))
+    if fault == "bad_config":
+        run.runtime_config["package_runtime_configs"][PACKAGE]["hmm"] = ["bad"]
+    state, _, evaluation = _locked_inputs(run, source)
+    if fault == "lost_exclusion":
+        state["excluded"].clear()
+    elif fault == "other_exclusion":
+        state["excluded"][0]["symbol"] = state["ranks"][0]["symbol"]
+    elif fault == "package_drift":
+        state["packages"][0]["score"] = -1.0
+    elif fault == "aggregate_drift":
+        state["ranks"][0]["component_scores"]["event_risk"]["can_buy"] = False
+    repository = AdvisoryForwardPGRepository(conn_factory=lambda: _Connection(state))
+    with pytest.raises(AdvisoryForwardModelEvaluationError) as exc:
+        repository.commit_model_evaluation(evaluation=evaluation, outcomes=[_outcome()], unresolved_observation_ids=[])
+    assert exc.value.reason_code == REASON_SEQUENCE_INCOMPLETE
+    assert exc.value.context["missing_targets"] == ["2026-09-01"]
+    assert not any(sql.startswith(("INSERT", "UPDATE")) for sql in state["sql"])
+    for table in ("package_result", "aggregate_result", "excluded_result"):
+        assert any(f"FROM selection.{table}" in sql and sql.endswith("FOR SHARE") for sql in state["sql"])
+
+
 @pytest.mark.parametrize("race", [
     "same", "lost", "changed_source", "rank_changed", "prior_replaced", "prior_missing", "prior_corrupt",
     "prior_input_changed", "prior_rank_changed", "prior_extra", "older_conflict",
 ])
 def test_commit_rechecks_frozen_overlap_and_selection_under_epoch_lock(race):
     run, source = _selection(date(2026, 8, 31), GAPS[0])
-    ranks = [dict(symbol=c.symbol, rank=c.rank, score=c.score) for c in run.aggregate_results]
-    anchor = dict(
-        forward_run_id=source["forward_run_id"], selection_run_id=run.run_id, evidence_id=source["evidence_id"],
-        target_trade_date="2026-09-01", decision_as_of_trade_date="2026-08-31",
-        artifact_hash=source["artifact_hash"], input_sha256=retained_input_sha256(source),
-        score_artifact_id=source["score_artifact"]["artifact_id"], rank_sha256=canonical_json_sha256(ranks),
-    )
-    evaluation = replace(_evaluation(), as_of_trade_date=date(2026, 10, 9),
-                         result_payload_json={"recovered_rank_contexts": [anchor]})
+    state, anchor, evaluation = _locked_inputs(run, source)
     prior = deepcopy(anchor)
     head = dict(evaluation_id="first", as_of_trade_date=date(2026, 10, 8), recovered_rank_contexts=[prior])
-    state = {"history": [head], "source": source, "ranks": ranks}
+    state["history"] = [head]
     repository = AdvisoryForwardPGRepository(conn_factory=lambda: _Connection(state))
     read = repository.get_model_evaluation(
         program_id=evaluation.program_id, model_descriptor_sha256=evaluation.model_descriptor_sha256,
@@ -246,7 +320,7 @@ def test_commit_rechecks_frozen_overlap_and_selection_under_epoch_lock(race):
     elif race == "changed_source":
         source["retained_config"]["top_k"] = 39
     elif race == "rank_changed":
-        ranks[0]["score"] = -1.0
+        state["ranks"][0]["score"] = -1.0
     elif race == "prior_replaced":
         prior["selection_run_id"] = "other"
     elif race == "prior_missing":
