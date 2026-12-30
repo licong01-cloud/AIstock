@@ -51,7 +51,7 @@ def _context(release, paper, cash=100_000, positions=None):
     )
 
 
-def _day(day, *, finish, cash=100_000, positions=None, native_binding=False):
+def _day(day, *, finish, cash=100_000, positions=None, native_binding=False, pending=False):
     release, binding, _, repo = native._release_and_bindings()
     if native_binding:
         repo.bindings.pop(binding.binding_id)
@@ -75,6 +75,8 @@ def _day(day, *, finish, cash=100_000, positions=None, native_binding=False):
         context_provider=native.StaticSimulationRunContextProvider(by_binding_id={binding.binding_id: context}),
     )
     for minute in [22, 32, 34, 36] if finish else [22, 32]:
+        if pending and minute == 36:
+            scheduler._local_sim_position_marks = _missing_mark
         batch = scheduler.run_once(
             trade_date=day,
             data_source="TDX_REALTIME",
@@ -92,7 +94,14 @@ def _day(day, *, finish, cash=100_000, positions=None, native_binding=False):
             scheduler.context_provider = native.StaticSimulationRunContextProvider(
                 by_binding_id={binding.binding_id: context},
             )
-    assert run.status == (Status.SUCCEEDED if finish else Status.INTRADAY_RUNNING)
+    if pending:
+        del scheduler._local_sim_position_marks
+        outbox = run.run_payload_json["local_sim_projection_outbox_v1"]
+        assert outbox["status"] == "PENDING" and outbox["generation"] == 3
+        assert outbox["projection_payload"]["completed_persistence"]["terminal"] is True
+        assert outbox["projection_payload"]["valuation_snapshot_time"] == "2026-05-21T09:36:00+08:00"
+        assert paper.get_run(run.run_id).status == RunStatus.RUNNING
+    assert run.status == (Status.SUCCEEDED if finish and not pending else Status.INTRADAY_RUNNING)
     return scheduler, repo, paper, run
 
 
@@ -293,6 +302,331 @@ def test_active_sweep_owns_the_claimed_version(monkeypatch, status, race, econom
         assert repo.daily_runs[key].run_payload_json["localsim_historical_durable_terminalization_v1"]
     assert "simulation_scheduler_retry_claims_v1" not in repo.daily_runs[key].run_payload_json
     assert scheduler._terminalize_stale_localsim_active_runs(**scan) == []
+
+
+def _missing_mark(**kwargs):
+    raise DataUnavailableError("missing price", context={"reason_code": "LOCALSIM_MARK_PRICE_MISSING"})
+
+
+def _pending_day(monkeypatch):
+    # Keep the actual six-slice TWAP plan, economic writer and frozen valuation clock.
+    observe = native.FakeLocalSimMarketDataProvider.load_observed_intraday
+    zone = timezone(timedelta(hours=8))
+
+    def aware_bars(provider, **kwargs):
+        observed = observe(provider, **kwargs)
+        return replace(observed, minute_bars=[
+            bar.model_copy(update={"bar_time": bar.bar_time.replace(tzinfo=zone)})
+            for bar in observed.minute_bars
+        ])
+
+    monkeypatch.setattr(native.FakeLocalSimMarketDataProvider, "load_observed_intraday", aware_bars)
+    scheduler, repo, paper, run = _day(DAY, finish=True, native_binding=True, pending=True)
+    now = datetime.combine(NEXT, time(15, 10), zone)
+    monkeypatch.setattr(scheduler, "_scheduler_now", lambda: now)
+    scan = dict(trade_date=NEXT, broker_backend=LOCAL, strategy_id=run.strategy_id, limit=10, as_of_time=now)
+    return scheduler, repo, paper, run, scan
+
+
+def _ledger(paper):
+    return (paper.runs, paper.positions, paper.snapshots, paper.snapshot_metadata, paper.run_events,
+            paper.events, paper.fills, paper.cash_entries)
+
+
+@pytest.mark.parametrize("available", [True, False])
+@pytest.mark.parametrize("race", [None, "cancel_at_claim", "cancel_at_marks", "payload", "takeover"])
+@pytest.mark.parametrize("strict,failed", [(True, False), (False, False), (False, True)])
+def test_pending_valuation_owns_claim_through_commit(monkeypatch, available, race, strict, failed):
+    scheduler, repo, paper, run, scan = _pending_day(monkeypatch)
+    if failed:
+        run = _failed(repo, run)
+    key = run.run_id
+    before = deepcopy(_ledger(paper))
+    claim = repo.claim_simulation_retry_attempt
+    marks = scheduler._local_sim_position_marks
+    peer = []
+    claims = []
+    writes = []
+    save = paper.save_positions
+
+    def save_positions(**kwargs):
+        writes.append(kwargs["run_id"])
+        return save(**kwargs)
+
+    def take(**kwargs):
+        decision = claim(**kwargs)
+        assert decision.should_execute and decision.claim_token
+        claims.append((kwargs, decision.claim_token))
+        if race == "cancel_at_claim":
+            peer.append(deepcopy(repo.update_simulation_daily_run(key, status=Status.CANCELLED)))
+        return decision
+
+    def price(**kwargs):
+        if race in {"cancel_at_marks", "payload"}:
+            peer.append(deepcopy(repo.update_simulation_daily_run(
+                key, status=Status.CANCELLED if race == "cancel_at_marks" else None,
+                payload_patch={"third_party": {"keep": True}},
+            )))
+        elif race == "takeover":
+            args, token = claims[-1]
+            renewed = claim(**{**args, "as_of_time": args["as_of_time"] + timedelta(days=1)})
+            assert renewed.should_execute and renewed.claim_token != token
+            peer.append(renewed.run)
+        return marks(**kwargs) if available else _missing_mark(**kwargs)
+
+    monkeypatch.setattr(repo, "claim_simulation_retry_attempt", take)
+    monkeypatch.setattr(scheduler, "_local_sim_position_marks", price)
+    monkeypatch.setattr(paper, "save_positions", save_positions)
+    sweep = (scheduler._terminalize_stale_localsim_failed_runs if failed
+             else scheduler._terminalize_stale_localsim_active_runs)
+    if race and strict:
+        with pytest.raises(DataUnavailableError) as caught:
+            sweep(**scan, raise_on_error=True)
+        assert caught.value.context["reason_code"] == "LOCALSIM_HISTORICAL_SUCCESSOR_CONFLICT"
+    else:
+        (result,) = sweep(**scan, raise_on_error=strict)
+    current = repo.get_simulation_daily_run(key)
+    audit_key = "localsim_historical_valuation_recovery_v1"
+    if race:
+        if not strict:
+            assert result["status"] == "RECOVERY_FAILED" and result["terminalization_succeeded"] is False
+            assert result["error"]["context"]["reason_code"] == "LOCALSIM_HISTORICAL_SUCCESSOR_CONFLICT"
+        assert peer == [current] and audit_key not in current.run_payload_json
+        assert not writes and before == _ledger(paper)
+        return
+    assert "simulation_scheduler_retry_claims_v1" not in current.run_payload_json
+    assert current.run_payload_json["local_sim_economic_receipts_v1"] == run.run_payload_json["local_sim_economic_receipts_v1"]
+    outbox = current.run_payload_json["local_sim_projection_outbox_v1"]
+    if available:
+        assert result["reason_code"] == "LOCALSIM_HISTORICAL_VALUATION_RECOVERED"
+        assert current.status == Status.SUCCEEDED and paper.runs[key].status == RunStatus.SUCCEEDED
+        assert outbox["status"] == "PROJECTED" and current.run_payload_json[audit_key]["generation"] == 3
+        assert writes == [key] and before[2] != paper.snapshots and len(paper.run_events) == len(before[4]) + 1
+        after = deepcopy(_ledger(paper))
+        assert sweep(**scan, raise_on_error=strict) == []
+        assert _ledger(paper) == after and repo.daily_runs[key] == current
+    else:
+        assert result["reason_code"] == "LOCALSIM_HISTORICAL_VALUATION_INPUT_NOT_READY"
+        assert current.status == Status.INTRADAY_RUNNING and outbox["status"] == "PENDING"
+        assert audit_key not in current.run_payload_json
+        assert scheduler._terminalize_stale_localsim_active_runs(**scan, raise_on_error=strict) == [result]
+        assert not writes and before == _ledger(paper)
+        assert "simulation_scheduler_retry_claims_v1" not in repo.daily_runs[key].run_payload_json
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_pending_valuation_reuses_due_retry_entry(monkeypatch, available):
+    scheduler, repo, paper, run, scan = _pending_day(monkeypatch)
+    stage = "STALE_LOCALSIM_TERMINALIZATION"
+    retry_key = "RECOVERY:" + stage
+    repo.record_simulation_retry_failure(
+        run_id=run.run_id, retry_key=retry_key,
+        source_fingerprint=scheduler._simulation_retry_source_fingerprint(run=run, retry_key=retry_key),
+        failure_fingerprint="1" * 64, failure_stage=stage, error={"type": "failure", "message": "failed"},
+        as_of_time=scan["as_of_time"] - timedelta(seconds=60), base_delay_seconds=5, max_delay_seconds=10,
+    )
+    marks = scheduler._local_sim_position_marks
+
+    def price(**kwargs):
+        payload = repo.daily_runs[run.run_id].run_payload_json
+        entry = payload["simulation_scheduler_retry_control_v1"]["entries"][retry_key]
+        assert entry["attempt_lease_until"] and "simulation_scheduler_retry_claims_v1" not in payload
+        return marks(**kwargs) if available else _missing_mark(**kwargs)
+
+    monkeypatch.setattr(scheduler, "_local_sim_position_marks", price)
+    (result,) = scheduler._terminalize_stale_localsim_active_runs(**scan, raise_on_error=True)
+    current = repo.daily_runs[run.run_id]
+    assert result["status"] == ("SUCCEEDED" if available else "INTRADAY_RUNNING")
+    assert "simulation_scheduler_retry_control_v1" not in current.run_payload_json
+    assert paper.runs[run.run_id].status == (RunStatus.SUCCEEDED if available else RunStatus.RUNNING)
+
+
+@pytest.mark.parametrize("failure", ["retryable", "terminal", "readback", "cancel_at_error", "cancel_at_audit",
+                                     "cancel_at_readback", "cancel_at_retry", "cancel_at_clear"])
+def test_pending_valuation_errors_and_late_writers(monkeypatch, failure):
+    scheduler, repo, paper, run, scan = _pending_day(monkeypatch)
+    key = run.run_id
+    before = deepcopy(_ledger(paper))
+    update = repo.update_simulation_daily_run
+    audit = "localsim_historical_valuation_recovery_v1"
+    peer = []
+
+    def cancel():
+        peer.append(deepcopy(update(key, status=Status.CANCELLED, payload_patch={"owner": "peer"})))
+
+    def fail(**kwargs):
+        if failure == "cancel_at_readback":
+            cancel()
+        if failure == "terminal":
+            raise ValueError("invalid projection")
+        raise psycopg2.OperationalError("projection interrupted")
+
+    def guarded_write(*args, **kwargs):
+        patch = kwargs.get("payload_patch") or {}
+        if ((failure == "cancel_at_error" and kwargs.get("status") == Status.FAILED_RETRYABLE)
+                or (failure == "cancel_at_audit" and audit in patch)):
+            cancel()
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "update_simulation_daily_run", guarded_write)
+    if failure in {"retryable", "terminal", "cancel_at_error"}:
+        monkeypatch.setattr(paper, "save_run_event", fail)
+    elif failure in {"readback", "cancel_at_readback"}:
+        monkeypatch.setattr(paper, "readback_local_sim_projection", fail)
+    elif failure in {"cancel_at_retry", "cancel_at_clear"}:
+        method = "record_simulation_retry_failure" if failure == "cancel_at_retry" else "clear_simulation_retry_control"
+        original = getattr(repo, method)
+
+        def change_before_retry(**kwargs):
+            cancel()
+            return original(**kwargs)
+
+        monkeypatch.setattr(repo, method, change_before_retry)
+        monkeypatch.setattr(scheduler, "_local_sim_position_marks", fail if failure == "cancel_at_retry" else _missing_mark)
+    (result,) = scheduler._terminalize_stale_localsim_active_runs(**scan)
+    current = repo.daily_runs[key]
+    assert result["status"] == "RECOVERY_FAILED" and not result["terminalization_succeeded"]
+    assert audit not in current.run_payload_json
+    if failure.startswith("cancel_"):
+        assert peer == [current]
+        assert result["error"]["context"]["reason_code"] == "LOCALSIM_HISTORICAL_SUCCESSOR_CONFLICT"
+    else:
+        assert current.status == (Status.FAILED_TERMINAL if failure == "terminal" else Status.FAILED_RETRYABLE)
+        assert "simulation_scheduler_retry_control_v1" in current.run_payload_json
+        assert "simulation_scheduler_retry_claims_v1" not in current.run_payload_json
+        if failure == "readback":
+            assert current.run_payload_json["local_sim_projection_readback_failure"]["attempt_count"] == 1
+        else:
+            assert current.run_payload_json["local_sim_projection_outbox_v1"]["attempt_count"] == 1
+    if failure in {"readback", "cancel_at_readback", "cancel_at_audit"}:
+        # Independent readback happens after a valid economic commit.
+        assert paper.runs[key].status == RunStatus.SUCCEEDED and len(paper.run_events) == len(before[4]) + 1
+    else:
+        assert _ledger(paper) == before
+
+
+@pytest.mark.parametrize("race", [None, "cancel", "token", "expired", "version"])
+def test_postgres_pending_valuation_locks_before_any_projection(monkeypatch, race):
+    from backend.services.simulation_execution.localsim.projection import LocalSimProjectionCommitRequest, LocalSimProjector
+    from backend.services.simulation_runtime.repository import LocalSimValuationRecovery, SimulationRuntimeRepository
+
+    _, memory, _, run, scan = _pending_day(monkeypatch)
+    now = scan["as_of_time"]
+    decision = memory.claim_simulation_retry_attempt(
+        run_id=run.run_id, retry_key="test", source_fingerprint="1" * 64, as_of_time=now, lease_seconds=60,
+    )
+    recovery = LocalSimValuationRecovery(
+        decision.run, "test", "f" * 64 if race == "token" else decision.claim_token,
+        lambda: now + timedelta(seconds=60 if race == "expired" else 0),
+    )
+    row = decision.run.model_dump(mode="python")
+    if race == "cancel":
+        row["status"] = Status.CANCELLED
+    if race == "version":
+        row["updated_at"] += timedelta(seconds=1)
+    trace = []
+    conn = MagicMock(autocommit=True)
+    cursor = conn.cursor.return_value.__enter__.return_value
+    runtime = SimulationRuntimeRepository(conn_factory=lambda: nullcontext(conn))
+
+    def execute(sql, params):
+        assert conn.autocommit is False and params[-1] == run.run_id
+        if sql.startswith("SELECT"):
+            assert "SELECT *" in sql and "FOR UPDATE" in sql
+            trace.append("locked")
+            cursor.fetchone.return_value = row
+        else:
+            assert "UPDATE paper_v2.simulation_daily_run" in sql and "RETURNING *" in sql
+            trace.append("updated")
+            cursor.fetchone.return_value = dict(row, status=params[0], run_payload_json=params[1].adapted,
+                                                updated_at=run.updated_at + timedelta(seconds=5))
+
+    cursor.execute.side_effect = execute
+    paper = SimpleNamespace(local_sim_economic_transaction=lambda _: runtime._retry_transaction())
+    projector = LocalSimProjector(runtime_repository=runtime, paper_repository=paper)
+    outbox = row["run_payload_json"]["local_sim_projection_outbox_v1"]
+    request = LocalSimProjectionCommitRequest(
+        run_id=run.run_id, outbox_id=outbox["outbox_id"], generation=outbox["generation"],
+        final_status=Status.SUCCEEDED, projection_result={"generation": 3}, payload_patch={}, payload_unset=(),
+        recovery=recovery, apply_paper_projection=lambda: trace.append("paper"), readback=lambda _: trace.append("readback"),
+    )
+    if race:
+        with pytest.raises(DataUnavailableError, match="ownership changed"):
+            projector.commit(request)
+        assert trace == ["locked"] and conn.rollback.call_count == 1 and not conn.commit.called
+        assert recovery.expected_run == decision.run
+    else:
+        projector.commit(request)
+        assert trace == ["locked", "updated", "paper", "readback"] and conn.commit.call_count == 1
+        assert recovery.expected_run.status == Status.SUCCEEDED
+        assert recovery.expected_run.updated_at == run.updated_at + timedelta(seconds=5)
+    assert conn.autocommit is True
+
+
+@pytest.mark.parametrize("action,fault", [
+    (action, fault) for action in ("failure", "clear", "noop")
+    for fault in (None, "commit", "missing", "different", "write")
+    if action != "noop" or fault in (None, "commit")
+])
+def test_retry_result_frozen_under_lock(action, fault):
+    from backend.services.simulation_runtime.repository import SimulationRuntimeRepository
+
+    _, memory, _, run = _day(DAY, finish=False)
+    claimed = memory.claim_simulation_retry_attempt(
+        run_id=run.run_id, retry_key="test", source_fingerprint="1" * 64, as_of_time=run.updated_at, lease_seconds=60,
+    )
+    original = claimed.run if action != "noop" else run
+    row = original.model_dump(mode="python")
+    conn = MagicMock(autocommit=True)
+    cursor = conn.cursor.return_value.__enter__.return_value
+    repo = SimulationRuntimeRepository(conn_factory=lambda: nullcontext(conn))
+    written = []
+
+    def execute(sql, params):
+        assert not conn.autocommit
+        if sql.startswith("SELECT"):
+            assert "SELECT *" in sql and "FOR UPDATE" in sql
+            cursor.fetchone.return_value = row
+            return
+        assert "UPDATE paper_v2.simulation_daily_run" in sql and "RETURNING *" in sql
+        assert action != "noop"
+        if fault == "write":
+            raise RuntimeError("write failed")
+        result = dict(row, run_payload_json=params[0].adapted, updated_at=original.updated_at + timedelta(seconds=2))
+        written.append(deepcopy(result))
+        if fault == "different":
+            result["status"] = Status.CANCELLED
+        cursor.fetchone.return_value = None if fault == "missing" else result
+
+    def commit():
+        assert not conn.autocommit
+        if fault == "commit":
+            raise RuntimeError("commit failed")
+        row.update(status=Status.CANCELLED, run_payload_json={"peer": 1})
+
+    cursor.execute.side_effect = execute
+    conn.commit.side_effect = commit
+    repo.get_simulation_daily_run = lambda _: repo._daily_run_from_row(row)
+    args = dict(run_id=run.run_id, retry_key="test",
+                expected_claim_token=claimed.claim_token if action != "noop" else None)
+    if action == "failure":
+        call = repo.record_simulation_retry_failure
+        args.update(source_fingerprint="1" * 64, failure_fingerprint="2" * 64, failure_stage="unit",
+                    error={"type": "failure", "message": "failed"}, as_of_time=run.updated_at,
+                    base_delay_seconds=5, max_delay_seconds=10)
+    else:
+        call = repo.clear_simulation_retry_control
+    if fault:
+        with pytest.raises((RuntimeError, DataUnavailableError)):
+            call(**args)
+        assert conn.rollback.call_count == 1 and conn.commit.call_count == int(fault == "commit")
+    else:
+        returned = call(**args)
+        assert returned == (repo._daily_run_from_row(written[0]) if written else original)
+        assert repo.get_simulation_daily_run(run.run_id).status == Status.CANCELLED
+        assert cursor.execute.call_count == (1 if action == "noop" else 2)
+        assert conn.commit.call_count == 1 and not conn.rollback.called
+    assert conn.autocommit is True
 
 
 def test_postgres_claim_returns_the_locked_version_without_an_unlocked_reread():

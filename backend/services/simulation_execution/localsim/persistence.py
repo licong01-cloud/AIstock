@@ -221,6 +221,7 @@ class LocalSimPersistenceCoordinator:
         execution: Any | None = None,
         observed_positions: dict[str, PositionLot] | None = None,
         observed_account: Any | None = None,
+        recovery: Any | None = None,
         valuation_as_of_time: datetime | None = None,
     ) -> None:
         valuation_projector = None
@@ -243,6 +244,7 @@ class LocalSimPersistenceCoordinator:
                     execution=execution,
                     observed_positions=observed_positions,
                     observed_account=observed_account,
+                    recovery=recovery,
                     valuation_as_of_time=valuation_as_of_time,
                 )
 
@@ -254,6 +256,7 @@ class LocalSimPersistenceCoordinator:
         )
         projector.replay_pending(
             run_id=run_id,
+            recovery=recovery,
             project_valuation_pending=valuation_projector,
             project_outbox=lambda pending_run_id: projector.project_outbox(
                 run_id=pending_run_id,
@@ -437,6 +440,7 @@ class LocalSimPersistenceCoordinator:
         runtime_release: Any,
         trade_date: date,
         data_source: str,
+        recovery: Any | None = None,
         as_of_time: datetime | None,
     ) -> Any | None:
         if binding.broker_backend != SimulationBrokerBackend.LOCAL_SIM:
@@ -524,9 +528,12 @@ class LocalSimPersistenceCoordinator:
             paper_repository=paper_repository,
             context=context,
             execution=SimpleNamespace(run=run, execution_plan=plan),
+            recovery=recovery,
             valuation_as_of_time=self._normalize_time(as_of_time),
         )
         recovered = self._runtime_repository.get_simulation_daily_run(run.run_id)
+        if recovery is not None:
+            recovery.check(recovered)
         if recovered.status == type(run.status).FAILED_RETRYABLE:
             raise DataUnavailableError(
                 "LocalSim projection replay returned without clearing the retryable state",

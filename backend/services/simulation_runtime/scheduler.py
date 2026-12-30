@@ -19,7 +19,7 @@ from collections.abc import Callable, Collection
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import Enum
 from typing import Any, Mapping, Protocol
@@ -152,6 +152,8 @@ from .selection_progress import SelectionBudgetExpired, SelectionProgress
 from .repository import (
     SIMULATION_SCHEDULER_RETRY_CLAIMS_PAYLOAD_KEY,
     SIMULATION_SCHEDULER_RETRY_CONTROL_PAYLOAD_KEY,
+    LocalSimValuationConflict,
+    LocalSimValuationRecovery,
     InMemorySimulationRuntimeRepository,
     SimulationRuntimeRepository,
     inspect_simulation_retry_backoff,
@@ -4533,12 +4535,15 @@ class SimulationLifecycleScheduler:
     ) -> dict[str, Any] | None:
         retry_key = f"{_SIMULATION_RECOVERY_RETRY_KEY_PREFIX}{stage}"
         source_fingerprint = self._simulation_retry_source_fingerprint(run=run, retry_key=retry_key)
+        recovery = None
         try:
+            started = monotonic_time.monotonic()
+            claim_time = self._scheduler_time(as_of_time)
             retry_decision = inspect_simulation_retry_backoff(
                 run=run,
                 retry_key=retry_key,
                 source_fingerprint=source_fingerprint,
-                as_of_time=self._scheduler_time(as_of_time),
+                as_of_time=claim_time,
                 lease_seconds=_SIMULATION_RETRY_ATTEMPT_LEASE_SECONDS,
             )
             if retry_decision is None:
@@ -4546,7 +4551,7 @@ class SimulationLifecycleScheduler:
                     run_id=run.run_id,
                     retry_key=retry_key,
                     source_fingerprint=source_fingerprint,
-                    as_of_time=self._scheduler_time(as_of_time),
+                    as_of_time=claim_time,
                     lease_seconds=_SIMULATION_RETRY_ATTEMPT_LEASE_SECONDS,
                 )
         except Exception as exc:  # noqa: BLE001 - corrupt retry authority must stay isolated to its run.
@@ -4577,19 +4582,32 @@ class SimulationLifecycleScheduler:
                 # Status settlement must compare the exact post-claim row, including
                 # its lease. A different lifecycle state no longer belongs to this sweep.
                 claimed = retry_decision.run
+                raw = claimed.run_payload_json.get("local_sim_projection_outbox_v1")
+                payload = raw.get("projection_payload") if isinstance(raw, dict) else None
+                pending = (isinstance(payload, dict) and payload.get("projection_kind") == "VALUATION_PENDING"
+                           and raw.get("status", "PENDING") in ("PENDING", "PROJECTION_RETRYABLE"))
                 if (claimed.run_id != run.run_id or not retry_decision.claim_token
                         or simulation_retry_claim_token(claimed.run_payload_json, retry_key=retry_key)
                         != retry_decision.claim_token):
                     from .localsim_historical_settlement import conflict
 
+                    if pending:
+                        raise LocalSimValuationConflict(run, "recovery claim ownership")
                     raise conflict(run, "recovery claim ownership")
-                result = func(claimed) if claimed.status == run.status else None
+                if pending:
+                    # Use the scheduler's claim clock, never the historical price timestamp.
+                    recovery = LocalSimValuationRecovery(
+                        claimed.model_copy(deep=True), retry_key, retry_decision.claim_token,
+                        lambda: claim_time + timedelta(seconds=monotonic_time.monotonic() - started),
+                    )
+                result = func(claimed, recovery) if claimed.status == run.status else None
             else:
                 result = func()
             if retry_decision.claim_token is not None:
                 self.repository.clear_simulation_retry_control(
                     run_id=run.run_id,
                     retry_key=retry_key,
+                    **({"recovery": recovery} if recovery is not None else {}),
                     expected_claim_token=retry_decision.claim_token,
                 )
             return result
@@ -4600,15 +4618,25 @@ class SimulationLifecycleScheduler:
                 self._scheduler_time(as_of_time),
                 self._scheduler_now(),
             )
-            failed_run = self._record_simulation_retry_failure(
-                run=self.repository.get_simulation_daily_run(run.run_id),
-                retry_key=retry_key,
-                failure_stage=stage,
-                exc=exc,
-                as_of_time=failure_observed_at,
-                expected_claim_token=retry_decision.claim_token,
-                source_fingerprint=source_fingerprint,
-            )
+            try:
+                if isinstance(exc, LocalSimValuationConflict):
+                    raise
+                failed_run = self._record_simulation_retry_failure(
+                    run=(recovery.expected_run if recovery is not None
+                         else self.repository.get_simulation_daily_run(run.run_id)),
+                    retry_key=retry_key,
+                    failure_stage=stage,
+                    exc=exc,
+                    as_of_time=failure_observed_at,
+                    expected_claim_token=retry_decision.claim_token,
+                    source_fingerprint=source_fingerprint,
+                    recovery=recovery,
+                )
+            except LocalSimValuationConflict as lost:
+                # No failure metadata or cleanup belongs on another writer's row.
+                diagnostic = self._recovery_failure_diagnostic(stage=stage, exc=lost, run=run)
+                logger.error("Historical LocalSIM valuation lost ownership: %s", diagnostic, exc_info=True)
+                return diagnostic
             diagnostic = SimulationLifecycleScheduler._recovery_failure_diagnostic(stage=stage, exc=exc, run=failed_run)
             retry_control = failed_run.run_payload_json.get(SIMULATION_SCHEDULER_RETRY_CONTROL_PAYLOAD_KEY)
             if isinstance(retry_control, dict):
@@ -4718,6 +4746,7 @@ class SimulationLifecycleScheduler:
         exc: BaseException,
         as_of_time: datetime | None,
         expected_claim_token: str | None = None,
+        recovery: LocalSimValuationRecovery | None = None,
         source_fingerprint: str | None = None,
     ) -> SimulationDailyRun:
         error = self._simulation_retry_error_evidence(exc=exc, failure_stage=failure_stage)
@@ -4728,6 +4757,7 @@ class SimulationLifecycleScheduler:
             error=error,
             as_of_time=as_of_time,
             expected_claim_token=expected_claim_token,
+            recovery=recovery,
             source_fingerprint=source_fingerprint,
         )
 
@@ -4740,6 +4770,7 @@ class SimulationLifecycleScheduler:
         error: dict[str, Any],
         as_of_time: datetime | None,
         expected_claim_token: str | None = None,
+        recovery: LocalSimValuationRecovery | None = None,
         source_fingerprint: str | None = None,
     ) -> SimulationDailyRun:
         normalized_error = simulation_retry_json_safe_evidence(error)
@@ -4773,6 +4804,7 @@ class SimulationLifecycleScheduler:
             failure_stage=failure_stage,
             error=normalized_error,
             as_of_time=self._simulation_retry_control_time(run=run, as_of_time=as_of_time),
+            **({"recovery": recovery} if recovery is not None else {}),
             base_delay_seconds=_SIMULATION_RETRY_BASE_DELAY_SECONDS,
             max_delay_seconds=_SIMULATION_RETRY_MAX_DELAY_SECONDS,
             expected_claim_token=expected_claim_token,
@@ -7281,8 +7313,8 @@ class SimulationLifecycleScheduler:
                     run=run,
                     raise_on_error=raise_on_error,
                     use_claimed_run=True,
-                    func=lambda claimed: self._terminalize_stale_localsim_run(
-                        run=claimed,
+                    func=lambda claimed, recovery: self._terminalize_stale_localsim_run(
+                        run=claimed, recovery=recovery,
                         scheduler_trade_date=trade_date,
                         as_of_time=as_of_time,
                     ),
@@ -7300,10 +7332,12 @@ class SimulationLifecycleScheduler:
         run: SimulationDailyRun,
         scheduler_trade_date: date,
         as_of_time: datetime | None = None,
+        recovery: LocalSimValuationRecovery | None = None,
     ) -> dict[str, Any]:
         had_side_effect = self._localsim_run_had_side_effect(run.run_payload_json)
         if had_side_effect:
             terminalized = self._terminalize_historical_localsim_durable_run_if_safe(
+                recovery=recovery,
                 run=run,
                 scheduler_trade_date=scheduler_trade_date,
                 as_of_time=as_of_time,
@@ -7336,6 +7370,7 @@ class SimulationLifecycleScheduler:
         updated = self.repository.update_simulation_daily_run(
             run.run_id,
             status=next_status,
+            recovery=recovery,
             expected_run=run,
             payload_patch={
                 "last_stage": next_status.value,
@@ -7344,6 +7379,8 @@ class SimulationLifecycleScheduler:
                 "broker_called": bool(run.run_payload_json.get("broker_called")),
             },
         )
+        if recovery is not None:
+            recovery.expected_run = updated.model_copy(deep=True)
         return {
             "run_id": updated.run_id,
             "trade_date": updated.trade_date.isoformat(),
@@ -7400,8 +7437,8 @@ class SimulationLifecycleScheduler:
                     run=run,
                     raise_on_error=raise_on_error,
                     use_claimed_run=True,
-                    func=lambda claimed: self._terminalize_historical_localsim_durable_run_if_safe(
-                        run=claimed,
+                    func=lambda claimed, recovery: self._terminalize_historical_localsim_durable_run_if_safe(
+                        run=claimed, recovery=recovery,
                         scheduler_trade_date=trade_date,
                         as_of_time=as_of_time,
                     ),
@@ -7470,6 +7507,7 @@ class SimulationLifecycleScheduler:
 
     def _recover_historical_localsim_pending_valuation(
         self, *, run: SimulationDailyRun, outbox: LocalSimProjectionOutboxV1,
+        recovery: LocalSimValuationRecovery | None = None,
         scheduler_trade_date: date,
     ) -> dict[str, Any] | None:
         """Complete frozen valuation only; never advance a historical execution."""
@@ -7507,11 +7545,14 @@ class SimulationLifecycleScheduler:
                 context={"reason_code": "LOCALSIM_HISTORICAL_VALUATION_TIME_CONFLICT", "run_id": run.run_id}) from exc
         recovered = self._recover_pending_local_sim_projection_if_needed(
             binding=binding, run=run, plan=plan, runtime_release=release, trade_date=run.trade_date,
+            recovery=recovery,
             data_source=MinuteDataSource.DB_HISTORICAL.value, as_of_time=frozen_time,
         )
         if recovered is None:
             return None
-        updated = self.repository.get_simulation_daily_run(run.run_id)
+        updated = recovered.run
+        if recovery is not None:
+            recovery.check(updated)
         current = LocalSimProjectionOutboxV1.model_validate(updated.run_payload_json["local_sim_projection_outbox_v1"])
         if current.status != LocalSimProjectionOutboxStatus.PROJECTED:
             return {"run_id": run.run_id, "status": updated.status.value,
@@ -7525,7 +7566,11 @@ class SimulationLifecycleScheduler:
                  "generation": outbox.generation, "valuation_as_of_time": frozen_time.isoformat(),
                  "parent_resubmitted": False, "durable_minute_loop_advanced": False,
                  "verified_at": self._scheduler_now().isoformat()}
-        self.repository.update_simulation_daily_run(run.run_id, payload_patch={"localsim_historical_valuation_recovery_v1": audit})
+        patch = {"localsim_historical_valuation_recovery_v1": audit}
+        if recovery is not None:
+            recovery.update(self.repository, payload_patch=patch)
+        else:
+            self.repository.update_simulation_daily_run(run.run_id, expected_run=updated, payload_patch=patch)
         return {"run_id": run.run_id, "trade_date": run.trade_date.isoformat(),
                 "strategy_id": run.strategy_id, "broker_backend": run.broker_backend.value,
                 "previous_status": run.status.value, "status": updated.status.value,
@@ -7537,6 +7582,7 @@ class SimulationLifecycleScheduler:
         run: SimulationDailyRun,
         scheduler_trade_date: date,
         as_of_time: datetime | None,
+        recovery: LocalSimValuationRecovery | None = None,
     ) -> dict[str, Any] | None:
         missed_admission = self._terminalize_missed_localsim_pit_admission(
             run=run, scheduler_trade_date=scheduler_trade_date,
@@ -7567,6 +7613,7 @@ class SimulationLifecycleScheduler:
                              "successor_run_id": successor.run_id},
                 )
             return self._recover_historical_localsim_pending_valuation(
+                recovery=recovery,
                 run=run, outbox=outbox, scheduler_trade_date=scheduler_trade_date,
             )
         for carrier_field in _HISTORICAL_LOCALSIM_RECOVERY_TERMINAL_CARRIER_FIELDS:
@@ -11517,6 +11564,7 @@ class SimulationLifecycleScheduler:
         runtime_release: StrategyRuntimeRelease,
         trade_date: date,
         data_source: str,
+        recovery: LocalSimValuationRecovery | None = None,
         as_of_time: datetime | None,
     ) -> SimulationSchedulerBindingResult | None:
         return self._local_sim_persistence_coordinator().recover_pending_projection_if_needed(
@@ -11526,6 +11574,7 @@ class SimulationLifecycleScheduler:
             runtime_release=runtime_release,
             trade_date=trade_date,
             data_source=data_source,
+            recovery=recovery,
             as_of_time=as_of_time,
         )
 
