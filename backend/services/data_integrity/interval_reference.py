@@ -4,6 +4,11 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import date, datetime
+from itertools import groupby
+from operator import itemgetter
+
+from backend.services.industry_code_map import UNKNOWN_L2_CODE_ID, build_sw_l2_code_map, encode_l2_codes
+from backend.services.sector_data_repair import SW2021_QUOTE_START
 
 from .catalog import CN, INTERVAL_REFERENCES
 from .contracts import digest
@@ -75,6 +80,13 @@ def _scope(dates, spans, actual, members):
         if len(set(offsets)) != len(offsets) or not bits.keys() >= set(offsets):
             raise ReferenceGap(MEMBER, dates[-1], "sector_input_date_mismatch", ts_code=code)
         consumed[code] = sum(bits[offset] for offset in offsets)
+    # Membership can predate the taxonomy. Only the dated consumer inputs
+    # determine whether we would be backcasting SW2021 into SW2014.
+    if dates[0] < SW2021_QUOTE_START:
+        first = min(((next(_days(dates, mask)), code) for code, mask in consumed.items() if mask), default=None)
+        if first and first[0] < SW2021_QUOTE_START:
+            raise ReferenceGap(MEMBER, first[0], "before_taxonomy_effective_date", ts_code=first[1],
+                               taxonomy_version="SW2021", effective_from=str(SW2021_QUOTE_START))
     missing = [{"ts_code": code, "fact_date": str(d)} for code, mask in sorted(expected.items())
                for d in _days(dates, mask & ~consumed.get(code, 0))]
     if missing:
@@ -85,27 +97,51 @@ def _scope(dates, spans, actual, members):
     return consumed
 
 
+def _asof_memberships(dates, consumed, intervals):
+    """Match the reader's backward as-of selection, including its expired pre-window anchor."""
+    ordered = sorted(intervals, key=itemgetter("ts_code", "in_date"))
+    for symbol, group in groupby(ordered, key=itemgetter("ts_code")):
+        rows_for_symbol = [r for r in group if r["in_date"] <= dates[-1]]
+        targets = consumed.get(symbol, 0)
+        for i, row in enumerate(rows_for_symbol):
+            start, end = row["in_date"], row["out_date"]
+            newer = 0
+            if i + 1 < len(rows_for_symbol):
+                following = rows_for_symbol[i + 1]
+                change = following["in_date"]
+                newer = _mask(dates, change, None)
+                # Check closed calendar intervals before projecting onto trading
+                # days. A weekend-only revision can shadow Monday's assignment.
+                if end is None or end >= change:
+                    affected = next(_days(dates, targets & newer or newer))
+                    raise ReferenceGap(MEMBER, affected, "overlapping_membership", ts_code=symbol,
+                                       l2_code=following["l2_code"], in_date=str(change),
+                                       previous_l2_code=row["l2_code"], previous_in_date=str(start),
+                                       previous_out_date=str(end) if end else None)
+            # All targets in [start, next start) choose this row, even if it
+            # has expired. Never fall back to an earlier, still-open row.
+            selected = targets & _mask(dates, start, None) & ~newer
+            if end is not None:
+                selected &= (1 << bisect_right(dates, end)) - 1
+            if selected:
+                yield row, selected
+
+
 def verify_window(dates, classes, source, spans, actual, history, members):
     proof, class_keys, keys, intervals, observed = source
     consumed = _scope(dates, spans, actual, members)
     mapping = {r["index_code"]: r for r in classes if (r["index_code"],) in class_keys}
+    encoder = build_sw_l2_code_map(r["index_code"] for r in classes if r["level"] == "L2")
     recovered = defaultdict(list)
     for h in history:
         recovered[h["ts_code"]].append(h)
     covered = defaultdict(int)
     assignments = []
-    for row in intervals:
+    for row, used in _asof_memberships(dates, consumed, intervals):
         symbol, code = row["ts_code"], row["l2_code"]
         start, end = row["in_date"], row["out_date"]
         detail = {"ts_code": symbol, "l2_code": code, "in_date": str(start), "out_date": str(end) if end else None}
-        mask = _mask(dates, start, end)
-        overlap = covered[symbol] & mask
-        if overlap:
-            raise ReferenceGap(MEMBER, next(_days(dates, overlap)), "overlapping_membership", **detail)
-        covered[symbol] |= mask
-        used = consumed.get(symbol, 0) & mask
-        if not used:
-            continue
+        covered[symbol] |= used
         first = next(_days(dates, used))
         if (code, symbol, str(start)) not in keys:
             raise ReferenceGap(MEMBER, first, "consumed_membership_not_scanned", **detail)
@@ -116,6 +152,8 @@ def verify_window(dates, classes, source, spans, actual, history, members):
                 or hierarchy[2]["parent_code"] != hierarchy[1]["industry_code"]):
             raise ReferenceGap(CLASSIFY, first, "taxonomy_path_not_closed", **detail,
                                l1_code=row["l1_code"], l3_code=row["l3_code"])
+        if encode_l2_codes([code], encoder)[0] == UNKNOWN_L2_CODE_ID:
+            raise ReferenceGap(CLASSIFY, first, "unmapped_l2_code", **detail)
         witness = observed[member_identity(row)]
         for item in (row, witness["payload"]["row"], *hierarchy):
             if any(visible > first for visible in _visibility(item)):
@@ -164,7 +202,9 @@ def evaluate(conn, dates, pit, pins, members=None, *, lock=False):
 
 def check_proof(proof, refs, dates):
     """Only the exact dated decision pair can anchor historical references."""
-    if not isinstance(proof, dict) or not dates:
+    # A complete proof covers at least one consumed stock on every requested
+    # day. Reject pre-boundary proofs created before the version check, too.
+    if not isinstance(proof, dict) or not dates or str(dates[0]) < str(SW2021_QUOTE_START):
         return False
     sources = proof.get("sources") or {}
     anchors = {r["dataset"]: r for r in refs if r["fact_date"] == str(dates[-1])}

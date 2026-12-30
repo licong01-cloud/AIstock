@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import date, datetime, time
 
-from backend.services.sw_industry_history_store import digest as fact_digest
+from backend.services.sw_industry_history_store import _resolve_observed_handoff, digest as fact_digest
 from backend.services.tushare_dataset_specs import SW_INDEX_CLASSIFY, SW_INDEX_MEMBER
 
 from .catalog import CN, RULE_VERSION, SCOPE_VERSION
@@ -16,6 +16,7 @@ from .validation import rows
 CLASSIFY = SW_INDEX_CLASSIFY.name
 MEMBER = SW_INDEX_MEMBER.name
 SOURCE = "tushare:index_member_all"
+OFFICIAL = "swsresearch:index_component_stocks"
 RESOLUTION = "swsresearch:sw_member_handoff_resolution"
 
 
@@ -94,38 +95,57 @@ def member_identity(row):
             iso(row["in_date"]), iso(row["out_date"]), row["is_new"])
 
 
+def _verify_handoff(fact, raw, official, day):
+    request, row = fact["payload"]["request"], fact["payload"]["row"]
+    reference = request.get("official_fact_sha256")
+    detail = dict(ts_code=row["ts_code"], l2_code=row["l2_code"], in_date=row["in_date"],
+                  official_fact_sha256=reference)
+    component = official.get(reference)
+    if not component:
+        raise ReferenceGap(MEMBER, day, "handoff_official_fact_unproven", **detail)
+    parents = [raw.get(key) for key in request.get("tushare_row_sha256", [])]
+    if len(parents) != 2 or not all(parents):
+        raise ReferenceGap(MEMBER, day, "handoff_tushare_parents_unproven", **detail)
+    if any(p["observed_at"] > fact["observed_at"] for p in (*parents, component)):
+        raise ReferenceGap(MEMBER, day, "handoff_observed_before_parent", **detail)
+    # Replay the producer's pure, pinned correction on the untouched Y/N
+    # rows. Both persisted facts must match, including the official L3,
+    # component date, body hash and the exact corrected Y row.
+    originals = [p["payload"]["row"] for p in parents]
+    _, expected = _resolve_observed_handoff(originals, row["l2_code"])
+    if (len(expected) != 2 or component["fact_sha256"] != expected[0]["fact_sha256"]
+            or fact["fact_sha256"] != expected[1]["fact_sha256"]):
+        raise ReferenceGap(MEMBER, day, "handoff_producer_mismatch", **detail)
+
+
 def _observations(facts, finished):
     # observed_at records local acquisition of a version, never first public
     # visibility. A later observation cannot witness a decision-day scan.
-    raw = {}
+    raw, official = {}, {}
     resolved = []
     for fact in facts:
         payload = fact["payload"]
         source = fact["source_id"]
         row, request = payload["row"], payload["request"]
+        if fact["observed_at"] > finished:
+            continue
         if (fact["taxonomy_version"] != "SW2021" or payload["taxonomy_version"] != "SW2021"
                 or source != payload["source_id"] or fact["fact_sha256"] != fact_digest(payload)
-                or fact["source_sha256"] != fact_digest(row)
-                or fact["observed_at"] > finished):
+                or fact["source_sha256"] != fact_digest(row)):
+            if source == RESOLUTION:
+                raise ReferenceGap(MEMBER, finished.astimezone(CN).date(), "handoff_fact_unproven",
+                                   ts_code=row["ts_code"], l2_code=row["l2_code"])
             continue
         if source == SOURCE and request == {"l2_code": row["l2_code"], "is_new": row["is_new"]}:
             raw[fact["source_sha256"]] = fact
+        elif source == OFFICIAL:
+            official[fact["fact_sha256"]] = fact
         elif source == RESOLUTION:
             resolved.append(fact)
     result = {}
     for fact in resolved:
-        # Existing non-destructive handoff corrections must still trace to
-        # both original Tushare observations, not an unrelated recovery row.
-        payload = fact["payload"]
-        request, row = payload["request"], payload["row"]
-        parents = [raw.get(key) for key in request.get("tushare_row_sha256", [])]
-        if not request.get("official_fact_sha256") or len(parents) != 2 or not all(parents):
-            continue
-        originals = [p["payload"]["row"] for p in parents]
-        if ({p["is_new"] for p in originals} == {"Y", "N"}
-                and all((p["ts_code"], p["l2_code"]) == (row["ts_code"], row["l2_code"]) for p in originals)
-                and any({**p, "in_date": row["in_date"]} == row for p in originals)):
-            result[member_identity(row)] = fact
+        _verify_handoff(fact, raw, official, finished.astimezone(CN).date())
+        result[member_identity(fact["payload"]["row"])] = fact
     for fact in raw.values():
         key = member_identity(fact["payload"]["row"])
         if key not in result or result[key]["observed_at"] < fact["observed_at"]:
@@ -199,6 +219,6 @@ def read_source(conn, day: date, pins, *, lock=False):
     classes = rows(conn, "SELECT * FROM market.sw_index_classify ORDER BY index_code")
     members = rows(conn, "SELECT * FROM market.sw_index_member ORDER BY ts_code,in_date,l2_code")
     facts = rows(conn, """SELECT * FROM market.sw_industry_source_fact_v1
-        WHERE taxonomy_version='SW2021' AND source_id=ANY(%s)""", ([SOURCE, RESOLUTION],))
+        WHERE taxonomy_version='SW2021' AND source_id=ANY(%s)""", ([SOURCE, RESOLUTION, OFFICIAL],))
     return classes, verify_source(day, pins, {a["dataset"]: a for a in audits},
         {j["summary"]["dataset"]: j for j in jobs}, classes, members, facts)
