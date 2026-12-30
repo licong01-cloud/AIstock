@@ -13,6 +13,7 @@ import psycopg2.extras
 
 from backend.db.pg_pool import get_conn
 from backend.services.advisory_forward.errors import AdvisoryForwardModelEvaluationError
+from backend.services.advisory_forward.rank_recovery import REASON_SEQUENCE_INCOMPLETE, check_rank_history, rank_conflict
 from backend.services.advisory_forward.models import (
     AdvisoryForwardModelEvaluationV1,
     AdvisoryForwardModelObservationOutcomeV1,
@@ -34,7 +35,6 @@ from backend.services.strategy_package.runtime_variant import canonical_json_sha
 
 EVALUATION_CONTRACT_VERSION = "advisory_forward_model_evaluation_v1"
 REASON_CONTRACT_INVALID = "ADVISORY_FORWARD_MODEL_EVALUATION_CONTRACT_INVALID"
-REASON_SEQUENCE_INCOMPLETE = "ADVISORY_FORWARD_MODEL_EVALUATION_SEQUENCE_INCOMPLETE"
 REASON_MARKET_UNAVAILABLE = "ADVISORY_FORWARD_MODEL_EVALUATION_MARKET_DATA_UNAVAILABLE"
 
 
@@ -231,6 +231,7 @@ def build_forward_model_evaluation(
     as_of_trade_date: date,
     existing_outcome_observation_ids: set[str] | None = None,
     existing_outcome_count: int = 0,
+    rank_history: Sequence[Mapping[str, Any]] = (),
 ) -> AdvisoryForwardEvaluationBuild:
     ordered = sorted(
         observations, key=lambda row: (row["target_trade_date"], row["observation_id"])
@@ -277,6 +278,9 @@ def build_forward_model_evaluation(
             context={
                 "expected_targets": [item.isoformat() for item in expected_targets],
                 "actual_targets": [item.isoformat() for item in actual_targets],
+                "missing_targets": [
+                    item.isoformat() for item in sorted(set(expected_targets) - set(actual_targets))
+                ],
             },
         )
     ranking_records: list[dict[str, Any]] = []
@@ -284,8 +288,14 @@ def build_forward_model_evaluation(
     selection_identity: list[dict[str, Any]] = []
     required_market_keys: set[tuple[pd.Timestamp, str]] = set()
     observation_by_target = {row["target_trade_date"]: row for row in ordered}
-    for context_row in contexts:
+    recovered_ranks = []
+    for index, context_row in enumerate(contexts):
         selection_run_id = str(context_row.get("selection_run_id") or "")
+        if context_row["decision_as_of_trade_date"] != market.trading_calendar[index].date():
+            raise _sequence_incomplete(
+                "forward evaluation decision is not the preceding trading day",
+                context={"selection_run_id": selection_run_id, "missing_targets": [context_row["target_trade_date"].isoformat()]},
+            )
         run = selection_runs.get(selection_run_id)
         if run is None:
             raise _sequence_incomplete(
@@ -366,6 +376,27 @@ def build_forward_model_evaluation(
                 ],
             }
         )
+        if context_row.get("rank_evidence_id"):
+            rank_hash = canonical_json_sha256(selection_identity[-1]["top40"])
+            if rank_hash != context_row.get("rank_sha256"):
+                raise _sequence_incomplete(
+                    "recovered ranks no longer match the verified Selection",
+                    context={"missing_targets": [target.isoformat()]},
+                )
+            recovered_ranks.append({
+                "forward_run_id": context_row["forward_run_id"],
+                "target_trade_date": target.isoformat(),
+                "decision_as_of_trade_date": decision.isoformat(),
+                "selection_run_id": selection_run_id,
+                "evidence_id": context_row["rank_evidence_id"],
+                "artifact_hash": context_row["payload_sha256"],
+                "score_artifact_id": context_row["score_artifact_id"],
+                "input_sha256": context_row["input_sha256"],
+                "rank_sha256": rank_hash,
+            })
+    if recovered_ranks and (existing_outcome_count or existing_outcome_observation_ids) and not rank_history:
+        raise rank_conflict(first_observation_id=ordered[0]["observation_id"])
+    check_rank_history(recovered_ranks, as_of_trade_date, rank_history)
     available_market_keys = set(market.daily.index)
     missing_market_keys = sorted(required_market_keys - available_market_keys)
     if missing_market_keys:
@@ -509,6 +540,8 @@ def build_forward_model_evaluation(
         "episodes": episode_records,
         "metrics": metrics,
     }
+    if recovered_ranks:
+        result_payload["recovered_rank_contexts"] = recovered_ranks
     evaluation = AdvisoryForwardModelEvaluationV1(
         evaluation_id=evaluation_id,
         program_id=contract["program_id"],
