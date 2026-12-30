@@ -42,8 +42,7 @@ def main() -> int:
         assert_wsl_runtime("run_official_evaluation_wsl")
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
         wsl_custom_compute.enter(payload)
-        if (payload.get("task_type") == "official_factor_full_compute"
-                or payload.get("handler_task_type") == "official_factor_full_compute"):
+        if wsl_custom_compute.factor_batch("official_evaluation", payload):
             from backend.services.quantevolver.official_factor_batch_compute_service import (
                 OfficialFactorBatchComputeService,
             )

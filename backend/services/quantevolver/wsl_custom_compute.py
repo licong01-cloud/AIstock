@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 from . import qe_wsl_workload_guard as guard
@@ -12,10 +13,15 @@ from . import qe_wsl_workload_guard as guard
 CONTRACT = "qe-custom-scope-v1"
 ROOT = Path("/sys/fs/cgroup")
 GIB = guard.GIB
+MIB = 1024**2
+FACTOR_WORKER_ENV = "AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB"
 PEAK = guard.PEAK_BYTES["cpu"]
 OFFICIAL_PEAK = guard.PEAK_BYTES[guard.OFFICIAL]
 OFFICIAL_BASE = 24 * GIB  # 287 resident + swapped after PIT/H5/Qlib, rounded up
 FACTOR_PEAK = 12 * GIB
+CONTEXT_RESERVE = 4 * GIB
+WINDOWS_START = 20 * GIB
+WINDOWS_FLOOR = 16 * GIB
 METRIC_PEAK = 8 * GIB
 _peak = PEAK
 _scope = None
@@ -29,13 +35,31 @@ def current_group():
     return line[3:]
 
 
+def factor_batch(task, payload):
+    return task == guard.OFFICIAL or (task == "official_evaluation" and guard.OFFICIAL in (
+        payload.get("task_type"), payload.get("handler_task_type")))
+
+
+def require_factor_cpu(*policies):
+    """The full batch forks CPU workers, including via the evaluation compatibility runner."""
+    from .correlation_chunks import device_route
+
+    if device_route(*policies)["compute_device"] != "cpu":
+        raise ValueError("official_factor_full_compute_requires_cpu")
+
+
 def workload_kind(runner, payload):
     """Only the actual entrypoint and execution device determine the lease."""
     from .correlation_chunks import device_route
 
+    name = os.path.basename(runner)
+    if name == "run_official_factor_full_compute_wsl.py" or (
+            name == "run_official_evaluation_wsl.py" and factor_batch("official_evaluation", payload)):
+        require_factor_cpu(payload)
+        return guard.OFFICIAL
     if device_route(payload)["compute_device"] == "cuda":
         return "gpu"
-    if os.path.basename(runner) in ("run_official_factor_full_compute_wsl.py", "run_official_evaluation_wsl.py"):
+    if name == "run_official_evaluation_wsl.py":
         return guard.OFFICIAL
     return "cpu"
 
@@ -139,7 +163,85 @@ def budget(job, parent, available, requested, base, peak, *, running=0, resident
                 running_workers=running, additional_workers=slots, effective_max_workers=running + slots)
 
 
-def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None, running_peak=None):
+def windows_available():
+    """Read the physical host, never Linux MemAvailable or the WSL VM ceiling."""
+    output = subprocess.check_output([
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        "-NoLogo", "-NonInteractive", "-NoProfile", "-Command",
+        "Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop; "
+        "(New-Object Microsoft.VisualBasic.Devices.ComputerInfo).AvailablePhysicalMemory",
+    ], timeout=5, stderr=subprocess.PIPE)
+    return int(output.strip())
+
+
+def check_windows(proof):
+    try:
+        available = windows_available()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        available = None
+    pending = (proof["estimated_base_bytes"] + GIB + proof["swap_in_reserve_bytes"]
+               + proof["pending_running_bytes"])
+    peak = proof["estimated_worker_peak_bytes"]
+    required = max(WINDOWS_START, WINDOWS_FLOOR + pending + peak)
+    proof.update(windows_available_bytes=available, windows_required_bytes=required,
+                 windows_start_bytes=WINDOWS_START, windows_floor_bytes=WINDOWS_FLOOR,
+                 windows_after_one_bytes=None if available is None else available - pending - peak)
+    if available is None:
+        proof["windows_error"] = "windows_physical_memory_unverified"
+    elif available < WINDOWS_START:
+        proof["windows_error"] = "windows_physical_memory_below_watermark"
+    elif available < required:
+        proof["windows_error"] = "windows_projected_headroom_insufficient"
+    slots = 0 if proof.get("windows_error") else (available - pending - WINDOWS_FLOOR) // peak
+    proof["additional_workers"] = min(proof["additional_workers"], slots)
+    proof["effective_max_workers"] = proof["running_workers"] + proof["additional_workers"]
+    return proof
+
+
+def _static_reserve(size):
+    if type(size) is not int or size < 0:
+        raise ValueError("invalid_official_factor_static_estimate")
+    return (size + MIB - 1) // MIB * MIB
+
+
+def factor_worker_peak(static_bytes=0, *, worker_mb=None):
+    """One official worker, including a full projected read rounded up once to MiB."""
+    if worker_mb is None:
+        worker_mb = os.environ.get(FACTOR_WORKER_ENV, FACTOR_PEAK // MIB)
+    raw = str(worker_mb).strip()
+    if not raw.isdecimal() or int(raw) <= 0:
+        raise ValueError("invalid_official_factor_worker_estimate")
+    return max(FACTOR_PEAK, int(raw) * MIB) + _static_reserve(static_bytes)
+
+
+def factor_estimates(plan, *, worker_mb=None):
+    """Both gates must fit. The projection already includes the static file and full decode."""
+    projected = plan["projected_current_bytes"]
+    static = plan.get("static_file_bytes", 0) + plan.get("static_worker_bytes", 0)
+    peak = factor_worker_peak(worker_mb=worker_mb)
+    read_reserve = _static_reserve(static)
+    # Keep the transient load peak and the first worker's rounded read disjoint.
+    # Older plans include the unrounded read in the projection.
+    shared = plan.get("shared_base_bytes", max(0, projected - static))
+    base = max(OFFICIAL_BASE, max(projected, shared + read_reserve) + CONTEXT_RESERVE)
+    return dict(base=base, peak=peak), read_reserve
+
+
+def factor_preflight(plan, snapshot, requested, *, worker_mb=None):
+    """Apply the runner's pre-load envelope to an empty job in the observed slice."""
+    estimates, read_reserve = factor_estimates(plan, worker_mb=worker_mb)
+    job = dict(max=OFFICIAL_PEAK, current=0)
+    parent = dict(max=guard.MEMORY_BYTES, current=snapshot["training_memory"],
+                  **{"swap.current": snapshot["training_swap"], "swap.max": guard.SWAP_BYTES})
+    proof = budget(job, parent, snapshot["available"], requested, **estimates)
+    proof.update(load_plan=plan, observed_available_bytes=snapshot["available"],
+                 first_worker_peak_bytes=estimates["peak"] + read_reserve,
+                 kernel_additional_workers=proof["additional_workers"])
+    return check_windows(proof)
+
+
+def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None, running_peak=None,
+             check_host=False):
     global last_proof
     if _scope is None:
         return requested
@@ -157,6 +259,8 @@ def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None,
     snapshot = guard.memory_snapshot(str(_scope.parent.relative_to(ROOT)))
     proof = budget(job, parent, snapshot["available"], requested, base, peak,
                    running=running, resident_bytes=resident_bytes, running_peak=running_peak)
+    if check_host:
+        check_windows(proof)
     last_proof = {"cgroup": current_group(), **proof}
     print(json.dumps({"type": "progress", "phase": "scope_verified", **last_proof}), flush=True)
     if not proof["additional_workers"]:

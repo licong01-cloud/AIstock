@@ -795,6 +795,41 @@ def test_r2_01_host_only_is_checked_after_resolution_and_before_insert(custom_di
 
 
 @pytest.mark.parametrize("task", ["official_evaluation", "official_factor_full_compute"])
+def test_factor_worker_override_reaches_bound_probe_and_launch(custom_dispatch, monkeypatch, task):
+    from backend.routers import dispatch
+    from backend.services.quantevolver import wsl_custom_compute as scope
+
+    observe = admission.native_observation
+    key = scope.FACTOR_WORKER_ENV
+    gib = scope.GIB
+    monkeypatch.setattr(scope, "windows_available", lambda: 60 * gib)
+
+    def native(node, request):
+        assert request["factor_directory"] and request["factor_workers"] == 1
+        plan = dict(projected_current_bytes=22_412_748_772, static_file_bytes=3_277_479_379,
+                    static_worker_bytes=5_384_648_192)
+        snapshot = dict(training_memory=gib, training_swap=0, available=56 * gib)
+        proof = scope.factor_preflight(plan, snapshot, 1, worker_mb=request["factor_worker_mb"])
+        return dict(observe(node, request), factor_headroom=proof)
+
+    monkeypatch.setattr(admission, "native_observation", native)
+    req = dict(task_type=task, task_name="isolated", node_id=W, custom_env={key: "32768"},
+               payload=dict(handler_task_type=scope.guard.OFFICIAL, workers=1))
+    result = asyncio.run(dispatch._svc.plan_task(req))
+    assert result["selected_node_id"] is None
+    candidate, = result["candidates"]
+    assert "custom_compute_insufficient_headroom" in codes(candidate)
+    assert candidate["factor_headroom"]["first_worker_peak_bytes"] == 43_022_024_704
+    req["custom_env"] = {}
+    monkeypatch.setenv(key, "14336")
+    result = asyncio.run(dispatch._svc.plan_task(req, _for_submission=True))
+    assert result["selected_node_id"] == W
+    assert result["candidates"][0]["worker_launch"][key] == "14336"
+    custom_dispatch.insert.assert_not_called()
+    custom_dispatch.submit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("task", ["official_evaluation", "official_factor_full_compute"])
 @pytest.mark.parametrize("device,peak", [(None, 40), ("cuda", 32)])
 def test_r2_05_vram_floor_and_worker_use_same_lease(custom_dispatch, monkeypatch, tmp_path, task, device, peak):
     import sys
@@ -836,6 +871,15 @@ def test_r2_05_vram_floor_and_worker_use_same_lease(custom_dispatch, monkeypatch
     req = dispatch.TaskCreateRequest(task_type=task, task_name="isolated", node_id=W, required_vram_mb=4096,
                                      compute_device=device, payload=dict(factor_names=["factor_0"]))
     state = custom_dispatch
+    if task == guard.OFFICIAL and device:
+        for route in (dispatch.preflight_task, dispatch.create_task):
+            with pytest.raises(HTTPException) as denied:
+                asyncio.run(route(req))
+            assert denied.value.status_code == 409
+            assert denied.value.detail["error_code"] == "official_factor_full_compute_requires_cpu"
+        state.insert.assert_not_called()
+        state.submit.assert_not_awaited()
+        return
     with pytest.raises(RuntimeError, match="isolated insert"):
         asyncio.run(dispatch._svc.create_and_submit_task(req.model_dump(exclude_none=True)))
     payload = state.insert.call_args.args[0]["config"]["payload"]

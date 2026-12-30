@@ -53,7 +53,8 @@ def code_digest(task):
     paths = ["services/quantevolver/task_runtime_probe.py", f"scripts/run_{CUSTOM[task]}_wsl.py"]
     paths.extend(f"services/quantevolver/{name}.py" for name in (
         "factor_identity", "monthly_factor_plan", "factor_compute_preflight", "wsl_custom_compute",
-        "official_factor_batch_compute_service", "factor_official_evaluation_service", "task_admission",
+        "official_factor_batch_compute_service", "backtest_base_data_memory_cache",
+        "factor_official_evaluation_service", "task_admission",
         "qe_eval_v2_metric_engine", "correlation_compute_service",
         "correlation_chunks", "factor_zero_base", "qe_wsl_workload_guard", "wsl_runtime_guard"))
     return digest_files(ROOT / "backend", paths)
@@ -98,7 +99,7 @@ def verify_replica(cache, relative):
     return hashlib.sha256(data).hexdigest()
 
 
-def isolation_reason(runtime, kind):
+def isolation_reason(runtime, kind, *, factor=None, result=None):
     """Take a read-only snapshot. reserve() still checks and claims under its own lock."""
     from . import qe_wsl_workload_guard as guard
     from .wsl_custom_compute import lease_policy
@@ -118,7 +119,20 @@ def isolation_reason(runtime, kind):
     guard.validate_slice(parent)
     if not parent.get("ControlGroup"):
         raise RuntimeError("unknown slice control group")
+    if factor:
+        from .backtest_base_data_memory_cache import projected_load_plan
+
+        plan = projected_load_plan(factor["directory"], supplemental_data_dir=factor.get("supplemental"))
     snapshot = guard.memory_snapshot(parent["ControlGroup"])
+    if factor:
+        from .wsl_custom_compute import FACTOR_WORKER_ENV, factor_preflight
+
+        worker_mb = factor.get("worker_mb")
+        if worker_mb is None and FACTOR_WORKER_ENV not in os.environ:
+            from dotenv import dotenv_values
+
+            worker_mb = dotenv_values(ROOT / ".env").get(FACTOR_WORKER_ENV)
+        result["factor_headroom"] = factor_preflight(plan, snapshot, factor["workers"], worker_mb=worker_mb)
     return guard.admission_reason(records, lease_policy(kind), snapshot)
 
 
@@ -268,8 +282,17 @@ def observe(request):
             try:
                 # The GPU probe may only be checking a VRAM floor. It does not select CUDA.
                 # QE reserves the conservative GPU lease until model selection.
-                kind = "gpu" if qe_wsl else workload_kind(handler.name, {"compute_device": request["compute_device"]})
-                reason = isolation_reason(Path(f"/run/user/{os.getuid()}"), kind)
+                if qe_wsl:
+                    kind = "gpu"
+                else:
+                    policy = {"compute_device": request["compute_device"]}
+                    if task == "official_factor_full_compute" or request.get("factor_base"):
+                        policy["handler_task_type"] = "official_factor_full_compute"
+                    kind = workload_kind(handler.name, policy)
+                extra = {}
+                if request.get("factor_base"):
+                    extra = dict(factor=request["factor_base"], result=result)
+                reason = isolation_reason(Path(f"/run/user/{os.getuid()}"), kind, **extra)
                 if reason:
                     result["worker_error"] = reason
                 result["isolation_verified"] = reason is None

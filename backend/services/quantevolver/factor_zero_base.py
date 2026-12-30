@@ -190,6 +190,17 @@ def validate_successor(payload, proof):
         raise ValueError("retry staging changed")
 
 
+def verify_ancestor_entry(prior, ancestors, proofs, index):
+    """A dispatch carries its parent's proof. The original has no entry proof."""
+    previous = ancestors[index - 1] if index else None
+    if (not isinstance(prior, dict) or prior.get("task_id") != ancestors[index]["worker"]
+            or prior.get("cache_generation") is not None
+            or prior.get("resumed_from_task_id") != (previous and previous["dispatch"])
+            or prior.get("resume_attempt_id") != (previous and previous["worker"])
+            or ("zero_base" in prior if not index else prior.get("zero_base") != proofs[index - 1])):
+        raise ValueError("failed ancestor differs from recovery chain")
+
+
 def claim(payload):
     root, proof = inspect_empty(payload, payload["resume_attempt_id"])
     validate_successor(payload, proof)
@@ -256,6 +267,15 @@ async def _verify_native_failure(client, original, prior, payload, *, source):
         if not legacy or str(original["task_id"]) != LEGACY_RETRY["dispatch"] or remote != LEGACY_RETRY["remote"]:
             raise ValueError("legacy retry identity changed")
     if source and not incident and not legacy and attempt_path(plan, prior["task_id"]).is_file():
+        if not prior.get("logical_roster") and not payload.get("source_cache"):
+            from .factor_compute_preflight import indexed_source
+
+            marker, _, _ = indexed_source(plan, prior["task_id"], requested=payload["factor_names"],
+                                          source_requested=prior["factor_names"])
+            if marker["base"] != prior.get("cache_generation"):
+                raise ValueError("retry base changed")
+            if not marker.get("publish_only"):
+                payload["resume_requested"] = list(prior["factor_names"])
         return False
     if ((not incident and prior.get("compute_isolation") != CONTRACT)
             or frozen(prior) != frozen(payload) or frozen(task["payload"]) != frozen(prior)):
@@ -279,11 +299,14 @@ async def verify_retry(client, original, prior, payload, *, get_dispatch=None):
 
     if not await _verify_native_failure(client, original, prior, payload, source=True):
         return {}
-    _, proof = inspect_empty(prior, prior["task_id"])
+    _, proofs = inspect_chain(prior, prior["task_id"])
+    proof = proofs[-1]
     verified = {}
     remotes = {str(original["remote_task_id"])}
     # Walk back to 286 last so its fresh worker-wide idle check covers the chain.
-    for ancestor in reversed(proof.get("ancestors", [])):
+    ancestors = proof.get("ancestors", [])
+    for index in reversed(range(len(ancestors))):
+        ancestor = ancestors[index]
         dispatch = ancestor["dispatch"]
         row = get_dispatch(dispatch) if get_dispatch else None
         if (not row or str(row["task_id"]) != dispatch or row["status"] != "failed"
@@ -298,6 +321,7 @@ async def verify_retry(client, original, prior, payload, *, get_dispatch=None):
                 or config.get("dataset_binding") != prior["monthly_binding"]["dataset_binding"]):
             raise ValueError("ancestor identity changed")
         await _verify_native_failure(client, row, previous, payload, source=False)
+        verify_ancestor_entry(previous, ancestors, proofs, index)
         remotes.add(remote)
         verified[dispatch] = (remote, digest(config))
     payload["zero_base"] = proof
