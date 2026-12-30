@@ -1672,3 +1672,60 @@ def test_prepare_shared_context_does_not_retain_raw_close_df(monkeypatch):
 
     assert "close_df" not in ctx
     assert list(ctx["close_unstacked"].columns) == ["000001.SZ", "000002.SZ"]
+
+
+def test_monthly_projection_matches_eager_values_and_bounds_reads(tmp_path, monkeypatch):
+    import numpy as np
+    import pyarrow.parquet as pq
+    from backend.services.quantevolver import backtest_base_data_memory_cache as base
+
+    dates = pd.to_datetime(["2026-04-02", "2026-04-03", "2026-04-07", "2026-04-08"])
+    index = pd.MultiIndex.from_product([dates, ["a", "b"]], names=["datetime", "instrument"])
+    daily = pd.DataFrame({"close": np.arange(8, dtype="float64")}, index=index)
+    margin = daily.iloc[[0, 1, 3, 6]].rename(columns={"close": "md_balance"}).astype("float32")
+    static = pd.DataFrame({f"price_{i}": np.arange(8, dtype="float32") + i for i in range(10)}, index=index)
+    static["sector"] = np.arange(8, dtype="int16")
+    static["md_balance"] = -1000.0
+    static.loc[index[3], "price_2"] = np.nan
+    daily.to_hdf(tmp_path / "daily_pv.h5", key="data", format="table")
+    margin.to_hdf(tmp_path / "margin_detail.h5", key="data", format="table")
+    path = tmp_path / "static_factors.parquet"
+    static.to_parquet(path, row_group_size=3)
+    args = tmp_path, "2026-04-03", "2026-04-07"
+    eager = BacktestBaseDataMemoryCache.load_once(*args)
+    reads = []
+    original = pq.ParquetFile.read
+
+    def observed(reader, **kwargs):
+        reads.append(kwargs["columns"])
+        assert kwargs["use_threads"] is False
+        return original(reader, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read", observed)
+    plan = base.projected_load_plan(tmp_path)
+    assert not reads and plan["static_file_bytes"] == path.stat().st_size
+    assert plan["projected_current_bytes"] > sum(p.stat().st_size for p in tmp_path.iterdir())
+    projected = BacktestBaseDataMemoryCache.load_once(*args, project_static=True)
+    assert reads == [[]] and projected.entries[path.name].dataframe.shape == (4, 0)
+    assert projected.manifest()["base_data_cache_policy"] == base.PROJECTED_POLICY
+    assert projected.manifest()["files"][path.name]["columns"] == 12
+    for columns in (["price_2", "md_balance"], ["sector", "price_1", "sector"], [], None):
+        pd.testing.assert_frame_equal(projected.get(path, columns=columns),
+                                      eager.get(path, columns=columns), check_exact=True)
+    assert reads[1] == ["price_2"]
+    assert all(len(group) <= base.STATIC_GROUP_SIZE and "md_balance" not in group for group in reads)
+    with pytest.raises(KeyError):
+        projected.get(path, columns=["not_present"])
+
+    for expr in ("s['price_2'] + d.close", "s.md_balance * s.price_0",
+                 "s['sector'].groupby(level=1).diff()", "s.price_1.rank(pct=True)"):
+        code = ("import pandas as pd\nd = pd.read_hdf('daily_pv.h5')\n"
+                "s = pd.read_parquet('static_factors.parquet')\n"
+                f"({expr}).to_frame('value').to_hdf('result.h5', key='data')")
+        old, new = [OfflineCodeTextFactorExecutor(c).compute_factor("value", code)
+                    for c in (eager, projected)]
+        assert old.success and new.success, (old.error, new.error)
+        pd.testing.assert_frame_equal(new.dataframe, old.dataframe, check_exact=True)
+    path.write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="changed after load"):
+        projected.get(path)

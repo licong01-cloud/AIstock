@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 from . import qe_wsl_workload_guard as guard
@@ -16,6 +17,9 @@ PEAK = guard.PEAK_BYTES["cpu"]
 OFFICIAL_PEAK = guard.PEAK_BYTES[guard.OFFICIAL]
 OFFICIAL_BASE = 24 * GIB  # 287 resident + swapped after PIT/H5/Qlib, rounded up
 FACTOR_PEAK = 12 * GIB
+CONTEXT_RESERVE = 4 * GIB
+WINDOWS_START = 20 * GIB
+WINDOWS_FLOOR = 16 * GIB
 METRIC_PEAK = 8 * GIB
 _peak = PEAK
 _scope = None
@@ -139,7 +143,56 @@ def budget(job, parent, available, requested, base, peak, *, running=0, resident
                 running_workers=running, additional_workers=slots, effective_max_workers=running + slots)
 
 
-def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None, running_peak=None):
+def windows_available():
+    """Read the physical host, never Linux MemAvailable or the WSL VM ceiling."""
+    output = subprocess.check_output([
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        "-NoLogo", "-NonInteractive", "-NoProfile", "-Command",
+        "Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop; "
+        "(New-Object Microsoft.VisualBasic.Devices.ComputerInfo).AvailablePhysicalMemory",
+    ], timeout=5, stderr=subprocess.PIPE)
+    return int(output.strip())
+
+
+def check_windows(proof, *, projected=0):
+    try:
+        available = windows_available()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        available = None
+    pending = (projected + proof["estimated_base_bytes"] + GIB + proof["swap_in_reserve_bytes"]
+               + proof["pending_running_bytes"])
+    peak = proof["estimated_worker_peak_bytes"]
+    required = max(WINDOWS_START, WINDOWS_FLOOR + pending + peak)
+    proof.update(windows_available_bytes=available, windows_required_bytes=required,
+                 windows_start_bytes=WINDOWS_START, windows_floor_bytes=WINDOWS_FLOOR,
+                 windows_after_one_bytes=None if available is None else available - pending - peak)
+    if available is None:
+        proof["windows_error"] = "windows_physical_memory_unverified"
+    elif available < WINDOWS_START:
+        proof["windows_error"] = "windows_physical_memory_below_watermark"
+    elif available < required:
+        proof["windows_error"] = "windows_projected_headroom_insufficient"
+    slots = 0 if proof.get("windows_error") else (available - pending - WINDOWS_FLOOR) // peak
+    proof["additional_workers"] = min(proof["additional_workers"], slots)
+    proof["effective_max_workers"] = proof["running_workers"] + proof["additional_workers"]
+    return proof
+
+
+def factor_preflight(plan, snapshot, requested):
+    """Simulate the post-load gate on a fresh job in the observed training slice."""
+    current = plan["projected_current_bytes"]
+    job = dict(max=OFFICIAL_PEAK, current=current)
+    parent = dict(max=guard.MEMORY_BYTES, current=snapshot["training_memory"] + current,
+                  **{"swap.current": snapshot["training_swap"], "swap.max": guard.SWAP_BYTES})
+    proof = budget(job, parent, max(0, snapshot["available"] - current), requested,
+                   CONTEXT_RESERVE, FACTOR_PEAK)
+    proof.update(load_plan=plan, observed_available_bytes=snapshot["available"],
+                 kernel_additional_workers=proof["additional_workers"])
+    return check_windows(proof, projected=current)
+
+
+def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None, running_peak=None,
+             check_host=False):
     global last_proof
     if _scope is None:
         return requested
@@ -157,6 +210,8 @@ def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None,
     snapshot = guard.memory_snapshot(str(_scope.parent.relative_to(ROOT)))
     proof = budget(job, parent, snapshot["available"], requested, base, peak,
                    running=running, resident_bytes=resident_bytes, running_peak=running_peak)
+    if check_host:
+        check_windows(proof)
     last_proof = {"cgroup": current_group(), **proof}
     print(json.dumps({"type": "progress", "phase": "scope_verified", **last_proof}), flush=True)
     if not proof["additional_workers"]:

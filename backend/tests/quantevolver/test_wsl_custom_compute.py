@@ -1338,7 +1338,9 @@ def test_ancestor_entry_proof_matches_disk_under_lock(failed_second, retry_route
     else:
         prior["zero_base"][change] = [] if change == "ancestors" else "0" * 64
     _assert_rejected_before_insert(failed_second, retry_route)
-    if change.startswith("locked_") or change == "matched_tamper":
+    if change == "matched_tamper":
+        assert not db.rechecks and not db.rollbacks  # verified against disk before opening the transaction
+    if change.startswith("locked_"):
         assert db.rechecks == ["job", "ancestor", "ancestor"] and db.rollbacks == 1
 
 
@@ -1737,3 +1739,190 @@ def test_indexed_subset_still_retries_after_earlier_same_subset_failure(admissio
     assert result["remote_task_id"] == "287" and len(db.pending) == len(db.remote) == 1
     assert db.remote[0]["resume_attempt_id"] == "worker" and "zero_base" not in db.remote[0]
     client.get_scheduler_results.assert_not_awaited()
+
+
+@pytest.mark.parametrize("used,windows,error", [
+    (33_926_344_704, 70 * G, "custom_compute_insufficient_headroom"),
+    (20 * G, int(14.17 * G), "windows_physical_memory_below_watermark"),
+    (20 * G, 20 * G - 1, "windows_physical_memory_below_watermark"),
+    (20 * G, 53 * G - 1, "windows_projected_headroom_insufficient"),
+    (20 * G, None, "windows_physical_memory_unverified"),
+    (20 * G, 53 * G, None),
+])
+def test_288_factor_preflight_and_runtime_share_limits(monkeypatch, used, windows, error):
+    from backend.services.quantevolver import task_admission as admission
+
+    def physical():
+        if windows is None:
+            raise OSError("host unavailable")
+        return windows
+
+    monkeypatch.setattr(scope, "windows_available", physical)
+    plan = dict(projected_current_bytes=used)
+    snapshot = dict(training_memory=G, training_swap=0, available=56 * G)
+    proof = scope.factor_preflight(plan, snapshot, 1)
+    task = "official_factor_full_compute"
+    spec = admission.requirements(task, dict(workers=1))
+    assert spec["required_memory_mb"] == 45056
+    evidence = dict(cpu_count=24, memory_available_mb=56 * 1024, factor_headroom=proof,
+                    online=True, handler_available=True, dataset_readable=True, manifest_match=True,
+                    code_match=True, storage_writable=True, readback_verified=True, consumer_ready=True)
+    candidate = admission.evaluate_candidate(dict(node_id=admission.LOCAL), spec, evidence)
+    assert candidate["executable_verified"] == candidate["admitted"] == (error is None)
+    assert candidate["publish_readback_ready"]
+    assert proof["windows_floor_bytes"] == 16 * G and proof["windows_start_bytes"] == 20 * G
+    assert proof["estimated_worker_peak_bytes"] == 12 * G
+    assert proof["net_headroom_bytes"] == 40 * G - used - 4 * G - G
+    if error:
+        assert [item["code"] for item in candidate["blockers"]] == [error]
+    if used == 33_926_344_704:
+        job = dict(max=40 * G, current=used, stat=dict(anon=24_755_208_192),
+                   clean_inactive_file_estimate_bytes=8_885_256_192)
+        actual = scope.budget(job, proof["parent"], 56 * G - used, 1, 4 * G, 12 * G)
+        assert actual["net_headroom_bytes"] == proof["net_headroom_bytes"] == 3_654_619_136
+        assert actual["additional_workers"] == proof["additional_workers"] == 0
+
+
+def test_projected_read_reserved_in_addition_to_real_worker(headroom, monkeypatch):
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    job, host = headroom
+    host.return_value = {"available": 55 * G}
+    monkeypatch.setattr(scope, "_peak", 40 * G)
+    (job / "memory.max").write_text(str(40 * G))
+    (job / "memory.swap.max").write_text(str(24 * G))
+    monkeypatch.setattr(scope, "windows_available", lambda: 64 * G)
+    service = batch.OfficialFactorBatchComputeService()
+    service._projected_worker_bytes = 8 * G
+    snap = batch.ResourceSnapshot(100, 80, 0, 56000)
+    (job / "memory.current").write_text(str(19 * G))
+    assert service._select_batch_workers(2, snap) == 1
+    assert scope.last_proof["estimated_worker_peak_bytes"] == 20 * G
+    (job / "memory.current").write_text(str(19 * G + 1))
+    with pytest.raises(scope.InsufficientHeadroom):
+        service._select_batch_workers(1, snap)
+    (job / "memory.current").write_text(str(8 * G))
+    monkeypatch.setattr(scope, "windows_available", lambda: 19 * G)
+    with pytest.raises(scope.InsufficientHeadroom):
+        service._select_batch_workers(1, snap)
+    assert scope.last_proof["windows_error"] == "windows_physical_memory_below_watermark"
+
+
+def test_288_preview_reads_each_claim_and_rejects_matching_native_tamper(failed_second, retry_route):
+    root, db, service, client, *_ = failed_second
+    _next_failed_attempt(failed_second, retry_route)
+    before = {p: p.read_bytes() for p in root.parent.rglob("*") if p.is_file()}
+    prior = db.source["config"]["payload"]
+    successor = dict(prior, task_id="successor", resumed_from_task_id=db.source["task_id"], workers=1)
+    request = dict(task_type="official_factor_full_compute", node_id="node", payload=successor)
+    result = asyncio.run(service.plan_task(request))
+    assert result["selected_node_id"] == "node" and result["pinned"]
+    assert [r.args[0] for r in client.get_scheduler_task.await_args_list] == ["288", "287", "286"]
+    assert recovery.frozen(successor) == recovery.frozen(prior)
+    assert len(successor["factor_names"]) == 606
+    for payload in (db.ancestors["second"]["config"]["payload"], db.native["287"]["payload"]):
+        payload["zero_base"]["progress"] = "f" * 64
+    denied = asyncio.run(service.plan_task(request))
+    assert denied["selected_node_id"] is None
+    assert not denied["candidates"][0]["executable_verified"]
+    assert not db.pending and not db.remote
+    client.create_task.assert_not_awaited()
+    assert before == {p: p.read_bytes() for p in root.parent.rglob("*") if p.is_file()}
+
+
+def test_indexed_286_287_successes_survive_empty_288_in_separate_generation(monkeypatch, tmp_path):
+    import pandas as pd
+    from uuid import UUID
+    from backend.services.quantevolver import factor_compute_preflight as checks
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+    from backend.services.quantevolver.qe_eval_v2_metric_engine import EVAL_WINDOWS
+
+    monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", tmp_path)
+    plan = dict(binding_digest="a" * 64, pit_digest="b" * 64, backtest_end="2026-11-27",
+                dataset_binding=dict(node_id="wsl2-5080", binding_sha256="c" * 64))
+    rows = [dict(id=i, factor_name=n, is_available=True, code_text=n,
+                 code_text_hash=hashlib.sha256(n.encode()).hexdigest()[:16])
+            for i, n in enumerate(["a", "b", "c"])]
+    prior = None
+    sealed = {}
+    for task, success, pending in (("286", "a", ["a", "b", "c"]), ("287", "b", ["b", "c"]),
+                                   ("288", None, ["c"])):
+        root, previous = checks.stage_generation(plan, prior)
+        assert previous is None
+        path = root / "_meta.json"
+        meta = json.loads(path.read_bytes()) if prior else dict(factors={n: {"status": "error"} for n in pending})
+        batch_id = str(UUID(root.parent.name))
+        metrics = []
+        if success:
+            row = next(row for row in rows if row["factor_name"] == success)
+            pd.DataFrame({"value": [1.0, 2.0]}).to_parquet(root / "single" / f"{success}.parquet")
+            meta["factors"][success] = dict(
+                status="ok", factor_id=str(row["id"]), code_hash=row["code_text_hash"],
+                calc_batch_id=batch_id, binding_digest=plan["binding_digest"], window_backtest_end=plan["backtest_end"])
+            metrics = [dict(factor_name=success, eval_window=w) for w in EVAL_WINDOWS]
+        checks.write_index(path, meta)
+        _, failed = checks.stage_metrics(plan, root, pending, metrics, batch_id, task,
+                                         legacy_rows=rows if not prior else None)
+        assert failed == [name for name in pending if name != success]
+        sealed.update({p: p.read_bytes() for p in root.parent.rglob("*") if p.is_file()})
+        prior = task
+
+    fresh, _ = checks.stage_generation(plan, "288")
+    meta = json.loads((fresh / "_meta.json").read_bytes())
+    assert meta["logical_roster"] == checks.logical_roster(rows)
+    assert meta["frozen_identity"]["pit_digest"] == plan["pit_digest"]
+    for n in ("a", "b"):
+        assert checks.valid_metrics(fresh, n, meta["factors"][n], verify_file=True)
+        assert (fresh / "single" / f"{n}.parquet").read_bytes() == (root / "single" / f"{n}.parquet").read_bytes()
+    assert meta["factors"]["c"]["status"] == "error"
+    assert not (fresh / "single/c.parquet").exists()
+    assert all(p.read_bytes() == raw for p, raw in sealed.items())
+
+    copy = checks.shutil.copytree
+
+    def corrupt_copy(src, dst, *args, **kwargs):
+        output = copy(src, dst, *args, **kwargs)
+        if dst.name == "single":
+            (dst / "a.parquet").write_bytes(b"corrupt")
+        return output
+
+    monkeypatch.setattr(checks.shutil, "copytree", corrupt_copy)
+    with pytest.raises(checks.BindingConflict, match="cache_readback_failed"):
+        checks.stage_generation(plan, "288")
+    assert all(p.read_bytes() == raw for p, raw in sealed.items())
+
+
+def test_dispatch_288_rejects_stale_probe_and_projects_only_the_bound_base(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from backend.services.dataset_release import monthly_subprocess
+    from backend.services.quantevolver import task_admission as admission, task_runtime_probe as probe
+    from backend.services.quantevolver import backtest_base_data_memory_cache as base
+
+    settings = SimpleNamespace(wsl_project_root="/repo", wsl_python="/python", wsl_distro="Ubuntu")
+    monkeypatch.setattr(admission, "node_runtime_settings", lambda: settings)
+    monkeypatch.setattr(probe.os, "getuid", lambda: 1, raising=False)
+    monkeypatch.setattr(scope.guard, "show_unit", lambda *_: dict(ControlGroup="/test"))
+    monkeypatch.setattr(scope.guard, "validate_slice", lambda *_: None)
+    monkeypatch.setattr(scope.guard, "memory_snapshot", lambda *_: dict(
+        training_memory=G, training_swap=0, available=56 * G, swap_free=40 * G,
+        memory_full_avg10=0, io_full_avg10=0))
+    monkeypatch.setattr(scope, "windows_available", lambda: 56 * G)
+    headers = Mock(return_value=dict(projected_current_bytes=20 * G))
+    monkeypatch.setattr(base, "projected_load_plan", headers)
+
+    def transport(command, *, input, **kwargs):
+        request = json.loads(input)
+        response = dict(isolation_verified=True)
+        assert probe.isolation_reason(tmp_path, scope.guard.OFFICIAL,
+                                      factor=request["factor_base"], result=response) is None
+        return SimpleNamespace(stdout=json.dumps(response))
+
+    monkeypatch.setattr(monthly_subprocess, "run_headless", transport)
+    request = dict(task_type="official_factor_full_compute", factor_directory="/release/factors", factor_workers=1)
+    result = admission.native_observation(admission.LOCAL, request)
+    assert result["factor_headroom"]["additional_workers"] == 1
+    headers.assert_called_once_with("/release/factors", supplemental_data_dir=None)
+    monkeypatch.setattr(monthly_subprocess, "run_headless", Mock(return_value=SimpleNamespace(
+        stdout='{"isolation_verified":true}')))
+    stale = admission.native_observation(admission.LOCAL, request)
+    assert not stale["isolation_verified"] and stale["worker_error"] == "factor_base_memory_unverified"

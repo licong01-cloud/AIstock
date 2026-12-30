@@ -282,7 +282,7 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
     if conflict:
         raise ComputeConflict(conflict)
     if payload.get("zero_base"):
-        from .factor_zero_base import INCIDENT, inspect_chain, validate_successor
+        from .factor_zero_base import INCIDENT, inspect_chain, validate_successor, verify_ancestor_entry
         from .monthly_factor_plan import digest
 
         ancestors = payload["zero_base"].get("ancestors", [])
@@ -314,16 +314,7 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
             expected = (verified_ancestors or {}).get(ancestor["dispatch"])
             if not isinstance(config, dict) or (str(row["remote_task_id"]), digest(config)) != expected:
                 raise ValueError("ancestor differs from verified native identity")
-            prior = config.get("payload")
-            previous = ancestors[i - 1] if i else None
-            # A dispatch carries its parent's proof, never its own progress.
-            # The root predates the first recovery and has no entry proof.
-            if (not isinstance(prior, dict) or prior.get("task_id") != ancestor["worker"]
-                    or prior.get("cache_generation") is not None
-                    or prior.get("resumed_from_task_id") != (previous and previous["dispatch"])
-                    or prior.get("resume_attempt_id") != (previous and previous["worker"])
-                    or ("zero_base" in prior if not i else prior.get("zero_base") != proofs[i - 1])):
-                raise ValueError("failed ancestor changed during admission")
+            verify_ancestor_entry(config.get("payload"), ancestors, proofs, i)
     if payload.get("resumed_from_task_id"):
         if not source or str(source["task_id"]) != str(payload["resumed_from_task_id"]):
             raise ValueError("unverified retry source")
@@ -590,6 +581,8 @@ def stage_generation(plan, resume=None, *, frozen_source=None):
         verify_publication(plan, previous, verify_files=True)
     if resume:
         attempt = json.loads(attempt_path(plan, resume).read_text(encoding="utf-8"))
+        if attempt.get("task_id") != resume:
+            raise BindingConflict("resume_source_mismatch")
         if frozen_source:
             from .monthly_factor_plan import digest
             if (digest(attempt) != frozen_source["marker_digest"]
@@ -603,13 +596,13 @@ def stage_generation(plan, resume=None, *, frozen_source=None):
         prior_meta = json.loads((source / "_meta.json").read_bytes())
         verify_metric_contract(plan, prior_meta, marker=attempt if attempt.get("logical_binding_digest") else None,
                                published=False)
-    if frozen_source and not (source / "single").is_dir():
+    if resume and not (source / "single").is_dir():
         raise BindingConflict("cache_not_synchronized")
     if source and (source / "single").is_dir() and (source / "_meta.json").is_file():
         try:
             json.loads((source / "_meta.json").read_text(encoding="utf-8"))
         except json.JSONDecodeError:
-            if frozen_source:
+            if resume:
                 raise BindingConflict("cache_not_readable")
             (root / "single").mkdir(parents=True)
         else:
@@ -619,9 +612,9 @@ def stage_generation(plan, resume=None, *, frozen_source=None):
             shutil.copyfile(source / "_meta.json", root / "_meta.json")
     else:
         (root / "single").mkdir(parents=True)
-    if frozen_source:
+    if resume:
         meta = json.loads((root / "_meta.json").read_bytes())
-        if digest(meta) != attempt["meta_sha256"]:
+        if meta != prior_meta or (frozen_source and digest(meta) != attempt["meta_sha256"]):
             raise BindingConflict("frozen_cache_changed")
         for name, entry in meta["factors"].items():
             if entry.get("status") == "ok" and not valid_metrics(root, name, entry, verify_file=True):
@@ -737,6 +730,13 @@ def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None,
         if (identity or not roster or set(requested) != {value[0] for value in roster.values()}
                 or len(requested) != len(roster) or set(meta["factors"]) != set(requested)):
             raise BindingConflict("legacy_publication_roster_mismatch")
+    elif not identity and meta.get("logical_roster"):
+        # A pre-G14 retry can now have indexed successes. Carry the verified
+        # roster forward when only the remaining failures were requested.
+        roster = meta["logical_roster"]
+        if (meta.get("logical_binding_digest") != digest([logical_inputs(plan), roster])
+                or not set(requested) <= {item[0] for item in roster.values()}):
+            raise BindingConflict("legacy_publication_roster_mismatch")
     if identity and (not roster or digest([logical_inputs(plan), roster]) != identity["logical_binding_digest"]):
         raise BindingConflict("logical_binding_mismatch")
     if (meta.get("calculation_digest", calculation) != calculation
@@ -747,7 +747,7 @@ def stage_metrics(plan, root, requested, metrics, batch, task, *, identity=None,
         meta.pop(field, None)
     if identity:
         meta.update(identity)
-    elif legacy_rows is not None:
+    elif roster:
         meta.update(logical_roster=roster, logical_binding_digest=digest([logical_inputs(plan), roster]))
     meta.update(metric_contract=2, calculation_digest=calculation, producer_attempt=str(task),
                 producer_generation=root.parent.name, calc_engine=CALC_ENGINE)

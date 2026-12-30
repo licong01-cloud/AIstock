@@ -187,6 +187,15 @@ def evaluate_candidate(node, spec, evidence):
         execute.append(dict(code=evidence["cache_error"]))
     if evidence.get("worker_error"):
         execute.append(dict(code=evidence["worker_error"]))
+    headroom = evidence.get("factor_headroom")
+    if headroom is not None:
+        if headroom.get("windows_error"):
+            execute.append(dict(code=headroom["windows_error"], available=headroom.get("windows_available_bytes"),
+                                required=headroom["windows_required_bytes"]))
+        if not headroom.get("kernel_additional_workers"):
+            execute.append(dict(code="custom_compute_insufficient_headroom",
+                                available=headroom["net_headroom_bytes"],
+                                required=headroom["estimated_worker_peak_bytes"]))
     for key, code in (("online", "scheduler_unreachable"), ("handler_available", "handler_unavailable"),
                       ("dataset_readable", "dataset_unreadable"), ("manifest_match", "manifest_mismatch"),
                       ("code_match", "worker_code_mismatch")):
@@ -204,6 +213,7 @@ def evaluate_candidate(node, spec, evidence):
         ("route_eligible", route), ("executable_verified", execute), ("publish_readback_ready", publish))
         for reason in reasons]
     return dict(node_id=node_id, **spec, hardware=hardware, route_eligible=not route,
+                **({"factor_headroom": headroom} if headroom is not None else {}),
                 **({"worker_launch": evidence["worker_launch"]} if not blockers and evidence.get("worker_launch") else {}),
                 executable_verified=not (route or execute), publish_readback_ready=not publish,
                 running_tasks_state=evidence.get("running_tasks_state", "unknown"),
@@ -269,6 +279,10 @@ def native_observation(node_id, request):
     if node_id == LOCAL:
         if request["task_type"] in CUSTOM:
             request = dict(request, runner_root=settings.wsl_project_root, interpreter=settings.wsl_python)
+        if request.get("factor_directory"):
+            request["factor_base"] = dict(directory=request.pop("factor_directory"),
+                                          supplemental=request.pop("factor_supplemental", None),
+                                          workers=request.pop("factor_workers"))
         body = json.dumps(request).encode()
         command = ["wsl.exe", "-d", settings.wsl_distro, "--cd", settings.wsl_project_root,
                    "--", settings.wsl_python, "-B", "-m", module]
@@ -281,14 +295,24 @@ def native_observation(node_id, request):
     else:
         raise AdmissionError("node_probe_unconfigured")
     # Full frozen-generation verification streams the factor files as well as the index.
-    timeout = 300 if request.get("cache_ref") else 12
+    timeout = 300 if request.get("cache_ref") else 25 if request.get("factor_base") else 12
     try:
         result = run_headless(command, input=body, capture_output=True, timeout=timeout, check=True, env=env)
     except FileNotFoundError:
         if node_id == REMOTE:
             raise AdmissionError("ssh_client_missing") from None
         raise
-    return json.loads(result.stdout)
+    observed = json.loads(result.stdout)
+    if request.get("factor_base"):
+        proof = observed.get("factor_headroom")
+        if (not isinstance(proof, dict) or not proof.get("load_plan")
+                or type(proof.get("kernel_additional_workers")) is not int
+                or type(proof.get("additional_workers")) is not int
+                or (not proof.get("windows_error") and type(proof.get("windows_available_bytes")) is not int)):
+            observed.pop("factor_headroom", None)
+            observed.setdefault("worker_error", "factor_base_memory_unverified")
+            observed["isolation_verified"] = False
+    return observed
 
 
 def cache_reference(options):
@@ -499,10 +523,30 @@ async def observe_node(node, spec, envelope, options):
             except FileNotFoundError:
                 obs["cache_error"] = "cache_not_synchronized"
         api = urlsplit(node["api_base_url"])
+        resource_probe = {}
+        payload = options.get("payload") or options
+        full = "official_factor_full_compute"
+        factor_batch = task == full or (task == "official_evaluation"
+                                        and full in (payload.get("task_type"), payload.get("handler_task_type")))
+        if node_id == LOCAL and spec.get("compute_device") == "cpu" and factor_batch:
+            from ..dataset_release.active_task_binding import frozen_dataset_environment
+
+            directory = frozen_dataset_environment(envelope)["RDAGENT_FACTOR_DATA_WSL"]
+            if payload.get("factor_data_dir") and payload["factor_data_dir"] != directory:
+                raise AdmissionError("factor_base_binding_mismatch")
+            supplemental = payload.get("supplemental_data_dir")
+            if supplemental:
+                root = envelope["binding"]["candidate_root"]
+                if posixpath.commonpath([root, posixpath.normpath(supplemental)]) != root:
+                    raise AdmissionError("factor_base_binding_mismatch")
+            resource_probe = dict(factor_directory=directory,
+                                  factor_supplemental=supplemental,
+                                  factor_workers=max(1, int(payload.get("workers") or payload.get("max_workers") or 1)))
         native = await asyncio.to_thread(native_observation, node_id, dict(
             task_type=task, gpu=bool(spec["required_vram_mb"]), compute_device=spec.get("compute_device"),
             scheduler_port=api.port or (443 if api.scheme == "https" else 80),
             cache_ref=ref, workspace_base=node.get("workspace_base"), paths=paths, search_path=search,
+            **resource_probe,
         ))
         obs.update(native)
         if task in COMMANDS and native.get("handler_available") is True:
