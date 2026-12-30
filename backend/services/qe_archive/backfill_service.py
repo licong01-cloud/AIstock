@@ -20,7 +20,7 @@ from .models import BackfillRunItemRecord, BackfillRunRecord
 from .policy import resolve_archive_policy
 from .repository import QEArchiveRepository
 from .skip_registry import record_policy_skip
-from .source_assembler import QEArchiveSourceAssembler
+from .source_assembler import QEArchiveSourceAssembler, _dedupe_non_empty
 from .verified_readback import verify_committed_archive
 
 
@@ -997,18 +997,6 @@ class QEArchiveBackfillService:
         quality["failures"] = failures
         quality["passed"] = not failures
         return quality
-
-
-def _dedupe_non_empty(values: Sequence[str]) -> list[str]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for value in values or []:
-        text = str(value or "").strip()
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        result.append(text)
-    return result
 
 
 def _has_explicit_selection(options: QEArchiveBackfillOptions) -> bool:

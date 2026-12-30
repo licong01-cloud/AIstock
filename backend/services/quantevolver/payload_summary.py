@@ -474,17 +474,16 @@ def _derive_position_counts_from_stock_trades(enhanced: Mapping[str, Any]) -> di
     if not events:
         return {}
 
-    ordered_dates = _curve_dates(enhanced) or sorted(events)
+    dates = set(_curve_dates(enhanced)).union(events)
     active: set[str] = set()
     counts: list[int] = []
-    for date in sorted(set(ordered_dates).union(events)):
+    for date in sorted(dates):
         for action, symbol in events.get(date, []):
             if action == "buy":
                 active.add(symbol)
             elif action == "sell":
                 active.discard(symbol)
-        if date in ordered_dates or date in events:
-            counts.append(len(active))
+        counts.append(len(active))
 
     if not counts:
         return {}

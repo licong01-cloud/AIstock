@@ -628,6 +628,7 @@ class DispatchService:
         """Persist an explicit node transition, never an unchanged heartbeat."""
         with get_conn() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                snapshot = json.dumps(metrics) if metrics is not None else None
                 cur.execute(
                     """
                     UPDATE infra.compute_nodes
@@ -639,13 +640,7 @@ class DispatchService:
                       )
                     RETURNING *
                 """,
-                    (
-                        status,
-                        json.dumps(metrics) if metrics is not None else None,
-                        node_id,
-                        status,
-                        json.dumps(metrics) if metrics is not None else None,
-                    ),
+                    (status, snapshot, node_id, status, snapshot),
                 )
                 row = cur.fetchone()
         if row:
@@ -1812,17 +1807,29 @@ class DispatchService:
                 "offset": offset,
                 "source": "db_log_tail" if lines else "missing",
             }
+        stop = offset + limit
         with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-            all_lines = f.readlines()
-        if not all_lines:
+            if offset < 0 or stop < 0:
+                # Direct callers can use end-relative slices, unlike the HTTP route.
+                lines = f.readlines()
+                total = len(lines)
+                page = lines[offset:stop]
+            else:
+                total = 0
+                page = []
+                for total, line in enumerate(f, 1):
+                    if offset < total <= stop:
+                        page.append(line)
+        if not total:
             task = self.get_task(task_id)
             tail = (task or {}).get("log_tail") or ""
             if tail:
-                all_lines = [line + "\n" for line in tail.splitlines()]
-        total = len(all_lines)
+                lines = tail.splitlines()
+                total = len(lines)
+                page = lines[offset:stop]
         return {
             "task_id": task_id,
-            "lines": [line.rstrip("\n") for line in all_lines[offset : offset + limit]],
+            "lines": [line.rstrip("\n") for line in page],
             "total": total,
             "offset": offset,
         }

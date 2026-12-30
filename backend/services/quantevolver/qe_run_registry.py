@@ -975,6 +975,7 @@ class QERunRegistry:
             return projected
 
         progress: dict[str, dict[str, Any]] = {}
+        lookup_ids = (list(set(task_ids + experiment_ids)) or [""], experiment_ids or [""])
         with self._get_conn() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(
@@ -987,7 +988,7 @@ class QERunRegistry:
                     GROUP BY t.task_id, t.base_experiment_id, t.max_loops,
                              t.current_loop, t.status, l.status
                     """,
-                    (list(set(task_ids + experiment_ids)) or [""], experiment_ids or [""]),
+                    lookup_ids,
                 )
                 evolution_rows = cur.fetchall()
                 cur.execute(
@@ -996,7 +997,7 @@ class QERunRegistry:
                     FROM qe_evolution_tasks
                     WHERE task_id = ANY(%s) OR base_experiment_id = ANY(%s)
                     """,
-                    (list(set(task_ids + experiment_ids)) or [""], experiment_ids or [""]),
+                    lookup_ids,
                 )
                 task_registration_rows = cur.fetchall()
                 cur.execute(
@@ -1050,6 +1051,14 @@ class QERunRegistry:
             summary["counts"][status] = int(summary["counts"].get(status) or 0) + count
             summary["total"] += count
 
+        # Index the final summaries, not the input rows. A shared base keeps
+        # its first task ID, and the first base for a task wins the fallback.
+        by_task: dict[str, dict[str, Any]] = {}
+        for summary in progress.values():
+            task_id = summary.get("task_id")
+            if isinstance(task_id, str):
+                by_task.setdefault(task_id, summary)
+
         for item in projected:
             params = _mapping(item.get("custom_params"))
             registration = qe_registration_summary(params.get(QE_RUN_REGISTRATION_PARAM))
@@ -1066,13 +1075,10 @@ class QERunRegistry:
             if progress_key in progress:
                 item["progress_summary"] = progress[progress_key]
             elif item.get("qe_task_id"):
-                parent_progress = next(
-                    (
-                        summary
-                        for summary in progress.values()
-                        if summary.get("task_id") == item.get("qe_task_id")
-                    ),
-                    None,
+                task_id = item["qe_task_id"]
+                # Preserve raw equality for non-text IDs from older callers.
+                parent_progress = by_task.get(task_id) if isinstance(task_id, str) else next(
+                    (s for s in progress.values() if s.get("task_id") == task_id), None
                 )
                 if parent_progress:
                     item["progress_summary"] = parent_progress

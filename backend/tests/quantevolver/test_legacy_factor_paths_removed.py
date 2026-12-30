@@ -1,6 +1,8 @@
 ﻿from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -95,7 +97,31 @@ def test_factor_analyst_no_legacy_correlation_writer_or_naked_loader() -> None:
     assert "save_hdf5=False" in source
 
 
-def test_correlation_router_loader_defaults_to_official_single() -> None:
+def test_correlation_router_loader_defaults_to_official_single(monkeypatch, tmp_path) -> None:
+    from backend.routers import factor_correlation, quantevolver_evolution as router
+
+    # The daily loader must use the generation selected by the matrix, never
+    # an unbound default pipeline or an automatically chosen data source.
+    root = tmp_path / "frozen"
+    meta = {"hdf5_path": str(root / "matrices" / "batch" / "m.h5"),
+            "as_of_date": "2026-11-30", "matrix_batch": "batch"}
+    monkeypatch.setattr(factor_correlation, "get_matrix_ref", lambda _: {"artifact_ref": "m", "metadata": meta})
+    monkeypatch.setattr(factor_correlation, "query_pairs", lambda *_: ([{}], 1))
+    monkeypatch.setattr(factor_correlation, "metric_rows", lambda *_, **kw: [])
+    loader, engine = MagicMock(), MagicMock()
+    engine.return_value.compute_pairwise.return_value = SimpleNamespace(
+        correlation=0.3, effective_days=1, avg_stocks_per_day=606, daily_correlations=[0.3]
+    )
+    monkeypatch.setattr(router, "FactorValueLoader", loader)
+    monkeypatch.setattr(router, "CorrelationEngine", engine)
+    db = MagicMock()
+    db.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value.fetchone.return_value = None
+    monkeypatch.setattr(router, "get_conn", db)
+    result = asyncio.run(router.get_correlation_pair("a", "b", include_daily=True))
+    loader.assert_called_once_with(source="single", pipeline_dir=str(root))
+    engine.assert_called_once_with(loader.return_value)
+    assert result["daily_analysis"]["daily_correlations"] == [0.3]
+
     source = Path("backend/routers/quantevolver_evolution.py").read_text(encoding="utf-8")
 
     pair = source.split("async def get_correlation_pair(", 1)[1].split("@router.", 1)[0]
