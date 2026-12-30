@@ -168,6 +168,17 @@ def performance_metrics(
     cost: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     views = [(row, episode_performance(row, now=now)) for row in rows]
+    return performance_metrics_from_views(program, views, now=now, cost=cost)
+
+
+def performance_metrics_from_views(
+    program: Mapping[str, Any],
+    views: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    *,
+    now: datetime,
+    cost: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Aggregate the original rows paired with their views at one reporting clock."""
     settled = [(row, view) for row, view in views if view["performance_state"] == "SETTLED"]
     marked = [(row, view) for row, view in views if view["unrealized_gross_return_bps"] is not None]
     gross = distribution(view["realized_gross_return_bps"] for _, view in settled)
@@ -194,8 +205,8 @@ def performance_metrics(
         "metric_as_of_trade_date": reporting_cutoff(now).isoformat(),
         "reported_at": now.isoformat(),
         "enabled_since": program.get("enabled_since"),
-        "entered_episode_count": len(rows),
-        "active_count": sum(row.get("status") == "ACTIVE" for row in rows),
+        "entered_episode_count": len(views),
+        "active_count": sum(row.get("status") == "ACTIVE" for row, _ in views),
         "take_profit_count": sum(
             row.get("exit_reason") in {"TAKE_PROFIT", "TRAILING_TAKE_PROFIT"} for row, _ in settled
         ),
@@ -213,7 +224,7 @@ def performance_metrics(
         else "UNREALIZED_ONLY"
         if marked
         else "WAITING_MARKET_DATA"
-        if rows
+        if views
         else "NO_EPISODES",
         "open_mark_count": len(marked),
         "missing_open_mark_count": sum(
@@ -241,7 +252,7 @@ def performance_metrics(
             ),
         },
         "coverage": {
-            "total_count": len(rows),
+            "total_count": len(views),
             "due_count": len(due),
             "settled_count": len(settled),
             "settled_coverage": len(settled) / len(due) if due else None,
@@ -439,32 +450,44 @@ def compare_program_outcomes(
     cost: Mapping[str, Any] | None,
     benchmark: str,
 ) -> dict[str, Any]:
-    groups = {identity: [row for row in outcomes if row["program_id"] == identity] for identity in program_ids}
-    dates = {
-        identity: {row["entry_trade_date"] for row in rows if row["entry_trade_date"] is not None}
-        for identity, rows in groups.items()
-    }
-    common_dates = set.intersection(*dates.values()) if dates else set()
+    groups = {identity: [] for identity in program_ids}
+    if groups:
+        for row in outcomes:
+            group = groups.get(row["program_id"])
+            if group is not None:
+                group.append(row)
+    dates = {}
     valid = {}
     required = "net_excess_return_bps" if cost else "gross_return_bps"
     for identity, rows in groups.items():
+        by_date = defaultdict(list)
+        for row in rows:
+            if row["entry_trade_date"] is not None:
+                by_date[row["entry_trade_date"]].append(row)
+        dates[identity] = set(by_date)
         valid[identity] = {
-            d
-            for d in dates[identity]
-            if all(
-                row["status"] == "MATURE" and row[required] is not None for row in rows if row["entry_trade_date"] == d
-            )
+            d for d, cohort in by_date.items()
+            if all(row["status"] == "MATURE" and row[required] is not None for row in cohort)
         }
+    common_dates = set.intersection(*dates.values()) if dates else set()
     common_valid = set.intersection(*valid.values()) if valid else set()
     common_valid &= common_dates
     trading = sorted(d for d in calendar if start <= d <= end)
-    windows: dict[str, set[str]] = {"ALL": common_valid}
-    for month in sorted({d[:7] for d in common_dates}):
-        windows[f"MONTH:{month}"] = {d for d in common_valid if d[:7] == month}
-    for size in (20, 60):
-        windows[f"ROLLING:{size}"] = common_valid & {d.isoformat() for d in trading[-size:]}
+    months = sorted({d[:7] for d in common_dates})
+    rolling = {f"ROLLING:{size}": {d.isoformat() for d in trading[-size:]} for size in (20, 60)}
     programs = []
     for identity, rows in groups.items():
+        # Preserve input order within every window, including interleaved dates.
+        # Months with candidates but no valid cohort still have an empty summary.
+        selected = [row for row in rows if row["entry_trade_date"] in common_valid]
+        monthly = {month: [] for month in months}
+        for row in selected:
+            monthly[row["entry_trade_date"][:7]].append(row)
+        windows = {"ALL": _cohort_summary(selected)}
+        for month, cohort in monthly.items():
+            windows[f"MONTH:{month}"] = _cohort_summary(cohort)
+        for name, days in rolling.items():
+            windows[name] = _cohort_summary([row for row in selected if row["entry_trade_date"] in days])
         counts = Counter(row["status"] for row in rows)
         due = sum(row["maturity_trade_date"] is not None and row["status"] != "IMMATURE" for row in rows)
         identities = [
@@ -500,10 +523,7 @@ def compare_program_outcomes(
                     for field in ("gross_return_bps", "net_return_bps", "net_excess_return_bps")
                 },
                 "sample_metrics_basis": "OWN_VALID_EPISODES_DESCRIPTIVE_NOT_CROSS_PACKAGE_COMPARISON",
-                "windows": {
-                    name: _cohort_summary([row for row in rows if row["entry_trade_date"] in selected])
-                    for name, selected in windows.items()
-                },
+                "windows": windows,
             }
         )
     return {

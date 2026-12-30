@@ -295,12 +295,13 @@ def correlation_matrix(series_by_run):
             raise ValueError('correlation session sequences differ')
         values = _nav_values(series)
         daily[run_id] = _daily_returns(values) if values is not None else None
+    variable = {rid for rid, values in daily.items()
+                if values and len(values) > 1 and stdev(values) > 1e-12}
     row_values = []
     for left in ids:
         row = []
         for right in ids:
-            a, b = daily[left], daily[right]
-            row.append(correlation(a, b) if a and b and len(a) > 1 and stdev(a) > 1e-12 and stdev(b) > 1e-12 else None)
+            row.append(correlation(daily[left], daily[right]) if left in variable and right in variable else None)
         row_values.append(row)
     return dict(run_ids=ids, values=row_values)
 
@@ -308,8 +309,9 @@ def correlation_matrix(series_by_run):
 def compare_reference_portfolios(versions_by_run, items, market, days, cost, window, reason):
     benchmark = benchmark_nav(market, days)
     portfolios = {}
+    day_set = set(days)
     for run_id, versions in versions_by_run.items():
-        scoped = [version for version in versions if version['trade_date'] in days]
+        scoped = [version for version in versions if version['trade_date'] in day_set]
         if days:
             primary = list_driven_reference_nav(scoped, items, market, days, cost)
             auxiliary = reference_portfolio(scoped, items, market, days[0], days[-1], cost,

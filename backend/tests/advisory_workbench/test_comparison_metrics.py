@@ -68,6 +68,45 @@ def test_unknown_cannot_shrink_denominator_or_turn_into_cash(failure):
     assert row['net_bps'] is None and row['unknown_slots'] > 0
 
 
+def test_calendar_index_matches_civil_day_scan_for_all_windows():
+    raw = build_market()
+    dates = [row['cal_date'] for row in raw['calendar']]
+    raw['calendar'][1]['is_trading'] = False
+    raw['calendar'][4]['is_trading'] = 1  # Truthy but not a confirmed calendar flag.
+    raw['calendar'][6]['is_trading'] = None
+    raw['calendar'].pop(9)
+    raw['calendar'].reverse()
+    market = Market(raw)
+    for start in dates:
+        for end in dates:
+            rows = [r for r in raw['calendar'] if start <= r['cal_date'] <= end]
+            expected = len(rows) == (end - start).days + 1 and all(isinstance(r['is_trading'], bool) for r in rows)
+            assert market.covers(str(start), str(end)) is expected
+
+
+def test_market_query_arrays_preserve_pair_order_duplicates_and_cutoff(monkeypatch):
+    from unittest.mock import MagicMock
+    from backend.services.advisory_workbench import comparison_market
+
+    conn = MagicMock()
+    cur = conn.cursor.return_value
+    cur.__enter__.return_value = cur
+    monkeypatch.setattr(comparison_market, 'get_conn', lambda: conn)
+    conn.__enter__.return_value = conn
+    pairs = [('B', '2026-10-02'), ('A', '2026-10-01'), ('B', '2026-10-02')]
+    start, cutoff = '2026-10-01', '2026-10-02'
+    comparison_market.ComparisonMarketReader().load(
+        symbols=[], start=start, end='2026-10-03', cutoff=cutoff, benchmark='000300.SH',
+        observations=pairs, calendar=[])
+    prices, suspensions, benchmark = [call.args[1] for call in cur.execute.call_args_list]
+    columns = tuple(map(list, zip(*pairs)))
+    assert prices == columns + (start, cutoff) * 3
+    assert suspensions == columns + (start, cutoff)
+    assert benchmark == ('000300.SH', start, cutoff)
+    cur.__exit__.assert_called_once()
+    conn.__exit__.assert_called_once()
+
+
 def test_calendar_gap_and_duplicate_quote_fail_closed():
     unknown_calendar = build_market()
     unknown_calendar['calendar'][2]['is_trading'] = None
