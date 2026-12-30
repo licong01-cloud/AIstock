@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterator
 
 import psycopg2.extras
 
 from backend.db.pg_pool import get_conn
 from backend.services.trading_core.errors import DataUnavailableError
+
+UTC = timezone.utc
 
 ConnFactory = Callable[[], Iterator[Any]]
 

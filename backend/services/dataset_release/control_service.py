@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import re
 import secrets
@@ -25,6 +25,8 @@ from .resolution import ResolutionService
 from .retention import DatasetReferenceState, classify_dataset_retention
 from .state_machine import RUN_TRANSITIONS, TERMINAL_RUN_STATES
 from .worker_identity import WorkerHeartbeatStore
+
+UTC = timezone.utc
 
 
 MONTHLY_REQUEST_SCHEMA = "dataset_release_monthly_request_v1"

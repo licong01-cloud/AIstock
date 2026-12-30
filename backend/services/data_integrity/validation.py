@@ -75,9 +75,10 @@ def index_quote_result(expected, facts, *, session=None, trade_date=None, read_c
         base = ValidationResult(PartitionState.VALID if counts.complete else PartitionState.INCOMPLETE,
                                 (counts,), checks, gaps)
     legal, invalid, gaps = 0, 0, list(base.gaps)
+    matched = expected & facts.keys()
     for field in ("open", "high", "low", "vol", "amount"):
         bad = []
-        for code in expected & facts.keys():
+        for code in matched:
             value = facts[code].get(field)
             if value is None:
                 legal += 1
@@ -87,7 +88,7 @@ def index_quote_result(expected, facts, *, session=None, trade_date=None, read_c
         invalid += len(bad)
         if bad:
             gaps.append({"classification": "INVALID", "symbols": sorted(bad), "fields": [field]})
-    total = 5*len(expected & facts.keys())
+    total = 5 * len(matched)
     optional = CheckCounts("published_optional_index_quote_cell", total, total-legal-invalid, legal, 0, invalid, 0)
     return ValidationResult(PartitionState.VALID if base.state == PartitionState.VALID and optional.complete
         else PartitionState.INCOMPLETE, base.counts+(optional,), base.checks, tuple(gaps))
@@ -195,8 +196,9 @@ def daily_basic_result(expected, facts, *, volume_ratio_warmup=None):
     field_counts, gaps = [], list(keys.gaps)
     warmup = volume_ratio_warmup or {}
     for field in DAILY_BASIC_REQUIRED_FIELDS:
-        legal = {code for code in matched if field == "volume_ratio" and code in warmup
-                 and _volume_ratio_na(facts[code].get(field))}
+        legal = set()
+        if field == "volume_ratio":
+            legal = {code for code in matched if code in warmup and _volume_ratio_na(facts[code].get(field))}
         missing = sorted(code for code in expected-legal if code not in facts or facts[code].get(field) is None)
         invalid = sorted(code for code in matched-legal if facts[code].get(field) is not None
             and not finite_number(facts[code][field], positive=field in {"total_mv", "circ_mv"}))

@@ -124,6 +124,10 @@ def test_correlation_router_loader_defaults_to_official_single(monkeypatch, tmp_
 
     source = Path("backend/routers/quantevolver_evolution.py").read_text(encoding="utf-8")
 
+    pair = source.split("async def get_correlation_pair(", 1)[1].split("@router.", 1)[0]
+    assert 'root = Path(meta["hdf5_path"]).parents[2]' in pair
+    assert 'FactorValueLoader(source="single", pipeline_dir=str(root))' in pair
+    assert 'FactorValueLoader(source="auto"' not in source
     assert 'def _get_loader(source: str = "auto")' not in source
     assert "SELECT factor_name, source, is_sota_factor, is_available,\n                               code_text, asset_path" in source
     assert "realtime_code_text, asset_path, qe_code_path" not in source

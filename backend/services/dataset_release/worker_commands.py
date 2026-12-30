@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 
 from .control_store import ControlStore, StateConflict, append_event
 from .lease import LeaseManager
 from .worker_identity import WorkerIdentity
+
+UTC = timezone.utc
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,7 +15,7 @@ import shlex
 import stat
 import sys
 from dataclasses import asdict, dataclass, is_dataclass
-from datetime import UTC, date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
@@ -76,6 +76,8 @@ from .worker import (
     WorkerAttemptContext,
     SOURCE_RECHECK_EXECUTION_ID,
 )
+
+UTC = timezone.utc
 
 SOURCE_RECHECK_RESULT_SCHEMA = "dataset_release_source_recheck_result_v1"
 

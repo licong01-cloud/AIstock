@@ -8,7 +8,7 @@ The old manifest, receipt and checkpoint remain preserved, including on crash.
 from __future__ import annotations
 
 import argparse
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
@@ -18,6 +18,8 @@ from .monthly_build_resume import _plain, _read_record, _signature
 from .monthly_unified import MonthlyOperationStore, _digest, _exclusive_lock, _file_sha256 as _sha, _replace_json, _write_exclusive
 from .shared_sector_context import validate_release_sw_l2_code_map, validate_sector_quote_availability
 from .sw_l2_quote_policy import quote_publication_policy_identity
+
+UTC = timezone.utc
 
 LEGACY_POLICY_ID = "958c6438d6ec320b301e7272a94f6635293391dd04ed6dc5801a32421631e7f9"
 

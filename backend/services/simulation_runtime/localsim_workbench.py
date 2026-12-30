@@ -12,8 +12,9 @@ import time
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict, defaultdict
 from concurrent.futures import Future
-from datetime import UTC, date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
+from itertools import chain
 from threading import RLock
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -30,6 +31,7 @@ from .localsim_workbench_presentation import account_name, market, problem, read
 from .localsim_workbench_metrics import apply_valuation_metrics
 from .localsim_integrity_recovery import inspect_integrity
 
+UTC = timezone.utc
 TZ = ZoneInfo("Asia/Shanghai")
 ZERO = Decimal(0)
 MAX_ROWS = 200_000
@@ -145,7 +147,7 @@ class _PnlIndex:
             self.cash[day(row["trade_date"])].append(row)
         for row in data["fills"]:
             self.fills[self.run_dates.get(row["run_id"], day(row["trade_time"]))].append(row)
-        self.first_fact = min((day(row["trade_date"]) for row in (*data["runs"], *data["cash"])), default=None)
+        self.first_fact = min((day(row["trade_date"]) for row in chain(data["runs"], data["cash"])), default=None)
 
 
 class LocalSimWorkbenchService:
@@ -374,6 +376,20 @@ class LocalSimWorkbenchService:
              order_key: str | None = None, search: str | None = None, sort: str = "time", descending: bool = True,
              cursor: str | None = None, page_size: int = 50, snapshot_set: str | None = None,
              _captured: dict | None = None) -> WorkbenchResult:
+        return self._query(
+            account_id, kind, start=start, end=end, as_of=as_of, security=security, side=side,
+            status=status, group_by=group_by, order_key=order_key, search=search, sort=sort,
+            descending=descending, cursor=cursor, page_size=page_size, snapshot_set=snapshot_set,
+            _captured=_captured, paginate=True,
+        )
+
+    def _query(self, account_id: str, kind: str, *, paginate: bool, page_size: int, _captured: dict | None,
+               start: date | None = None, end: date | None = None, as_of: date | None = None,
+               security: str | None = None, side: str | None = None, status: str | None = None,
+               group_by: str = "date", order_key: str | None = None, search: str | None = None,
+               sort: str = "time", descending: bool = True, cursor: str | None = None,
+               snapshot_set: str | None = None) -> WorkbenchResult:
+        """Project and sort a captured snapshot once, then optionally slice the interactive page."""
         if start and end and start > end:
             _fail("开始日期不能晚于结束日期")
         if group_by not in {"date", "security"} or not 1 <= page_size <= 200:
@@ -400,13 +416,16 @@ class LocalSimWorkbenchService:
         snaps = sorted(data["snapshots"], key=lambda s: day(s["trade_date"]))
         selected = next((s for s in snaps if day(s["trade_date"]) == str(as_of)), None) if as_of else (snaps[-1] if snaps else None)
         if kind in {"positions", "summary"}:
+            selected_day = None
+            selected_metrics = None
             if not selected:
                 warnings.append("所选日期没有权威持仓估值集合")
             else:
                 ps, complete = self._positions(data, selected)
                 if not complete:
                     warnings.append("持仓集合与权威估值数量或市值不一致")
-                contributions, _, _, _ = self._pnl(data, date.fromisoformat(day(selected["trade_date"])), date.fromisoformat(day(selected["trade_date"])), "security")
+                selected_day = date.fromisoformat(day(selected["trade_date"]))
+                contributions, _, _, selected_metrics = self._pnl(data, selected_day, selected_day, "security")
                 by_security = {r.security: r.pnl for r in contributions}
                 for symbol, p in ps.items():
                     name, venue = self._stock(symbol, p)
@@ -427,7 +446,10 @@ class LocalSimWorkbenchService:
                 closes = [s for s in snaps if self._is_close(s)]
                 if closes:
                     last = date.fromisoformat(day(closes[-1]["trade_date"]))
-                    _, _, _, daily_metrics = self._pnl(data, last, last, "security")
+                    if selected_metrics is not None and last == selected_day:
+                        daily_metrics = selected_metrics
+                    else:
+                        _, _, _, daily_metrics = self._pnl(data, last, last, "security")
                     summary.daily_pnl, summary.daily_date = daily_metrics.get("pnl"), str(last)
                 warnings.extend(ws)
         elif kind in {"trades", "orders", "cash-flows"}:
@@ -487,8 +509,12 @@ class LocalSimWorkbenchService:
         numeric_sort = sort in {"value", "pnl", "unrealized", "quantity", "price", "fees"}
         rows.sort(key=lambda r: (getattr(r, sort) is not None, money(getattr(r, sort)) if numeric_sort and getattr(r, sort) is not None else getattr(r, sort) or "", r.date, r.time, r.key), reverse=descending)
         offset = int(previous["offset"]) if previous else 0
-        page = rows[offset:offset+page_size]
-        next_cursor = _pack({"filters": filters, "version": data["version"], "offset": offset+page_size}) if offset+page_size < len(rows) else None
+        page = rows
+        next_cursor = None
+        if paginate:
+            page = rows[offset:offset+page_size]
+            if offset + page_size < len(rows):
+                next_cursor = _pack({"filters": filters, "version": data["version"], "offset": offset+page_size})
         if any(not r.known for r in rows):
             warnings.append("部分记录的完整性或费用归属尚待核验")
         return WorkbenchResult(account_id=account_id, snapshot_set=data["version"], generated_at=datetime.now(UTC).isoformat(),
@@ -726,15 +752,13 @@ class LocalSimWorkbenchService:
             "commission": "佣金分项", "tax": "税费分项", "unrealized": "浮动盈亏", "return_pct": "盈亏比例百分数", "weight": "账户占比百分数",
             "realized": "已实现费用前", "unrealized_change": "浮盈变动", "opening_quantity": "期初数量", "closing_quantity": "期末数量",
             "buy_quantity": "区间买入数量", "sell_quantity": "区间卖出数量", "buy_amount": "区间买入金额", "sell_amount": "区间卖出金额", "description": "业务说明"}
-        collected = []
         captured = self._load(account_id, params.get("snapshot_set"))
-        first = self.view(account_id, kind, page_size=200, _captured=captured, **params)
-        page = first
-        while True:
-            collected.extend(page.items)
-            if not page.next_cursor:
-                break
-            page = self.view(account_id, kind, page_size=200, cursor=page.next_cursor, _captured=captured, **params)
+        # The HTTP export never takes a cursor. Preserve the paged contract for
+        # direct callers supplying one, including duplicate cursor errors.
+        if "cursor" in params:
+            first = self.view(account_id, kind, page_size=200, _captured=captured, **params)
+        else:
+            first = self._query(account_id, kind, paginate=False, page_size=200, _captured=captured, **params)
         out = io.StringIO(newline="")
         writer = csv.writer(out)
         writer.writerow([self._csv_cell(v) for v in ["模拟盘账户", first.summary.name, "策略", first.summary.strategy]])
@@ -743,9 +767,14 @@ class LocalSimWorkbenchService:
         writer.writerow(["查询开始", first.requested_start or "全部", "查询结束", first.requested_end or "全部", "实际起点", first.actual_start or "待核验", "实际终点", first.actual_end or "待核验"])
         writer.writerow(["覆盖说明", "完整" if first.status == "complete" else "部分数据", *first.warnings])
         writer.writerow(list(headers.values()))
-        for row in collected:
-            values = row.model_dump()
-            writer.writerow([self._csv_cell(values.get(k)) for k in headers])
+        page = first
+        while True:
+            for row in page.items:
+                values = row.model_dump()
+                writer.writerow([self._csv_cell(values.get(k)) for k in headers])
+            if not page.next_cursor:
+                break
+            page = self.view(account_id, kind, page_size=200, cursor=page.next_cursor, _captured=captured, **params)
         return "\ufeff"+out.getvalue()
 
     @staticmethod

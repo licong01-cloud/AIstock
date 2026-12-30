@@ -380,7 +380,8 @@ def validate_daily_minute_parity(
             raise MonthlySourceAuditError("suspended day unexpectedly contains minute bars")
         return {"status": "EXPLAINED_SUSPEND", "bar_count": 0, "gap_count": 0}
     missing = [stamp for stamp in expected if stamp not in indexed]
-    extras = [stamp for stamp in indexed if stamp not in set(expected)]
+    expected_set = set(expected)
+    extras = [stamp for stamp in indexed if stamp not in expected_set]
     if missing or extras:
         if typed_exception is None:
             raise MonthlySourceAuditError(

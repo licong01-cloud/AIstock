@@ -15,7 +15,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, cast
@@ -43,6 +43,8 @@ from .resource_budget import ResourceAdmissionClass
 from .state_machine import RUN_TRANSITIONS, TERMINAL_RUN_STATES
 from .worker_commands import WorkerCommandCoordinator
 from .worker_identity import WorkerHeartbeatStore, WorkerIdentity
+
+UTC = timezone.utc
 
 
 WORKER_ERROR_RECEIPT_SCHEMA = "dataset_release_worker_error_v1"

@@ -1,6 +1,6 @@
 {
-  "last_allocated": 2339,
+  "last_allocated": 2340,
   "schema_version": "aistock_bug_id_allocator_v1",
-  "updated_at": "2026-12-29T09:38:18.577514Z",
+  "updated_at": "2026-12-29T21:24:21.360891Z",
   "updated_by": "aistock_issue_workflow.py"
 }

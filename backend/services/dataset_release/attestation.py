@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import stat
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Callable, Iterable, Mapping
 
@@ -28,6 +28,8 @@ from .state_machine import (
     DatasetReleaseStateMachine,
     ReattestFinalizeSpec,
 )
+
+UTC = timezone.utc
 
 
 ATTESTATION_SCHEMA_VERSION = "dataset_release_attestation_v1"

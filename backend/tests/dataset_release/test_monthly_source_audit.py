@@ -260,3 +260,49 @@ def test_typed_exception_cannot_be_free_text_or_unpinned() -> None:
             field="volume_ratio",
             reason_code="SOURCE_NOT_APPLICABLE",
         )
+
+
+@pytest.mark.parametrize("size", [0, 1, 239, 240])
+def test_minute_coverage_matches_legacy_counts_with_one_session_index(monkeypatch, size):
+    from datetime import timedelta
+    from backend.services.dataset_release import monthly_source_audit as audit
+
+    day = date(2026, 9, 30)
+    labels = cn_a_share_minute_labels(day)
+    actual = list(reversed(labels[:size]))
+    if size == 239:
+        actual.append(labels[-1] + timedelta(minutes=1))
+    missing = [stamp for stamp in labels if stamp not in actual]
+    extras = [stamp for stamp in actual if stamp not in set(labels)]
+    builds = []
+
+    def counted_set(values):
+        if values == labels:
+            builds.append(len(values))
+        return set(values)
+
+    monkeypatch.setattr(audit, "set", counted_set, raising=False)
+    rows = [dict(datetime=stamp, open=1, high=2, low=1, close=2, vol=1, amount=2) for stamp in actual]
+    daily = dict(open=1, high=2, low=1, close=2, vol=240, amount=480)
+    args = dict(symbol="A", trade_date=day, daily=daily, minute_rows=rows, suspended=False)
+    if missing or extras:
+        with pytest.raises(MonthlySourceAuditError) as raised:
+            validate_daily_minute_parity(**args)
+        assert str(raised.value) == f"minute session coverage differs: A missing={len(missing)} extras={len(extras)}"
+    else:
+        assert validate_daily_minute_parity(**args) == {
+            "status": "PASS", "bar_count": 240, "gap_count": 0, "aggregates": daily,
+        }
+    assert builds == [240]
+
+
+def test_minute_coverage_preserves_exception_identity_and_duplicate_precedence():
+    day = date(2026, 9, 30)
+    gap = TypedGap("kline_minute_raw", "A", str(day), str(day), "bar", "SUSPEND_INTRADAY", SHA)
+    args = dict(symbol="A", trade_date=day, daily={}, suspended=False, typed_exception=gap)
+    row = {"datetime": cn_a_share_minute_labels(day)[0]}
+    assert validate_daily_minute_parity(**args, minute_rows=[row]) == {
+        "status": "EXPLAINED_TYPED_EXCEPTION", "bar_count": 1, "gap_count": 0, "exception": gap.payload(),
+    }
+    with pytest.raises(MonthlySourceAuditError, match="duplicate minute bar"):
+        validate_daily_minute_parity(**args, minute_rows=[row, row])

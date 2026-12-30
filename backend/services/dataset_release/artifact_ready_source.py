@@ -17,7 +17,7 @@ import threading
 from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence
 
@@ -71,6 +71,8 @@ from .stk_limit_overlay import (
     LimitReferencePoint,
     build_stk_limit_rule_overlay,
 )
+
+UTC = timezone.utc
 
 
 ARTIFACT_READY_CONTRACT_SCHEMA = "dataset_release_artifact_ready_contract_v1"

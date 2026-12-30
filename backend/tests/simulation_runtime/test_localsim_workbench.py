@@ -1,6 +1,8 @@
 from copy import deepcopy
-from datetime import UTC, date, datetime
+import csv
+from datetime import date, datetime, timezone
 from decimal import Decimal
+import io
 import json
 
 import pytest
@@ -8,6 +10,8 @@ import pytest
 from backend.services.simulation_runtime.localsim_workbench import LocalSimWorkbenchService, money
 from backend.services.simulation_runtime.localsim_workbench_presentation import readable
 from backend.services.trading_core.errors import RuntimeConfigInvalidError, DataUnavailableError
+
+UTC = timezone.utc
 
 
 def facts():
@@ -143,6 +147,73 @@ def test_closed_stock_and_actual_five_yuan_fees_reconcile_without_repricing():
     assert money(result.items[0].pnl) == 190
 
 
+def test_partial_fills_preserve_ledger_cents_shares_and_each_daily_close():
+    from backend.services.manual_offline_sim.contracts import FeeScheduleV1
+    from backend.services.manual_offline_sim.ledger_accounting import ManualAccountLedger
+    from backend.services.trading_core.models import OrderSide
+
+    # Fixed pre-refactor oracle. Two executions per parent, one commission floor per side.
+    expected = [
+        # price, commission, stamp tax, transfer, total, cash, shares, market value, NAV
+        ("10.00", "5.00", "0.00", "0.01", "5.01", "8994.99", 100, "1100.00", "10094.99"),
+        ("10.01", "0.00", "0.00", "0.01", "0.01", "7993.98", 200, "2200.00", "10193.98"),
+        ("12.00", "5.00", "0.60", "0.01", "5.61", "9188.37", 100, "1100.00", "10288.37"),
+        ("12.01", "0.00", "0.60", "0.01", "0.61", "10388.76", 0, "0.00", "10388.76"),
+    ]
+    data = facts()
+    buysell, flows = data["fills"], data["cash"]
+    data["fills"], data["cash"] = [], []
+    ledger = ManualAccountLedger(portfolio_id="a", initial_cash=Decimal("10000.00"), fee_schedule=FeeScheduleV1())
+    for i, (price, commission, tax, transfer, fee, cash, qty, value, nav) in enumerate(expected):
+        day_index = i // 2
+        fill, flow = buysell[day_index], flows[day_index]
+        stamp = fill["trade_time"].replace(hour=6, minute=30 + i % 2)
+        if i == 2:
+            ledger.settle_trade_date(stamp.date())
+        charges = ledger.apply_fill(
+            parent_order_id=fill["order_id"], symbol=fill["symbol"], side=OrderSide(fill["side"]),
+            qty=100, price=Decimal(price), trade_time=stamp, receipt_confirmed_at=stamp,
+        )
+        snapshot = ledger.verify_daily_conservation(
+            trade_date=stamp.date(), raw_marks={fill["symbol"]: Decimal("11.00")},
+        )
+        assert (charges.delta_commission, charges.stamp_tax, charges.transfer_fee, charges.total_fee) == (
+            Decimal(commission), Decimal(tax), Decimal(transfer), Decimal(fee),
+        )
+        assert (snapshot.cash_avail, snapshot.physical_holdings_mv, snapshot.nav_verified) == (
+            Decimal(cash), Decimal(value), Decimal(nav),
+        )
+        assert snapshot.residual_cny == snapshot.cash_frozen == 0
+        assert sum(p.quantity for p in ledger.positions.values()) == qty
+        data["fills"].append({**fill, "fill_id": str(i), "price": price, "trade_time": stamp})
+        signed = charges.notional if day_index else -charges.notional
+        data["cash"].append({
+            **flow, "cash_id": i, "fill_id": str(i), "created_at": stamp, "cash_after": cash,
+            "notional": str(charges.notional), "fee": fee, "cash_delta": str(signed - charges.total_fee),
+        })
+        if i % 2:
+            data["snapshots"][day_index].update(cash=cash, market_value=value, nav=nav)
+    data["positions"][0].update(quantity=200, market_value="2200.00", avg_cost="10.005")
+    service = Service(data)
+    trades = service.view("a", "trades", descending=False)
+    assert [(r.key, r.order_key, r.quantity, r.price, r.amount, r.fees) for r in trades.items] == [
+        ("0", "o1", 100, "10.00", "1000.00", "5.01"), ("1", "o1", 100, "10.01", "1001.00", "0.01"),
+        ("2", "o2", 100, "12.00", "1200.00", "5.61"), ("3", "o2", 100, "12.01", "1201.00", "0.61"),
+    ]
+    assert all(r.commission is None and r.tax is None for r in trades.items)
+    cash_rows = service.view("a", "cash-flows", descending=False).items
+    assert [(r.balance, r.cash_delta) for r in cash_rows] == [
+        ("8994.99", "-1005.01"), ("7993.98", "-1001.01"), ("9188.37", "1194.39"), ("10388.76", "1200.39"),
+    ]
+    curve = service.view("a", "pnl", descending=False)
+    assert curve.status == "complete"
+    assert [(r.date, r.value, r.pnl, r.fees, r.known) for r in curve.items] == [
+        ("2026-01-05", "10193.98", "193.98", "5.02", True),
+        ("2026-01-06", "10388.76", "194.78", "6.22", True),
+    ]
+    assert (curve.summary.pnl, curve.summary.fees, curve.summary.valuation_day_pnl) == ("388.76", "11.24", "194.78")
+
+
 def test_period_start_uses_previous_close_and_keeps_cleared_stock():
     result = Service().view("a", "pnl", start=date(2026, 1, 6), end=date(2026, 1, 6), group_by="security")
     assert money(result.summary.opening_nav) == 10095
@@ -227,6 +298,31 @@ def test_complete_summary_keeps_empty_coverage_gaps_and_actual_net_profit():
     assert money(result.summary.pnl) == 190
     assert money(result.summary.cumulative_pnl) == 190
     assert money(result.summary.fees) == 10
+
+
+@pytest.mark.parametrize("as_of", [None, date(2026, 1, 5), date(2026, 1, 4)])
+def test_summary_uses_latest_close_once_even_with_historical_or_missing_holdings(as_of, monkeypatch):
+    data = facts()
+    data["snapshots"][0].update(market_value="1050", nav="10045")
+    data["positions"][0].update(market_value="1050", market_price="10.50")
+    service = Service(data)
+    pnl = service._pnl
+    calls = []
+
+    def observe(data, start, end, group_by, **kwargs):
+        calls.append((start, end, group_by))
+        return pnl(data, start, end, group_by, **kwargs)
+
+    monkeypatch.setattr(service, "_pnl", observe)
+    result = service.view("a", "summary", as_of=as_of)
+    latest = date(2026, 1, 6)
+    assert calls.count((latest, latest, "security")) == 1
+    assert (result.summary.daily_date, result.summary.daily_pnl) == ("2026-01-06", "145")
+    assert result.summary.pnl == "190"
+    if as_of == date(2026, 1, 5):
+        assert result.items[0].pnl == "45"
+    if as_of == date(2026, 1, 4):
+        assert result.status == "partial" and not result.items
 
 
 def test_intraday_snapshot_cannot_become_close_to_close_return():
@@ -369,7 +465,7 @@ def test_full_csv_has_more_than_two_pages_and_safe_account_metadata(monkeypatch)
     data["account"]["account_name"] = "=测试账户"
     original = data["fills"][0]
     original_cash = data["cash"][0]
-    data["fills"] = [{**original, "fill_id": f"fill_{n}"} for n in range(451)]
+    data["fills"] = [{**original, "fill_id": f"fill_{n}", "price": str(500 - n)} for n in range(451)]
     data["cash"] = [{**original_cash, "cash_id": n, "fill_id": f"fill_{n}"} for n in range(451)]
     service = Service(data)
     load = service._load
@@ -380,11 +476,54 @@ def test_full_csv_has_more_than_two_pages_and_safe_account_metadata(monkeypatch)
         return load(account_id, version)
 
     monkeypatch.setattr(service, "_load", capture)
-    output = service.export("a", "trades")
+    stock = service._stock
+    projected = []
+
+    def count_projection(symbol, *rows):
+        projected.append(symbol)
+        return stock(symbol, *rows)
+
+    monkeypatch.setattr(service, "_stock", count_projection)
+    output = service.export("a", "trades", sort="price", descending=False, side="BUY")
     assert reads == ["a"]
+    table = list(csv.reader(io.StringIO(output)))
+    assert [row[table[5].index("价格")] for row in table[6:]] == [str(n) for n in range(50, 501)]
+    assert len(projected) == 451
     assert output.count("测试证券") == 451
     assert "'=测试账户" in output
     assert "600000.SH" not in output and "fill_" not in output
+
+
+def test_adjacent_close_reuses_the_same_bridge_even_when_cash_is_unexplained(monkeypatch):
+    from backend.services.simulation_runtime import localsim_workbench_metrics as metrics
+
+    data = facts()
+    data["cash"][-1]["cash_delta"] = "1194.97"
+    calls = []
+    bridge = metrics._bridge
+
+    def observe(*args, **kwargs):
+        calls.append(kwargs.get("opening"))
+        return bridge(*args, **kwargs)
+
+    monkeypatch.setattr(metrics, "_bridge", observe)
+    summary = Service(data).view("a", "trades").summary
+    assert summary.valuation_day_pnl is summary.valuation_change is None
+    assert summary.valuation_day_note == summary.change_note == "存在未确认资金分类或成交金额差异"
+    assert calls == [None, data["snapshots"][0]]
+
+
+def test_direct_export_with_cursor_preserves_page_and_duplicate_cursor_error():
+    data = facts()
+    original = data["fills"][0]
+    data["fills"] = [{**original, "fill_id": str(i)} for i in range(401)]
+    service = Service(data)
+    first = service.view("a", "trades", page_size=200)
+    second = service.view("a", "trades", page_size=200, cursor=first.next_cursor)
+    assert first.next_cursor and second.next_cursor
+    assert service.export("a", "trades", cursor=second.next_cursor).count("测试证券") == 1
+    with pytest.raises(TypeError, match="multiple values for keyword argument 'cursor'"):
+        service.export("a", "trades", cursor=first.next_cursor)
 
 
 def test_missing_estimate_date_is_an_explicit_curve_gap_not_interpolation():

@@ -11,6 +11,7 @@ import posixpath
 import re
 import shlex
 import subprocess
+import sys
 from urllib.parse import urlsplit
 
 import httpx
@@ -178,7 +179,10 @@ def evaluate_candidate(node, spec, evidence):
     if node.get("status") == "offline":
         execute.append(dict(code="node_offline"))
     for error in evidence.get("errors", []):
-        execute.append(dict(code=error))
+        blocker = dict(code=error)
+        if error == "ssh_transport_failed" and evidence.get("ssh_failure_reason"):
+            blocker["reason"] = evidence["ssh_failure_reason"]
+        execute.append(blocker)
     if evidence.get("cache_error"):
         execute.append(dict(code=evidence["cache_error"]))
     if evidence.get("worker_error"):
@@ -216,12 +220,52 @@ def node_runtime_settings():
         raise AdmissionError("node_probe_configuration_missing") from exc
 
 
+def _node1_ssh(host, remote):
+    """Use the monthly worker's direct destination, independent of interactive SSH config."""
+    windows = sys.platform == "win32"
+    keys = ("HOME", "SSH_AUTH_SOCK")
+    executable = "ssh"
+    if windows:
+        # Windows OpenSSH can exit 255 with empty stderr without PROGRAMDATA.
+        keys += ("SYSTEMROOT", "PROGRAMDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "WINDIR")
+        root = Path(os.environ.get("SYSTEMROOT", ""))
+        if not root.is_absolute() or not os.environ.get("PROGRAMDATA"):
+            raise AdmissionError("ssh_environment_missing")
+        executable = str(root / "System32" / "OpenSSH" / "ssh.exe")
+    env = {key: os.environ[key] for key in keys if os.environ.get(key)}
+    # -F isolates config only. Require the existing host key and never update it during preflight.
+    command = [executable, "-T", "-F", "NUL" if windows else "/dev/null",
+               "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+               "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", host, remote]
+    return command, env
+
+
+def _ssh_failure_reason(stderr):
+    """Map local OpenSSH diagnostics to fixed labels. Never retain the diagnostic text."""
+    message = (stderr or b"")[:4096].lower()
+    if isinstance(message, bytes):
+        message = message.decode("ascii", errors="replace")
+    for reason, fragments in (
+        ("ssh_config_invalid", ("bad owner or permissions", "open user config file", "bad configuration option",
+                                "no such identity", "identity file", "bad permissions")),
+        ("ssh_host_key_failed", ("host key verification failed", "host identification has changed")),
+        ("ssh_name_resolution_failed", ("could not resolve hostname",)),
+        ("ssh_authentication_failed", ("permission denied", "authentication failed", "too many authentication failures")),
+        ("ssh_network_unreachable", ("connection refused", "timed out", "no route to host", "network is unreachable",
+                                     "connection reset", "connection closed")),
+    ):
+        if any(fragment in message for fragment in fragments):
+            return reason
+    return "ssh_unknown"
+
+
 def native_observation(node_id, request):
     """Use only the operator's existing node endpoints and fixed module, never request-supplied paths."""
     from ..dataset_release.monthly_subprocess import run_headless
 
     settings = node_runtime_settings()
     module = "backend.services.quantevolver.task_runtime_probe"
+    env = None
     if node_id == LOCAL:
         if request["task_type"] in CUSTOM:
             request = dict(request, runner_root=settings.wsl_project_root, interpreter=settings.wsl_python)
@@ -233,12 +277,17 @@ def native_observation(node_id, request):
         # fixed stdlib probe only. The worker code it measures comes from the serving release.
         body = Path(__file__).with_name("task_runtime_probe.py").read_bytes()
         remote = "exec " + shlex.join([settings.node1_python, "-I", "-B", "-", json.dumps(request)])
-        command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", settings.node1_host, remote]
+        command, env = _node1_ssh(settings.node1_host, remote)
     else:
         raise AdmissionError("node_probe_unconfigured")
     # Full frozen-generation verification streams the factor files as well as the index.
     timeout = 300 if request.get("cache_ref") else 12
-    result = run_headless(command, input=body, capture_output=True, timeout=timeout, check=True)
+    try:
+        result = run_headless(command, input=body, capture_output=True, timeout=timeout, check=True, env=env)
+    except FileNotFoundError:
+        if node_id == REMOTE:
+            raise AdmissionError("ssh_client_missing") from None
+        raise
     return json.loads(result.stdout)
 
 
@@ -538,8 +587,12 @@ async def observe_node(node, spec, envelope, options):
         obs["errors"].append("worker_probe_timeout")
     except subprocess.CalledProcessError as exc:
         # Do not echo stderr (paths and environment may be private).
-        cause = {255: "ssh_transport_failed", 127: "interpreter_missing", 126: "interpreter_not_executable"}
-        obs["errors"].append(cause.get(exc.returncode, f"worker_probe_exit_{exc.returncode}"))
+        if node_id == REMOTE and exc.returncode == 255:
+            obs["errors"].append("ssh_transport_failed")
+            obs["ssh_failure_reason"] = _ssh_failure_reason(exc.stderr)
+        else:
+            cause = {127: "interpreter_missing", 126: "interpreter_not_executable"}
+            obs["errors"].append(cause.get(exc.returncode, f"worker_probe_exit_{exc.returncode}"))
     except (OSError, subprocess.SubprocessError, httpx.HTTPError, ValueError, RuntimeError,
             KeyError, TypeError, AttributeError) as exc:
         obs["errors"].append("worker_probe_failed:" + type(exc).__name__)

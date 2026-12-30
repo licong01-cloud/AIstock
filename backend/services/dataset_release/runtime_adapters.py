@@ -10,7 +10,7 @@ import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping
 
@@ -19,6 +19,8 @@ from .lease import ClaimedAttempt
 from .publisher import DatasetPublisher
 from .resource_supervisor import WSL_GUARDIAN_STATE_SCHEMA
 from .worker import LeaseOwnerSnapshot, PublishRecoveryConflict
+
+UTC = timezone.utc
 
 
 _ATTEMPT_ID = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")

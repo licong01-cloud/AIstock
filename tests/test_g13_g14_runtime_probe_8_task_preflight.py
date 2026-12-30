@@ -605,30 +605,114 @@ def test_wsl_probe_pins_the_trusted_interpreter_and_root(monkeypatch):
     admission.native_observation(W, dict(task_type=FULL))
     command, = execute.call_args.args
     request = json.loads(execute.call_args.kwargs["input"])
+    assert command[0] == "wsl.exe" and execute.call_args.kwargs.get("env") is None
     assert request["runner_root"] == command[command.index("--cd")+1] == "/project"
     assert request["interpreter"] == command[command.index("--")+1] == "/env/bin/python"
 
 
-def test_remote_uses_native_interpreter_without_legacy_import(monkeypatch):
-    settings = SimpleNamespace(node1_python="/opt/python", node1_host="node1", node1_project_root="/legacy")
+@pytest.mark.parametrize("windows", [True, False])
+def test_ssh_remote_uses_managed_target_and_native_interpreter(monkeypatch, tmp_path, windows):
+    settings = SimpleNamespace(node1_python="/opt/python", node1_host="operator@node1", node1_project_root="/legacy")
     monkeypatch.setattr(monthly_worker_nodes.MonthlyNodeRuntimeSettings, "from_env", lambda: settings)
+    monkeypatch.setattr(sys, "platform", "win32" if windows else "linux")
+    for name in ("SYSTEMROOT", "PROGRAMDATA", "USERPROFILE", "HOME", "SSH_AUTH_SOCK"):
+        monkeypatch.setenv(name, str(tmp_path / name))
+    monkeypatch.setenv("UNRELATED_SETTING", "not-for-child")
+    monkeypatch.setenv("SSH_ASKPASS", "not-for-child")
     execute = Mock(return_value=SimpleNamespace(stdout=b'{"cpu_count":24}'))
     monkeypatch.setattr(monthly_subprocess, "run_headless", execute)
-    request = dict(task_type="fin_factor_report", paths={"repo_root": "/releases/test"})
+    request = dict(task_type="fin_factor_report", paths={"repo_root": "/releases/worker's path"})
     assert admission.native_observation(R, request)["cpu_count"] == 24
     command, = execute.call_args.args
-    assert command[0] == "ssh" and "/legacy" not in command[-1]
+    options = execute.call_args.kwargs
+    assert command[0] == (str(tmp_path / "SYSTEMROOT/System32/OpenSSH/ssh.exe") if windows else "ssh")
+    assert command[command.index("-F") + 1] == ("NUL" if windows else "/dev/null")
+    assert command[-2] == settings.node1_host and "/legacy" not in command[-1]
+    assert {"-T", "BatchMode=yes", "ConnectTimeout=5", "StrictHostKeyChecking=yes", "UpdateHostKeys=no"} <= set(command)
+    assert options["check"] and options["capture_output"] and options["timeout"] == 12
+    assert not options.get("shell")
+    expected = {"HOME", "SSH_AUTH_SOCK"}
+    if windows:
+        expected.update(("SYSTEMROOT", "PROGRAMDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "WINDIR"))
+    assert options["env"] == {k: os.environ[k] for k in expected if os.environ.get(k)}
     parts = shlex.split(command[-1])
     assert parts[:5] == ["exec", "/opt/python", "-I", "-B", "-"] and json.loads(parts[5]) == request
-    assert execute.call_args.kwargs["input"] == Path(probe.__file__).read_bytes()
+    assert options["input"] == Path(probe.__file__).read_bytes()
 
 
-def test_ssh_error_bounded_and_no_secret_echo(protocol, monkeypatch):
-    monkeypatch.setattr(admission, "native_observation", Mock(side_effect=subprocess.CalledProcessError(
-        255, ["ssh"], stderr=b"private diagnostic")))
+@pytest.fixture
+def windows_ssh(protocol, monkeypatch, tmp_path):
+    protocol.settings.node1_python, protocol.settings.node1_host = "/opt/python", "node1"
+    monkeypatch.setattr(admission, "native_observation", protocol.transport)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("SYSTEMROOT", str(tmp_path))
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+    execute = Mock()
+    monkeypatch.setattr(monthly_subprocess, "run_headless", execute)
+    return execute
+
+
+@pytest.mark.parametrize("missing", ["PROGRAMDATA", "SYSTEMROOT"])
+def test_ssh_windows_incomplete_environment_fails_before_spawn(windows_ssh, monkeypatch, missing):
+    monkeypatch.delenv(missing)
+    candidate, = run("fin_quant", node_id=R)["candidates"]
+    assert not candidate["admitted"] and "ssh_environment_missing" in codes(candidate)
+    windows_ssh.assert_not_called()
+
+
+@pytest.mark.parametrize("error,code", [
+    (FileNotFoundError(), "ssh_client_missing"),
+    (subprocess.TimeoutExpired("ssh", 12), "worker_probe_timeout"),
+    (subprocess.CalledProcessError(127, ["ssh"]), "interpreter_missing"),
+])
+def test_ssh_client_errors_do_not_retry_or_admit(windows_ssh, error, code):
+    windows_ssh.side_effect = error
+    candidate, = run("fin_quant", node_id=R)["candidates"]
+    assert not candidate["admitted"] and code in codes(candidate)
+    windows_ssh.assert_called_once()
+
+
+@pytest.mark.parametrize("task", ["fin_quant", "fin_factor_report"])
+def test_ssh_native_replay_requires_worker_proof(protocol, monkeypatch, task):
+    replay = admission.native_observation
+    protocol.settings.node1_python, protocol.settings.node1_host = "/opt/python", "node1"
+    monkeypatch.setattr(admission, "native_observation", protocol.transport)
+
+    def execute(command, **options):
+        assert command[-2] == "node1" and options["input"] == Path(probe.__file__).read_bytes()
+        req = json.loads(shlex.split(command[-1])[-1])
+        assert req["task_type"] == task and req["scheduler_port"] == 80
+        return SimpleNamespace(stdout=json.dumps(replay(R, req)).encode())
+
+    monkeypatch.setattr(monthly_subprocess, "run_headless", execute)
+    candidate, = run(task, node_id=R, compute_device="cpu")["candidates"]
+    assert candidate["admitted"] and candidate["readback_source"] == "result_directory"
+    protocol.native.update(code_sha256="drift", storage_writable=False)
+    candidate, = run(task, node_id=R, compute_device="cpu")["candidates"]
+    assert not candidate["admitted"] and {"worker_code_mismatch", "result_store_unavailable"} <= codes(candidate)
+
+
+@pytest.mark.parametrize("message,reason", [
+    (b"Bad owner or permissions on config", "ssh_config_invalid"),
+    (b"Can't open user config file", "ssh_config_invalid"),
+    (b"Could not resolve hostname", "ssh_name_resolution_failed"),
+    (b"connect to host: Connection refused", "ssh_network_unreachable"),
+    (b"Connection timed out", "ssh_network_unreachable"),
+    (b"Host key verification failed.", "ssh_host_key_failed"),
+    (b"Permission denied (publickey).", "ssh_authentication_failed"),
+    (b"Too many authentication failures\nConnection closed", "ssh_authentication_failed"),
+    (b"\xff", "ssh_unknown"),
+    (b"", "ssh_unknown"),
+])
+def test_ssh_error_bounded_and_no_secret_echo(windows_ssh, message, reason):
+    windows_ssh.side_effect = subprocess.CalledProcessError(
+        255, ["ssh"], stderr=message + b" private diagnostic" if message else b"")
     candidate, = run("fin_factor", node_id=R)["candidates"]
     assert not candidate["admitted"] and "ssh_transport_failed" in codes(candidate)
+    blocker, = [item for item in candidate["blockers"] if item["code"] == "ssh_transport_failed"]
+    assert blocker["reason"] == reason and not candidate["executable_verified"]
     assert "private diagnostic" not in str(candidate)
+    windows_ssh.assert_called_once()
 
 
 @pytest.fixture

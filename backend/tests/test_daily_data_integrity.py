@@ -1821,3 +1821,54 @@ def test_enqueue_validation_wakeup_clears_blocked_at_on_change(monkeypatch):
     assert "blocked_at=CASE WHEN" in upsert_sql
     assert "THEN NULL ELSE t.blocked_at END" in upsert_sql
     assert upsert_params[-4:] == (True, True, True, True)
+
+
+@pytest.mark.parametrize("codes", [set(), {"missing"}, {"a", "z", "missing"}])
+def test_index_optional_counts_match_per_field_intersections(codes):
+    from backend.services.data_integrity.validation import index_quote_result
+
+    class Quotes(dict):
+        reads = 0
+
+        def keys(self):
+            self.reads += 1
+            return super().keys()
+
+    facts = Quotes(z={"close": 10, "open": 0, "vol": 0}, a={"close": 1, "open": -1, "low": 1, "amount": -1},
+                   extra={"close": 10, "vol": -1})
+    result = index_quote_result(codes, facts)
+    # key_result checks missing and invalid separately. All optional fields share one further intersection.
+    assert facts.reads == (3 if codes else 1)
+    fields = ("open", "high", "low", "vol", "amount")
+    gaps, legal, invalid = [], 0, 0
+    for field in fields:
+        values = {code: facts[code].get(field) for code in codes & facts.keys()}
+        legal += sum(value is None for value in values.values())
+        bad = sorted(code for code, value in values.items() if value is not None
+                     and (value < 0 or (field in {"open", "high", "low"} and value == 0)))
+        if bad:
+            gaps.append({"classification": "INVALID", "symbols": bad, "fields": [field]})
+        invalid += len(bad)
+    total = len(fields) * len(codes & facts.keys())
+    assert result.counts[-1] == CheckCounts("published_optional_index_quote_cell", total, total-legal-invalid,
+                                           legal, 0, invalid, 0)
+    assert [gap for gap in result.gaps if "fields" in gap] == gaps
+    assert result.state == PartitionState.INCOMPLETE
+
+
+def test_daily_basic_warmup_only_exempts_volume_ratio_and_keeps_sorted_gaps():
+    from backend.services.data_integrity.validation import daily_basic_result
+    from backend.services.tushare_sync_engine import DAILY_BASIC_REQUIRED_FIELDS
+
+    facts = {code: dict.fromkeys(DAILY_BASIC_REQUIRED_FIELDS, 1) for code in ("z", "a", "extra")}
+    for code in ("z", "a"):
+        facts[code].update(volume_ratio=None, turnover_rate=None, total_mv=0)
+    result = daily_basic_result({"z", "a", "absent"}, facts, volume_ratio_warmup={"z": {}, "a": {}})
+    counts = {c.unit: c for c in result.counts}
+    assert counts["field_cell:volume_ratio"].legal_na == 2
+    assert counts["field_cell:turnover_rate"].missing == 3
+    assert counts["field_cell:total_mv"].invalid == 2
+    assert [(g["classification"], g["symbols"]) for g in result.gaps if g.get("fields") == ["volume_ratio"]] == [
+        ("LEGAL_NA", ["a", "z"]), ("MISSING", ["absent"]),
+    ]
+    assert result.state == PartitionState.INCOMPLETE
