@@ -2064,6 +2064,24 @@ class SimulationRuntimeRepository:
     def local_sim_economic_transaction_scope(self) -> Iterator[None]:
         yield
 
+    @contextmanager
+    def _retry_transaction(self) -> Iterator[Any]:
+        # get_conn defaults to autocommit. A retry lease must keep its SELECT
+        # FOR UPDATE lock through the write, including failure/clear paths.
+        with self._conn_factory() as conn:
+            if not conn.autocommit:
+                yield conn  # the supplying transaction owns commit/rollback
+                return
+            conn.autocommit = False
+            try:
+                yield conn
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.autocommit = True
+
     def save_strategy_runtime_release(self, release: StrategyRuntimeRelease) -> StrategyRuntimeRelease:
         existing_by_hash = self.get_strategy_runtime_release_by_hash(release.release_hash or "")
         if existing_by_hash is not None:
@@ -2934,8 +2952,9 @@ class SimulationRuntimeRepository:
         execution_plan: ExecutionPlan | None = None,
         payload_patch: dict[str, Any] | None = None,
         payload_unset: Iterable[str] | None = None,
+        expected_run: SimulationDailyRun | None = None,
     ) -> SimulationDailyRun:
-        current = self.get_simulation_daily_run(run_id)
+        current = expected_run or self.get_simulation_daily_run(run_id)
         merged_payload = {**current.run_payload_json, **(payload_patch or {})}
         merged_payload = preserve_tca_sidecar(current.run_payload_json, merged_payload)
         for key in payload_unset or ():
@@ -2954,7 +2973,17 @@ class SimulationRuntimeRepository:
                 "run_payload_json": merged_payload,
             }
         )
-        with self._conn_factory() as conn:
+        with (self._retry_transaction() if expected_run is not None else self._conn_factory()) as conn:
+            if expected_run is not None:
+                from .localsim_historical_settlement import conflict
+
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as locked:
+                    locked.execute(
+                        "SELECT * FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE", (run_id,),
+                    )
+                    row = locked.fetchone()
+                    if not row or self._daily_run_from_row(row) != expected_run:
+                        raise conflict(expected_run, "concurrent run change")
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -2978,6 +3007,8 @@ class SimulationRuntimeRepository:
                         run_id,
                     ),
                 )
+                if expected_run is not None and cur.rowcount != 1:
+                    raise conflict(expected_run, "simulation CAS")
         return self.get_simulation_daily_run(run_id)
 
     def claim_simulation_retry_attempt(
@@ -2991,7 +3022,7 @@ class SimulationRuntimeRepository:
     ) -> SimulationRetryAttemptDecision:
         if type(lease_seconds) is not int or lease_seconds <= 0:
             raise ValueError("lease_seconds must be a positive integer")
-        with self._conn_factory() as conn:
+        with self._retry_transaction() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
                     "SELECT * FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE",
@@ -3054,7 +3085,7 @@ class SimulationRuntimeRepository:
             or max_delay_seconds < base_delay_seconds
         ):
             raise ValueError("retry delay bounds are invalid")
-        with self._conn_factory() as conn:
+        with self._retry_transaction() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
                     "SELECT run_payload_json FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE",
@@ -3095,7 +3126,7 @@ class SimulationRuntimeRepository:
         expected_claim_token: str | None = None,
     ) -> SimulationDailyRun:
         retry_key = _retry_required_text(retry_key, field="retry_key")
-        with self._conn_factory() as conn:
+        with self._retry_transaction() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
                     "SELECT run_payload_json FROM paper_v2.simulation_daily_run WHERE run_id = %s FOR UPDATE",
@@ -4236,8 +4267,13 @@ class InMemorySimulationRuntimeRepository:
         execution_plan: ExecutionPlan | None = None,
         payload_patch: dict[str, Any] | None = None,
         payload_unset: Iterable[str] | None = None,
+        expected_run: SimulationDailyRun | None = None,
     ) -> SimulationDailyRun:
         current = self.get_simulation_daily_run(run_id)
+        if expected_run is not None and current != expected_run:
+            from .localsim_historical_settlement import conflict
+
+            raise conflict(expected_run, "concurrent run change")
         merged_payload = {**current.run_payload_json, **(payload_patch or {})}
         merged_payload = preserve_tca_sidecar(current.run_payload_json, merged_payload)
         for key in payload_unset or ():

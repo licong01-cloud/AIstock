@@ -7336,6 +7336,7 @@ class SimulationLifecycleScheduler:
         updated = self.repository.update_simulation_daily_run(
             run.run_id,
             status=next_status,
+            expected_run=run,
             payload_patch={
                 "last_stage": next_status.value,
                 "localsim_stale_active_terminalization": evidence,
@@ -8473,6 +8474,7 @@ class SimulationLifecycleScheduler:
             run.run_id,
             status=terminal_status,
             payload_patch=payload_patch,
+            expected_run=run if historical_recovery_evidence is not None else None,
             payload_unset=("submit_failure", "local_sim_retry_diagnostics")
             if terminal_status == SimulationDailyRunStatus.SUCCEEDED
             else None,

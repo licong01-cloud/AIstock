@@ -242,12 +242,15 @@ def test_committed_terminal_snapshot_repairs_only_lagging_status():
 
 
 @pytest.mark.parametrize("status", [Status.INTRADAY_RUNNING, Status.RECONCILING, Status.SUBMITTING])
-@pytest.mark.parametrize("race", [None, "new_fact", "wrong_token", "lease_changed"])
-def test_active_sweep_owns_the_claimed_version(monkeypatch, status, race):
+@pytest.mark.parametrize("race", [None, "new_fact", "wrong_token", "lease_changed", "cancelled"])
+@pytest.mark.parametrize("economic", [RunStatus.RUNNING, RunStatus.SUCCEEDED])
+def test_active_sweep_owns_the_claimed_version(monkeypatch, status, race, economic):
     scheduler, repo, paper, original = _day(DAY, finish=True)
     key = original.run_id
     repo.update_simulation_daily_run(key, status=status)
-    paper.runs[key] = paper.runs[key].model_copy(update={"status": RunStatus.RUNNING, "completed_at": None})
+    if economic == RunStatus.RUNNING:
+        paper.runs[key] = paper.runs[key].model_copy(update={"status": economic, "completed_at": None})
+    prior_paper = deepcopy(paper.runs[key])
     scan = dict(trade_date=NEXT, broker_backend=LOCAL, strategy_id=original.strategy_id,
                 limit=10, as_of_time=datetime.combine(NEXT, time(15, 10)), raise_on_error=True)
     claim = repo.claim_simulation_retry_attempt
@@ -257,6 +260,8 @@ def test_active_sweep_owns_the_claimed_version(monkeypatch, status, race):
         assert decision.should_execute and decision.claim_token
         if race == "new_fact":
             repo.update_simulation_daily_run(key, payload_patch={"third_party": 123})
+        if race == "cancelled":
+            repo.update_simulation_daily_run(key, status=Status.CANCELLED)
         if race == "lease_changed":
             renewed = claim(**{**kwargs, "as_of_time": kwargs["as_of_time"] + timedelta(days=1)})
             assert renewed.claim_token != decision.claim_token
@@ -269,8 +274,10 @@ def test_active_sweep_owns_the_claimed_version(monkeypatch, status, race):
         with pytest.raises(DataUnavailableError) as caught:
             scheduler._terminalize_stale_localsim_active_runs(**scan)
         assert caught.value.context["reason_code"] == "LOCALSIM_HISTORICAL_SUCCESSOR_CONFLICT"
-        assert repo.daily_runs[key].status == status and paper.runs[key].status == RunStatus.RUNNING
+        assert repo.daily_runs[key].status == (Status.CANCELLED if race == "cancelled" else status)
+        assert paper.runs[key] == prior_paper
         assert CARRIER not in repo.daily_runs[key].run_payload_json
+        assert "localsim_historical_durable_terminalization_v1" not in repo.daily_runs[key].run_payload_json
         if race == "new_fact":
             assert repo.daily_runs[key].run_payload_json["third_party"] == 123
         if race == "lease_changed":
@@ -279,7 +286,11 @@ def test_active_sweep_owns_the_claimed_version(monkeypatch, status, race):
     (result,) = scheduler._terminalize_stale_localsim_active_runs(**scan)
     assert result["previous_status"] == status.value and result["status"] == "SUCCEEDED"
     assert repo.daily_runs[key].status == Status.SUCCEEDED and paper.runs[key].status == RunStatus.SUCCEEDED
-    assert repo.daily_runs[key].run_payload_json[CARRIER]["prior_close_committed"]
+    if economic == RunStatus.RUNNING:
+        assert repo.daily_runs[key].run_payload_json[CARRIER]["prior_close_committed"]
+    else:
+        assert paper.runs[key] == prior_paper
+        assert repo.daily_runs[key].run_payload_json["localsim_historical_durable_terminalization_v1"]
     assert "simulation_scheduler_retry_claims_v1" not in repo.daily_runs[key].run_payload_json
     assert scheduler._terminalize_stale_localsim_active_runs(**scan) == []
 
@@ -289,11 +300,13 @@ def test_postgres_claim_returns_the_locked_version_without_an_unlocked_reread():
 
     _, _, _, day = _day(DAY, finish=True)
     conn = MagicMock()
+    conn.autocommit = True
     cursor = conn.cursor.return_value.__enter__.return_value
     repo = SimulationRuntimeRepository(conn_factory=lambda: nullcontext(conn))
     row = day.model_dump(mode="python")
 
     def execute(sql, params):
+        assert conn.autocommit is False
         if sql.startswith("SELECT"):
             assert "FOR UPDATE" in sql and "SELECT *" in sql
             cursor.fetchone.return_value = row
@@ -307,6 +320,15 @@ def test_postgres_claim_returns_the_locked_version_without_an_unlocked_reread():
                                                    as_of_time=day.updated_at, lease_seconds=60)
     assert decision.run.updated_at == day.updated_at + timedelta(seconds=1)
     assert decision.claim_token and cursor.execute.call_count == 2
+    assert conn.autocommit is True and conn.commit.call_count == 1
+
+    # The simulation-only recovery path must not overwrite a newer row either.
+    cursor.execute.reset_mock()
+    with pytest.raises(DataUnavailableError) as caught:
+        repo.update_simulation_daily_run(day.run_id, status=Status.SUCCEEDED, expected_run=decision.run)
+    assert caught.value.context["detail"] == "concurrent run change"
+    assert conn.autocommit is True and conn.rollback.call_count == 1
+    assert cursor.execute.call_count == 1 and conn.commit.call_count == 1
 
 
 @pytest.mark.parametrize(
