@@ -310,3 +310,73 @@ def test_missing_receipt_never_infers_a_native_worker(monkeypatch):
     monkeypatch.setattr(route, "node_runtime_settings", lambda: None)
     with pytest.raises(ValueError, match="continuation_node_unknown"):
         retry.inspect_native_processes("unknown")
+
+
+def test_loop_attribution_and_exact_factor_tokens(tmp_path):
+    import subprocess
+    import sys
+
+    logs = tmp_path / "scheduler/logs"
+    logs.mkdir(parents=True)
+    target = logs / "42.log"
+
+    def matches(text):
+        target.write_text(text, encoding="utf8")
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", route.FACTOR_LOG_PROBE,
+                                 str(tmp_path / "log"), "42"], input=json.dumps([["alpha1"], ["alpha10"]]),
+                                capture_output=True, check=True, text=True, timeout=8)
+        return json.loads(result.stdout)
+
+    assert not matches("Loop 0: alpha10\nLoop 1: alpha10\n")
+    assert not matches("Loop 0: alpha10\nLoop 1: alpha1\n")
+    assert not matches("Loop 0: my_alpha1\nLoop 1: alpha10\n")
+    assert matches("Loop 0: ['alpha1']\nLoop 1: alpha10\n")
+
+
+def test_spool_rejects_excess_before_write_and_preserves_reserve(tmp_path):
+    import shutil
+    import tempfile
+
+    def header(size):
+        return json.dumps({"files": [["blob", size, "a" * 64]]}).encode() + b"\n"
+
+    free = shutil.disk_usage(tmp_path).free
+    with tempfile.TemporaryFile(dir=tmp_path) as spool:
+        with pytest.raises(ValueError, match="capacity"):
+            transfer.spool_generation(io.BytesIO(header(transfer.CHUNK + 1)), spool, tmp_path,
+                                      max_bytes=transfer.CHUNK)
+        assert spool.tell() == 0
+        with pytest.raises(ValueError, match="capacity"):
+            transfer.spool_generation(io.BytesIO(header(free // 2 + 1)), spool, tmp_path, max_bytes=free)
+        assert spool.tell() == 0
+        frame = header(transfer.CHUNK) + b"X" * transfer.CHUNK
+        with pytest.raises(ValueError, match="unexpected"):
+            transfer.spool_generation(io.BytesIO(frame + b"surplus"), spool, tmp_path, max_bytes=transfer.CHUNK)
+        assert spool.tell() == len(frame)
+        assert not (tmp_path / "current.json").exists()
+
+
+def test_release_readback_uses_persisted_commit_after_controller_moves(tmp_path):
+    from types import SimpleNamespace
+
+    settings = SimpleNamespace(node1_project_root=(tmp_path / "checkout").as_posix())
+    deployment = tmp_path / ".aistock-monthly-tools"
+    for commit in ("a" * 40, "b" * 40):
+        root = deployment / commit
+        root.mkdir(parents=True)
+        (root / "runner.py").write_bytes(commit.encode())
+        inventory = dict(source_commit=commit, files=[dict(
+            path="runner.py", sha256=probe.hashlib.sha256(commit.encode()).hexdigest())])
+        raw = json.dumps(inventory).encode()
+        (root / "node_tools_manifest.json").write_bytes(raw)
+        if commit.startswith("a"):
+            launch = json.dumps(dict(commit=commit, manifest_sha256=probe.hashlib.sha256(raw).hexdigest()))
+    (tmp_path / "checkout").mkdir()
+    (tmp_path / "checkout/HEAD").write_text(commit)
+    release, seal = host.pinned_release(settings, json.loads(launch))
+    assert release.endswith("/" + "a" * 40)
+    probe.verify_checkout(type(tmp_path)(release), seal)
+    with pytest.raises(ValueError, match="manifest"):
+        probe.verify_checkout(root, seal)
+    with pytest.raises(ValueError):
+        host.pinned_release(settings, dict(commit="../HEAD", manifest_sha256=seal))

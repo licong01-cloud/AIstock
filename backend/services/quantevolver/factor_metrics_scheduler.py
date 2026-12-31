@@ -301,7 +301,10 @@ class FactorMetricsScheduler:
         }
         self._update_job_status(str(job_id), local_status, initial_summary)
 
-        if local_status in {"failed", "canceled"}:
+        from .task_admission import REMOTE
+
+        if local_status in {"failed", "canceled"} and not (
+                local_status == "failed" and node_id == REMOTE and expected):
             if schedule_id:
                 self._update_schedule_status(schedule_id, last_status=local_status)
             return dict(ok=False, status=local_status, job_id=str(job_id), **preview(bound["monthly_binding"]))
@@ -319,6 +322,9 @@ class FactorMetricsScheduler:
         tracker.add(key, future)
         future.add_done_callback(lambda _: tracker.remove(key))
 
+        if local_status == "failed":
+            # The monitor still has to import a possible parked attempt.
+            return dict(ok=False, status=local_status, job_id=str(job_id), **preview(bound["monthly_binding"]))
         if schedule_id:
             self._update_schedule_status(schedule_id, last_status=local_status)
 
@@ -443,21 +449,27 @@ class FactorMetricsScheduler:
                 latest_result = result_bundle.get("latest_result") or {}
                 if dispatch_status == "success" and latest_result.get("success") is False:
                     local_status = "failed"
-                if local_status == "success" and expected_publication:
-                    from .factor_compute_preflight import verify_terminal_publication
+                if expected_publication and (local_status == "success" or latest_result.get("parked")):
+                    from .factor_compute_preflight import (
+                        metric_publication_expectation, verify_terminal_publication,
+                    )
                     from .task_admission import REMOTE
 
                     config = task.get("config") or {}
                     if isinstance(config, str):
                         config = json.loads(config)
                     submitted = config.get("payload") or {}
-                    if (task.get("node_id") == REMOTE and latest_result.get("published_generation")
-                            and submitted.get("logical_roster") and not submitted.get("source_cache")
+                    parked = local_status == "failed" and latest_result.get("parked") is True
+                    if (task.get("node_id") == REMOTE and (latest_result.get("published_generation") or parked)
+                            and submitted.get("logical_roster")
                             and latest_result.get("recovery") != "publication_readback_only"):
                         from .compute_generation_transfer import pull_completed_monthly
 
+                        if metric_publication_expectation(submitted) != expected_publication:
+                            raise ValueError("dispatch_attempt_changed")
                         pull_completed_monthly(config, latest_result)
-                    verify_terminal_publication(expected_publication, latest_result)
+                    if local_status == "success":
+                        verify_terminal_publication(expected_publication, latest_result)
                 final_summary = self._build_terminal_summary(task, latest_result, local_status)
                 self._update_job_status(job_id, local_status, final_summary)
                 if schedule_id:

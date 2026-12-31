@@ -1044,7 +1044,9 @@ class OfficialFactorBatchComputeService:
         try:
             if self._projected_worker_bytes is not None:
                 estimates["check_host"] = True
-            return wsl_custom_compute.capacity(requested, **estimates)
+            limits = getattr(self, "_resource_limits", FactorResourceLimits())
+            return wsl_custom_compute.capacity(
+                requested, growth_limit_mb=limits.swap_growth_hard_stop_mb, **estimates)
         except wsl_custom_compute.InsufficientHeadroom:
             self._emit("worker_admission_denied", running_workers=estimates.get("running", 0))
             raise

@@ -245,6 +245,7 @@ def evaluate_candidate(node, spec, evidence):
     return dict(node_id=node_id, **spec, hardware=hardware, route_eligible=not route,
                 **({"factor_headroom": headroom} if headroom is not None else {}),
                 **({"worker_launch": evidence["worker_launch"]} if not blockers and evidence.get("worker_launch") else {}),
+                **({"monthly_tools": evidence["monthly_tools"]} if not blockers and evidence.get("monthly_tools") else {}),
                 executable_verified=not (route or execute), publish_readback_ready=not publish,
                 running_tasks_state=evidence.get("running_tasks_state", "unknown"),
                 readback_source=evidence.get("readback_source"),
@@ -591,13 +592,38 @@ async def ordinary_readback(client, task, records, native, obs):
         if any(not isinstance(name, str) or not 4 <= len(name.strip()) <= 512
                or any(not char.isprintable() for char in name) for name in names):
             return
-        verified = await asyncio.to_thread(match_factor_log, prior["id"], names, native["log_root"])
+        groups = [row["tested_factors"] for row in sorted(loops, key=lambda item: item["loop_id"])]
+        verified = await asyncio.to_thread(match_factor_log, prior["id"], groups, native["log_root"])
         if verified:
             from ..dispatch_service import _loop_has_success_evidence
 
             obs.update(readback_source="verified_legacy_factor_loops", readback_loops=len(loops),
                        readback_verified=True, consumer_ready=True,
                        historical_success=any(_loop_has_success_evidence(row) for row in loops))
+
+
+FACTOR_LOG_PROBE = r"""
+import json, pathlib, re, sys
+path = pathlib.Path(sys.argv[1]).parent / 'scheduler/logs' / (sys.argv[2] + '.log')
+if (path.resolve() != path.absolute() or not path.is_file() or path.stat().st_size > 128 * 1024**2):
+    raise ValueError('invalid native log')
+groups = json.load(sys.stdin)
+pending = [set(group) for group in groups]
+if not pending or any(not group for group in pending):
+    raise ValueError('empty loop')
+current = None
+with path.open('r', encoding='utf-8', errors='replace') as stream:
+    for line in stream:
+        marker = re.search(r'(?i)\bloop(?:_id)?[ #:=\[]+(\d+)\b', line)
+        if marker:
+            current = int(marker[1])
+        if current is None or current >= len(pending):
+            continue
+        remaining = pending[current]
+        remaining.difference_update([name for name in remaining
+                                     if re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', line)])
+print(json.dumps(not any(pending)))
+"""
 
 
 def match_factor_log(remote_id, names, log_root):
@@ -608,21 +634,8 @@ def match_factor_log(remote_id, names, log_root):
     if (not str(remote_id).isdecimal() or not isinstance(log_root, str) or not log_root.startswith("/")
             or posixpath.basename(log_root) != "log" or posixpath.normpath(log_root) != log_root):
         return False
-    script = """
-import json, pathlib, sys
-path = pathlib.Path(sys.argv[1]).parent / 'scheduler/logs' / (sys.argv[2] + '.log')
-if (path.resolve() != path.absolute() or not path.is_file() or path.stat().st_size > 128 * 1024**2):
-    raise ValueError('invalid native log')
-pending = {v.encode() for v in json.load(sys.stdin)}
-with path.open('rb') as stream:
-    for line in stream:
-        pending.difference_update([name for name in pending if name in line])
-        if not pending:
-            break
-print(json.dumps(not pending))
-"""
     command, env = _node1_ssh(settings.node1_host, "exec " + shlex.join(
-        [settings.node1_python, "-I", "-B", "-c", script, log_root, str(remote_id)]))
+        [settings.node1_python, "-I", "-B", "-c", FACTOR_LOG_PROBE, log_root, str(remote_id)]))
     result = run_headless(command, input=json.dumps(names).encode(), env=env,
                           capture_output=True, timeout=12, check=True)
     return json.loads(result.stdout) is True
@@ -768,7 +781,12 @@ async def observe_node(node, spec, envelope, options):
             if node_id != LOCAL:
                 from .native_custom_host import remote_transport
 
-                remote_transport(task, {**options, **payload}, native, obs, cache, ref, checksum)
+                remote_transport(task, {**options, **payload, "_for_submission": options.get("_for_submission")},
+                                 native, obs, cache, ref, checksum)
+                if (options.get("_for_submission") and task == "official_factor_full_compute"
+                        and obs.get("consumer_ready") and obs.get("handler_available")):
+                    obs["monthly_tools"] = dict(commit=posixpath.basename(native["runner_root"]),
+                                                manifest_sha256=native["release_manifest_sha256"])
                 return obs
             if obs.get("cache_error"):
                 obs.update(readback_verified=False, consumer_ready=False)

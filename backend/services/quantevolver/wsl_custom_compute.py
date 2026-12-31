@@ -345,11 +345,29 @@ def runtime_pressure(limit_mb, directory):
     return pressure_sample(job, parent, snapshot, limit_mb)
 
 
-def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None, running_peak=None,
-             check_host=False, private_growth=0):
+def capacity(requested, *, growth_limit_mb=guard.SWAP_GROWTH_STOP_MB, base=0, peak=4 * GIB, running=0,
+             resident_bytes=None, running_peak=None, check_host=False, private_growth=0):
+    """Convert sampling failures into a fresh denial so admitted work can drain."""
     global last_proof
     if _scope is None:
         return requested
+    try:
+        return _measured_capacity(
+            requested, growth_limit_mb=growth_limit_mb, base=base, peak=peak, running=running,
+            resident_bytes=resident_bytes, running_peak=running_peak, check_host=check_host, private_growth=private_growth,
+        )
+    except InsufficientHeadroom:
+        raise
+    except (OSError, KeyError, ValueError, RuntimeError, TypeError) as exc:
+        last_proof = dict(additional_workers=0, effective_max_workers=running,
+                          pressure=dict(reason="pressure_unavailable", error=f"{type(exc).__name__}: {exc}"))
+        print(json.dumps(dict(type="progress", phase="scope_denied", **last_proof)), flush=True)
+        raise InsufficientHeadroom(f"pressure_unavailable: {exc}") from exc
+
+
+def _measured_capacity(requested, *, growth_limit_mb, base=0, peak=4 * GIB, running=0,
+                       resident_bytes=None, running_peak=None, check_host=False, private_growth=0):
+    global last_proof
     job = read_group(_scope)
     parent = read_group(_scope.parent)
     if official_scope() and (job["max"], job["swap.max"]) != (OFFICIAL_PEAK, guard.job_swap_bytes(guard.OFFICIAL)):
@@ -371,7 +389,7 @@ def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None,
 
         if not native_profile():
             check_windows(proof)
-    pressure = pressure_sample(job, parent, snapshot, guard.SWAP_GROWTH_STOP_MB)
+    pressure = pressure_sample(job, parent, snapshot, growth_limit_mb)
     if pressure:
         proof["pressure"] = pressure
         if pressure["reason"]:
@@ -450,7 +468,12 @@ def enter(payload):
     requested = max(1, int(payload.get("workers") or payload.get("max_workers") or 4))
     # The catalog and verified local dataset are available only inside compute().
     # The bootstrap gate covers context startup. The exact plan gates every base read.
-    workers = capacity(requested, check_host=official_scope(), **load_estimates())
+    limits = {}
+    if official_scope():
+        from .official_factor_batch_compute_service import FactorResourceLimits
+
+        limits["growth_limit_mb"] = FactorResourceLimits.from_env().swap_growth_hard_stop_mb
+    workers = capacity(requested, check_host=official_scope(), **limits, **load_estimates())
     for field in ("workers", "max_workers"):
         if field in payload:
             payload[field] = min(max(1, int(payload[field] or 1)), workers)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -47,8 +48,16 @@ def release_root(settings):
     root = Path(__file__).resolve().parents[3]
     revision = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
                                        timeout=8, text=True).strip()
+    return pinned_release(settings, dict(commit=revision, manifest_sha256=manifest_checksum(root, revision)))
+
+
+def pinned_release(settings, launch):
+    revision = launch["commit"]
+    manifest = launch["manifest_sha256"]
+    if not re.fullmatch("[0-9a-f]{40}", revision) or not re.fullmatch("[0-9a-f]{64}", manifest):
+        raise ValueError("invalid_worker_release")
     tools = PurePosixPath(settings.node1_project_root).parent / ".aistock-monthly-tools"
-    return str(tools / revision), manifest_checksum(root, revision)
+    return str(tools / revision), manifest
 
 
 @lru_cache(maxsize=2)
@@ -119,8 +128,25 @@ def remote_transport(task, request, observed, obs, cache, reference, checksum):
             or not observed.get("storage_writable") or observed.get("isolation_verified") is not True):
         obs["cache_error"] = "remote_generation_transport_unverified"
         return
+    if (task == "official_factor_full_compute" and request.get("_for_submission")
+            and (not isinstance(request.get("task_id"), str)
+                 or not re.fullmatch(r"[A-Za-z0-9_.-]{1,180}", request["task_id"]))):
+        obs["cache_error"] = "remote_publication_identity_required"
+        return
     if reference:
-        if task != "correlation_compute":
+        if task == "official_factor_full_compute" and request.get("source_cache"):
+            from .factor_identity import cache_plan, verify_identity
+
+            plan = request["monthly_binding"]
+            proof = request["source_cache"]
+            verify_identity(plan, request)
+            if (not proof.get("failed") or proof["source_binding_digest"] != plan["binding_digest"]
+                    or not request.get("resumed_from_task_id") or request.get("zero_base")
+                    or proof["source_attempt_id"] == request.get("task_id")):
+                obs["cache_error"] = "remote_retry_identity_required"
+                return
+            cache_plan(request)
+        elif task != "correlation_compute":
             obs["cache_error"] = "remote_indexed_transfer_required"
             return
         if observed.get("readback_sha256") != checksum or verify_replica(cache, reference) != checksum:
@@ -137,7 +163,7 @@ def remote_transport(task, request, observed, obs, cache, reference, checksum):
         from .factor_identity import verify_identity
 
         plan = request["monthly_binding"]
-        if not request.get("logical_roster") or not request.get("task_id"):
+        if not request.get("logical_roster") or not request.get("factor_names"):
             obs["cache_error"] = "remote_publication_identity_required"
             return
         verify_identity(plan, request)
