@@ -1,6 +1,7 @@
 """Frozen b2cb7c14 scheduler read contracts, including CI checkouts without history."""
 
 import ast
+import copy
 import hashlib
 import importlib.abc
 import importlib.util
@@ -30,7 +31,7 @@ BASE = "b2cb7c14e4d6e68bfa4e7b349ee4edac5d0c9498"
 SOURCE_SHA256 = "ffa17ef56cf9400a7af2f110449a80ec224e8cea0d206b46a680406a2a4db733"
 CANONICAL_AST_SHA256 = "8eca017ab625729c1fee36cf6ef419036f6a9b39377d684c69a5f0be53e3ade7"
 RUNNER_VERSION = 1
-PYTHON_VERSION = (3, 13)
+SUPPORTED_PYTHON_VERSIONS = {(3, 12), (3, 13)}
 LOCK_SHA256 = "1d91f672cdca677f9bc73725517ebd9e1016b719c43ed5e1ef454f84fb316012"
 # Original definition and corresponding origin-qualified implementation ASTs.
 FROZEN = {
@@ -245,6 +246,18 @@ class Unqualify(ast.NodeTransformer):
         return self.generic_visit(node)
 
 
+def frozen_ast_digest(node):
+    # The frozen hashes use Python 3.13's default ast.dump omission of empty
+    # lists. Match that format on 3.12 without changing the tree under test.
+    if sys.version_info[:2] == (3, 12):
+        node = copy.deepcopy(node)
+        for child in ast.walk(node):
+            for field, value in ast.iter_fields(child):
+                if isinstance(value, list) and not value:
+                    delattr(child, field)
+    return digest(ast.dump(node).encode())
+
+
 def restore_projections(tree):
     leaf = ast.parse((ROOT / PATH).with_name("scheduler_projections.py").read_bytes())
     assert ast.get_docstring(leaf)
@@ -270,15 +283,15 @@ def restore_projections(tree):
         fn = wrappers[key]
         target = implementation(*key)
         impl = implementations.pop(target)
-        assert digest(ast.dump(impl).encode()) == leaf_hash, key
+        assert frozen_ast_digest(impl) == leaf_hash, key
         params = ["_sys.modules[__name__]", *(a.arg for a in fn.args.args)]
         params.extend(f"{a.arg}={a.arg}" for a in fn.args.kwonlyargs)
         expected = ast.parse(f"return _scheduler_projections.{target}({', '.join(params)})").body
         assert list(map(ast.dump, fn.body)) == list(map(ast.dump, expected)), key
         fn.body = [Unqualify().visit(stmt) for stmt in impl.body]
-        assert digest(ast.dump(fn).encode()) == original_hash, key
+        assert frozen_ast_digest(fn) == original_hash, key
     assert not implementations
-    assert digest(ast.dump(tree).encode()) == CANONICAL_AST_SHA256
+    assert frozen_ast_digest(tree) == CANONICAL_AST_SHA256
     return tree
 
 
@@ -773,10 +786,10 @@ def has_baseline():
 
 
 def test_scheduler_projections():
-    assert sys.version_info[:2] == PYTHON_VERSION
+    assert sys.version_info[:2] in SUPPORTED_PYTHON_VERSIONS
     assert digest((ROOT / "requirements.lock.txt").read_bytes()) == LOCK_SHA256
     fixture = next(node for node in ast.parse(Path(__file__).read_bytes()).body if getattr(node, "name", "") == "matrix")
-    assert digest(ast.dump(fixture).encode()) == FIXTURE_SHA256
+    assert frozen_ast_digest(fixture) == FIXTURE_SHA256
     full = has_baseline()
     expected = trace("base") if full else trace("candidate")
     if full:
