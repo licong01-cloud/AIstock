@@ -42,12 +42,15 @@ with tempfile.TemporaryDirectory(dir='/tmp', prefix='aistock-verify-') as d:
              CUDA_VISIBLE_DEVICES='',PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1',
              XDG_RUNTIME_DIR='/run/user/'+str(os.getuid()))
     cmd=['systemd-run','--user','--pipe','--wait','--quiet','--collect','--unit='+identity['task_id'],
-         '--property=MemoryMax=4294967296','--property=MemorySwapMax=0','--property=MemoryOOMGroup=yes',
+         '--property=MemoryMax=4294967296','--property=MemorySwapMax=0','--property=OOMPolicy=kill',
          '--property=TasksMax=64','--property=RuntimeMaxSec=90','--property=CPUQuota=100%',
-         '--property=IPAddressDeny=any','--working-directory='+d,'--',sys.executable,'-B',
+         '--property=IPAddressDeny=any','--working-directory='+d,
+         *['--setenv='+k+'='+v for k,v in env.items() if k != 'XDG_RUNTIME_DIR'],
+         '--setenv=MKL_NUM_THREADS=1','--setenv=NUMEXPR_NUM_THREADS=1','--',sys.executable,'-B',
          str(stage/'fixture.py'),str(generation),identity['task_id']]
     result=subprocess.run(cmd,env=env,capture_output=True,timeout=110)
     if result.returncode:
+        print(result.stdout.decode(errors='replace')[-480:],file=sys.stderr)
         print(result.stderr.decode(errors='replace')[-900:],file=sys.stderr)
         raise SystemExit(result.returncode)
     (generation/'progress.jsonl').write_bytes(result.stdout)

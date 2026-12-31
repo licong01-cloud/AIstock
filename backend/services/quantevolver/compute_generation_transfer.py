@@ -16,6 +16,13 @@ CHUNK = 1024**2
 MAX_HEADER = 8 * CHUNK
 
 
+def file_sha256(source):
+    checksum = hashlib.sha256()
+    while block := source.read(CHUNK):
+        checksum.update(block)
+    return checksum.hexdigest()
+
+
 def path_key(name):
     if not isinstance(name, str) or len(name) > 512:
         raise ValueError("invalid_artifact_name")
@@ -38,7 +45,7 @@ def send_generation(root, identity, stream):
         if path.is_file():
             key = path_key(path.relative_to(root).as_posix())
             with path.open("rb") as source:
-                inventory.append([str(key), path.stat().st_size, hashlib.file_digest(source, "sha256").hexdigest()])
+                inventory.append([str(key), path.stat().st_size, file_sha256(source)])
     if not inventory:
         raise ValueError("generation_empty")
     header = json.dumps(dict(schema=1, identity=identity, files=inventory), sort_keys=True,
@@ -46,7 +53,7 @@ def send_generation(root, identity, stream):
     if len(header) > MAX_HEADER:
         raise ValueError("generation_inventory_too_large")
     stream.write(header)
-    for key, size, checksum in inventory:
+    for key, _, _ in inventory:
         path = root / key
         with path.open("rb") as source:
             shutil.copyfileobj(source, stream, CHUNK)
@@ -92,7 +99,7 @@ def receive_generation(stream, expected_sha256, expected, base, *, max_bytes, ve
                 out.flush()
                 os.fsync(out.fileno())
             with path.open("rb") as reread:
-                if hashlib.file_digest(reread, "sha256").hexdigest() != checksum:
+                if file_sha256(reread) != checksum:
                     raise ValueError("generation_content_mismatch")
         if stream.read(1):
             raise ValueError("unexpected_generation_bytes")
@@ -135,6 +142,9 @@ def import_publication(stream, checksum, payload, *, max_bytes):
             raise ValueError("publication_attempt_mismatch")
         from .factor_identity import verify_metric_contract
         from .factor_compute_preflight import valid_metrics
+        if any(not isinstance(v, list) or len(v) != 2 or not isinstance(v[0], str)
+               or len(path_key(v[0]).parts) != 1 for v in payload["logical_roster"].values()):
+            raise ValueError("unsafe_factor_name")
         verify_metric_contract(plan, meta, marker=receipt, requested=payload["logical_roster"])
         for name, entry in meta["factors"].items():
             if Path(name).name != name or not valid_metrics(values, name, entry, verify_file=True):

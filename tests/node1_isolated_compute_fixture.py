@@ -18,6 +18,12 @@ from backend.services.quantevolver.qe_eval_v2_metric_engine import _pearson_ic_f
 def fixture(directory, worker):
     print(json.dumps(dict(pid=os.getpid(), attempt=worker, event="start",
                           cgroup=Path("/proc/self/cgroup").read_text().strip() if sys.platform == "linux" else None)), flush=True)
+    if sys.platform == "linux":
+        group = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("::")[1].lstrip("/")
+        limits = {key: int((group / key).read_text()) for key in ("memory.max", "memory.swap.max", "memory.oom.group")}
+        if limits != {"memory.max": 4 * 1024**3, "memory.swap.max": 0, "memory.oom.group": 1}:
+            raise RuntimeError("fixture_scope_unverified")
+        print(json.dumps(dict(event="isolation", **limits)), flush=True)
     cache = BacktestBaseDataMemoryCache(directory, "2020-01-02", "2020-01-02")
     offline = OfflineCodeTextFactorExecutor(cache)
     frame = pd.DataFrame()
