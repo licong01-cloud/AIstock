@@ -181,29 +181,85 @@ def validate_publications(layout: DirectMonthlyLayout, days: list[date]) -> dict
         required = {day for day in days if day <= expected} if name == "margin_detail" else month
         if not required.issubset(observed) or not observed or max(observed) != expected:
             raise ValueError(f"{name} publication coverage differs through {expected}")
-    minute = layout.components_root / "minute_bin_candidate/calendars/1min.txt"
-    with minute.open(encoding="utf-8") as handle:
-        minute_days = {date.fromisoformat(line[:10]) for line in handle if line.strip()}
-    if not month.issubset(minute_days):
+    _require_minute_session(layout.components_root / "minute_bin_candidate", month, layout.cutoff)
+    return {**receipt, **margin_binding(layout), "minute_240_bar_date": layout.cutoff.isoformat()}
+
+
+def _require_minute_session(root: Path, month: set[date], cutoff: date) -> None:
+    """Read only the cutoff slice of Qlib features, accounting for each file's start index."""
+    import numpy as np
+
+    calendar = root / "calendars/1min.txt"
+    with calendar.open(encoding="utf-8") as handle:
+        stamps = [line.strip() for line in handle if line.strip()]
+    if not month.issubset({date.fromisoformat(line[:10]) for line in stamps}):
         raise ValueError("minute calendar misses required sessions")
-    return {**receipt, **margin_binding(layout)}
+    if any(previous >= current for previous, current in zip(stamps, stamps[1:])):
+        raise ValueError("minute calendar is duplicated or out of order")
+    if sum(line[:10] == cutoff.isoformat() for line in stamps) != 240:
+        raise ValueError("minute calendar requires 240 distinct cutoff bars")
+    start = len(stamps) - 240
+    if stamps[start][:10] != cutoff.isoformat():
+        raise ValueError("minute calendar extends past cutoff")
+
+    def complete(path: Path) -> bool:
+        if not path.is_file() or path.is_symlink():
+            return False
+        with path.open("rb") as handle:
+            header = np.fromfile(handle, dtype="<f4", count=1)
+            if not header.size or not np.isfinite(header[0]) or not 0 <= header[0] <= start:
+                return False
+            offset = int(header[0])
+            if offset != header[0]:
+                return False
+            handle.seek(4 * (1 + start - offset))
+            bars = np.fromfile(handle, dtype="<f4", count=240)
+        if bars.size != 240 or not np.isfinite(bars).all():
+            return False
+        return bool((bars >= 0).all() if path.name.startswith("volume.") else (bars > 0).all())
+
+    for instrument in (root / "features").glob("*"):
+        if instrument.is_dir() and not instrument.is_symlink() and all(
+            complete(instrument / f"{field}.1min.bin") for field in ("close", "open", "high", "low", "volume")
+        ):
+            return
+    raise ValueError(f"minute features lack a complete 240-bar stock day at {cutoff}")
+
+
+def revalidate_ready(layout: DirectMonthlyLayout, validator) -> dict:
+    from .direct_monthly import DirectMonthlyError
+
+    require_publishable(layout.candidate_root, DirectMonthlyError)
+    receipt = dict(validator(layout))
+    target = layout.cutoff.isoformat()
+    if (
+        receipt.get("status") != "PASS" or not receipt.get("source_partition_digests")
+        or receipt.get("margin_detail_through") != target or receipt.get("minute_240_bar_date") != target
+    ):
+        raise DirectMonthlyError("existing candidate lacks strict validation evidence")
+    return receipt
 
 
 def require_publishable(root: Path, error: type[Exception], *, manifest=None) -> None:
     """Block an unresolved candidate even if a later step has replaced its manifest."""
-    records = [manifest] if manifest is not None else []
-    for name in ("direct_monthly_state.json", "qe_dataset_manifest.json"):
+    records = {"qe_dataset_manifest.json": manifest} if manifest is not None else {}
+    factor = "components/factor_h5_static_candidate_v2/meta.json"
+    for name in ("direct_monthly_state.json", "qe_dataset_manifest.json", factor):
         if manifest is not None and name == "qe_dataset_manifest.json":
             continue
         path = root / name
         try:
-            records.append(json.loads(path.read_bytes()))
+            if path.is_symlink():
+                raise error(f"linked publication evidence: {name}")
+            records[name] = json.loads(path.read_bytes())
         except FileNotFoundError:
+            if name == factor and path.parent.exists():
+                raise error("missing factor publication evidence") from None
             continue
         except (ValueError, OSError) as exc:
             raise error(f"unreadable publication evidence: {name}") from exc
-    for record in records:
-        if not isinstance(record, dict):
+    for record in records.values():
+        if not isinstance(record, dict) or not record:
             raise error("invalid candidate publication evidence")
         pending = [record]
         while pending:
@@ -216,8 +272,18 @@ def require_publishable(root: Path, error: type[Exception], *, manifest=None) ->
             if (
                 value.get("deferred_source_dates") or value.get("deferred_margin_cutoff") is not None
                 or value.get("deferred_margin_authority_sha256") is not None
-                or value.get("deployable") is False or value.get("activatable") is False
-                or value.get("reason_code") == "USER_DEFERRED_COLLECTION"
+                or any(key in value and value[key] is not True for key in ("deployable", "activatable"))
+                or value.get("stop_after") == "LOCAL_VALIDATE"
+                or value.get("deferred_dataset") or value.get("status") in ("LOCAL_VALIDATE", "LOCAL_VALIDATED")
+                or "USER_DEFERRED_COLLECTION" in value.values()
             ):
                 raise error("USER_DEFERRED_COLLECTION is restricted to LOCAL_VALIDATE")
             pending.extend(value.values())
+    state = records.get("direct_monthly_state.json")
+    if state is not None and state.get("status") != "CANDIDATE_READY":
+        raise error("direct monthly candidate is not ready for publication")
+    root_manifest = records.get("qe_dataset_manifest.json")
+    if root_manifest and not (root_manifest.get("release_id") or root_manifest.get("dataset_manifest_sha256")):
+        raise error("missing root publication identity")
+    if not (state or root_manifest):
+        raise error("missing root publication evidence")

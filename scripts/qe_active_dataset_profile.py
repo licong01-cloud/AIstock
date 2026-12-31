@@ -200,8 +200,8 @@ def _activate(
     expected_source_sha256: str,
     expected_current_sha256: str | None,
 ) -> dict[str, object]:
-    source_result = _validate(source)
-    if source_result["profile_sha256"] != expected_source_sha256:
+    profile = _load_validated_profile(source)
+    if profile.profile_sha256 != expected_source_sha256:
         raise RuntimeError("source profile digest differs from --expected-source-sha256")
     if not target.is_absolute() or source.resolve() == target.resolve(strict=False):
         raise RuntimeError("activation target must be a different absolute path")
@@ -235,6 +235,8 @@ def _activate(
             os.fsync(handle.fileno())
         if _sha256(temp_path) != expected_source_sha256:
             raise RuntimeError("temporary profile digest differs before replace")
+        # Candidate evidence can change independently of the pinned profile bytes.
+        validate_controller_snapshot(profile)
         os.replace(temp_path, target)
         try:
             directory_fd = os.open(target.parent, os.O_RDONLY)

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from backend.services.dataset_release.canonical import canonical_json_bytes
+from backend.services.dataset_release.direct_margin import require_publishable
 from backend.services.dataset_release.profile_contract import (
     ACTIVE_PROFILE_SCHEMA_V4,
     ACTIVE_PROFILE_V4_CONSUMER_REQUIREMENTS,
@@ -1128,8 +1129,7 @@ def _require_pinned_file(path: Path, expected_sha256: str) -> None:
 
 
 def validate_controller_snapshot(profile: QEActiveDatasetProfile) -> None:
-    """Verify the pinned controller-side snapshot without scanning feature directories."""
-
+    require_publishable(profile.controller_candidate_root, RuntimeError)
     root = profile.controller_candidate_root / "components"
     components = profile.raw["components"]
     day = root / "daily_bin_candidate"

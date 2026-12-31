@@ -17,6 +17,7 @@ from .canonical import canonical_json_bytes
 from .runtime_release_registration import (
     RuntimeReleaseRegistrationError,
     ensure_runtime_release_registration,
+    expected_runtime_release_registration,
     read_runtime_release_registration,
 )
 
@@ -302,6 +303,14 @@ def deploy(value: Any, stream: BinaryIO) -> dict[str, Any]:
                 raise MonthlyRemoteDeployError("remote deployment hardlink source differs")
             os.link(source, destination)
         rows = _tree_readback(staging, request["files"])
+        try:
+            expected_runtime_release_registration(
+                candidate_root_name=target.name,
+                manifest_path=staging / "qe_dataset_manifest.json",
+                dataset_manifest_sha256=str(request["dataset_manifest_sha256"]),
+            )
+        except RuntimeReleaseRegistrationError as exc:
+            raise MonthlyRemoteDeployError(str(exc)) from exc
         staging.rename(target)
         if os.name != "nt":
             descriptor = os.open(allowed, os.O_RDONLY)

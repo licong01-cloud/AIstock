@@ -25,7 +25,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .canonical import digest_named_fields
 from .errors import DatasetReleaseError
-from .direct_margin import _calendar_reaches_cutoff, _meta_reaches_cutoff, margin_binding, validate_publications
+from .direct_margin import (
+    _calendar_reaches_cutoff, _meta_reaches_cutoff, margin_binding, revalidate_ready, validate_publications,
+)
 from .shared_sector_context import build_release_sw_l2_code_map_payload
 from .source_fact_history import filter_source_fact_history
 
@@ -378,15 +380,12 @@ class DirectMonthlyRunner:
             state = initial_state(layout)
             write_state(layout, state)
         if state["status"] == DIRECT_TERMINAL_STATUS and not _terminal_candidate_requires_benchmark_repair(layout):
-            return state
+            return {**state, "validation": revalidate_ready(layout, self.validator)}
         if state["status"] == DIRECT_TERMINAL_STATUS:
             state["status"] = "PLANNING_DIRECT"
             state.pop("validation", None)
 
-        # A failed validation may be resumed after a component contract fix.
-        # Re-open only the component whose small completion metadata no longer
-        # satisfies the current contract; already-complete daily/minute/index
-        # outputs remain untouched.
+        # Re-open only components whose completion metadata no longer satisfies the contract.
         for component in DIRECT_COMPONENTS:
             record = state["components"][component]
             if record["status"] == "PASS" and not _component_output_complete(layout, component):
@@ -2446,7 +2445,7 @@ def validate_direct_candidate_with_smoke(
             "--day-provider-uri",
             _windows_to_wsl(daily),
             "--start",
-            layout.cutoff.replace(day=1).isoformat(),
+            layout.cutoff.isoformat(),
             "--end",
             layout.cutoff.isoformat(),
             "--num-stocks",

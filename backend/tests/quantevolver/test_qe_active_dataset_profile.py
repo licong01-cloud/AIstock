@@ -459,6 +459,8 @@ def _fixture_profile(
         )
         components["dataset_manifest_sha256"] = manifest_sha
         components["dataset_manifest_file_sha256"] = manifest_file_sha
+    if not with_sector_context:
+        _write(candidate / "qe_dataset_manifest.json", _canonical({"release_id": "qe-hmm-v2-20260831"}))
     schema_version = "aistock_active_dataset_profile_v1"
     if with_sector_policy:
         schema_version = "aistock_active_dataset_profile_v2"
@@ -1003,6 +1005,57 @@ def test_unknown_node_sidecar_tamper_and_coverage_gap_fail_closed(
             universe_selection={"mode": "single_index", "pool_ids": ["csi500"]},
             profile=profile,
         )
+
+
+@pytest.mark.parametrize("policy", [False, True])
+@pytest.mark.parametrize("evidence", ["state", "manifest", "factor", "factor_only", "missing", "incomplete"])
+def test_activation_rejects_unpublishable_snapshot(tmp_path, policy, evidence):
+    source = _fixture_profile(tmp_path, with_sector_policy=policy)
+    root = tmp_path / "candidate"
+    target = tmp_path / "current.json"
+    target.write_bytes(b"original")
+    current = _sha256(target)
+    manifest = root / "qe_dataset_manifest.json"
+    if evidence == "missing":
+        manifest.unlink()
+    elif evidence == "incomplete":
+        _write(manifest, _canonical({"deployable": True}))
+    elif evidence == "state":
+        _write(root / "direct_monthly_state.json", _canonical({"activatable": False}))
+    elif evidence == "manifest":
+        _write(manifest, _canonical({"reason_code": "USER_DEFERRED_COLLECTION"}))
+    else:
+        meta = root / "components/factor_h5_static_candidate_v2/meta.json"
+        if evidence == "factor_only":
+            manifest.unlink()
+        raw = json.loads(source.read_bytes())
+        raw["components"]["factor_meta_sha256"] = _write(meta, _canonical({"deployable": False}))
+        _write(source, _canonical(raw))
+    with pytest.raises(RuntimeError, match="LOCAL_VALIDATE|missing root"):
+        _activate(source=source, target=target, expected_source_sha256=_sha256(source),
+                  expected_current_sha256=current)
+    assert target.read_bytes() == b"original"
+
+
+def test_activation_rechecks_publication_evidence_after_staging(tmp_path, monkeypatch):
+    from scripts import qe_active_dataset_profile as cli
+
+    source = _fixture_profile(tmp_path)
+    target = tmp_path / "current.json"
+    target.write_bytes(b"original")
+    state = tmp_path / "candidate/direct_monthly_state.json"
+
+    def digest(path):
+        result = _sha256(path)
+        if path.suffix == ".tmp":
+            _write(state, _canonical({"activatable": False}))
+        return result
+
+    monkeypatch.setattr(cli, "_sha256", digest)
+    with pytest.raises(RuntimeError, match="LOCAL_VALIDATE"):
+        _activate(source=source, target=target, expected_source_sha256=_sha256(source),
+                  expected_current_sha256=_sha256(target))
+    assert target.read_bytes() == b"original"
 
 
 def test_profile_cli_validate_and_atomic_activate(tmp_path: Path) -> None:

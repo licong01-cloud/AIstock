@@ -16,13 +16,14 @@ from backend.services.dataset_release.runtime_release_registration import (
 )
 
 
-def _release(parent: Path, name: str = "20260930-candidate") -> tuple[Path, str]:
+def _release(parent: Path, name: str = "20260930-candidate", **flags) -> tuple[Path, str]:
     root = parent / name
     root.mkdir()
     manifest = {
         "schema_version": "qe_dataset_manifest_v1",
         "release_id": "qe_hmm_full_v2_20260930",
         "cutoff_trade_date": "2026-09-30",
+        **flags,
     }
     identity = hashlib.sha256(canonical_json_bytes(manifest)).hexdigest()
     manifest["dataset_manifest_sha256"] = identity
@@ -30,6 +31,15 @@ def _release(parent: Path, name: str = "20260930-candidate") -> tuple[Path, str]
         canonical_json_bytes(manifest) + b"\n"
     )
     return root, identity
+
+
+@pytest.mark.parametrize("flags", [{"deployable": False}, {"reason_code": "USER_DEFERRED_COLLECTION"}])
+def test_registration_rejects_deferred_signed_manifest(tmp_path, flags):
+    root, identity = _release(tmp_path, **flags)
+    with pytest.raises(RuntimeReleaseRegistrationError, match="LOCAL_VALIDATE"):
+        ensure_runtime_release_registration(allowed_parent=tmp_path, candidate_root=root,
+                                            dataset_manifest_sha256=identity)
+    assert not (tmp_path / RUNTIME_RELEASE_REGISTRY_DIRECTORY).exists()
 
 
 def test_registration_is_create_exclusive_and_idempotent(tmp_path: Path) -> None:

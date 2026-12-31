@@ -5,6 +5,7 @@ from datetime import date
 import hashlib
 import json
 
+import numpy as np
 import pandas as pd
 import pytest
 from scripts import update_backtest_dataset_monthly as cli
@@ -479,7 +480,7 @@ def test_layout_rejects_escape_existing_file_and_baseline_alias(tmp_path) -> Non
         )
 
 
-def test_runner_executes_all_components_once_and_terminal_replay_is_noop(tmp_path) -> None:
+def test_runner_revalidates_terminal_candidate_without_rebuilding(tmp_path) -> None:
     layout = _layout(tmp_path)
     calls: list[str] = []
 
@@ -499,10 +500,10 @@ def test_runner_executes_all_components_once_and_terminal_replay_is_noop(tmp_pat
         validator=lambda _layout: {"status": "PASS"},
     )
     first = runner.run(layout)
-    second = runner.run(layout)
+    with pytest.raises(DirectMonthlyError, match="strict validation evidence"):
+        runner.run(layout)
 
     assert first["status"] == DIRECT_TERMINAL_STATUS
-    assert second == first
     assert calls == list(DIRECT_COMPONENTS)
     assert all(first["components"][name]["status"] == "PASS" for name in DIRECT_COMPONENTS)
     assert compact_status(first)["source_freeze"] is False
@@ -1222,6 +1223,7 @@ def test_direct_consumer_smoke_uses_contract_mode_without_strategy_thresholds(tm
     assert "--require-nonempty-source sector_data" in qe_shell
     assert "--min-feature-coverage" not in qe_shell
     assert "--contract-smoke-only" in minute_shell
+    assert f"--start {layout.cutoff} --end {layout.cutoff}" in minute_shell
 
 
 def test_minute_contract_smoke_requires_field_presence_and_one_complete_stock_day() -> None:
@@ -1309,14 +1311,21 @@ def _december_layout(tmp_path, deferred=date(2026, 12, 30)):
 
 
 def _write_december_outputs(layout, days, *, missing=None):
-    layout.factor_root.mkdir(parents=True)
+    layout.factor_root.mkdir(parents=True, exist_ok=True)
     for name in ("daily_pv", "daily_basic", "moneyflow", "bak_basic", "cyq_perf", "sector_data", "margin_detail"):
-        selected = days[:-1] if name in {"margin_detail", missing} else days
+        short_margin = name == "margin_detail" and layout.deferred_margin_cutoff
+        selected = days[:-1] if short_margin or name == missing else days
         index = pd.MultiIndex.from_product([pd.to_datetime(selected), ["SH600000"]], names=["datetime", "instrument"])
         pd.DataFrame({"value": 1.0}, index=index).to_hdf(layout.factor_root / f"{name}.h5", key="data", format="table")
     minute = layout.components_root / "minute_bin_candidate/calendars/1min.txt"
     minute.parent.mkdir(parents=True)
-    minute.write_text("".join(f"{day} 09:31:00\n" for day in days), encoding="utf-8")
+    stamps = [stamp for day in days for time in ("09:31", "13:01")
+              for stamp in pd.date_range(f"{day} {time}", periods=120, freq="min")]
+    minute.write_text("".join(f"{stamp}\n" for stamp in stamps), encoding="utf-8")
+    feature = minute.parents[1] / "features/sh600000"
+    feature.mkdir(parents=True)
+    for field in ("open", "high", "low", "close", "volume"):
+        np.array([0] + [10] * len(stamps), dtype="<f4").tofile(feature / f"{field}.1min.bin")
 
 
 def test_deferred_margin_candidate_only_local_validate(tmp_path, monkeypatch):
@@ -1402,6 +1411,63 @@ def test_deferred_margin_requires_previous_session(tmp_path, day):
         audit_source(_december_layout(tmp_path, effective), [date(2026, 12, 30), date(2026, 12, 31)])
 
 
+@pytest.mark.parametrize("missing", ["margin_detail", "daily_basic", "artifacts", "source", None])
+def test_existing_ready_requires_current_strict_evidence(tmp_path, monkeypatch, missing):
+    from backend.services.dataset_release.direct_margin import validate_publications
+    from backend.services.dataset_release.source_authority import SourceAuditIncomplete
+
+    days = _december_source(monkeypatch, arrived=missing != "source")
+    layout = _december_layout(tmp_path, None)
+    layout.candidate_root.mkdir()
+    state = initial_state(layout)
+    state.update(status=DIRECT_TERMINAL_STATUS, validation={"status": "PASS"})
+    for record in state["components"].values():
+        record["status"] = "PASS"
+    write_state(layout, state)
+    layout.factor_root.mkdir(parents=True, exist_ok=True)
+    (layout.factor_root / "meta.json").write_text(json.dumps({"end": days[-1].isoformat()}), encoding="utf-8")
+    if missing != "artifacts":
+        _write_december_outputs(layout, days, missing=missing)
+    runner = DirectMonthlyRunner(
+        {name: lambda _: pytest.fail("unexpected rebuild") for name in DIRECT_COMPONENTS},
+        validator=lambda current: {"status": "PASS", **validate_publications(current, days)},
+    )
+    if missing is None:
+        result = runner.run(layout)
+        assert result["status"] == DIRECT_TERMINAL_STATUS
+        assert result["validation"]["margin_detail_through"] == days[-1].isoformat()
+    else:
+        with pytest.raises({"artifacts": FileNotFoundError, "source": SourceAuditIncomplete}.get(missing, ValueError)):
+            runner.run(layout)
+
+
+@pytest.mark.parametrize("bars", [0, 239, 240])
+def test_calendar_without_usable_cutoff_bars_cannot_reach_local_validated(tmp_path, monkeypatch, bars):
+    from backend.services.dataset_release.direct_margin import validate_publications
+
+    days = _december_source(monkeypatch)
+    layout = _december_layout(tmp_path)
+
+    def build(current):
+        _write_december_outputs(current, days)
+        path = current.components_root / "minute_bin_candidate/features/sh600000/close.1min.bin"
+        values = [0] + [10] * (240 * (len(days) - 1) + bars)
+        if bars == 240:
+            values[-1] = float("nan")
+        np.array(values, dtype="<f4").tofile(path)
+        return {"status": "PASS", "component": "factor_h5_static"}
+
+    def handler(name):
+        return lambda _: {"status": "PASS", "component": name}
+
+    handlers = {name: handler(name) for name in DIRECT_COMPONENTS}
+    handlers["factor_h5_static"] = build
+    runner = DirectMonthlyRunner(handlers, validator=lambda cur: {"status": "PASS", **validate_publications(cur, days)})
+    with pytest.raises(ValueError, match="240-bar"):
+        runner.run(layout)
+    assert read_state(layout)["status"] == "FAILED"
+
+
 def test_deferred_margin_other_artifact_short(tmp_path, monkeypatch):
     from backend.services.dataset_release.direct_margin import validate_publications
 
@@ -1466,7 +1532,9 @@ def test_deferred_margin_strict_complete_source_is_publishable(tmp_path, monkeyp
     assert audit_source(layout, days)["margin_detail_through"] == "2026-12-31"
     assert margin_binding(layout) == {}
     layout.candidate_root.mkdir()
-    layout.state_path.write_text(json.dumps(initial_state(layout)), encoding="utf-8")
+    state = initial_state(layout)
+    state["status"] = DIRECT_TERMINAL_STATUS
+    layout.state_path.write_text(json.dumps(state), encoding="utf-8")
     require_publishable(layout.candidate_root, ValueError)
 
 

@@ -35,7 +35,7 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _files(tmp_path: Path) -> tuple[ReleaseFile, ...]:
+def _files(tmp_path: Path, **flags) -> tuple[ReleaseFile, ...]:
     source = tmp_path / "source"
     source.mkdir()
     data = source / "data.bin"
@@ -47,6 +47,7 @@ def _files(tmp_path: Path) -> tuple[ReleaseFile, ...]:
         "schema_version": "qe_dataset_manifest_v1",
         "release_id": "qe_hmm_full_v2_20260930",
         "cutoff_trade_date": "2026-09-30",
+        **flags,
     }
     manifest_payload["dataset_manifest_sha256"] = hashlib.sha256(
         canonical_json_bytes(manifest_payload)
@@ -239,6 +240,16 @@ def test_stream_success_keeps_framed_request_and_exact_archive(tmp_path: Path) -
             for item in files if item.hardlink_source is None
         },
     }
+
+
+@pytest.mark.parametrize("flags", [{"deployable": False}, {"reason_code": "USER_DEFERRED_COLLECTION"}])
+def test_deferred_archive_never_published_or_registered(tmp_path, flags):
+    files = _files(tmp_path, **flags)
+    request = _request(tmp_path, files)
+    with pytest.raises(MonthlyRemoteDeployError, match="LOCAL_VALIDATE"):
+        deploy(request, _archive(files))
+    assert not Path(request["candidate_root"]).exists()
+    assert not (Path(request["allowed_parent"]) / ".aistock-release-registry").exists()
 
 
 def test_remote_endpoint_streams_verifies_and_resumes_exact_tree(tmp_path: Path) -> None:
