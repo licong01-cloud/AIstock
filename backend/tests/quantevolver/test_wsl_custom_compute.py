@@ -18,6 +18,21 @@ from backend.services.quantevolver import wsl_custom_compute as scope
 G = scope.GIB
 
 
+@pytest.fixture(autouse=True)
+def isolated_pressure(monkeypatch):
+    monkeypatch.setattr(scope, "_pressure", None)
+    monkeypatch.setattr(scope.guard, "pressure_full", lambda path: 0.0)
+    original = scope.pressure_sample
+
+    def measured(job, parent, snapshot, limit):
+        sample = dict(memory_full_avg10=0, io_full_avg10=0, swap_free=40 * G, disk_free_bytes=50 * G,
+                      sample_time=1, swap_in_bytes=0, swap_out_bytes=0)
+        sample.update(snapshot)
+        return original(job, parent, sample, limit)
+
+    monkeypatch.setattr(scope, "pressure_sample", measured)
+
+
 @pytest.mark.parametrize("runner", [run_correlation_compute_wsl, run_official_evaluation_wsl,
                                     run_official_factor_full_compute_wsl])
 @pytest.mark.parametrize("failure", ["control", "launch", "oom"])
@@ -996,7 +1011,15 @@ class AdmissionConnection:
         db = self.store
         source = db.source
         self.row = None
-        if "pg_advisory_xact_lock" in sql:
+        if "pg_advisory_xact_lock" in sql and args[0].startswith("factor-batch:"):
+            assert not self.autocommit and not self.held and len(args[0]) == len("factor-batch:") + 64
+            self.logical_key = args[0]
+        elif "factor_names}') ?|" in sql:
+            assert self.autocommit or self.logical_key.startswith("factor-batch:")
+            assert "node_id <>" in sql and "logical_binding_digest" in sql
+            if db.pending:
+                self.row = dict(db.pending[0], node_id="node")
+        elif "pg_advisory_xact_lock" in sql:
             assert not self.autocommit and args == ("official-compute:node",)
             if db.barrier:
                 db.barrier.wait(timeout=5)
@@ -1837,7 +1860,7 @@ def _legacy_chain(monkeypatch, tmp_path, with_roster, last):
     from backend.services.quantevolver.qe_eval_v2_metric_engine import EVAL_WINDOWS
 
     monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", tmp_path)
-    plan = dict(binding_digest="a" * 64, pit_digest="b" * 64, backtest_end="2026-11-27",
+    plan = dict(release_id="fixture", manifest_sha256="d" * 64, binding_digest="a" * 64, pit_digest="b" * 64, backtest_end="2026-11-27",
                 dataset_binding=dict(node_id="wsl2-5080", binding_sha256="c" * 64))
     rows = [dict(id=i, factor_name=n, is_available=True, code_text=n,
                  code_text_hash=hashlib.sha256(n.encode()).hexdigest()[:16])
@@ -1973,7 +1996,7 @@ def test_unsealed_indexed_retry_checks_native_successes_before_copy_and_lock(mon
     assert asyncio.run(recovery.verify_retry(client, original, prior, payload)) == {}
     assert checks.cache_plan(payload) == plan
     cursor = Mock()
-    cursor.fetchone.side_effect = [None, dict(task_id="dispatch")]
+    cursor.fetchone.side_effect = [None, None, dict(task_id="dispatch")]
     checks.lock_compute_submission(cursor, original["node_id"], payload, original)
     if drift in ("missing", "no_checkpoint"):
         path = root / "_meta.json"
@@ -2003,9 +2026,12 @@ def test_unsealed_indexed_retry_checks_native_successes_before_copy_and_lock(mon
     # The transaction must derive coverage independently from the locked source config.
     payload.pop("resume_requested")
     cursor = Mock()
+    cursor.fetchone.return_value = None
     with pytest.raises(checks.BindingConflict, match="cache_coverage_mismatch"):
         checks.lock_compute_submission(cursor, original["node_id"], payload, original)
-    cursor.execute.assert_not_called()
+    assert cursor.execute.call_count == 2
+    assert cursor.execute.call_args_list[0].args[1][0].startswith("factor-batch:")
+    assert "logical_binding_digest" in cursor.execute.call_args.args[0]
     with pytest.raises(checks.BindingConflict, match="cache_coverage_mismatch"):
         checks.stage_generation(plan, "287", requested=["c"], **(
             {"source_requested": prior["factor_names"]} if drift == "no_checkpoint" else {}))

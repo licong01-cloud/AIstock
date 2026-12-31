@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import shutil
 
 from . import qe_wsl_workload_guard as guard
 
@@ -25,6 +26,7 @@ METRIC_PEAK = 8 * GIB
 _peak = PEAK
 _scope = None
 last_proof = None
+_pressure = None
 
 
 def current_group():
@@ -67,7 +69,7 @@ def lease_policy(kind):
     return dict(schema=guard.SCHEMA, kind=kind, peak_bytes=guard.PEAK_BYTES[kind],
                 budget_bytes=guard.MEMORY_BYTES + guard.SWAP_BYTES,
                 resident_budget_bytes=guard.MEMORY_BYTES, swap_bytes=guard.SWAP_BYTES,
-                job_swap_bytes=guard.job_swap_bytes(kind))
+                    job_swap_bytes=guard.job_swap_bytes(kind))
 
 
 def reserve(runtime, env, identity, unit, kind="cpu"):
@@ -127,9 +129,10 @@ class InsufficientHeadroom(RuntimeError):
     """The latest verified sample cannot admit another worker."""
 
 
-def budget(job, parent, available, requested, base, peak, *, running=0, resident_bytes=None, running_peak=None):
+def budget(job, parent, available, requested, base, peak, *, running=0, resident_bytes=None, running_peak=None,
+           private_growth=0):
     running_peak = peak if running_peak is None else running_peak
-    if (min(base, available, job["current"], parent["current"], running) < 0
+    if (min(base, available, job["current"], parent["current"], running, private_growth) < 0
             or min(peak, running_peak, requested, job["max"], parent["max"]) <= 0
             or (resident_bytes is not None and resident_bytes < 0)):
         raise ValueError("invalid custom compute estimates")
@@ -148,8 +151,10 @@ def budget(job, parent, available, requested, base, peak, *, running=0, resident
             remaining = 0
     # Only the job delta since the resident, pre-fork sample can pay down the
     # live cohort's reservation. Parent/sibling growth never earns credit.
-    # For official loads cache growth cannot be attributed to a running worker.
-    charged = 0 if resident_bytes is None or official else max(0, job["current"] - resident_bytes)
+    # Never credit HDF shmem, Arrow page cache or the fork-shared base.
+    charged = 0 if resident_bytes is None else max(0, job["current"] - resident_bytes)
+    if official:
+        charged = min(charged, private_growth, (job.get("stat") or {}).get("anon", 0))
     pending = max(0, running * running_peak - charged)
     slots = max(0, min(requested, (remaining - pending) // peak))
     return dict(job=job, parent=parent, host_available_bytes=available,
@@ -157,6 +162,7 @@ def budget(job, parent, available, requested, base, peak, *, running=0, resident
                 parent_slice_headroom_bytes=parent_free, estimated_base_bytes=base,
                 estimated_worker_peak_bytes=peak, running_worker_peak_bytes=running_peak,
                 resident_baseline_bytes=resident_bytes, sampled_pending_running_bytes=pending,
+                running_credit_bytes=min(charged, running * running_peak),
                 swap_in_reserve_bytes=swap_in, net_headroom_bytes=remaining, pending_running_bytes=pending,
                 sampled_running_workers=running, sampled_additional_workers=slots,
                 running_workers=running, additional_workers=slots, effective_max_workers=running + slots)
@@ -246,11 +252,101 @@ def factor_preflight(plan, snapshot, requested, *, worker_mb=None, native_linux=
                  compute_peak_bytes=estimates["peak"] - read_reserve,
                  first_worker_peak_bytes=estimates["peak"],
                  kernel_additional_workers=proof["additional_workers"])
+    if "disk_free_bytes" in snapshot:
+        reason = guard.pressure_reason(snapshot)
+        if reason:
+            proof.update(pressure=dict(reason=reason, **snapshot), additional_workers=0, effective_max_workers=0)
     return proof if native_linux else check_windows(proof)
 
 
+class PressureWindow:
+    """Job-local occupancy and growth, host-wide paging and worst full PSI."""
+
+    def __init__(self):
+        self.first = None
+        self.previous = None
+
+    def observe(self, job, parent, sample, growth_limit_mb):
+        if growth_limit_mb <= 0:
+            raise ValueError("invalid swap growth budget")
+        growth_limit_mb = min(growth_limit_mb, guard.SWAP_GROWTH_STOP_MB)
+        now = sample["sample_time"]
+        if self.first is None:
+            self.first = (now, job["swap.current"])
+        previous = self.previous or sample
+        elapsed = now - previous["sample_time"]
+        if elapsed < 0:
+            raise ValueError("pressure_clock_regressed")
+        rates = {}
+        for key in ("swap_in_bytes", "swap_out_bytes"):
+            delta = sample[key] - previous[key]
+            if delta < 0:
+                raise ValueError("paging_counter_regressed")
+            rates[key + "_per_sec"] = delta / elapsed if elapsed else None
+        if self.previous is None or elapsed >= 1:
+            self.previous = dict(sample)
+        growth = max(0, job["swap.current"] - self.first[1])
+        reason = guard.pressure_reason(sample)
+        if not all(0 <= sample[field] <= 100 for field in ("memory_full_avg10", "io_full_avg10")):
+            raise ValueError("invalid pressure sample")
+        if min(job["swap.max"], parent["swap.max"]) <= 0:
+            raise ValueError("invalid swap quota")
+        if min(job["swap.current"], parent["swap.current"], sample["swap_free"],
+               sample["disk_free_bytes"], sample["swap_in_bytes"], sample["swap_out_bytes"]) < 0:
+            raise ValueError("negative pressure counter")
+        if job["swap.current"] >= job["swap.max"] or parent["swap.current"] >= parent["swap.max"]:
+            reason = "swap_quota_exhausted"
+        elif job.get("current", 0) >= job.get("max", OFFICIAL_PEAK) or (
+                parent.get("current", 0) >= parent.get("max", guard.MEMORY_BYTES)):
+            reason = "physical_quota_exhausted"
+        elif growth >= growth_limit_mb * MIB:
+            reason = "swap_growth_hard_stop_exceeded"
+        elif sample["swap_free"] < guard.HOST_RESERVE_BYTES:
+            reason = "host_swap_reserve_exhausted"
+        elif not reason and elapsed >= 1 and sum(rates.values()) * 10 >= growth_limit_mb * MIB:
+            # A 10s window at this rate would move the entire growth budget,
+            # even with zero net growth (alternating page-in/page-out).
+            reason = "paging_rate_exceeded"
+        return dict(**sample, **rates, elapsed_sec=now - self.first[0], interval_sec=elapsed,
+                    job_memory_bytes=job.get("current"), slice_memory_bytes=parent.get("current"),
+                    job_swap_max_bytes=job["swap.max"], slice_swap_max_bytes=parent["swap.max"],
+                    job_swap_bytes=job["swap.current"], slice_swap_bytes=parent["swap.current"],
+                    host_swap_used_bytes=sample.get("swap_used"),
+                    swap_growth_bytes=growth, growth_limit_mb=growth_limit_mb, reason=reason)
+
+
+def pressure_sample(job, parent, snapshot, limit_mb):
+    global _pressure
+    if not official_scope():
+        return None
+    if _pressure is None:
+        _pressure = PressureWindow()
+    sample = dict(snapshot)
+    for field, resource in (("memory_full_avg10", "memory"), ("io_full_avg10", "io")):
+        values = (sample[field], guard.pressure_full(_scope / (resource + ".pressure")))
+        if not all(0 <= value <= 100 for value in values):
+            raise ValueError("invalid job pressure")
+        sample[field] = max(values)
+    return _pressure.observe(job, parent, sample, limit_mb)
+
+
+def runtime_pressure(limit_mb, directory):
+    if not official_scope():
+        return None
+    snapshot = guard.memory_snapshot(str(_scope.parent.relative_to(ROOT)))
+    directory = Path(directory)
+    while not directory.exists() and directory != directory.parent:
+        directory = directory.parent
+    snapshot["disk_free_bytes"] = min(snapshot["disk_free_bytes"], shutil.disk_usage(directory).free)
+    job, parent = read_group(_scope), read_group(_scope.parent)
+    if ((job["max"], job["swap.max"]) != (OFFICIAL_PEAK, guard.job_swap_bytes(guard.OFFICIAL))
+            or (parent["max"], parent["swap.max"]) != (guard.MEMORY_BYTES, guard.SWAP_BYTES)):
+        raise RuntimeError("custom_compute_scope_limits_mismatch")
+    return pressure_sample(job, parent, snapshot, limit_mb)
+
+
 def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None, running_peak=None,
-             check_host=False):
+             check_host=False, private_growth=0):
     global last_proof
     if _scope is None:
         return requested
@@ -263,16 +359,23 @@ def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None,
             or not 0 <= job["swap.max"] <= guard.job_swap_bytes(guard.OFFICIAL if official_scope() else "cpu")
             or (parent["max"], parent["swap.max"]) != (guard.MEMORY_BYTES, guard.SWAP_BYTES)):
         raise RuntimeError("custom_compute_scope_limits_mismatch")
-    if (job["swap.current"] > job["swap.max"] or parent["swap.current"] > parent["swap.max"]):
+    if not official_scope() and (job["swap.current"] > job["swap.max"]
+                                 or parent["swap.current"] > parent["swap.max"]):
         raise RuntimeError("custom_compute_swap_pressure")
     snapshot = guard.memory_snapshot(str(_scope.parent.relative_to(ROOT)))
     proof = budget(job, parent, snapshot["available"], requested, base, peak,
-                   running=running, resident_bytes=resident_bytes, running_peak=running_peak)
+                   running=running, resident_bytes=resident_bytes, running_peak=running_peak,
+                   private_growth=private_growth)
     if check_host:
         from .native_custom_host import native_profile
 
         if not native_profile():
             check_windows(proof)
+    pressure = pressure_sample(job, parent, snapshot, guard.SWAP_GROWTH_STOP_MB)
+    if pressure:
+        proof["pressure"] = pressure
+        if pressure["reason"]:
+            proof.update(additional_workers=0, effective_max_workers=running)
     last_proof = {"cgroup": current_group(), **proof}
     print(json.dumps({"type": "progress", "phase": "scope_verified", **last_proof}), flush=True)
     if not proof["additional_workers"]:
@@ -297,10 +400,10 @@ def record_running(count):
 
 
 def enter(payload):
-    global _scope, last_proof, _peak
+    global _scope, last_proof, _peak, _pressure
     kind = workload_kind(sys.argv[0], payload)
     _peak = guard.PEAK_BYTES[kind]
-    _scope = last_proof = None
+    _scope = last_proof = _pressure = None
     if payload.get("compute_isolation", CONTRACT) != CONTRACT:
         raise ValueError("custom_compute_isolation_contract_mismatch")
     group = current_group()

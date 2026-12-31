@@ -50,7 +50,7 @@ DEFAULT_METRIC_WORKERS = 1
 DEFAULT_SOFT_RSS_MB = 48 * 1024
 DEFAULT_HARD_RSS_MB = 55 * 1024
 DEFAULT_MIN_AVAILABLE_MB = 8 * 1024
-DEFAULT_SWAP_GROWTH_HARD_STOP_MB = 8 * 1024
+DEFAULT_SWAP_GROWTH_HARD_STOP_MB = wsl_custom_compute.guard.SWAP_GROWTH_STOP_MB
 DEFAULT_RESOURCE_POLL_SEC = 5.0
 DEFAULT_RESOURCE_RECOVERY_POLLS = 3
 DEFAULT_ONE_WORKER_AVAILABLE_MULTIPLIER = 5
@@ -213,6 +213,7 @@ class OfficialFactorBatchComputeService:
         self._active_meta_context: dict[str, Any] | None = None
         self._generation_dir = None
         self._monthly = None
+        self._metric_park = None
         self._factor_keys = {}
         self._pending_metrics = []
         self._pending_monthly_ic = {}
@@ -475,7 +476,10 @@ class OfficialFactorBatchComputeService:
         }
         success_count = 0
         fail_count = 0
-        batches = list(_chunks(eligible, max(1, int(cfg.batch_size or DEFAULT_BATCH_SIZE))))
+        segment_size = max(1, int(cfg.batch_size or DEFAULT_BATCH_SIZE))
+        if self._monthly and wsl_custom_compute.official_scope():
+            segment_size = min(segment_size, max(1, int(cfg.workers or 1)))
+        batches = list(_chunks(eligible, segment_size))
         memory_samples: list[dict[str, Any]] = []
         resource_failures: list[dict[str, Any]] = []
         resource_actions: list[dict[str, Any]] = []
@@ -495,12 +499,23 @@ class OfficialFactorBatchComputeService:
                 self._append_resource_failure_results(remaining, results, before_decision)
                 fail_count += len(remaining)
                 break
+            self._metric_park = None
             resource_before_batch = _resource_snapshot()
             requested_workers = max(1, int(cfg.workers or 1))
-            parent_metric_workers = self._select_metric_workers(
-                min(len(batch), self._result_drain_chunk_size()), resource_before_batch,
-            )
-            effective_workers = self._select_batch_workers(min(requested_workers, len(batch)), resource_before_batch)
+            try:
+                parent_metric_workers = self._select_metric_workers(
+                    min(len(batch), self._result_drain_chunk_size()), resource_before_batch,
+                )
+                effective_workers = self._select_batch_workers(min(requested_workers, len(batch)), resource_before_batch)
+            except wsl_custom_compute.InsufficientHeadroom:
+                if not self._monthly:
+                    raise
+                decision = self._headroom_decision("before_batch")
+                resource_failures.append(decision.detail)
+                remaining = [item for group in batches[batch_index - 1:] for item in group]
+                self._append_resource_failure_results(remaining, results, decision)
+                fail_count += len(remaining)
+                break
             limits = getattr(self, "_resource_limits", FactorResourceLimits())
             memory_samples.append({
                 "event": "batch_started",
@@ -556,7 +571,7 @@ class OfficialFactorBatchComputeService:
             handled_names: set[str] = set()
 
             def _flush_success_frames() -> None:
-                nonlocal success_count
+                nonlocal success_count, batch_resource_failure, fail_count
                 if not pending_success_frames:
                     return
                 self._update_meta_atomic(
@@ -569,7 +584,7 @@ class OfficialFactorBatchComputeService:
                     base_cache_manifest=base_cache_manifest,
                 )
                 pending_written_paths.clear()
-                success_count += self._drain_success_frames(
+                drained = self._drain_success_frames(
                     pending_success_frames,
                     results,
                     db_result=db_result,
@@ -582,6 +597,11 @@ class OfficialFactorBatchComputeService:
                     task_id=task_id,
                     batch_id=batch_id,
                 )
+                success_count += drained
+                fail_count += len(pending_success_frames) - drained
+                if self._metric_park and batch_resource_failure is None:
+                    batch_resource_failure = self._metric_park
+                    resource_failures.append(self._metric_park.detail)
                 pending_success_frames.clear()
                 pending_success_meta.clear()
                 gc.collect()
@@ -653,7 +673,9 @@ class OfficialFactorBatchComputeService:
                     else:
                         self._record_error_meta(name, row.get("code_text"), err)
                     return
-                df = exec_result.dataframe.reindex(eligible_index)
+                df = exec_result.dataframe
+                if not df.index.identical(eligible_index):
+                    df = df.reindex(eligible_index)
                 exec_result.dataframe = None
                 nan_rate = float(df.iloc[:, 0].isna().mean()) if len(df) else 0.0
                 source_hash = _code_hash(str(row.get("code_text") or ""))
@@ -851,7 +873,11 @@ class OfficialFactorBatchComputeService:
             from .factor_compute_preflight import stage_metrics
 
             successful_metrics = {row["factor_name"] for row in self._pending_metrics}
+            deferred = {item["name"] for item in results if item.get("error_type") == RESOURCE_GATE_FAILED}
             for row in eligible:
+                if row["factor_name"] in deferred:
+                    # Already classified by the gate. Preserve any earlier sealed value.
+                    continue
                 if row["factor_name"] not in successful_metrics:
                     self._record_error_meta(row["factor_name"], row["code_text"], "metric or cache failure")
             legacy_retry = config.get("zero_base") and not config.get("logical_binding_digest")
@@ -921,6 +947,7 @@ class OfficialFactorBatchComputeService:
         )
         result = {
             "success": overall_success,
+            "parked": checkpoint["parked"],
             "status": "success" if overall_success else "failed",
             "task_id": task_id,
             "requested_factors": requested,
@@ -1007,6 +1034,12 @@ class OfficialFactorBatchComputeService:
                         or not proof.get("sampled_additional_workers")):
                     raise
 
+    def _headroom_decision(self, phase):
+        proof = wsl_custom_compute.last_proof or {}
+        reason = ((proof.get("pressure") or {}).get("reason")
+                  or proof.get("windows_error") or "insufficient_headroom")
+        return ResourceGateDecision(False, reason, dict(phase=phase, reason=reason, scope=proof))
+
     def _capacity(self, requested, **estimates):
         try:
             if self._projected_worker_bytes is not None:
@@ -1038,8 +1071,17 @@ class OfficialFactorBatchComputeService:
             limits = getattr(self, "_resource_limits", FactorResourceLimits())
             reserve = max(1, int(limits.min_available_mb or DEFAULT_MIN_AVAILABLE_MB))
             limit = min(limit, max(1, int((snapshot.available_mb - reserve) // peak)))
-        # Apply kernel admission last so the persisted proof reflects the actual ceiling.
-        return self._capacity(limit, peak=peak * 1024**2, running=running,
+        # Only live anonymous growth above the full inherited anonymous footprint
+        # may reduce the outstanding worker estimate. Missing procfs samples earn zero.
+        live = getattr(self, "_running_factors", {})
+        paid = 0
+        if running and resident_bytes is not None and len(live) == running and wsl_custom_compute.official_scope():
+            for state in live.values():
+                inherited = state.get("fork_anon_mb")
+                if inherited and state["process"].is_alive():
+                    growth = max(0, _proc_status_mb(state["pid"], "RssAnon") - inherited - 1)
+                    paid += min(factor_peak, int(growth)) * 1024**2
+        return self._capacity(limit, peak=peak * 1024**2, running=running, private_growth=paid,
                               resident_bytes=resident_bytes, running_peak=factor_peak * 1024**2)
 
     def _select_batch_workers(self, requested_workers: int, snapshot: ResourceSnapshot) -> int:
@@ -1053,6 +1095,8 @@ class OfficialFactorBatchComputeService:
         return raw in {"1", "true", "yes", "on"}
 
     def _result_drain_chunk_size(self) -> int:
+        if wsl_custom_compute.official_scope():
+            return 1
         return max(1, _env_int("AISTOCK_OFFICIAL_FACTOR_RESULT_DRAIN_CHUNK_SIZE", DEFAULT_RESULT_DRAIN_CHUNK_SIZE))
 
     def _drain_success_frames(
@@ -1098,6 +1142,12 @@ class OfficialFactorBatchComputeService:
                 db_result["metric_precomputed"] += 1
             metric_ok = False
             metric_error: str | None = None
+            if getattr(self, "_metric_park", None) and metric_result is None and name not in parent_metric_results:
+                results.append(dict(name=name, success=False, error_type=RESOURCE_GATE_FAILED,
+                                    error=self._metric_park.reason, resource_gate=self._metric_park.detail))
+                frames[frame_index] = (name, pd.DataFrame(), None, None)
+                del frame, df
+                continue
             if metric_result is None and (metrics_error or metrics_ctx is None or compute_single_factor_metrics is None):
                 metric_error = metrics_error or "metrics context missing"
                 db_result["errors"].append(f"{name}: {metrics_error or 'metrics context missing'}")
@@ -1170,7 +1220,7 @@ class OfficialFactorBatchComputeService:
             })
             success_delta += 1
             frames[frame_index] = (name, pd.DataFrame(), None, None)
-            del df, metric_result
+            del frame, df, metric_result
         return success_delta
 
     def _compute_parent_metrics_for_frames(
@@ -1209,7 +1259,14 @@ class OfficialFactorBatchComputeService:
         # Bound each wave. Never queue the rest of the batch against a stale sample.
         offset = 0
         while offset < len(missing):
-            width = self._select_metric_workers(len(missing) - offset)
+            try:
+                width = self._select_metric_workers(len(missing) - offset)
+            except wsl_custom_compute.InsufficientHeadroom:
+                # Leave uncomputed metrics in the retry set. Never launch an unbudgeted wave.
+                if not getattr(self, "_monthly", None):
+                    raise
+                self._metric_park = self._headroom_decision("metric_wave")
+                break
             wave = missing[offset:offset + width]
             self._emit("metric_parent_compute_started", batch_id=batch_id,
                        factor_count=len(wave), metric_workers=width)
@@ -1353,6 +1410,12 @@ class OfficialFactorBatchComputeService:
         try:
             while pending or running:
                 while pending and len(running) < effective_max_workers:
+                    if getattr(self, "_metric_park", None):
+                        for row in pending:
+                            name = row["factor_name"]
+                            _store_or_handle_result(name, self._resource_failure_result(name, self._metric_park))
+                        pending.clear()
+                        break
                     launch_limit = effective_max_workers
                     if wsl_custom_compute.last_proof is not None:
                         # Recheck every fork, including replacements within the same batch.
@@ -1363,6 +1426,15 @@ class OfficialFactorBatchComputeService:
                             )
                         except wsl_custom_compute.InsufficientHeadroom:
                             proof = wsl_custom_compute.last_proof
+                            if getattr(self, "_monthly", None) and (
+                                    not running or (proof.get("pressure") or {}).get("reason")):
+                                gate = self._headroom_decision("before_fork")
+                                self._last_batch_resource_failure_detail = gate.detail
+                                for row in pending:
+                                    name = row["factor_name"]
+                                    _store_or_handle_result(name, self._resource_failure_result(name, gate))
+                                pending.clear()
+                                break
                             if not running or proof["net_headroom_bytes"] < proof["pending_running_bytes"]:
                                 raise
                             # Drain admitted workers and recheck before the next launch.
@@ -1401,8 +1473,10 @@ class OfficialFactorBatchComputeService:
                         ),
                         name=f"official-factor-{name[:32]}",
                     )
+                    inherited = _proc_status_mb(os.getpid(), "RssAnon") if wsl_custom_compute.official_scope() else None
                     proc.start()
                     running[name] = {
+                        "fork_anon_mb": inherited,
                         "process": proc,
                         "started": time.monotonic(),
                         "pid": proc.pid,
@@ -1705,13 +1779,28 @@ class OfficialFactorBatchComputeService:
             "rss_raw_mb": snapshot.rss_raw_mb,
             "limits": asdict(limits),
         }
+        try:
+            pressure = wsl_custom_compute.runtime_pressure(limits.swap_growth_hard_stop_mb, self._cache_root)
+        except (OSError, KeyError, RuntimeError, ValueError) as exc:
+            # A disappeared cgroup or invalid PSI must close admission without
+            # discarding factors whose values and metrics are already durable.
+            detail.update(reason="pressure_unavailable", error=f"{type(exc).__name__}: {exc}")
+            self._emit("resource_gate_failed", **detail)
+            return ResourceGateDecision(False, detail["reason"], detail)
+        if pressure:
+            detail["pressure"] = pressure
+            detail["swap_accounting"] = "job_cgroup"
+            detail["swap_growth_mb"] = pressure["swap_growth_bytes"] / 1024**2
+            self._emit("pressure_sample", task_id=task_id, batch_id=batch_id, phase=phase, pressure=pressure)
         memory_for_gate_mb = snapshot.pss_mb or snapshot.uss_mb or snapshot.rss_mb
         reason: str | None = None
         if memory_for_gate_mb >= limits.hard_rss_mb:
             reason = "hard_rss_limit_exceeded"
+        elif pressure and pressure["reason"]:
+            reason = pressure["reason"]
         elif snapshot.available_mb is not None and snapshot.available_mb < limits.min_available_mb:
             reason = "available_memory_below_minimum"
-        elif swap_growth_mb >= limits.swap_growth_hard_stop_mb:
+        elif not pressure and swap_growth_mb >= limits.swap_growth_hard_stop_mb:
             reason = "swap_growth_hard_stop_exceeded"
 
         if reason:
@@ -1858,6 +1947,8 @@ class OfficialFactorBatchComputeService:
             "schema_version": "official_factor_compute_checkpoint_v1",
             "task_id": task_id,
             "status": status,
+            "parked": bool(getattr(self, "_monthly", None) and retry_factor_names
+                           and runtime_validation.get("resource_failures")),
             "resumed_from_task_id": cfg.resumed_from_task_id,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "window_train_start": start_date,
@@ -1880,6 +1971,7 @@ class OfficialFactorBatchComputeService:
         tmp.replace(checkpoint_path)
         return {
             "path": str(checkpoint_path),
+            "parked": payload["parked"],
             "status": status,
             "retry_factor_count": len(retry_factor_names),
             "resumed_from_task_id": cfg.resumed_from_task_id,
@@ -2308,7 +2400,7 @@ def _compute_factor_with_optional_metrics(
     try:
         metric_t0 = time.time()
         df = result.dataframe
-        if eligible_index is not None:
+        if eligible_index is not None and not df.index.identical(eligible_index):
             df = df.reindex(eligible_index)
         metric_df = df.rename(columns={df.columns[0]: factor_name})
         metric_result = compute_single_factor_metrics(factor_name, metric_df, metrics_ctx)
@@ -2354,8 +2446,8 @@ def _resource_snapshot(extra_pids: Iterable[int] | None = None, *, fast: bool = 
     total_uss = 0.0
     total_swap = 0.0
     total_pss = 0.0
-    saw_uss = False
-    saw_pss = False
+    pss_count = 0
+    uss_count = 0
     process_count = 0
     for pid in dict.fromkeys(pids):
         snap = _process_memory_snapshot(pid, fast=fast)
@@ -2365,11 +2457,14 @@ def _resource_snapshot(extra_pids: Iterable[int] | None = None, *, fast: bool = 
         total_rss += snap.rss_mb
         total_swap += snap.swap_mb
         if snap.uss_mb is not None:
-            saw_uss = True
+            uss_count += 1
             total_uss += snap.uss_mb
         if snap.pss_mb is not None:
-            saw_pss = True
+            pss_count += 1
             total_pss += snap.pss_mb
+    # A partial sum would omit whole processes from the hard stop.
+    saw_pss = pss_count == process_count and process_count > 0
+    saw_uss = uss_count == process_count and process_count > 0
     available_mb = _available_memory_mb()
     return ResourceSnapshot(
         rss_mb=round(total_pss if saw_pss else total_rss, 2),
@@ -2396,6 +2491,12 @@ def _process_memory_snapshot(pid: int, *, fast: bool = False) -> ResourceSnapsho
                 full = None
         uss_mb = getattr(full, "uss", None)
         swap_mb = getattr(full, "swap", None)
+        if wsl_custom_compute.official_scope():
+            # VmSwap counts shared entries in each fork. Keep it as diagnostic
+            # fallback only. The job gate uses the single cgroup charge.
+            swap_pss = _proc_smaps_rollup_mb(pid, "SwapPss")
+            if swap_pss is not None:
+                swap_mb = swap_pss * 1024**2
         pss_mb = getattr(full, "pss", None)
         return ResourceSnapshot(
             rss_mb=round(rss_mb, 2),
