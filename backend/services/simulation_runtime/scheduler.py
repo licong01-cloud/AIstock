@@ -13,6 +13,7 @@ import math
 import os
 import queue
 import inspect
+import sys as _sys
 import threading
 import time as monotonic_time
 from collections.abc import Callable, Collection
@@ -150,7 +151,7 @@ from .miniqmt_daily_limit_authority import MiniQMTDailyLimitAuthorityProvider
 from .localsim_historical_settlement import CARRIER as SETTLEMENT_CARRIER, has_settlement
 from .selection_progress import SelectionBudgetExpired, SelectionProgress
 from .repository import (
-    SIMULATION_SCHEDULER_RETRY_CLAIMS_PAYLOAD_KEY,
+    SIMULATION_SCHEDULER_RETRY_CLAIMS_PAYLOAD_KEY as SIMULATION_SCHEDULER_RETRY_CLAIMS_PAYLOAD_KEY,
     SIMULATION_SCHEDULER_RETRY_CONTROL_PAYLOAD_KEY,
     LocalSimValuationConflict,
     LocalSimValuationRecovery,
@@ -172,6 +173,7 @@ from .performance import (
     with_miniqmt_capacity_residual_observability,
 )
 from .tail import TailHandlingPolicyService
+from . import scheduler_domain as _scheduler_domain
 
 
 # SIM scheduling is single-user and must not require an approval transition.
@@ -231,57 +233,15 @@ def _build_dynamic_target_equity_basis(
     prices: dict[str, float],
     source: str,
 ) -> tuple[float, dict[str, Any]]:
-    invalid_marks: list[dict[str, Any]] = []
-    market_value = 0.0
-    for symbol, position in positions.items():
-        quantity = int(position.quantity)
-        if quantity <= 0:
-            continue
-        raw_price = prices.get(symbol)
-        try:
-            price = float(raw_price) if raw_price is not None else float("nan")
-        except (TypeError, ValueError):
-            price = float("nan")
-        if not math.isfinite(price) or price <= 0:
-            invalid_marks.append({"symbol": symbol, "price": raw_price})
-            continue
-        market_value += quantity * price
-    if invalid_marks:
-        raise DataUnavailableError(
-            "dynamic target sizing requires positive finite marks for all held positions",
-            context={
-                "strategy_id": binding.strategy_id,
-                "binding_id": binding.binding_id,
-                "broker_backend": binding.broker_backend.value,
-                "invalid_marks": invalid_marks,
-            },
-        )
-    total_equity = float(cash) + float(frozen_cash) + market_value
-    if total_equity <= 0:
-        raise RuntimeConfigInvalidError(
-            "dynamic target sizing requires positive strategy-slot total_equity",
-            context={
-                "strategy_id": binding.strategy_id,
-                "binding_id": binding.binding_id,
-                "broker_backend": binding.broker_backend.value,
-                "cash": float(cash),
-                "frozen_cash": float(frozen_cash),
-                "market_value": market_value,
-            },
-        )
-    return total_equity, {
-        "schema_version": "simulation_target_equity_basis_v1",
-        "source": source,
-        "strategy_id": binding.strategy_id,
-        "binding_id": binding.binding_id,
-        "broker_backend": binding.broker_backend.value,
-        "cash": float(cash),
-        "frozen_cash": float(frozen_cash),
-        "market_value": market_value,
-        "total_equity": total_equity,
-        "capital_allocation": float(binding.capital_allocation),
-        "position_count": sum(1 for position in positions.values() if int(position.quantity) > 0),
-    }
+    return _scheduler_domain._impl__build_dynamic_target_equity_basis(
+        _sys.modules[__name__],
+        binding=binding,
+        cash=cash,
+        frozen_cash=frozen_cash,
+        positions=positions,
+        prices=prices,
+        source=source,
+    )
 
 
 _MINIQMT_DEPENDENT_BUY_RETRY_ERROR_CODES = frozenset(
@@ -638,77 +598,7 @@ class ProductionSimulationRunContextProvider:
 
     @staticmethod
     def _frozen_pre_trade_tradability(plan: ExecutionPlan) -> dict[str, dict[str, Any]]:
-        statuses: dict[str, dict[str, Any]] = {}
-        for decision in plan.trading_rule_decisions:
-            raw = decision.price_limit_rule.get("pre_trade_tradability")
-            if raw is None:
-                continue
-            if not isinstance(raw, dict):
-                raise DataUnavailableError(
-                    "frozen execution plan pre-trade tradability carrier is invalid",
-                    context={
-                        "reason_code": "SIMULATION_FROZEN_PRE_TRADE_TRADABILITY_INVALID",
-                        "plan_id": plan.plan_id,
-                        "decision_id": decision.decision_id,
-                        "symbol": decision.symbol,
-                        "actual_type": type(raw).__name__,
-                    },
-                )
-            candidate = deepcopy(raw)
-            reference = candidate.get("daily_trading_context")
-            if reference is not None:
-                if not isinstance(reference, dict) or not isinstance(reference.get("context"), dict):
-                    raise DataUnavailableError(
-                        "frozen execution plan daily trading context reference is invalid",
-                        context={
-                            "reason_code": "DAILY_TRADING_CONTEXT_DECISION_REFERENCE_INVALID",
-                            "plan_id": plan.plan_id,
-                            "symbol": decision.symbol,
-                        },
-                    )
-                try:
-                    from .daily_limit_authority import parse_daily_trading_context
-
-                    daily_context = parse_daily_trading_context(reference["context"])
-                except Exception as exc:
-                    raise DataUnavailableError(
-                        "frozen execution plan daily trading context cannot be read back",
-                        context={
-                            "reason_code": "DAILY_TRADING_CONTEXT_DECISION_REFERENCE_INVALID",
-                            "plan_id": plan.plan_id,
-                            "symbol": decision.symbol,
-                        },
-                    ) from exc
-                fact = daily_context.symbols.get(decision.symbol)
-                if (
-                    fact is None
-                    or reference.get("context_id") != daily_context.context_id
-                    or reference.get("context_hash") != daily_context.context_hash
-                    or reference.get("symbol_fact") != fact.canonical_payload()
-                    or plan.plan_payload_json.get("daily_trading_context") != daily_context.carrier_payload()
-                ):
-                    raise DataUnavailableError(
-                        "frozen execution plan daily trading context reference conflicts with plan identity",
-                        context={
-                            "reason_code": "DAILY_TRADING_CONTEXT_DECISION_REFERENCE_CONFLICT",
-                            "plan_id": plan.plan_id,
-                            "symbol": decision.symbol,
-                        },
-                    )
-            previous = statuses.get(decision.symbol)
-            if previous is not None and previous != candidate:
-                raise DataUnavailableError(
-                    "frozen execution plan contains conflicting pre-trade tradability evidence",
-                    context={
-                        "reason_code": "SIMULATION_FROZEN_PRE_TRADE_TRADABILITY_CONFLICT",
-                        "plan_id": plan.plan_id,
-                        "symbol": decision.symbol,
-                        "existing": previous,
-                        "received": candidate,
-                    },
-                )
-            statuses[decision.symbol] = candidate
-        return dict(sorted(statuses.items()))
+        return _scheduler_domain._impl__frozen_pre_trade_tradability(_sys.modules[__name__], plan)
 
     def _load_local_sim_context(
         self,
@@ -936,31 +826,13 @@ class ProductionSimulationRunContextProvider:
         strategy_id: str,
         binding_id: str,
     ) -> tuple[dict[str, PositionLot], dict[str, Any]]:
-        settled: dict[str, PositionLot] = {}
-        adjusted: list[dict[str, Any]] = []
-        for symbol, position in positions.items():
-            updated = position
-            if position.trade_date < trade_date and int(position.available_quantity) < int(position.quantity):
-                updated = position.model_copy(update={"available_quantity": int(position.quantity)})
-                adjusted.append(
-                    {
-                        "symbol": symbol,
-                        "trade_date": position.trade_date.isoformat(),
-                        "previous_available_quantity": int(position.available_quantity),
-                        "settled_available_quantity": int(updated.available_quantity),
-                        "quantity": int(position.quantity),
-                    }
-                )
-            settled[symbol] = updated
-        return settled, {
-            "schema_version": "localsim_tplus1_settlement_v1",
-            "strategy_id": strategy_id,
-            "binding_id": binding_id,
-            "trade_date": trade_date.isoformat(),
-            "position_count": len(positions),
-            "settled_position_count": len(adjusted),
-            "settled_positions": adjusted,
-        }
+        return _scheduler_domain._impl__settle_local_sim_positions_for_trade_date(
+            _sys.modules[__name__],
+            positions=positions,
+            trade_date=trade_date,
+            strategy_id=strategy_id,
+            binding_id=binding_id,
+        )
 
     def _load_miniqmt_context(
         self,
@@ -1549,21 +1421,7 @@ class ProductionSimulationRunContextProvider:
 
     @staticmethod
     def _pre_trade_tradability_diagnostics(statuses: dict[str, dict[str, Any]]) -> dict[str, Any]:
-        blocked = [
-            {
-                "symbol": symbol,
-                "reason_code": status.get("reason_code"),
-                "source": status.get("source"),
-            }
-            for symbol, status in sorted(statuses.items())
-            if isinstance(status, dict) and not bool(status.get("is_tradable", True))
-        ]
-        return {
-            "schema_version": "pre_trade_tradability_diagnostics_v1",
-            "symbol_count": len(statuses),
-            "blocked_symbol_count": len(blocked),
-            "blocked_symbols": blocked,
-        }
+        return _scheduler_domain._impl__pre_trade_tradability_diagnostics(_sys.modules[__name__], statuses)
 
     def _build_managed_order_service(self, qmt_repository: Any, *, broker: Any | None = None) -> QmtManagedOrderService:
         broker = broker if broker is not None else self._qmt_client_factory()
@@ -2367,29 +2225,12 @@ class ProductionSimulationRunContextProvider:
         runtime_release: StrategyRuntimeRelease,
         binding: SimulationReleaseBinding,
     ) -> None:
-        if manifest is None:
-            return
-        if manifest.package_id != binding.package_id or manifest.package_id != runtime_release.package_id:
-            raise DataUnavailableError(
-                "LocalSim manifest package_id does not match runtime release binding",
-                context={
-                    "manifest_package_id": manifest.package_id,
-                    "release_package_id": runtime_release.package_id,
-                    "binding_package_id": binding.package_id,
-                },
-            )
-        if (
-            manifest.manifest_sha256 != binding.manifest_sha256
-            or manifest.manifest_sha256 != runtime_release.manifest_sha256
-        ):
-            raise DataUnavailableError(
-                "LocalSim manifest hash does not match runtime release binding",
-                context={
-                    "manifest_sha256": manifest.manifest_sha256,
-                    "release_manifest_sha256": runtime_release.manifest_sha256,
-                    "binding_manifest_sha256": binding.manifest_sha256,
-                },
-            )
+        return _scheduler_domain._impl__validate_manifest_identity(
+            _sys.modules[__name__],
+            manifest=manifest,
+            runtime_release=runtime_release,
+            binding=binding,
+        )
 
     @staticmethod
     def _build_dependency(
@@ -2755,15 +2596,7 @@ def _preview_result_from_payload(payload: dict[str, Any]) -> MiniQMTPreviewOrder
 
 
 def _json_safe_preview(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {str(key): _json_safe_preview(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe_preview(item) for item in value]
-    if isinstance(value, date | datetime):
-        return value.isoformat()
-    if isinstance(value, Decimal):
-        return str(value)
-    return value
+    return _scheduler_domain._impl__json_safe_preview(_sys.modules[__name__], value)
 
 
 def _default_price_loader(symbols: list[str], trade_date: date) -> dict[str, float]:
@@ -4650,76 +4483,19 @@ class SimulationLifecycleScheduler:
 
     @staticmethod
     def _simulation_retry_source_fingerprint(*, run: SimulationDailyRun, retry_key: str) -> str:
-        payload = dict(run.run_payload_json or {})
-        payload.pop(SIMULATION_SCHEDULER_RETRY_CONTROL_PAYLOAD_KEY, None)
-        payload.pop(SIMULATION_SCHEDULER_RETRY_CLAIMS_PAYLOAD_KEY, None)
-        if retry_key == _SIMULATION_BINDING_RETRY_KEY:
-            payload = {
-                key: deepcopy(payload.get(key))
-                for key in (
-                    "submit_failure",
-                    "pre_run_failure",
-                    "broker_called",
-                    "submitted_intents",
-                    "failed_intents",
-                    "qmt_batch_id",
-                    "qmt_batch_status",
-                    "qmt_batch_result",
-                    "pre_trade_blocked_order_generation",
-                )
-                if key in payload
-            }
-        elif retry_key.startswith(_SIMULATION_RECOVERY_RETRY_KEY_PREFIX):
-            # Recovery attempts may durably advance evidence before failing. Those writes
-            # describe progress for the same frozen run authority and must not make the
-            # next scheduler tick look like a new source. Keep only the bounded preflight
-            # carriers whose repair must bypass backoff; deep execution/economic evidence
-            # remains excluded. Frozen run/binding/release/plan identity is hashed below.
-            payload = {
-                key: deepcopy(payload.get(key))
-                for key in (
-                    "local_sim_projection_outbox_v1",
-                    "local_sim_projection_readback_failure",
-                    "local_sim_projection_terminal_failure",
-                    "local_sim_projection_readback_terminal_failure",
-                    "local_sim_persistence",
-                )
-                if key in payload
-            }
-        return canonical_json_sha256(
-            {
-                "schema_version": "simulation_scheduler_retry_source_v1",
-                "retry_key": retry_key,
-                "run_id": run.run_id,
-                "trade_date": run.trade_date.isoformat(),
-                "strategy_id": run.strategy_id,
-                "binding_id": run.binding_id,
-                "binding_hash": run.binding_hash,
-                "release_id": run.release_id,
-                "release_hash": run.release_hash,
-                "execution_plan_id": run.execution_plan_id,
-                "execution_plan_hash": run.execution_plan_hash,
-                "status": run.status.value,
-                "run_payload_json": payload,
-            }
+        return _scheduler_domain._impl__simulation_retry_source_fingerprint(
+            _sys.modules[__name__],
+            run=run,
+            retry_key=retry_key,
         )
 
     @staticmethod
     def _simulation_retry_error_evidence(*, exc: BaseException, failure_stage: str) -> dict[str, Any]:
-        context = getattr(exc, "context", None)
-        reason_code = context.get("reason_code") if isinstance(context, dict) else None
-        normalized = simulation_retry_json_safe_evidence(
-            {
-                "type": type(exc).__name__,
-                "message": str(exc),
-                "reason_code": str(reason_code) if reason_code is not None else None,
-                "context": deepcopy(context) if isinstance(context, dict) else context,
-                "failure_stage": failure_stage,
-            }
+        return _scheduler_domain._impl__simulation_retry_error_evidence(
+            _sys.modules[__name__],
+            exc=exc,
+            failure_stage=failure_stage,
         )
-        if not isinstance(normalized, dict):
-            raise AssertionError("simulation retry error evidence normalization must return an object")
-        return normalized
 
     def _simulation_retry_control_time(
         self, *, run: SimulationDailyRun, as_of_time: datetime | None,
@@ -5633,19 +5409,10 @@ class SimulationLifecycleScheduler:
     def _pre_run_failure_diagnostic_with_unknown_side_effect(
         diagnostic: dict[str, Any],
     ) -> dict[str, Any]:
-        preserved = {
-            key: value
-            for key, value in diagnostic.items()
-            if key not in {"broker_called", "submitted_intents", "failed_intents"}
-        }
-        return {
-            **preserved,
-            "broker_side_effect_state": "UNKNOWN",
-            "next_action": (
-                "reconcile broker and durable outbox state before any retry; the scheduler cannot prove whether "
-                "the callback/clock tick produced a broker side effect"
-            ),
-        }
+        return _scheduler_domain._impl__pre_run_failure_diagnostic_with_unknown_side_effect(
+            _sys.modules[__name__],
+            diagnostic,
+        )
 
     @staticmethod
     def _preplan_unknown_failure_evidence(
@@ -5653,90 +5420,15 @@ class SimulationLifecycleScheduler:
         binding: SimulationReleaseBinding,
         diagnostic: dict[str, Any],
     ) -> dict[str, Any] | None:
-        context = diagnostic.get("context") if isinstance(diagnostic.get("context"), dict) else {}
-        ordered_failures = context.get("ordered_failures")
-        if not isinstance(ordered_failures, list):
-            return None
-        matching = [
-            dict(item)
-            for item in ordered_failures
-            if isinstance(item, dict) and item.get("binding_id") == binding.binding_id
-        ]
-        if not matching:
-            return None
-        bounded = matching[:_MINIQMT_KERNEL_PRODUCT_FAILURE_EVIDENCE_LIMIT]
-        observed_failure_count = context.get("failure_count")
-        failure_count = (
-            observed_failure_count
-            if type(observed_failure_count) is int and observed_failure_count >= len(matching)
-            else len(matching)
+        return _scheduler_domain._impl__preplan_unknown_failure_evidence(
+            _sys.modules[__name__],
+            binding=binding,
+            diagnostic=diagnostic,
         )
-        observed_truncated_count = context.get("truncated_failure_count")
-        truncated_failure_count = (
-            observed_truncated_count
-            if type(observed_truncated_count) is int and observed_truncated_count >= 0
-            else max(0, failure_count - len(bounded))
-        )
-        normalized = simulation_retry_json_safe_evidence(bounded)
-        if not isinstance(normalized, list):
-            raise AssertionError("MiniQMT preplan unknown failure evidence must normalize to a list")
-        runtime_ids = sorted(
-            {
-                str(item.get("runtime_id") or "").strip()
-                for item in matching
-                if str(item.get("runtime_id") or "").strip()
-            }
-        )
-        runtime_authority_by_sha256: dict[str, dict[str, Any]] = {}
-        for item in matching:
-            authority = item.get("scheduler_runtime_authority")
-            if not isinstance(authority, Mapping):
-                continue
-            normalized_authority = simulation_retry_json_safe_evidence(dict(authority))
-            if not isinstance(normalized_authority, dict):
-                raise AssertionError("MiniQMT runtime authority must normalize to an object")
-            runtime_authority_by_sha256[canonical_json_sha256(normalized_authority)] = normalized_authority
-        runtime_authorities = [runtime_authority_by_sha256[key] for key in sorted(runtime_authority_by_sha256)]
-        identity_payload = {
-            "schema_version": "miniqmt_preplan_unknown_failure_identity_v2",
-            "binding_id": binding.binding_id,
-            "runtime_ids": runtime_ids,
-            "failure_count": failure_count,
-            "all_failures_sha256": context.get("all_failures_sha256"),
-            "omitted_failures_sha256": context.get("omitted_failures_sha256"),
-            "runtime_authorities": runtime_authorities,
-        }
-        return {
-            "schema_version": "miniqmt_preplan_unknown_failure_v1",
-            "binding_id": binding.binding_id,
-            "strategy_id": binding.strategy_id,
-            "runtime_ids": runtime_ids,
-            "failure_count": failure_count,
-            "evidence_limit": _MINIQMT_KERNEL_PRODUCT_FAILURE_EVIDENCE_LIMIT,
-            "truncated_failure_count": truncated_failure_count,
-            "ordered_failures": normalized,
-            "all_failures_sha256": context.get("all_failures_sha256"),
-            "omitted_failures_sha256": context.get("omitted_failures_sha256"),
-            "runtime_authorities": runtime_authorities,
-            "failure_fingerprint": canonical_json_sha256(identity_payload),
-        }
 
     @staticmethod
     def _is_pre_run_failure_run(run: SimulationDailyRun) -> bool:
-        payload = run.run_payload_json
-        if run.execution_plan_id:
-            return False
-        if isinstance(payload.get("pre_run_failure"), dict):
-            return True
-        if payload.get("broker_called") is not None:
-            return False
-        if isinstance(payload.get("submit_failure"), dict):
-            return False
-        if isinstance(payload.get("qmt_batch_result"), dict):
-            return False
-        if isinstance(payload.get("local_sim_persistence"), dict):
-            return False
-        return True
+        return _scheduler_domain._impl__is_pre_run_failure_run(_sys.modules[__name__], run)
 
     @staticmethod
     def _simulation_daily_run_identity(
@@ -5745,16 +5437,12 @@ class SimulationLifecycleScheduler:
         binding: SimulationReleaseBinding,
         trade_date: date,
     ) -> dict[str, Any]:
-        return {
-            "schema_version": "simulation_daily_run_identity_v1",
-            "strategy_id": binding.strategy_id,
-            "binding_id": binding.binding_id,
-            "binding_hash": binding.binding_hash,
-            "release_id": runtime_release.release_id,
-            "release_hash": runtime_release.release_hash,
-            "broker_backend": binding.broker_backend.value,
-            "trade_date": trade_date.isoformat(),
-        }
+        return _scheduler_domain._impl__simulation_daily_run_identity(
+            _sys.modules[__name__],
+            runtime_release=runtime_release,
+            binding=binding,
+            trade_date=trade_date,
+        )
 
     @staticmethod
     def _pre_run_failure_diagnostic(
@@ -5833,18 +5521,11 @@ class SimulationLifecycleScheduler:
         existing: SimulationDailyRun,
         diagnostic: dict[str, Any],
     ) -> dict[str, Any]:
-        previous = existing.run_payload_json.get("pre_run_failure")
-        if not isinstance(previous, dict):
-            return diagnostic
-        try:
-            observed_count = int(previous.get("observed_count") or 0) + 1
-        except (TypeError, ValueError):
-            observed_count = 1
-        return {
-            **diagnostic,
-            "first_observed_at": str(previous.get("first_observed_at") or diagnostic["first_observed_at"]),
-            "observed_count": observed_count,
-        }
+        return _scheduler_domain._impl__with_pre_run_failure_observation(
+            _sys.modules[__name__],
+            existing,
+            diagnostic,
+        )
 
     @staticmethod
     def _pre_run_failure_error_payload(
@@ -5852,137 +5533,35 @@ class SimulationLifecycleScheduler:
         *,
         exc: Exception | None = None,
     ) -> dict[str, Any]:
-        pre_run_failure = run.run_payload_json.get("pre_run_failure")
-        if isinstance(pre_run_failure, dict):
-            return {
-                "type": str(pre_run_failure.get("error_type") or run.status.value),
-                "message": str(pre_run_failure.get("message") or run.status.value),
-                "context": SimulationLifecycleScheduler._flatten_pre_run_failure_context(pre_run_failure),
-            }
-        terminal_failure = run.run_payload_json.get("pre_run_failure_observed_after_terminal")
-        if isinstance(terminal_failure, dict):
-            return {
-                "type": str(terminal_failure.get("error_type") or run.status.value),
-                "message": str(terminal_failure.get("message") or run.status.value),
-                "context": SimulationLifecycleScheduler._flatten_pre_run_failure_context(terminal_failure),
-            }
-        if exc is not None:
-            context = getattr(exc, "context", None)
-            return {
-                "type": type(exc).__name__,
-                "message": str(exc),
-                "context": context if isinstance(context, dict) else {"run_id": run.run_id},
-            }
-        failure = run.run_payload_json.get("submit_failure")
-        if isinstance(failure, dict):
-            context = failure.get("context") if isinstance(failure.get("context"), dict) else {"run_id": run.run_id}
-            return {
-                "type": str(failure.get("type") or run.status.value),
-                "message": str(failure.get("message") or run.status.value),
-                "context": SimulationLifecycleScheduler._flatten_pre_run_failure_context(context),
-            }
-        return {"type": run.status.value, "message": run.status.value, "context": {"run_id": run.run_id}}
+        return _scheduler_domain._impl__pre_run_failure_error_payload(_sys.modules[__name__], run, exc=exc)
 
     @staticmethod
     def _flatten_pre_run_failure_context(context: dict[str, Any]) -> dict[str, Any]:
-        nested = context.get("context")
-        if not isinstance(nested, dict):
-            return context
-        return {
-            **nested,
-            "pre_run_failure": context,
-            "reason_code": str(context.get("reason_code") or nested.get("reason_code") or "PRE_RUN_FAILED"),
-            "stage": str(context.get("stage") or "PRE_RUN_FAILED"),
-            "failure_stage": context.get("failure_stage") or nested.get("failure_stage"),
-            "binding_id": context.get("binding_id") or nested.get("binding_id"),
-            "strategy_id": context.get("strategy_id") or nested.get("strategy_id"),
-            "package_id": context.get("package_id") or nested.get("package_id"),
-            "release_id": context.get("release_id") or nested.get("release_id"),
-            "manifest_sha256": context.get("manifest_sha256") or nested.get("manifest_sha256"),
-            "blocked_check": context.get("blocked_check") or nested.get("blocked_check"),
-            "missing_relative_paths": context.get("missing_relative_paths") or nested.get("missing_relative_paths"),
-            "trade_date": context.get("trade_date") or nested.get("trade_date"),
-            "broker_backend": context.get("broker_backend"),
-            "data_source": context.get("data_source"),
-        }
+        return _scheduler_domain._impl__flatten_pre_run_failure_context(_sys.modules[__name__], context)
 
     @staticmethod
     def _exception_context(exc: Exception) -> dict[str, Any]:
-        raw_context = getattr(exc, "context", None)
-        return _json_safe_preview(raw_context) if isinstance(raw_context, dict) else {}
+        return _scheduler_domain._impl__exception_context(_sys.modules[__name__], exc)
 
     @staticmethod
     def _pre_run_failure_reason_code(exc: Exception, context: dict[str, Any]) -> str:
-        reason_code = context.get("reason_code")
-        if reason_code:
-            return str(reason_code)
-        blocked_context = SimulationLifecycleScheduler._pre_run_failure_blocked_check_context(context)
-        if blocked_context and blocked_context.get("reason_code"):
-            return str(blocked_context["reason_code"])
-        return str(getattr(exc, "error_code", type(exc).__name__))
+        return _scheduler_domain._impl__pre_run_failure_reason_code(_sys.modules[__name__], exc, context)
 
     @staticmethod
     def _pre_run_failure_stage(exc: Exception, context: dict[str, Any]) -> str:
-        for key in ("failure_stage", "phase", "stage"):
-            value = str(context.get(key) or "").strip().lower()
-            if value in {
-                "context",
-                "selection",
-                "selection_inference",
-                "preflight",
-                "validate",
-                "validation",
-                "build_plan",
-                "planning",
-                "binding_tick",
-                "miniqmt_event_loop_submit",
-                "miniqmt_reconcile_after_submit",
-            }:
-                return "validate" if value == "validation" else value
-            if value in {"submit_preflight", "pre_submit"}:
-                return "pre_submit"
-        if isinstance(context.get("preflight"), dict) or context.get("blocked_check"):
-            return "preflight"
-        if type(exc).__name__ == "LiveInferencePreflightError":
-            return "preflight"
-        return "pre_run"
+        return _scheduler_domain._impl__pre_run_failure_stage(_sys.modules[__name__], exc, context)
 
     @staticmethod
     def _pre_run_failure_blocked_check(context: dict[str, Any]) -> str | None:
-        raw_blocked = context.get("blocked_check")
-        if isinstance(raw_blocked, dict):
-            name = raw_blocked.get("name")
-            return str(name) if name else None
-        if raw_blocked:
-            return str(raw_blocked)
-        check = SimulationLifecycleScheduler._pre_run_failure_blocked_check_payload(context)
-        if not check:
-            return None
-        name = check.get("name")
-        return str(name) if name else None
+        return _scheduler_domain._impl__pre_run_failure_blocked_check(_sys.modules[__name__], context)
 
     @staticmethod
     def _pre_run_failure_blocked_check_context(context: dict[str, Any]) -> dict[str, Any]:
-        raw_blocked = context.get("blocked_check")
-        if isinstance(raw_blocked, dict):
-            raw_context = raw_blocked.get("context")
-            return dict(raw_context) if isinstance(raw_context, dict) else {}
-        check = SimulationLifecycleScheduler._pre_run_failure_blocked_check_payload(context)
-        if check:
-            raw_context = check.get("context")
-            return dict(raw_context) if isinstance(raw_context, dict) else {}
-        return {}
+        return _scheduler_domain._impl__pre_run_failure_blocked_check_context(_sys.modules[__name__], context)
 
     @staticmethod
     def _pre_run_failure_blocked_check_payload(context: dict[str, Any]) -> dict[str, Any] | None:
-        preflight = context.get("preflight")
-        checks = preflight.get("checks") if isinstance(preflight, dict) else None
-        if not isinstance(checks, list):
-            return None
-        for check in checks:
-            if isinstance(check, dict) and str(check.get("status") or "").upper() == "BLOCKED":
-                return check
-        return None
+        return _scheduler_domain._impl__pre_run_failure_blocked_check_payload(_sys.modules[__name__], context)
 
     @staticmethod
     def _pre_run_failure_missing_relative_paths(
@@ -5990,19 +5569,15 @@ class SimulationLifecycleScheduler:
         *,
         blocked_context: dict[str, Any] | None = None,
     ) -> list[str]:
-        paths = SimulationLifecycleScheduler._string_list(context.get("missing_relative_paths"))
-        if paths:
-            return paths
-        return SimulationLifecycleScheduler._string_list((blocked_context or {}).get("missing_relative_paths"))
+        return _scheduler_domain._impl__pre_run_failure_missing_relative_paths(
+            _sys.modules[__name__],
+            context,
+            blocked_context=blocked_context,
+        )
 
     @staticmethod
     def _string_list(value: Any) -> list[str]:
-        if isinstance(value, list | tuple | set):
-            return [str(item) for item in value if str(item).strip()]
-        if value is None:
-            return []
-        text = str(value).strip()
-        return [text] if text else []
+        return _scheduler_domain._impl__string_list(_sys.modules[__name__], value)
 
     def _preplan_unknown_terminal_result(
         self,
@@ -8243,114 +7818,13 @@ class SimulationLifecycleScheduler:
         # Historical execution_plan rows never stored the optional group.
         # Resolve it only for a single native account. The signed payloads
         # below must agree with both their columns and the frozen daily run.
-        config = binding.binding_config_json
-        native_id = (config.get("metadata") or {}).get("localsim_account_id")
-        group = run.account_group_id
-        plan_group = plan.account_group_id
-        if native_id and run.strategy_slot_id is None and binding.account_group_id == native_id:
-            if group is None:
-                group = native_id
-            if plan_group is None:
-                plan_group = native_id
-        expected = {
-            "strategy_id": run.strategy_id,
-            "package_id": run.package_id,
-            "manifest_sha256": run.manifest_sha256,
-            "release_id": run.release_id,
-            "release_hash": run.release_hash,
-            "binding_id": run.binding_id,
-            "binding_hash": run.binding_hash,
-            "account_group_id": group,
-            "strategy_slot_id": run.strategy_slot_id,
-            "trade_date": run.trade_date.isoformat(),
-            "execution_plan_id": run.execution_plan_id,
-            "execution_plan_hash": run.execution_plan_hash,
-            "broker_backend": SimulationBrokerBackend.LOCAL_SIM.value,
-        }
-        actual = {
-            "strategy_id": plan.strategy_id,
-            "package_id": plan.package_id,
-            "manifest_sha256": binding.manifest_sha256,
-            "release_id": plan.release_id,
-            "release_hash": plan.release_hash,
-            "binding_id": plan.binding_id,
-            "binding_hash": plan.binding_hash,
-            "account_group_id": plan_group,
-            "strategy_slot_id": plan.strategy_slot_id,
-            "trade_date": plan.target_trade_date.isoformat(),
-            "execution_plan_id": plan.plan_id,
-            "execution_plan_hash": plan.plan_hash,
-            "broker_backend": binding.broker_backend.value,
-        }
-        drift = {
-            field: {"expected": expected[field], "actual": actual[field]}
-            for field in expected
-            if expected[field] != actual[field]
-        }
-        if run.broker_backend != SimulationBrokerBackend.LOCAL_SIM:
-            drift["run.broker_backend"] = {"expected": "local_sim", "actual": run.broker_backend.value}
-        if native_id:
-            account = run.strategy_id
-            native_fields = {
-                "binding.broker_account_id": (account, binding.broker_account_id),
-                "binding.localsim_account_id": (account, native_id),
-                "binding.account_group_id": (account, binding.account_group_id),
-                "plan.portfolio_id": (account, plan.portfolio_id),
-                "plan.selection_evidence_id": (run.selection_evidence_id, plan.selection_evidence_id),
-                "plan.selection_evidence_hash": (run.selection_artifact_hash, plan.selection_evidence_hash),
-            }
-            for field in ("strategy_id", "broker_account_id", "account_group_id"):
-                native_fields[f"binding_config.{field}"] = (account, config.get(field))
-            for field, wanted in {
-                "strategy_id": account, "portfolio_id": account, "package_id": run.package_id,
-                "binding_id": run.binding_id, "binding_hash": run.binding_hash,
-                "release_id": run.release_id, "release_hash": run.release_hash,
-            }.items():
-                native_fields[f"plan_payload.{field}"] = (wanted, plan.plan_payload_json.get(field))
-            if plan.plan_payload_json.get("account_group_id") is not None:
-                native_fields["plan_payload.account_group_id"] = (account, plan.plan_payload_json["account_group_id"])
-            for field, (wanted, observed) in native_fields.items():
-                if observed != wanted:
-                    drift[field] = {"expected": wanted, "actual": observed}
-        release_drift = {
-            "package_id": runtime_release.package_id,
-            "manifest_sha256": runtime_release.manifest_sha256,
-            "release_id": runtime_release.release_id,
-            "release_hash": runtime_release.release_hash,
-        }
-        binding_drift = {
-            "strategy_id": binding.strategy_id,
-            "package_id": binding.package_id,
-            "release_id": binding.release_id,
-            "release_hash": binding.release_hash,
-            "binding_id": binding.binding_id,
-            "binding_hash": binding.binding_hash,
-            "account_group_id": binding.account_group_id,
-            "strategy_slot_id": binding.strategy_slot_id,
-        }
-        for identity_field, actual_value in release_drift.items():
-            if actual_value != expected[identity_field]:
-                drift[f"runtime_release.{identity_field}"] = {
-                    "expected": expected[identity_field],
-                    "actual": actual_value,
-                }
-        for identity_field, actual_value in binding_drift.items():
-            if actual_value != expected[identity_field]:
-                drift[f"binding.{identity_field}"] = {
-                    "expected": expected[identity_field],
-                    "actual": actual_value,
-                }
-        if drift:
-            raise DataUnavailableError(
-                "Historical LocalSim durable recovery identity does not close over the frozen run",
-                context={
-                    "reason_code": "LOCALSIM_HISTORICAL_RECOVERY_IDENTITY_CONFLICT",
-                    "run_id": run.run_id,
-                    "binding_id": run.binding_id,
-                    "plan_id": run.execution_plan_id,
-                    "identity_drift": drift,
-                },
-            )
+        return _scheduler_domain._impl__validate_historical_localsim_recovery_identity(
+            _sys.modules[__name__],
+            run=run,
+            plan=plan,
+            binding=binding,
+            runtime_release=runtime_release,
+        )
 
     def _terminalize_post_close_miniqmt_runs(
         self,
@@ -12240,24 +11714,11 @@ class SimulationLifecycleScheduler:
 
     @staticmethod
     def _is_deterministic_localsim_submit_failure(exc: BaseException) -> bool:
-        if not isinstance(exc, BrokerRejectedError):
-            return False
-        context = getattr(exc, "context", None)
-        if not isinstance(context, dict):
-            return False
-        cause = str(context.get("cause") or "").lower()
-        cause_code = str(context.get("cause_code") or "").upper()
-        if "LOCAL_SIM_BOARD_LOT_VIOLATION" in cause_code or "LOCAL_SIM_BOARD_LOT_VIOLATION".lower() in cause:
-            return True
-        return False
+        return _scheduler_domain._impl__is_deterministic_localsim_submit_failure(_sys.modules[__name__], exc)
 
     @staticmethod
     def _deterministic_localsim_submit_reason_code(context: dict[str, Any]) -> str:
-        cause_code = str(context.get("cause_code") or "").upper()
-        cause = str(context.get("cause") or "").upper()
-        if "LOCAL_SIM_BOARD_LOT_VIOLATION" in cause_code or "LOCAL_SIM_BOARD_LOT_VIOLATION" in cause:
-            return "LOCAL_SIM_BOARD_LOT_VIOLATION"
-        return "LOCAL_SIM_DETERMINISTIC_SUBMIT_REJECTED"
+        return _scheduler_domain._impl__deterministic_localsim_submit_reason_code(_sys.modules[__name__], context)
 
     @staticmethod
     def _mini_qmt_batch_failed_without_broker_side_effect(payload: dict[str, Any]) -> bool:
@@ -13053,19 +12514,7 @@ class SimulationLifecycleScheduler:
     def _local_sim_mark_failure_allows_valuation_pending(exc: BaseException) -> bool:
         """Return true only for explicit, retryable mark-availability gaps."""
 
-        allowed = {
-            "LOCALSIM_MARK_PRICE_MISSING",
-            "LOCALSIM_REALTIME_MARKET_DATA_UNAVAILABLE",
-        }
-        current: BaseException | None = exc
-        seen: set[int] = set()
-        while current is not None and id(current) not in seen:
-            seen.add(id(current))
-            context = dict(getattr(current, "context", None) or {})
-            if str(context.get("reason_code") or "") in allowed:
-                return True
-            current = current.__cause__ or current.__context__
-        return False
+        return _scheduler_domain._impl__local_sim_mark_failure_allows_valuation_pending(_sys.modules[__name__], exc)
 
     def _local_sim_existing_projection_result(
         self,
@@ -13161,73 +12610,14 @@ class SimulationLifecycleScheduler:
         events: tuple[Any, ...],
         cash_entries: tuple[Any, ...],
     ) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[Any, ...], tuple[Any, ...]]:
-        plan_intent_ids = {intent.intent_id for intent in execution.execution_plan.intents}
-        unexpected_orders = tuple(order for order in orders if getattr(order, "intent_id", None) not in plan_intent_ids)
-        if unexpected_orders:
-            raise DataUnavailableError(
-                "LocalSim execution snapshot contains orders outside the frozen execution plan",
-                context={
-                    "reason_code": "LOCALSIM_SNAPSHOT_PLAN_IDENTITY_CONFLICT",
-                    "run_id": execution.run.run_id,
-                    "plan_id": execution.execution_plan.plan_id,
-                    "unexpected_order_ids": sorted(str(getattr(order, "order_id", "")) for order in unexpected_orders),
-                    "unexpected_intent_ids": sorted(
-                        str(getattr(order, "intent_id", "")) for order in unexpected_orders
-                    ),
-                },
-            )
-        selected_orders = tuple(order for order in orders if getattr(order, "intent_id", None) in plan_intent_ids)
-        selected_order_ids = {getattr(order, "order_id", None) for order in selected_orders}
-        unexpected_fills = tuple(fill for fill in fills if getattr(fill, "order_id", None) not in selected_order_ids)
-        unexpected_events = tuple(
-            event
-            for event in events
-            if getattr(event, "order_id", None) not in selected_order_ids
-            or (
-                getattr(event, "fill", None) is not None
-                and getattr(getattr(event, "fill", None), "fill_id", None)
-                not in {
-                    getattr(fill, "fill_id", None)
-                    for fill in fills
-                    if getattr(fill, "order_id", None) in selected_order_ids
-                }
-            )
+        return _scheduler_domain._impl__filter_local_sim_snapshot_by_plan(
+            _sys.modules[__name__],
+            execution=execution,
+            orders=orders,
+            fills=fills,
+            events=events,
+            cash_entries=cash_entries,
         )
-        selected_fill_ids = {
-            getattr(fill, "fill_id", None) for fill in fills if getattr(fill, "order_id", None) in selected_order_ids
-        }
-        unexpected_cash_entries = tuple(
-            entry for entry in cash_entries if getattr(entry, "fill_id", None) not in selected_fill_ids
-        )
-        if unexpected_fills or unexpected_events or unexpected_cash_entries:
-            raise DataUnavailableError(
-                "LocalSim execution snapshot contains economic facts outside the frozen execution plan",
-                context={
-                    "reason_code": "LOCALSIM_SNAPSHOT_PLAN_IDENTITY_CONFLICT",
-                    "run_id": execution.run.run_id,
-                    "plan_id": execution.execution_plan.plan_id,
-                    "unexpected_fill_ids": sorted(str(getattr(fill, "fill_id", "")) for fill in unexpected_fills),
-                    "unexpected_event_ids": sorted(str(getattr(event, "event_id", "")) for event in unexpected_events),
-                    "unexpected_cash_fill_ids": sorted(
-                        str(getattr(entry, "fill_id", "")) for entry in unexpected_cash_entries
-                    ),
-                },
-            )
-        selected_fills = tuple(fill for fill in fills if getattr(fill, "order_id", None) in selected_order_ids)
-        selected_fill_ids = {getattr(fill, "fill_id", None) for fill in selected_fills}
-        selected_events = tuple(
-            event
-            for event in events
-            if getattr(event, "order_id", None) in selected_order_ids
-            and (
-                getattr(event, "fill", None) is None
-                or getattr(getattr(event, "fill", None), "fill_id", None) in selected_fill_ids
-            )
-        )
-        selected_cash_entries = tuple(
-            entry for entry in cash_entries if getattr(entry, "fill_id", None) in selected_fill_ids
-        )
-        return selected_orders, selected_fills, selected_events, selected_cash_entries
 
     @staticmethod
     def _local_sim_historical_residual_payload(
@@ -13235,104 +12625,11 @@ class SimulationLifecycleScheduler:
         run: SimulationDailyRun,
         orders: tuple[Any, ...],
     ) -> dict[str, Any] | None:
-        payload = run.run_payload_json.get("local_sim_cash_fit")
-        if isinstance(payload, dict):
-            if payload.get("schema_version") != "localsim_capital_dependency_v1":
-                raise DataUnavailableError(
-                    "LocalSim capital-dependency plan payload has an invalid schema",
-                    context={
-                        "reason_code": "LOCALSIM_CAPITAL_DEPENDENCY_SCHEMA_INVALID",
-                        "run_id": run.run_id,
-                        "schema_version": payload.get("schema_version"),
-                    },
-                )
-            prepared_raw = payload.get("prepared_intent_count")
-            if isinstance(prepared_raw, bool) or not isinstance(prepared_raw, int) or prepared_raw < 0:
-                raise DataUnavailableError(
-                    "LocalSim capital-dependency prepared intent count is invalid",
-                    context={
-                        "reason_code": "LOCALSIM_CAPITAL_DEPENDENCY_COUNT_INVALID",
-                        "run_id": run.run_id,
-                        "prepared_intent_count": prepared_raw,
-                    },
-                )
-            prepared_intent_count = prepared_raw
-        else:
-            prepared_intent_count = len(orders)
-        residual_orders: list[dict[str, Any]] = []
-        capital_residual_count = 0
-        schedule_residual_count = 0
-        for order in orders:
-            dependency = (
-                order.metadata.get("local_sim_capital_dependency")
-                if isinstance(getattr(order, "metadata", None), dict)
-                else None
-            )
-            if int(getattr(order, "remaining_quantity", 0) or 0) <= 0:
-                continue
-            if isinstance(dependency, dict):
-                if (
-                    dependency.get("schema_version") != "local_sim_capital_dependency_order_v1"
-                    or dependency.get("status") != "CAPITAL_LIMITED"
-                ):
-                    raise DataUnavailableError(
-                        "LocalSim order capital-dependency payload has an invalid schema or status",
-                        context={
-                            "reason_code": "LOCALSIM_CAPITAL_DEPENDENCY_ORDER_INVALID",
-                            "run_id": run.run_id,
-                            "order_id": order.order_id,
-                            "intent_id": order.intent_id,
-                        },
-                    )
-                counts = {
-                    field: dependency.get(field)
-                    for field in ("attempted_quantity", "accepted_quantity", "waiting_quantity")
-                }
-                if (
-                    any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in counts.values())
-                    or counts["attempted_quantity"] != counts["accepted_quantity"] + counts["waiting_quantity"]
-                ):
-                    raise DataUnavailableError(
-                        "LocalSim order capital-dependency quantities are invalid",
-                        context={
-                            "reason_code": "LOCALSIM_CAPITAL_DEPENDENCY_ORDER_COUNT_INVALID",
-                            "run_id": run.run_id,
-                            "order_id": order.order_id,
-                            **counts,
-                        },
-                    )
-            classification = (
-                "CAPITAL_RESIDUAL" if isinstance(dependency, dict) else "SCHEDULE_RESIDUAL_AT_HISTORICAL_CLOSE"
-            )
-            if classification == "CAPITAL_RESIDUAL":
-                capital_residual_count += 1
-            else:
-                schedule_residual_count += 1
-            residual_orders.append(
-                {
-                    "order_id": order.order_id,
-                    "intent_id": order.intent_id,
-                    "symbol": order.symbol,
-                    "side": order.side.value,
-                    "order_quantity": order.quantity,
-                    "filled_quantity": order.filled_quantity,
-                    "remaining_quantity": order.remaining_quantity,
-                    "classification": classification,
-                    "capital_dependency": (dict(dependency) if isinstance(dependency, dict) else None),
-                }
-            )
-        if not residual_orders:
-            return None
-        return {
-            "schema_version": "localsim_historical_residual_v1",
-            "status": "HISTORICAL_EXECUTION_RESIDUAL",
-            "reason": "historical_broker_execution_ended_with_remaining_quantity",
-            "prepared_intent_count": prepared_intent_count,
-            "residual_order_count": len(residual_orders),
-            "capital_residual_count": capital_residual_count,
-            "schedule_residual_count": schedule_residual_count,
-            "residual_orders": residual_orders,
-        }
+        return _scheduler_domain._impl__local_sim_historical_residual_payload(
+            _sys.modules[__name__],
+            run=run,
+            orders=orders,
+        )
 
     def _paper_repository_for_local_sim(
         self,
@@ -13361,17 +12658,12 @@ class SimulationLifecycleScheduler:
         execution: SimulationExecutionResult,
         orders: tuple[Any, ...],
     ) -> None:
-        if len(orders) != len(execution.execution_plan.intents):
-            raise DataUnavailableError(
-                "LocalSim execution snapshot order count does not match execution plan intents",
-                context={
-                    "reason_code": "LOCALSIM_DURABLE_ORDER_PLAN_MISMATCH",
-                    "run_id": run.run_id,
-                    "plan_id": execution.execution_plan.plan_id,
-                    "expected_order_count": len(execution.execution_plan.intents),
-                    "actual_order_count": len(orders),
-                },
-            )
+        return _scheduler_domain._impl__validate_local_sim_snapshot_for_progress(
+            _sys.modules[__name__],
+            run=run,
+            execution=execution,
+            orders=orders,
+        )
 
     @staticmethod
     def _validate_local_sim_execution_states(
@@ -13382,90 +12674,14 @@ class SimulationLifecycleScheduler:
         orders: tuple[Any, ...],
         states: tuple[LocalSimExecutionStateV1, ...],
     ) -> None:
-        expected_intents = {intent.intent_id for intent in execution.execution_plan.intents}
-        actual_intents = {state.intent_id for state in states}
-        if len(states) != len(actual_intents) or actual_intents != expected_intents:
-            raise DataUnavailableError(
-                "LocalSim durable execution states do not match execution plan intents",
-                context={
-                    "reason_code": "LOCALSIM_DURABLE_STATE_PLAN_MISMATCH",
-                    "run_id": run.run_id,
-                    "plan_id": execution.execution_plan.plan_id,
-                    "expected_intent_ids": sorted(expected_intents),
-                    "actual_intent_ids": sorted(actual_intents),
-                    "state_count": len(states),
-                },
-            )
-        orders_by_intent = {str(order.intent_id): order for order in orders}
-        if len(orders_by_intent) != len(orders) or set(orders_by_intent) != expected_intents:
-            raise DataUnavailableError(
-                "LocalSim durable orders do not form a one-to-one map with execution plan intents",
-                context={
-                    "reason_code": "LOCALSIM_DURABLE_ORDER_PLAN_MISMATCH",
-                    "run_id": run.run_id,
-                    "plan_id": execution.execution_plan.plan_id,
-                    "expected_intent_ids": sorted(expected_intents),
-                    "actual_intent_ids": sorted(orders_by_intent),
-                    "order_count": len(orders),
-                },
-            )
-        intents_by_id = {intent.intent_id: intent for intent in execution.execution_plan.intents}
-        for state in states:
-            if (
-                state.run_id != run.run_id
-                or state.binding_id != binding.binding_id
-                or state.plan_id != execution.execution_plan.plan_id
-                or state.trade_date != run.trade_date
-            ):
-                raise DataUnavailableError(
-                    "LocalSim durable execution state identity conflicts with the active run",
-                    context={
-                        "reason_code": "LOCALSIM_DURABLE_STATE_IDENTITY_CONFLICT",
-                        "state_id": state.state_id,
-                        "state_run_id": state.run_id,
-                        "run_id": run.run_id,
-                        "state_binding_id": state.binding_id,
-                        "binding_id": binding.binding_id,
-                        "state_plan_id": state.plan_id,
-                        "plan_id": execution.execution_plan.plan_id,
-                        "state_trade_date": state.trade_date.isoformat(),
-                        "trade_date": run.trade_date.isoformat(),
-                    },
-                )
-            order = orders_by_intent[state.intent_id]
-            intent = intents_by_id[state.intent_id]
-            order_side = getattr(getattr(order, "side", None), "value", getattr(order, "side", None))
-            intent_side = getattr(getattr(intent, "side", None), "value", getattr(intent, "side", None))
-            state_side = getattr(state.side, "value", state.side)
-            if (
-                state.order_id != str(getattr(order, "order_id", ""))
-                or state.portfolio_id != execution.execution_plan.portfolio_id
-                or state.symbol != str(getattr(order, "symbol", ""))
-                or state.symbol != intent.symbol
-                or state_side != order_side
-                or state_side != intent_side
-                or state.total_quantity != int(getattr(order, "quantity", -1))
-                or state.total_quantity != intent.order_quantity
-                or state.filled_quantity != int(getattr(order, "filled_quantity", -1))
-                or state.remaining_quantity != int(getattr(order, "remaining_quantity", -1))
-                or state.order_status
-                != str(getattr(getattr(order, "status", None), "value", getattr(order, "status", "")))
-            ):
-                raise DataUnavailableError(
-                    "LocalSim durable state, order and frozen intent identities do not close",
-                    context={
-                        "reason_code": "LOCALSIM_DURABLE_ACTION_CHAIN_CONFLICT",
-                        "run_id": run.run_id,
-                        "plan_id": execution.execution_plan.plan_id,
-                        "intent_id": state.intent_id,
-                        "state_id": state.state_id,
-                        "state_order_id": state.order_id,
-                        "order_id": str(getattr(order, "order_id", "")),
-                        "state_symbol": state.symbol,
-                        "order_symbol": str(getattr(order, "symbol", "")),
-                        "intent_symbol": intent.symbol,
-                    },
-                )
+        return _scheduler_domain._impl__validate_local_sim_execution_states(
+            _sys.modules[__name__],
+            binding=binding,
+            run=run,
+            execution=execution,
+            orders=orders,
+            states=states,
+        )
 
     def _validate_local_sim_snapshot_for_success(
         self,
@@ -13476,41 +12692,15 @@ class SimulationLifecycleScheduler:
         fills: tuple[Any, ...],
         cash_entries: tuple[Any, ...],
     ) -> None:
-        if len(orders) != len(execution.execution_plan.intents):
-            raise DataUnavailableError(
-                "LocalSim execution snapshot order count does not match execution plan intents",
-                context={
-                    "run_id": run.run_id,
-                    "plan_id": execution.execution_plan.plan_id,
-                    "expected_order_count": len(execution.execution_plan.intents),
-                    "actual_order_count": len(orders),
-                },
-            )
-        historical_residual = self._local_sim_historical_residual_payload(run=run, orders=orders)
-        if fills and not cash_entries:
-            raise DataUnavailableError(
-                "LocalSim execution fills require matching durable cash ledger entries",
-                context={
-                    "reason_code": "LOCALSIM_PERSISTENCE_FILL_CASH_MISMATCH",
-                    "run_id": run.run_id,
-                    "plan_id": execution.execution_plan.plan_id,
-                    "order_count": len(orders),
-                    "fill_count": len(fills),
-                    "cash_ledger_count": len(cash_entries),
-                },
-            )
-        if not fills and historical_residual is None:
-            raise DataUnavailableError(
-                "LocalSim execution cannot terminate without durable fills or explicit capital residual evidence",
-                context={
-                    "reason_code": "LOCALSIM_PERSISTENCE_EMPTY_EFFECTS",
-                    "run_id": run.run_id,
-                    "plan_id": execution.execution_plan.plan_id,
-                    "order_count": len(orders),
-                    "fill_count": len(fills),
-                    "cash_ledger_count": len(cash_entries),
-                },
-            )
+        return _scheduler_domain._impl__validate_local_sim_snapshot_for_success(
+            _sys.modules[__name__],
+            self,
+            run=run,
+            execution=execution,
+            orders=orders,
+            fills=fills,
+            cash_entries=cash_entries,
+        )
 
     @staticmethod
     def _ensure_local_sim_paper_run(
@@ -13795,42 +12985,15 @@ class SimulationLifecycleScheduler:
         *, record: LocalSimMarketMarkV1, tradability: Mapping[str, Any], trade_date: date,
         snapshot_time: datetime, source: str, historical_terminalization: bool,
     ) -> None:
-        from backend.services.simulation_execution.localsim.suspension import (
-            NATIVE_PRE_CLOSE_KEY, REFERENCE_KEY, validate_suspended_native_pre_close,
-            validate_suspension_reference,
+        return _scheduler_domain._impl__validate_local_sim_historical_suspended_mark(
+            _sys.modules[__name__],
+            record=record,
+            tradability=tradability,
+            trade_date=trade_date,
+            snapshot_time=snapshot_time,
+            source=source,
+            historical_terminalization=historical_terminalization,
         )
-
-        keys = [key for key in (NATIVE_PRE_CLOSE_KEY, REFERENCE_KEY) if key in tradability]
-        if source not in {MinuteDataSource.DB_HISTORICAL.value, MinuteDataSource.DATASET_FILES.value} or len(keys) != 1:
-            raise DataUnavailableError(
-                "LocalSim historical suspended mark requires one frozen valuation authority",
-                context={"reason_code": "LOCALSIM_SUSPENDED_MARK_AUTHORITY_CONFLICT", "symbol": record.symbol},
-            )
-        if keys[0] == NATIVE_PRE_CLOSE_KEY:
-            reference = validate_suspended_native_pre_close(
-                tradability[NATIVE_PRE_CLOSE_KEY], symbol=record.symbol, trade_date=trade_date, price=record.price,
-            )
-            expected_provenance = LocalSimMarketMarkProvenance.SUSPENDED_PREV_CLOSE
-            expected_source = reference["price_source"] + ":frozen_historical_suspension"
-        else:
-            reference = validate_suspension_reference(
-                tradability[REFERENCE_KEY], symbol=record.symbol, trade_date=trade_date, price=record.price,
-            )
-            expected_provenance = LocalSimMarketMarkProvenance.SUSPENDED_REFERENCE_CLOSE
-            expected_source = reference["reference_source"] + ":strategy_package_reference_price_availability_v1"
-        if (
-            record.suspension_reference != reference
-            or record.provenance != expected_provenance
-            or record.source != expected_source
-            or record.as_of_time.date() != trade_date
-            or (not historical_terminalization
-                and record.as_of_time.replace(tzinfo=None) != snapshot_time.replace(tzinfo=None))
-        ):
-            raise DataUnavailableError(
-                "LocalSim suspended mark does not match its frozen valuation evidence",
-                context={"reason_code": "LOCALSIM_SUSPENDED_MARK_EVIDENCE_CONFLICT", "symbol": record.symbol,
-                         "trade_date": trade_date.isoformat()},
-            )
 
     @staticmethod
     def _previous_local_sim_mark_records(run: SimulationDailyRun) -> dict[str, dict[str, Any]]:
@@ -13940,20 +13103,7 @@ class SimulationLifecycleScheduler:
 
     @staticmethod
     def _cash_after_local_sim(cash_entries: tuple[Any, ...], context: SimulationRunContext) -> float:
-        if cash_entries:
-            return float(getattr(cash_entries[-1], "cash_after"))
-        if context.cash is not None:
-            return float(context.cash)
-        raise DataUnavailableError(
-            "LocalSim persistence requires account cash or cash ledger entries",
-            context={
-                "reason_code": "LOCALSIM_PERSISTENCE_CASH_CONTEXT_MISSING",
-                "stage": "LOCAL_SIM_PERSISTENCE",
-                "required_action": (
-                    "persist LocalSim cash ledger entries or provide explicit account cash; do not infer missing cash"
-                ),
-            },
-        )
+        return _scheduler_domain._impl__cash_after_local_sim(_sys.modules[__name__], cash_entries, context)
 
     @staticmethod
     def _local_sim_snapshot_time(
@@ -13964,32 +13114,14 @@ class SimulationLifecycleScheduler:
         local_broker: Any,
         market_data_source: str | None,
     ) -> datetime:
-        if fills:
-            return max(getattr(fill, "trade_time") for fill in fills)
-        if events:
-            return max(getattr(event, "event_time") for event in events)
-        broker_as_of_time = getattr(local_broker, "scheduler_as_of_time", None)
-        if isinstance(broker_as_of_time, datetime):
-            if broker_as_of_time.date() != run.trade_date:
-                raise DataUnavailableError(
-                    "LocalSim broker as-of time does not match the run trade date",
-                    context={
-                        "reason_code": "LOCALSIM_MARK_AS_OF_DATE_CONFLICT",
-                        "run_id": run.run_id,
-                        "trade_date": run.trade_date.isoformat(),
-                        "as_of_time": broker_as_of_time.isoformat(),
-                    },
-                )
-            return broker_as_of_time
-        if market_data_source == MinuteDataSource.TDX_REALTIME.value:
-            raise DataUnavailableError(
-                "LocalSim realtime account snapshot has no authoritative as-of time",
-                context={
-                    "reason_code": "LOCALSIM_MARK_AS_OF_TIME_MISSING",
-                    "run_id": run.run_id,
-                },
-            )
-        return datetime.combine(run.trade_date, _POST_CLOSE_RECONCILE_TIME, tzinfo=SCHEDULER_TZ)
+        return _scheduler_domain._impl__local_sim_snapshot_time(
+            _sys.modules[__name__],
+            fills=fills,
+            events=events,
+            run=run,
+            local_broker=local_broker,
+            market_data_source=market_data_source,
+        )
 
     @staticmethod
     def _performance_marks(context: SimulationRunContext) -> dict[str, float]:
@@ -14300,35 +13432,16 @@ class SimulationLifecycleScheduler:
         plan: ExecutionPlan,
         submit: bool,
     ) -> bool:
-        if not submit or plan.intents or run.run_payload_json.get("broker_called"):
-            return False
-        if SimulationLifecycleScheduler._execution_plan_has_pre_trade_blocks(plan):
-            return False
-        return run.status in {
-            SimulationDailyRunStatus.CREATED,
-            SimulationDailyRunStatus.PRECHECKING,
-            SimulationDailyRunStatus.SIGNAL_GENERATING,
-            SimulationDailyRunStatus.TARGET_GENERATING,
-            SimulationDailyRunStatus.PLANNING_EXECUTION,
-            SimulationDailyRunStatus.FAILED_RETRYABLE,
-            SimulationDailyRunStatus.SUBMITTING,
-        }
+        return _scheduler_domain._impl__should_mark_existing_no_rebalance(
+            _sys.modules[__name__],
+            run=run,
+            plan=plan,
+            submit=submit,
+        )
 
     @staticmethod
     def _execution_plan_has_pre_trade_blocks(plan: ExecutionPlan) -> bool:
-        for decision in plan.trading_rule_decisions:
-            if decision.price_limit_rule.get("pre_trade_tradability") and not bool(
-                decision.price_limit_rule["pre_trade_tradability"].get("is_tradable", True)
-            ):
-                return True
-            if str(decision.reason_code).upper() in {
-                "SUSPENDED_BY_SUSPEND_D",
-                "NO_TRADABLE_REALTIME_QUOTE",
-                "REALTIME_QUOTE_MISSING",
-                "SUSPENDED_OR_NO_QUOTE_BLOCKED",
-            }:
-                return True
-        return False
+        return _scheduler_domain._impl__execution_plan_has_pre_trade_blocks(_sys.modules[__name__], plan)
 
     @staticmethod
     def _should_reconcile_existing_miniqmt_run(
@@ -16940,38 +16053,20 @@ class SimulationLifecycleScheduler:
         tail_result: dict[str, Any] | None,
         reconciliation: dict[str, Any] | None,
     ) -> str:
-        if tail_result is not None:
-            return "TAIL_HANDLED" if tail_result.get("success") else "TAIL_HANDLING_FAILED"
-        if reconciliation is not None:
-            run = reconciliation.get("run") if isinstance(reconciliation.get("run"), dict) else {}
-            submit_result_gate = (
-                reconciliation.get("submit_result_gate")
-                if isinstance(reconciliation.get("submit_result_gate"), dict)
-                else {}
-            )
-            run_status_gate = (
-                reconciliation.get("run_status_gate") if isinstance(reconciliation.get("run_status_gate"), dict) else {}
-            )
-            status = submit_result_gate.get("status") or run_status_gate.get("status") or run.get("status")
-            if status == "PENDING":
-                return "RECONCILIATION_PENDING_OPEN_ORDERS"
-            if execution_status not in {"SUBMITTED", "RECOVERED"}:
-                return "BROKER_SUBMIT_FAILED_RECONCILED" if status == "SUCCEEDED" else "BROKER_SUBMIT_FAILED"
-            return "RECONCILED" if status == "SUCCEEDED" else "RECONCILIATION_WARNING"
-        return execution_status
+        return _scheduler_domain._impl__result_status_after_post_submit(
+            _sys.modules[__name__],
+            execution_status,
+            tail_result=tail_result,
+            reconciliation=reconciliation,
+        )
 
     @staticmethod
     def _local_sim_terminal_capacity_residual_status(run: SimulationDailyRun, *, fallback: str) -> str:
-        if run.broker_backend != SimulationBrokerBackend.LOCAL_SIM:
-            return fallback
-        if run.status != SimulationDailyRunStatus.FAILED_TERMINAL:
-            return fallback
-        terminalization = run.run_payload_json.get("local_sim_capacity_residual_terminalization")
-        if isinstance(terminalization, dict):
-            if int(terminalization.get("schedule_residual_count") or 0) > 0:
-                return "LOCALSIM_EXECUTION_RESIDUAL_TERMINAL"
-            return "LOCALSIM_CAPACITY_RESIDUAL_TERMINAL"
-        return fallback
+        return _scheduler_domain._impl__local_sim_terminal_capacity_residual_status(
+            _sys.modules[__name__],
+            run,
+            fallback=fallback,
+        )
 
     @staticmethod
     def _compute_schedule_windows(*, trade_date: date, as_of_time: datetime | None) -> tuple[dict[str, Any], ...]:
