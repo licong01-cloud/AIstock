@@ -28,6 +28,7 @@ from backend.services.canonical_equity_pit import (
     CanonicalPitAuthorityResolver, PitConsumerBinding, require_dataset_runtime_pit_policy,
 )
 from .canonical import canonical_json_bytes, ensure_sha256
+from .direct_margin import require_publishable
 from .errors import CanonicalizationError
 from .monthly_error_diagnostics import monthly_error_diagnostics, monthly_error_message
 
@@ -1305,6 +1306,7 @@ class MonthlyReleaseService:
             raise MonthlyReleaseConflict("adopted manifest file hash differs")
         profile = _read_json(profile_path, label="adopted profile candidate")
         manifest = _read_json(manifest_path, label="adopted dataset manifest")
+        require_publishable(candidate, MonthlyReleaseConflict, manifest=manifest)
         components = profile.get("components")
         controller_paths = profile.get("controller_paths")
         node_bindings = profile.get("node_bindings")
@@ -2430,6 +2432,8 @@ class MonthlyReleaseService:
             request_digest = str(request["semantic_digest"])
             for stage in STAGES:
                 plan = self.store.read_plan(operation_id)
+                if stage == "DEPLOY":
+                    require_publishable(Path(plan["candidate_root"]), MonthlyReleaseConflict)
                 plan_digest = _digest(plan)
                 identity_reader = getattr(self.pipeline, "stage_identity", None)
                 current_producer_digest = (
@@ -2767,12 +2771,12 @@ class MonthlyReleaseService:
             guard_minute_activation(self, operation_id)
             state = self.store.read_state(operation_id)
             if state.get("status") not in {
-                ReleaseState.READY_TO_ACTIVATE.value,
-                ReleaseState.ACTIVATED.value,
+                ReleaseState.READY_TO_ACTIVATE.value, ReleaseState.ACTIVATED.value,
                 ReleaseState.ACTIVATED_VERIFY_FAILED.value,
             }:
                 raise MonthlyReleaseNotReady("operation is not ready for activation")
             plan = self.store.read_plan(operation_id)
+            require_publishable(Path(plan["candidate_root"]), MonthlyReleaseConflict)
             ready = _read_json(root / "receipts" / "ready.json", label="ready receipt")
             ready_canonical = str(ready.get("canonical_sha256") or "")
             ready_without_digest = dict(ready)
@@ -2785,13 +2789,9 @@ class MonthlyReleaseService:
             ):
                 raise MonthlyReleaseConflict("ready receipt identity is invalid")
             profile_candidate = Path(str(plan["profile_candidate"]))
-            candidate_profile_ref = _content_ref(
-                profile_candidate, ref_id=profile_candidate.name
-            )
+            candidate_profile_ref = _content_ref(profile_candidate, ref_id=profile_candidate.name)
             if candidate_profile_ref != ready.get("candidate_profile_ref"):
-                raise MonthlyReleaseConflict(
-                    "profile candidate changed after the READY closure"
-                )
+                raise MonthlyReleaseConflict("profile candidate changed after the READY closure")
             authorization = authorization_store.require(
                 authorization_ref,
                 operation_id=operation_id,

@@ -1241,3 +1241,251 @@ def test_minute_contract_smoke_requires_field_presence_and_one_complete_stock_da
     duplicate = pd.concat([minute.iloc[:1], minute])
     failures, _ = minute_contract_failures(duplicate)
     assert "minute provider contains duplicate datetime/instrument keys" in failures
+
+
+
+def _december_source(monkeypatch, *, missing=None, bad_margin=False, arrived=False, invalid=None, partial=None):
+    from backend.services.dataset_release import monthly_frozen_source_audit as frozen
+    from backend.services.dataset_release import source_authority as source
+    from backend.services.tushare_dataset_specs import MARGIN_DETAIL
+
+    days = [date(2018, 8, 1), *(date(2026, 12, day) for day in (29, 30, 31))]
+    count = MARGIN_DETAIL.min_expected_rows
+
+    class Session:
+        def __init__(self, policy):
+            self.policy = policy
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def stream(self, query_id, params, *, fetch_rows):
+            if query_id == "trading_dates":
+                for trading_day in days:
+                    if trading_day >= params["start"]:
+                        yield {"trade_date": trading_day}
+                return
+            if query_id == "refresh_audit":
+                for dataset in params["datasets"]:
+                    for trading_day in days:
+                        if trading_day < params["start"] or (dataset, trading_day) == missing:
+                            continue
+                        if dataset == "margin_detail" and trading_day == days[-1] and not arrived:
+                            continue
+                        yield {
+                            "dataset": dataset, "trade_date": trading_day, "data_source": "physical_audit_seed",
+                            "status": "success",
+                            "quality_status": "invalid" if invalid == (dataset, trading_day) else "ok",
+                            "expected_rows": count,
+                            "row_count": count - 1 if (dataset, trading_day) == partial else count,
+                            "written_rows": count, "refreshed_at": "2026-12-31T18:00:00+08:00",
+                        }
+                return
+            if query_id in {"trading_calendar", "index_daily", "pit_spans"}:
+                return
+            assert query_id == "margin_detail"
+            day = params["start"]
+            if day == days[-1] and not arrived:
+                return
+            for i in range(count):
+                row = dict.fromkeys(frozen._MARGIN_DETAIL_VALUES, 1)
+                row.update(ts_code=f"{i:06}.SZ", trade_date=day.isoformat())
+                if bad_margin and day == days[-2] and i == 0:
+                    row["rzye"] = None
+                yield {"row_payload": row}
+
+    monkeypatch.setattr(source, "PostgresSourceSnapshotSession", Session)
+    return days
+
+
+def _december_layout(tmp_path, deferred=date(2026, 12, 30)):
+    return DirectMonthlyLayout.create(
+        candidate_parent=tmp_path, candidate_root=tmp_path / "20261231-qe_hmm_full_v2-direct-20270101-candidate",
+        cutoff=date(2026, 12, 31), baseline_root=None, deferred_margin_cutoff=deferred,
+    )
+
+
+def _write_december_outputs(layout, days, *, missing=None):
+    layout.factor_root.mkdir(parents=True)
+    for name in ("daily_pv", "daily_basic", "moneyflow", "bak_basic", "cyq_perf", "sector_data", "margin_detail"):
+        selected = days[:-1] if name in {"margin_detail", missing} else days
+        index = pd.MultiIndex.from_product([pd.to_datetime(selected), ["SH600000"]], names=["datetime", "instrument"])
+        pd.DataFrame({"value": 1.0}, index=index).to_hdf(layout.factor_root / f"{name}.h5", key="data", format="table")
+    minute = layout.components_root / "minute_bin_candidate/calendars/1min.txt"
+    minute.parent.mkdir(parents=True)
+    minute.write_text("".join(f"{day} 09:31:00\n" for day in days), encoding="utf-8")
+
+
+def test_deferred_margin_candidate_only_local_validate(tmp_path, monkeypatch):
+    from backend.services.dataset_release import direct_margin
+
+    days = _december_source(monkeypatch)
+    monkeypatch.setattr(cli, "DIRECT_CANDIDATE_PARENT", tmp_path)
+    monkeypatch.setattr(cli, "resolve_previous_month_trading_cutoff", lambda _: days[-1])
+    monkeypatch.setattr(
+        "backend.services.trading_calendar_status.TradingCalendarStatusService.latest_trading_day_on_or_before",
+        lambda _, day: days[-2],
+    )
+    calls = []
+
+    def handler(component):
+        def run(layout):
+            calls.append(component)
+            if component == "factor_h5_static":
+                _write_december_outputs(layout, days)
+            return {"status": "PASS", "component": component}
+        return run
+
+    monkeypatch.setattr(cli, "production_handlers", lambda **kw: {c: handler(c) for c in DIRECT_COMPONENTS})
+    monkeypatch.setattr(cli, "validate_direct_candidate_with_smoke",
+                        lambda layout, **kw: {"status": "PASS", **direct_margin.validate_publications(layout, days)})
+    args = cli._parser().parse_args(["--profile", "qe_hmm_full_v2", "monthly", "--candidate-only",
+                                     "--deferred-margin-cutoff", "2026-12-30"])
+    from datetime import datetime, timezone
+    result = cli._direct_monthly(args, observed_at=datetime(2027, 1, 1, tzinfo=timezone.utc))
+    assert calls == list(DIRECT_COMPONENTS)
+    assert result["status"] == "LOCAL_VALIDATED"
+    assert cli._direct_status()["status"] == "LOCAL_VALIDATED"
+    assert result["validation"]["margin_detail_through"] == "2026-12-30"
+    assert result["production_writes"] == result["production_pointer_changes"] == 0
+    root = tmp_path / result["candidate_root"]
+    manifest = json.loads((root / "qe_dataset_manifest.json").read_text(encoding="utf-8"))
+    state = json.loads((root / "direct_monthly_state.json").read_text(encoding="utf-8"))
+    assert manifest["deferred_source_dates"] == [{"dataset": "margin_detail", "trade_date": "2026-12-31",
+                                                  "reason_code": "USER_DEFERRED_COLLECTION"}]
+    assert manifest["stop_after"] == "LOCAL_VALIDATE"
+    assert manifest["deployable"] is manifest["activatable"] is False
+    for record in (state, state["validation"], manifest, result["validation"]):
+        assert record["deferred_margin_cutoff"] == "2026-12-30"
+    with pytest.raises(DirectMonthlyError):
+        cli._direct_monthly(args, observed_at=datetime(2027, 1, 1, tzinfo=timezone.utc))
+
+
+@pytest.mark.parametrize("dataset", ["margin_detail", "daily_basic", "kline_minute_raw", "cyq_perf", "bak_basic"])
+def test_deferred_margin_missing_required_publication(tmp_path, monkeypatch, dataset):
+    from backend.services.dataset_release.direct_margin import audit_source
+    from backend.services.dataset_release.source_authority import SourceAuditIncomplete
+
+    missing = date(2026, 12, 30 if dataset == "margin_detail" else 31)
+    days = _december_source(monkeypatch, missing=(dataset, missing))
+    with pytest.raises(SourceAuditIncomplete):
+        audit_source(_december_layout(tmp_path), days)
+
+
+def test_strict_monthly_requires_margin_target(tmp_path, monkeypatch):
+    from backend.services.dataset_release.direct_margin import audit_source
+    from backend.services.dataset_release.source_authority import SourceAuditIncomplete
+
+    days = _december_source(monkeypatch)
+    with pytest.raises(SourceAuditIncomplete):
+        audit_source(_december_layout(tmp_path, None), days)
+
+
+@pytest.mark.parametrize("option", ["bad_margin", "arrived"])
+def test_deferred_margin_invalid_or_arrived(tmp_path, monkeypatch, option):
+    from backend.services.dataset_release.direct_margin import audit_source
+
+    days = _december_source(monkeypatch, **{option: True})
+    with pytest.raises(ValueError, match="margin_detail"):
+        audit_source(_december_layout(tmp_path), days)
+
+
+@pytest.mark.parametrize("day", ["2026-12-31", "2027-01-01", "20261230", "2026-12-32", "2026-12-27", "2026-12-29"])
+def test_deferred_margin_requires_previous_session(tmp_path, day):
+    from backend.services.dataset_release.direct_margin import audit_source, parse_margin_cutoff
+
+    with pytest.raises(ValueError):
+        effective = parse_margin_cutoff(day, date(2026, 12, 31))
+        audit_source(_december_layout(tmp_path, effective), [date(2026, 12, 30), date(2026, 12, 31)])
+
+
+def test_deferred_margin_other_artifact_short(tmp_path, monkeypatch):
+    from backend.services.dataset_release.direct_margin import validate_publications
+
+    days = _december_source(monkeypatch)
+    layout = _december_layout(tmp_path)
+    _write_december_outputs(layout, days, missing="daily_basic")
+    with pytest.raises(ValueError, match="daily_basic"):
+        validate_publications(layout, days)
+
+
+@pytest.mark.parametrize("args", [
+    ["monthly", "--candidate-only"], ["--profile", "qe_hmm_full_v2", "monthly"],
+    ["--profile", "qe_hmm_full_v2", "monthly", "--candidate-only", "--scope", "sample"],
+])
+def test_deferred_margin_cli_refuses_unsafe_routes(args):
+    assert cli.main([*args, "--deferred-margin-cutoff", "2026-12-30"]) == 2
+
+
+def test_deferred_margin_deploy_and_activation_refused(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from contextlib import nullcontext
+    from backend.services.dataset_release import monthly_immutable_deploy as deploy, monthly_unified as unified
+    from backend.services.dataset_release.direct_margin import margin_binding
+
+    layout = _december_layout(tmp_path)
+    root = layout.candidate_root
+    root.mkdir()
+    (root / "qe_dataset_manifest.json").write_text(json.dumps(margin_binding(layout)), encoding="utf-8")
+    plan = {"candidate_root": str(root)}
+    with pytest.raises(deploy.MonthlyImmutableDeployError, match="LOCAL_VALIDATE"):
+        deploy._inventory(SimpleNamespace(plan=plan), dataset_manifest_sha256="a" * 64)
+    store = SimpleNamespace(operation_root=lambda _: tmp_path, locks=tmp_path,
+                            read_state=lambda _: {"status": unified.ReleaseState.READY_TO_ACTIVATE.value},
+                            read_plan=lambda _: plan)
+    monkeypatch.setattr(unified, "_exclusive_lock", lambda _: nullcontext())
+    monkeypatch.setattr("backend.services.dataset_release.monthly_minute_adoption.guard_minute_activation",
+                        lambda *_: None)
+    with pytest.raises(unified.MonthlyReleaseConflict, match="LOCAL_VALIDATE"):
+        unified.MonthlyReleaseService.activate(SimpleNamespace(store=store), "test", authorization_store=None,
+                                               authorization_ref="unused", principal="fixture", verify_after=None)
+
+
+def test_deferred_margin_invalid_refresh_and_prior_gap(tmp_path, monkeypatch):
+    from backend.services.dataset_release.direct_margin import audit_source
+    from backend.services.dataset_release.source_authority import SourceAuditIncomplete
+
+    for issue in (
+        {"missing": ("margin_detail", date(2018, 8, 1))},
+        {"invalid": ("margin_detail", date(2026, 12, 30))},
+        {"invalid": ("daily_basic", date(2026, 12, 31))},
+    ):
+        days = _december_source(monkeypatch, **issue)
+        with pytest.raises(SourceAuditIncomplete):
+            audit_source(_december_layout(tmp_path), days)
+
+
+def test_deferred_margin_strict_complete_source_is_publishable(tmp_path, monkeypatch):
+    from backend.services.dataset_release.direct_margin import audit_source, margin_binding, require_publishable
+
+    days = _december_source(monkeypatch, arrived=True)
+    layout = _december_layout(tmp_path, None)
+    assert audit_source(layout, days)["margin_detail_through"] == "2026-12-31"
+    assert margin_binding(layout) == {}
+    layout.candidate_root.mkdir()
+    layout.state_path.write_text(json.dumps(initial_state(layout)), encoding="utf-8")
+    require_publishable(layout.candidate_root, ValueError)
+
+
+def test_deferred_margin_state_blocks_replaced_manifest(tmp_path):
+    from backend.services.dataset_release.direct_margin import require_publishable
+
+    layout = _december_layout(tmp_path)
+    layout.candidate_root.mkdir()
+    layout.state_path.write_text(json.dumps(initial_state(layout)), encoding="utf-8")
+    (layout.candidate_root / "qe_dataset_manifest.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="LOCAL_VALIDATE"):
+        require_publishable(layout.candidate_root, ValueError)
+    with pytest.raises(DirectMonthlyError):
+        read_state(_december_layout(tmp_path, None))
+
+
+def test_deferred_margin_partial_non_margin_fails(tmp_path, monkeypatch):
+    from backend.services.dataset_release.direct_margin import audit_source
+
+    days = _december_source(monkeypatch, partial=("daily_basic", date(2026, 12, 31)))
+    with pytest.raises(ValueError, match="daily_basic"):
+        audit_source(_december_layout(tmp_path), days)

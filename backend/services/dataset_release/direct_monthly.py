@@ -25,6 +25,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .canonical import digest_named_fields
 from .errors import DatasetReleaseError
+from .direct_margin import _calendar_reaches_cutoff, _meta_reaches_cutoff, margin_binding, validate_publications
 from .shared_sector_context import build_release_sw_l2_code_map_payload
 from .source_fact_history import filter_source_fact_history
 
@@ -103,6 +104,7 @@ class DirectMonthlyLayout:
     candidate_parent: Path
     cutoff: date
     baseline_root: Path | None
+    deferred_margin_cutoff: date | None = None
 
     @classmethod
     def create(
@@ -112,6 +114,7 @@ class DirectMonthlyLayout:
         candidate_parent: Path,
         baseline_root: Path | None,
         cutoff: date,
+        deferred_margin_cutoff: date | None = None,
     ) -> "DirectMonthlyLayout":
         parent = candidate_parent.expanduser().resolve(strict=True)
         candidate = candidate_root.expanduser().resolve(strict=False)
@@ -129,6 +132,7 @@ class DirectMonthlyLayout:
             candidate_parent=parent,
             cutoff=cutoff,
             baseline_root=baseline,
+            deferred_margin_cutoff=deferred_margin_cutoff,
         )
 
     @property
@@ -219,6 +223,7 @@ def initial_state(layout: DirectMonthlyLayout) -> dict[str, Any]:
         "profile": "qe_hmm_full_v2",
         "cutoff": layout.cutoff.isoformat(),
         "candidate_root": str(layout.candidate_root),
+        **margin_binding(layout),
         "baseline_root": str(layout.baseline_root) if layout.baseline_root is not None else None,
         "components": {
             item.component: {
@@ -358,9 +363,15 @@ class DirectMonthlyRunner:
         *,
         adopt_known_direct_work: bool = False,
     ) -> Mapping[str, Any]:
+        binding = margin_binding(layout)
         state = read_state(layout)
+        if binding:
+            if state is not None or layout.candidate_root.exists() or adopt_known_direct_work or layout.baseline_root:
+                raise DirectMonthlyError("deferred build requires a fresh isolated candidate")
+            layout.candidate_root.mkdir(exist_ok=False)
+            _write_json_new(layout.candidate_root / "qe_dataset_manifest.json", binding)
         if state is None:
-            if layout.candidate_root.exists() and any(layout.candidate_root.iterdir()):
+            if not binding and layout.candidate_root.exists() and any(layout.candidate_root.iterdir()):
                 if not adopt_known_direct_work:
                     raise DirectMonthlyError("non-empty direct candidate lacks its state document")
                 _validate_adoptable_direct_work(layout)
@@ -418,12 +429,12 @@ class DirectMonthlyRunner:
             state["status"] = "FAILED"
             write_state(layout, state)
             raise
-        if validation.get("status") != "PASS":
+        if validation.get("status") != "PASS" or (binding and not validation.get("source_partition_digests")):
             state["status"] = "FAILED"
             write_state(layout, state)
             raise DirectMonthlyError("direct candidate validation receipt is invalid")
-        state["validation"] = validation
-        state["status"] = DIRECT_TERMINAL_STATUS
+        state["validation"] = {**validation, **binding}
+        state["status"] = "LOCAL_VALIDATED" if binding else DIRECT_TERMINAL_STATUS
         write_state(layout, state)
         persisted = read_state(layout)
         if persisted is None:  # pragma: no cover - atomic writer contract
@@ -435,8 +446,11 @@ def _validate_state(layout: DirectMonthlyLayout, value: Any) -> None:
     if not isinstance(value, Mapping):
         raise DirectMonthlyError("direct monthly state must be an object")
     components = value.get("components")
+    binding = margin_binding(layout)
     if (
         value.get("schema_version") != DIRECT_MONTHLY_STATE_SCHEMA
+        or (not binding and value.get("deferred_margin_cutoff") is not None)
+        or any(value.get(key) != expected for key, expected in binding.items())
         or value.get("profile") != "qe_hmm_full_v2"
         or value.get("cutoff") != layout.cutoff.isoformat()
         or value.get("candidate_root") != str(layout.candidate_root)
@@ -471,6 +485,7 @@ def compact_status(value: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "schema_version": DIRECT_MONTHLY_SCHEMA,
         "status": value["status"],
+        **({"validation": value.get("validation")} if value.get("deferred_margin_cutoff") else {}),
         "profile": value["profile"],
         "cutoff": value["cutoff"],
         "candidate_root": value["candidate_root"],
@@ -590,7 +605,8 @@ def hardlink_baseline_components(layout: DirectMonthlyLayout) -> Mapping[str, An
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise DirectMonthlyError("baseline direct monthly state is unreadable") from exc
     if (
-        baseline_state.get("status") != DIRECT_TERMINAL_STATUS
+        baseline_state.get("deferred_margin_cutoff") is not None
+        or baseline_state.get("status") != DIRECT_TERMINAL_STATUS
         or baseline_state.get("cutoff") != layout.cutoff.isoformat()
     ):
         raise DirectMonthlyError("baseline candidate is not ready at the requested cutoff")
@@ -1429,7 +1445,8 @@ def build_factor_h5_static_component(layout: DirectMonthlyLayout) -> Mapping[str
             )
             bak_basic = qe_data.load_bak_basic(codes, lookback_start, chunk_end)
             cyq_perf = qe_data.load_cyq_perf(codes, lookback_start, chunk_end)
-            margin = qe_data.load_margin_detail(codes, lookback_start, chunk_end)
+            margin_end = min(chunk_end, layout.deferred_margin_cutoff or chunk_end)
+            margin = qe_data.load_margin_detail(codes, lookback_start, margin_end)
             sector_chunk = _build_sector_frame_from_classification(
                 daily,
                 moneyflow,
@@ -1560,6 +1577,7 @@ def build_factor_h5_static_component(layout: DirectMonthlyLayout) -> Mapping[str
             "end": layout.cutoff.isoformat(),
             "universe_key": DIRECT_UNIVERSE_KEY,
             "instruments": len(codes),
+            **margin_binding(layout),
             "rows_by_file": rows_by_file,
             "static_rows": static_rows,
             "static_columns": len(STATIC_ORDERED_COLUMNS),
@@ -2252,16 +2270,6 @@ def _validate_adoptable_direct_work(layout: DirectMonthlyLayout) -> None:
             raise DirectMonthlyError("existing direct work contains an unknown component")
 
 
-def _meta_reaches_cutoff(path: Path, cutoff: date) -> bool:
-    if not path.is_file():
-        return False
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    return value.get("end") == cutoff.isoformat()
-
-
 def _component_output_complete(layout: DirectMonthlyLayout, component: str) -> bool:
     """Invalidate only a component whose output contract actually changed.
 
@@ -2331,16 +2339,6 @@ def _component_output_complete(layout: DirectMonthlyLayout, component: str) -> b
     )
 
 
-def _calendar_reaches_cutoff(path: Path, cutoff: date) -> bool:
-    if not path.is_file():
-        return False
-    try:
-        lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    except (OSError, UnicodeDecodeError):
-        return False
-    return bool(lines) and lines[-1][:10] == cutoff.isoformat()
-
-
 def validate_direct_candidate(layout: DirectMonthlyLayout) -> Mapping[str, Any]:
     factor = layout.factor_root
     index = layout.components_root / "index_context"
@@ -2388,6 +2386,7 @@ def validate_direct_candidate(layout: DirectMonthlyLayout) -> Mapping[str, Any]:
     return {
         "status": "PASS",
         "cutoff": layout.cutoff.isoformat(),
+        **validate_publications(layout, _direct_daily_calendar(layout)),
         "checks": checks,
         "sw_l1_index": sw_l1_summary,
         "full_history_content_hash": False,

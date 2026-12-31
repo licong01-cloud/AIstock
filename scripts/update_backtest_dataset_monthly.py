@@ -57,6 +57,7 @@ from backend.services.dataset_release.profile import (  # noqa: E402
     CANONICAL_INITIAL_MIGRATION_PLAN_ID,
     load_dataset_profile,
 )
+from backend.services.dataset_release.direct_margin import parse_margin_cutoff  # noqa: E402
 from backend.services.dataset_release.direct_monthly import (  # noqa: E402
     DIRECT_CANDIDATE_PARENT,
     DirectMonthlyLayout,
@@ -96,6 +97,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     monthly.add_argument("--scope", choices=("sample", "full"), default="full")
     monthly.add_argument("--idempotency-key")
+    monthly.add_argument(
+        "--deferred-margin-cutoff", metavar="YYYY-MM-DD",
+        help="Previous trading day for margin_detail only. Full v2 candidate stops at LOCAL_VALIDATE.",
+    )
 
     initial = subparsers.add_parser(
         "initial-migration",
@@ -248,17 +253,27 @@ def _direct_monthly(
     if args.scope != "full":
         raise ValueError("direct qe_hmm_full_v2 monthly supports the full candidate only")
     cutoff = resolve_previous_month_trading_cutoff(observed_at)
+    deferred = parse_margin_cutoff(args.deferred_margin_cutoff, cutoff)
+    if deferred:
+        from backend.services.trading_calendar_status import TradingCalendarStatusService
+
+        prior = TradingCalendarStatusService().latest_trading_day_on_or_before(cutoff - date.resolution)
+        if prior != deferred:
+            raise ValueError("--deferred-margin-cutoff must equal the last official session before target")
     candidate_parent = DIRECT_CANDIDATE_PARENT.resolve(strict=True)
-    existing_root = discover_latest_existing_direct_candidate(
-        candidate_parent,
-        cutoff=cutoff,
-    )
+    existing_root = None
+    if deferred is None:
+        existing_root = discover_latest_existing_direct_candidate(candidate_parent, cutoff=cutoff)
     candidate_root = existing_root or default_candidate_path(
         candidate_parent,
         cutoff=cutoff,
         observed_on=observed_at.date(),
     )
-    baseline_root = discover_latest_validated_baseline(candidate_parent, cutoff=cutoff)
+    if deferred:
+        candidate_root = candidate_root.with_name(
+            candidate_root.name.removesuffix("-candidate") + f"-deferred-{deferred:%Y%m%d}-candidate"
+        )
+    baseline_root = None if deferred else discover_latest_validated_baseline(candidate_parent, cutoff=cutoff)
     baseline_reuse: Mapping[str, Any] | None = None
     if existing_root is not None:
         raw_state = json.loads((existing_root / "direct_monthly_state.json").read_text(encoding="utf-8"))
@@ -282,8 +297,9 @@ def _direct_monthly(
         candidate_root=candidate_root,
         baseline_root=baseline_root,
         cutoff=cutoff,
+        deferred_margin_cutoff=deferred,
     )
-    if baseline_root == existing_root and candidate_root != existing_root:
+    if existing_root is not None and baseline_root == existing_root and candidate_root != existing_root:
         baseline_reuse = hardlink_baseline_components(layout)
     state = DirectMonthlyRunner(
         production_handlers(project_root=REPOSITORY_ROOT),
@@ -293,7 +309,7 @@ def _direct_monthly(
         ),
     ).run(
         layout,
-        adopt_known_direct_work=True,
+        adopt_known_direct_work=deferred is None,
     )
     result = {
         "ok": True,
@@ -352,6 +368,7 @@ def _direct_status() -> Mapping[str, Any]:
                     Path(str(raw["baseline_root"])) if raw.get("baseline_root") is not None else None
                 ),
                 cutoff=cutoff,
+                deferred_margin_cutoff=parse_margin_cutoff(raw.get("deferred_margin_cutoff"), cutoff),
             )
             state = read_state(layout)
         except (
@@ -656,6 +673,10 @@ def main(
 ) -> int:
     args = _parser().parse_args(argv)
     try:
+        if getattr(args, "deferred_margin_cutoff", None) is not None and (
+            args.profile != "qe_hmm_full_v2" or not args.candidate_only or args.scope != "full"
+        ):
+            raise ValueError("--deferred-margin-cutoff requires full v2 monthly --candidate-only")
         observed = observed_at or datetime.now(UTC)
         if args.profile == "qe_hmm_full_v2" and args.action == "monthly":
             result = _direct_monthly(args, observed_at=observed)

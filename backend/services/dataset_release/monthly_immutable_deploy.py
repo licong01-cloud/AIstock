@@ -21,6 +21,7 @@ import tempfile
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from .canonical import canonical_json_bytes, ensure_sha256
+from .direct_margin import require_publishable
 from .monthly_file_identity import file_sha256
 from .monthly_subprocess import headless_process_options
 from .errors import CanonicalizationError
@@ -143,6 +144,7 @@ def _inventory(
 ) -> tuple[Path, tuple[ReleaseFile, ...]]:
     root = _plain_candidate_root(context)
     manifest_path = root / "qe_dataset_manifest.json"
+    require_publishable(root, MonthlyImmutableDeployError)
     manifest = _read_canonical(manifest_path, label="dataset manifest")
     if _manifest_identity(manifest) != dataset_manifest_sha256:
         raise MonthlyImmutableDeployError("dataset manifest identity differs")
