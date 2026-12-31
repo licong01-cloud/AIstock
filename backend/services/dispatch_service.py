@@ -1071,6 +1071,11 @@ class DispatchService:
 
         return await preview_empty_retry(self, source_id, target_node)
 
+    async def submit_host_continuation(self, source_id, **request):
+        from .quantevolver.factor_host_continuation import submit_controlled
+
+        return await submit_controlled(self, source_id, request)
+
     async def plan_task(self, data: Dict[str, Any], *, _for_submission=False) -> Dict[str, Any]:
         from .quantevolver.factor_identity import OPTIONAL_IDENTITY, canonical_monthly_payload, monthly_identity
         from .quantevolver.node_execution import preflight_task_candidates
@@ -1371,6 +1376,8 @@ class DispatchService:
         payload = dict(payload, compute_isolation=CONTRACT)
         if payload.get("monthly_binding"):
             payload = canonical_monthly_payload(payload)
+        if "host_continuation" in payload:
+            raise ValueError("dedicated_continuation_required")
         payload.pop("zero_base", None)
         payload.pop("resume_attempt_id", None)
 
@@ -1463,56 +1470,30 @@ class DispatchService:
             cache_plan(payload)
         if payload.get("monthly_binding") and payload["monthly_binding"]["dataset_binding"] != frozen_dataset_binding:
             raise ValueError("monthly input differs from dispatch envelope")
-        config = {
-            **({"monthly_tools": data["_monthly_tools"]} if data.get("_monthly_tools") else {}),
-            "task_type": task_type,
-            "payload": payload,
-        }
+        config = dict(task_type=task_type, payload=payload)
+        if data.get("_monthly_tools"):
+            config["monthly_tools"] = data["_monthly_tools"]
         if frozen_dataset_binding is not None:
             config["dataset_binding"] = frozen_dataset_binding
-        if frozen_dataset_binding is not None:
             dataset_env = frozen_dataset_environment(frozen_dataset_binding)
             _require_active_dispatch_payload(payload, dataset_env)
             _merge_dataset_environment(env_overrides, dataset_env)
-        task = self._insert_task(
-            {
-                "task_name": data["task_name"],
-                "task_type": task_type,
-                "node_id": node["node_id"],
-                "config": config,
-                "retry_source": original,
-                "verified_ancestors": verified_ancestors,
-                "_insert_metrics_job": data.get("_insert_metrics_job"),
-                "env_overrides": env_overrides,
-                "total_loops": 1,
-                "time_limit": data.get("all_duration"),
-            }
-        )
+        task = self._insert_task(dict(
+            task_name=data["task_name"], task_type=task_type, node_id=node["node_id"], config=config,
+            retry_source=original, verified_ancestors=verified_ancestors,
+            _insert_metrics_job=data.get("_insert_metrics_job"), env_overrides=env_overrides,
+            total_loops=1, time_limit=data.get("all_duration"),
+        ))
+        return await self._launch_custom(task, data, node, config, env_overrides)
+
+    async def _launch_custom(self, task, data, node, config, env_overrides):
+        task_type, payload = config["task_type"], config["payload"]
         task_id = task["task_id"]
         self._add_event(task_id, "created", {"config": config})
 
-        scheduler_task_type = task_type
-        scheduler_payload_payload = payload
-        if task_type == "official_factor_full_compute":
-            # Older WSL scheduler workers only know the official_evaluation
-            # custom handler. Keep AIstock's local task typed as the new
-            # full-compute task, but route the remote worker through the
-            # compatibility runner and preserve the authoritative handler in
-            # the payload.
-            scheduler_task_type = "official_evaluation"
-            scheduler_payload_payload = dict(payload)
-            scheduler_payload_payload.setdefault("task_type", task_type)
-            scheduler_payload_payload["handler_task_type"] = task_type
+        from .quantevolver.factor_host_continuation import custom_scheduler_request
 
-        scheduler_payload = {
-            "name": data["task_name"],
-            "task_type": scheduler_task_type,
-            "payload": scheduler_payload_payload,
-            "loop_n": 1,
-            "all_duration": data.get("all_duration") or "24:00:00",
-            "env_overrides": env_overrides,
-        }
-
+        scheduler_payload = custom_scheduler_request(data, task_type, payload, env_overrides)
         try:
             client = ComputeNodeClient(node["api_base_url"])
             resp = await client.create_task(scheduler_payload)
@@ -1537,6 +1518,9 @@ class DispatchService:
             task["remote_task_id"] = remote_task_id
             self._start_collector(task_id, client, remote_task_id)
         except Exception as e:
+            if config.get("continuation_grant"):
+                self._add_event(task_id, "submission_unknown", {"outcome": "unconfirmed"})
+                return task
             logger.error("提交自定义任务到节点失败: %s", e)
             self._update_task_fields(task_id, status="failed", error_message=str(e))
             self._add_event(task_id, "submit_failed", {"error": str(e)})

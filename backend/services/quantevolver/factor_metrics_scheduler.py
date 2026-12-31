@@ -397,6 +397,35 @@ class FactorMetricsScheduler:
             raise ValueError(f"official factor cache window date must be YYYY-MM-DD: {raw}") from exc
         return raw
 
+    def continuation_job(self, payload):
+        from .factor_compute_preflight import metric_publication_expectation
+
+        expected = metric_publication_expectation(payload)
+
+        def insert(cur, dispatch_id):
+            summary = dict(expected, dispatch_task_id=str(dispatch_id), status_source="dispatch",
+                           counters=self._build_counters("queued", 0), progress=0,
+                           continuation_grant=payload["host_continuation"]["grant"],
+                           node_id=payload["host_runtime_binding"]["node_id"],
+                           resumed_from_task_id=payload["resumed_from_task_id"])
+            cur.execute(
+                """INSERT INTO market.ingestion_jobs (job_id, job_type, status, created_at, summary)
+                   VALUES (%s, 'init', 'queued', NOW(), %s)""",
+                (payload["task_id"], json.dumps(summary)),
+            )
+
+        return insert
+
+    def monitor_continuation(self, task, payload):
+        from .factor_compute_preflight import metric_publication_expectation
+
+        key = "factor_metrics-manual:" + payload["task_id"]
+        tracker = self._tracker
+        future = self._executor.submit(self._monitor_dispatch_task, payload["task_id"], None, str(task["task_id"]),
+                                       False, None, metric_publication_expectation(payload))
+        tracker.add(key, future)
+        future.add_done_callback(lambda _: tracker.remove(key))
+
     def _monitor_dispatch_task(
         self,
         job_id: str,
@@ -460,6 +489,10 @@ class FactorMetricsScheduler:
                         config = json.loads(config)
                     submitted = config.get("payload") or {}
                     parked = local_status == "failed" and latest_result.get("parked") is True
+                    if expected_publication.get("required_version") and (
+                            parked or task.get("node_id") != REMOTE or not latest_result.get("published_generation")
+                            or latest_result.get("recovery") or not submitted.get("host_continuation")):
+                        raise ValueError("continuation_result_unpublishable")
                     if (task.get("node_id") == REMOTE and (latest_result.get("published_generation") or parked)
                             and submitted.get("logical_roster")
                             and latest_result.get("recovery") != "publication_readback_only"):

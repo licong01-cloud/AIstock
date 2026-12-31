@@ -154,8 +154,15 @@ def remote_transport(task, request, observed, obs, cache, reference, checksum):
             return
         obs["readback_verified"] = obs["consumer_ready"] = True
         return
+    continuation = request.get("host_continuation")
+    if continuation:
+        from .factor_identity import verify_continuation
+
+        verify_continuation(request)
+        if task != "official_factor_full_compute" or not request.get("_for_submission"):
+            raise ValueError("invalid_continuation_transport")
     if (task == "correlation_compute" or request.get("source_cache") or request.get("cache_generation")
-            or request.get("resumed_from_task_id")):
+            or (request.get("resumed_from_task_id") and not continuation)):
         obs["cache_error"] = "remote_replica_required"
         return
     if task == "official_factor_full_compute" and request.get("monthly_binding"):
