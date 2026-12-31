@@ -29,6 +29,11 @@ from backend.services.selection_center.models import SelectionCandidate, Selecti
 from backend.services.trading_core.errors import DataUnavailableError, UnsupportedFeatureError
 
 
+class InMemorySymbolNames:
+    def resolve(self, symbols) -> dict[str, str]:
+        return {}
+
+
 class FakeTradingCalendar:
     def __init__(self, trading_days: list[date]) -> None:
         self.trading_days = trading_days
@@ -53,9 +58,13 @@ def _calendar_days(start_date: date, end_date: date) -> list[date]:
     return days
 
 
+def _offline_service(**kwargs) -> AdvisoryProgramService:
+    return AdvisoryProgramService(symbol_name_resolver=InMemorySymbolNames(), **kwargs)
+
+
 def _service() -> tuple[AdvisoryProgramService, InMemoryAdvisoryProgramRepository]:
     repo = InMemoryAdvisoryProgramRepository()
-    return AdvisoryProgramService(repository=repo, selection_service=None, calendar_provider=FakeTradingCalendar([])), repo
+    return _offline_service(repository=repo, selection_service=None, calendar_provider=FakeTradingCalendar([])), repo
 
 
 def test_canonical_review_policy_normalizes_empty_and_partial_inputs() -> None:
@@ -211,7 +220,7 @@ def test_historical_manual_multi_package_remains_readable_but_all_continuation_p
 
 def test_advisory_list_items_show_stock_name_and_effective_date_uses_candidate_data_day_next_trading_day() -> None:
     trading_days = [date(2026, 6, 5), date(2026, 6, 8), date(2026, 6, 9)]
-    service = AdvisoryProgramService(
+    service = _offline_service(
         repository=InMemoryAdvisoryProgramRepository(),
         selection_service=None,
         calendar_provider=FakeTradingCalendar(trading_days),
@@ -491,7 +500,7 @@ def test_leaderboard_marks_open_active_episodes_from_latest_market_data() -> Non
 
 def test_replay_uses_default_next_open_entry_basis_and_records_win_rate() -> None:
     repo = InMemoryAdvisoryProgramRepository()
-    service = AdvisoryProgramService(
+    service = _offline_service(
         repository=repo,
         selection_service=None,
         calendar_provider=FakeTradingCalendar(_calendar_days(date(2026, 6, 1), date(2026, 6, 2))),
@@ -546,7 +555,7 @@ def test_replay_can_run_real_selection_service_when_fixture_candidates_are_absen
             )
 
     repo = InMemoryAdvisoryProgramRepository()
-    service = AdvisoryProgramService(
+    service = _offline_service(
         repository=repo,
         selection_service=FakeSelectionService(),
         calendar_provider=FakeTradingCalendar(_calendar_days(date(2026, 6, 1), date(2026, 6, 2))),
@@ -568,7 +577,7 @@ def test_replay_can_run_real_selection_service_when_fixture_candidates_are_absen
 
 def test_replay_hydrates_missing_active_market_marks_like_daily_review(monkeypatch) -> None:
     days = _calendar_days(date(2026, 6, 1), date(2026, 6, 2))
-    service = AdvisoryProgramService(
+    service = _offline_service(
         repository=InMemoryAdvisoryProgramRepository(),
         selection_service=None,
         calendar_provider=FakeTradingCalendar(days),
@@ -606,7 +615,7 @@ def test_replay_hydrates_missing_active_market_marks_like_daily_review(monkeypat
 
 def test_replay_does_not_reenter_a_symbol_exited_on_the_same_review() -> None:
     days = _calendar_days(date(2026, 6, 1), date(2026, 6, 2))
-    service = AdvisoryProgramService(
+    service = _offline_service(
         repository=InMemoryAdvisoryProgramRepository(),
         selection_service=None,
         calendar_provider=FakeTradingCalendar(days),
@@ -631,7 +640,7 @@ def test_replay_does_not_reenter_a_symbol_exited_on_the_same_review() -> None:
 
 def test_active_market_hydration_failure_is_logged(monkeypatch, caplog) -> None:
     day = date(2026, 6, 1)
-    service = AdvisoryProgramService(
+    service = _offline_service(
         repository=InMemoryAdvisoryProgramRepository(),
         selection_service=None,
         calendar_provider=FakeTradingCalendar([day]),
@@ -687,7 +696,7 @@ def test_review_from_selection_builds_default_authoritative_runtime_config() -> 
             )
 
     fake_selection = FakeSelectionService()
-    service = AdvisoryProgramService(
+    service = _offline_service(
         repository=InMemoryAdvisoryProgramRepository(),
         selection_service=fake_selection,
         calendar_provider=FakeTradingCalendar([]),
@@ -726,7 +735,7 @@ def test_review_from_selection_passes_canonical_pit_lease_for_package_st_force_e
             )
 
     repo = InMemoryAdvisoryProgramRepository()
-    service = AdvisoryProgramService(repository=repo, selection_service=FakeSelectionService(),
+    service = _offline_service(repository=repo, selection_service=FakeSelectionService(),
                                      calendar_provider=FakeTradingCalendar([cutoff, target]))
     monkeypatch.setattr(service, "_selection_controls_role_locked", lambda _: False)
     program = _program(service, target_count=1)
@@ -796,7 +805,7 @@ def test_native_multi_alpha_parent_uses_single_package_path_and_merges_binding_r
             )
 
     fake_selection = FakeSelectionService()
-    service = AdvisoryProgramService(
+    service = _offline_service(
         repository=InMemoryAdvisoryProgramRepository(),
         selection_service=fake_selection,
         calendar_provider=FakeTradingCalendar([date(2026, 6, 8), date(2026, 6, 9)]),
@@ -928,7 +937,7 @@ def test_review_from_selection_accepts_target_date_with_explicit_data_cutoff() -
             )
 
     fake_selection = FakeSelectionService()
-    service = AdvisoryProgramService(
+    service = _offline_service(
         repository=InMemoryAdvisoryProgramRepository(),
         selection_service=fake_selection,
         calendar_provider=FakeTradingCalendar([date(2026, 6, 8), date(2026, 6, 9), date(2026, 6, 10)]),
@@ -1042,7 +1051,7 @@ def test_replay_uses_trading_calendar_and_skips_weekend_fixture_gaps() -> None:
     ]
     calendar = FakeTradingCalendar(trading_days)
     repo = InMemoryAdvisoryProgramRepository()
-    service = AdvisoryProgramService(
+    service = _offline_service(
         repository=repo,
         selection_service=RejectWeekendSelectionService(),
         calendar_provider=calendar,

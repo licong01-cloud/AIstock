@@ -3266,6 +3266,7 @@ def validation_center_backend(session: nox.Session) -> None:
     # Workflow-only suites belong to validation_workflow_automation, not this
     # instrumented backend coverage pass. Keep their execution independent.
     full_tests = (
+        "tests/test_arch_ratchet_check.py",
         "backend/tests/test_validation_center_api.py",
         "backend/tests/test_validation_catalog_integrity.py",
         "backend/tests/test_validation_center_readonly_smoke.py",
@@ -3294,6 +3295,8 @@ def validation_center_backend(session: nox.Session) -> None:
             source_test_roots=(("backend/services/validation/", "backend/tests/"),),
             test_globs=("backend/tests/test_validation_*.py", "backend/tests/test_noxfile_validation_env.py", *full_tests),
             overrides={
+                "scripts/arch_ratchet_check.py": "tests/test_arch_ratchet_check.py",
+                "tests/aistock_validation/catalog/arch_ratchet_baseline.json": "tests/test_arch_ratchet_check.py",
                 "backend/routers/validation.py": "backend/tests/test_validation_center_api.py",
                 "backend/services/validation/execution_runner.py": "backend/tests/test_validation_execution_runner.py",
                 "noxfile.py": (),

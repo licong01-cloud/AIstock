@@ -12,6 +12,11 @@ from backend.services.selection_center.models import SelectionCandidate, Selecti
 from backend.services.trading_core.errors import DataUnavailableError
 
 
+class InMemorySymbolNames:
+    def resolve(self, symbols) -> dict[str, str]:
+        return {}
+
+
 class FakeTradingCalendar:
     def list_trading_days(self, start_date: date, end_date: date) -> list[date]:
         return [day for day in [date(2026, 6, 1), date(2026, 6, 2), date(2026, 6, 8)] if start_date <= day <= end_date]
@@ -27,6 +32,7 @@ def _client(selection_service=None) -> tuple[TestClient, AdvisoryProgramService]
     app.include_router(advisory_router.router, prefix="/api/v1")
     service = AdvisoryProgramService(
         repository=InMemoryAdvisoryProgramRepository(),
+        symbol_name_resolver=InMemorySymbolNames(),
         selection_service=selection_service,
         calendar_provider=FakeTradingCalendar(),
     )
