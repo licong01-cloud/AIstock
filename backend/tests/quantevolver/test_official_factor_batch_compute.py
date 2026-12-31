@@ -1726,6 +1726,20 @@ def test_monthly_projection_matches_eager_values_and_bounds_reads(tmp_path, monk
                     for c in (eager, projected)]
         assert old.success and new.success, (old.error, new.error)
         pd.testing.assert_frame_equal(new.dataframe, old.dataframe, check_exact=True)
+    code = ("import pandas as pd\ndf = pd.read_hdf('daily_pv.h5')\n"
+            "s = pd.read_parquet('static_factors.parquet').sort_index()\n"
+            "df = df.join(s, how='left')\n"
+            "(df['price_2'] + df['md_balance']).to_frame('value').to_hdf('result.h5', key='data')")
+    reads.clear()
+    old, new = [OfflineCodeTextFactorExecutor(c).compute_factor("value", code) for c in (eager, projected)]
+    assert old.success and new.success, (old.error, new.error)
+    pd.testing.assert_frame_equal(new.dataframe, old.dataframe, check_exact=True)
+    assert reads == [["price_2"]]
+    narrow = base.projected_load_plan(tmp_path, column_sets=[base.static_columns(code)])
+    assert narrow["static_columns"] == 2 and not narrow["full_width"]
+    assert narrow["static_worker_bytes"] < plan["static_worker_bytes"]
+    unknown = base.projected_load_plan(tmp_path, column_sets=[["price_1"], None])
+    assert unknown["full_width"] and unknown["static_worker_bytes"] == plan["static_worker_bytes"]
     path.write_bytes(b"changed")
     with pytest.raises(RuntimeError, match="changed after load"):
         projected.get(path)
@@ -1775,3 +1789,119 @@ def test_static_replacement_between_stat_and_open_rejected_on_first_read(monkeyp
             cache.get(path, columns=["price"])
     assert not replacement.exists()
     assert len(handles) == (2 if phase == "column" else 0)
+
+
+@pytest.mark.parametrize("access,expected", [
+    ("x = table['a']", ["a"]),
+    ("x = table[['b', 'a']]", ["a", "b"]),
+    ("x = table[cols()]", None),
+    ("x = table.mean(axis=1)", None),
+    ("x = table.to_numpy()", None),
+    ("x = table[labels]", None),
+    ("x = table['a']; f(table)", None),
+    ("x = table.columns.tolist()", None),
+    ("x = table['a']; y = table.loc[:, key]", None),
+])
+def test_implicit_parquet_only_narrows_proven_selection(access, expected):
+    from backend.services.quantevolver.backtest_base_data_memory_cache import static_columns
+
+    code = "table = pd.read_parquet('static_factors.parquet')\n" + access
+    assert static_columns(code) == expected
+
+
+@pytest.mark.parametrize("access", [
+    "other = s[~s.index.duplicated(keep='last')]\ny = other.mean(axis=1)",
+    "s = other = s[~s.index.duplicated(keep='last')]",
+    "flag = [c for c in ['a', 'b'] if key in s.columns]",
+    "flag = [c for c in ['a', 'b'] if c == s.columns]",
+    "flag = [c for c in ['a', 'b'] if c in s.columns is True]",
+    "cols = ['a', 'b']\ncols[0] = 'c'\nx = s[cols]",
+    "cols = ['a', 'b']\ndel cols[0]\nx = s[cols]",
+    "cols = ['a']\nfor i in range(2):\n    x = s[cols]\n    cols.append('b')",
+    "cols = ['a']\nx = s[cols]\nalias = cols\nalias.append('b')",
+    "cols = ['a']\ndef f(cols):\n    return s[cols]\nx = f(['b'])",
+    "cols = ['a']\ntry:\n    f()\nexcept KeyError as cols:\n    x = s[cols]",
+])
+def test_static_columns_rejects_unsafe_frame_or_list_use(access):
+    from backend.services.quantevolver.backtest_base_data_memory_cache import static_columns
+
+    assert static_columns("s = pd.read_parquet('static_factors.parquet')\nx = s['a']\n" + access) is None
+
+
+@pytest.mark.parametrize("before,after", [
+    ("", "\nother = df.sort_index()\ny = other.mean(axis=1)"),
+    ("", "\ndf = other = df.sort_index()"),
+    ("def calc():\n    return df.mean(axis=1)\n", "\ny = calc()"),
+    ("async def calc():\n    return df.mean(axis=1)\n", "\ny = await calc()"),
+    ("calc = lambda: df.mean(axis=1)\n", "\ny = calc()"),
+    ("", "; y = df.mean(axis=1)"),
+    ("def fn(g): return g['a'] + df.mean(axis=1)\n",
+     "\ny = df.groupby(level='instrument', group_keys=False).apply(fn)"),
+    ("", "\ny = [c for c in ['a'] if key in df.columns]"),
+    ("", "\ny = 'a' in df.columns is True"),
+])
+def test_static_columns_rejects_unproven_join_access(before, after):
+    from backend.services.quantevolver.backtest_base_data_memory_cache import static_columns
+
+    code = ("df = pd.read_hdf('daily_pv.h5')\ns = pd.read_parquet('static_factors.parquet')\n"
+            f"{before}df = df.join(s, how='left'){after}\nx = df['a']")
+    assert static_columns(code) is None
+
+
+@pytest.mark.parametrize("mutation", ["cols[0] = 'c'", "del cols[0]", "cols.extend(['c'])"])
+def test_static_columns_rejects_mutated_parquet_keyword(mutation):
+    from backend.services.quantevolver.backtest_base_data_memory_cache import static_columns
+
+    code = f"cols = ['a', 'b']\n{mutation}\ns = pd.read_parquet('static_factors.parquet', columns=cols)"
+    assert static_columns(code) is None
+
+
+def test_static_columns_tracks_membership_in_enclosing_factor():
+    from backend.services.quantevolver.backtest_base_data_memory_cache import static_columns
+
+    code = """def calculate_factor():
+    df = pd.read_hdf('daily_pv.h5')
+    s = pd.read_parquet('static_factors.parquet')
+    s = s[~s.index.duplicated(keep='last')]
+    flag = [c for c in ['a', 'b'] if 'z' in s.columns]
+    df = df.join(s, how='left')
+    df = df.sort_index()
+    return [c for c in ['a'] if c not in df.columns]
+"""
+    assert static_columns(code) == ["a", "z"]
+
+
+def test_static_columns_allows_read_only_list_uses_after_selection():
+    from backend.services.quantevolver.backtest_base_data_memory_cache import static_columns
+
+    code = """cols = ['a']
+s = pd.read_parquet('static_factors.parquet', columns=cols)
+combined = cols + ['b']
+required = cols
+missing = [c for c in required if c not in s.columns]
+for col in cols:
+    print(col)
+"""
+    assert static_columns(code) == ["a"]
+
+
+def test_linux_shared_hdf_is_read_once_and_does_not_persist(tmp_path, monkeypatch):
+    import os
+    import tempfile
+
+    from backend.services.quantevolver import backtest_base_data_memory_cache as base
+
+    if not hasattr(os, "O_DIRECT") or not hasattr(os, "preadv"):
+        pytest.skip("Linux direct HDF reader")
+    path = tmp_path / "daily_pv.h5"
+    frame = pd.DataFrame(dict(close=[1.0, 3.0]), index=pd.date_range("2026-01-02", periods=2))
+    frame.to_hdf(path, format="table", key="data")
+    initial = path.read_bytes()
+    stage = tempfile.NamedTemporaryFile
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", lambda **kw: stage(dir=tmp_path, suffix=".h5"))
+    pd.testing.assert_frame_equal(base._read_shared_hdf(path), pd.read_hdf(path), check_exact=True)
+    assert path.read_bytes() == initial and list(tmp_path.iterdir()) == [path]
+    monkeypatch.setattr(os, "preadv", lambda *_: 0)
+    with pytest.raises(RuntimeError, match="incomplete monthly HDF"):
+        base._read_shared_hdf(path)
+    assert list(tmp_path.iterdir()) == [path]

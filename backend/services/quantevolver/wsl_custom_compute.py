@@ -17,7 +17,6 @@ MIB = 1024**2
 FACTOR_WORKER_ENV = "AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB"
 PEAK = guard.PEAK_BYTES["cpu"]
 OFFICIAL_PEAK = guard.PEAK_BYTES[guard.OFFICIAL]
-OFFICIAL_BASE = 24 * GIB  # 287 resident + swapped after PIT/H5/Qlib, rounded up
 FACTOR_PEAK = 12 * GIB
 CONTEXT_RESERVE = 4 * GIB
 WINDOWS_START = 20 * GIB
@@ -120,7 +119,7 @@ def official_scope():
 
 def load_estimates():
     if official_scope():
-        return dict(base=OFFICIAL_BASE, peak=FACTOR_PEAK)
+        return dict(base=CONTEXT_RESERVE, peak=factor_worker_peak())
     return dict(base=4 * GIB, peak=4 * GIB)
 
 
@@ -215,16 +214,25 @@ def factor_worker_peak(static_bytes=0, *, worker_mb=None):
 
 
 def factor_estimates(plan, *, worker_mb=None):
-    """Both gates must fit. The projection already includes the static file and full decode."""
-    projected = plan["projected_current_bytes"]
-    static = plan.get("static_file_bytes", 0) + plan.get("static_worker_bytes", 0)
-    peak = factor_worker_peak(worker_mb=worker_mb)
-    read_reserve = _static_reserve(static)
-    # Keep the transient load peak and the first worker's rounded read disjoint.
-    # Older plans include the unrounded read in the projection.
-    shared = plan.get("shared_base_bytes", max(0, projected - static))
-    base = max(OFFICIAL_BASE, max(projected, shared + read_reserve) + CONTEXT_RESERVE)
-    return dict(base=base, peak=peak), read_reserve
+    """Charge disjoint load and compute phases once, including the first child."""
+    compute = factor_worker_peak(worker_mb=worker_mb)
+    static = _static_reserve(plan.get("static_file_bytes", 0) + plan.get("static_worker_bytes", 0))
+    # A bounded read and conversion fit inside the 12 GiB factor envelope
+    # only while leaving at least a metric worker's worth for arithmetic.
+    # A dynamic/full-width read has no such guarantee.
+    if plan.get("full_width", True):
+        peak = compute + static
+    else:
+        peak = max(compute, METRIC_PEAK + static)
+    # Legacy headers bundled one unrounded full read with the parent. Split
+    # those exact bytes out before reserving the rounded peak in the worker.
+    shared = plan.get("shared_base_bytes")
+    if shared is None:
+        read = plan.get("static_file_bytes", 0) + plan.get("static_worker_bytes", 0)
+        shared = max(0, plan["projected_current_bytes"] - read)
+    resident = shared + CONTEXT_RESERVE
+    base = max(resident, plan["projected_current_bytes"] - peak)
+    return dict(base=base, peak=peak), peak - compute
 
 
 def factor_preflight(plan, snapshot, requested, *, worker_mb=None):
@@ -235,7 +243,8 @@ def factor_preflight(plan, snapshot, requested, *, worker_mb=None):
                   **{"swap.current": snapshot["training_swap"], "swap.max": guard.SWAP_BYTES})
     proof = budget(job, parent, snapshot["available"], requested, **estimates)
     proof.update(load_plan=plan, observed_available_bytes=snapshot["available"],
-                 first_worker_peak_bytes=estimates["peak"] + read_reserve,
+                 compute_peak_bytes=estimates["peak"] - read_reserve,
+                 first_worker_peak_bytes=estimates["peak"],
                  kernel_additional_workers=proof["additional_workers"])
     return check_windows(proof)
 
@@ -333,7 +342,9 @@ def enter(payload):
     if (_scope / "memory.oom.group").read_text().strip() != "1":
         raise RuntimeError("custom_compute_oom_group_unavailable")
     requested = max(1, int(payload.get("workers") or payload.get("max_workers") or 4))
-    workers = capacity(requested, **load_estimates())
+    # The catalog and verified local dataset are available only inside compute().
+    # The bootstrap gate covers context startup. The exact plan gates every base read.
+    workers = capacity(requested, check_host=official_scope(), **load_estimates())
     for field in ("workers", "max_workers"):
         if field in payload:
             payload[field] = min(max(1, int(payload[field] or 1)), workers)

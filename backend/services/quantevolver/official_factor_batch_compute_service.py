@@ -391,9 +391,12 @@ class OfficialFactorBatchComputeService:
         estimates = wsl_custom_compute.load_estimates()
         extra_inputs = {"supplemental_data_dir": cfg.supplemental_data_dir} if cfg.supplemental_data_dir else {}
         if wsl_custom_compute.official_scope():
-            plan = projected_load_plan(cfg.factor_data_dir, **extra_inputs)
+            from .backtest_base_data_memory_cache import static_columns
+
+            columns = [static_columns(row.get("code_text")) for row in eligible]
+            plan = projected_load_plan(cfg.factor_data_dir, column_sets=columns, **extra_inputs)
             estimates, self._projected_worker_bytes = wsl_custom_compute.factor_estimates(plan)
-            extra_inputs.update(project_static=True, static_identity=plan["static_identity"])
+            extra_inputs.update(project_static=True, direct_hdf=True, static_identity=plan["static_identity"])
         self._capacity(max(1, int(cfg.workers or 1)), **estimates)
         eligible_index = self._universe_service.build_eligible_index(
             start_date=start_date,
@@ -410,8 +413,7 @@ class OfficialFactorBatchComputeService:
         if wsl_custom_compute.official_scope():
             # Sample H5 separately, before allocating the long close panel and
             # forward matrices. Do not turn a refusal into a metric error.
-            self._capacity(1, base=wsl_custom_compute.CONTEXT_RESERVE,
-                           peak=wsl_custom_compute.factor_worker_peak(self._projected_worker_bytes))
+            self._check_loaded_base()
         resource_after_base = _resource_snapshot()
         self._emit(
             "base_cache_loaded",
@@ -987,6 +989,21 @@ class OfficialFactorBatchComputeService:
             else None,
             supplemental_data_dir=str(data["supplemental_data_dir"]) if data.get("supplemental_data_dir") else None,
         )
+
+    def _check_loaded_base(self):
+        # WSL reports returned decode buffers to Windows asynchronously. Admit
+        # only on a fresh successful sample, never by crediting reclaimable RAM.
+        peak = wsl_custom_compute.factor_worker_peak(self._projected_worker_bytes)
+        for delay in (0, 2, 4, 8, 12):
+            if delay:
+                time.sleep(delay)
+            try:
+                return self._capacity(1, base=wsl_custom_compute.CONTEXT_RESERVE, peak=peak)
+            except wsl_custom_compute.InsufficientHeadroom:
+                proof = wsl_custom_compute.last_proof or {}
+                if (delay == 12 or proof.get("windows_error") != "windows_projected_headroom_insufficient"
+                        or not proof.get("sampled_additional_workers")):
+                    raise
 
     def _capacity(self, requested, **estimates):
         try:
