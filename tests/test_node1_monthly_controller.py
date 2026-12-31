@@ -450,6 +450,7 @@ def test_read_only_projection_receipt_excludes_observation(monkeypatch):
     audit = dict(target_plan=plan, preserved_cache_generation=proof["version"], source_config_sha256=retry.digest(config), logical_roster={"1": ["A", "a"*64]},
                  source_receipt=proof, target_dataset_binding=envelope, workers=1, recovery_digest=retry.digest(proof))
     service = Mock()
+    service.get_node.return_value = dict(node_id=route.REMOTE, api_base_url="https://verified.invalid")
     service.get_task.return_value = dict(config=config)
     monkeypatch.setattr(retry, "audit_empty_retry", AsyncMock(side_effect=[
         dict(audit, process_observations=dict(scanned=n)) for n in (12, 99)]))
@@ -465,7 +466,7 @@ def test_read_only_projection_receipt_excludes_observation(monkeypatch):
     assert receipts[0]["preview_receipt_sha256"] == receipts[1]["preview_receipt_sha256"]
     assert receipts[0]["process_observations"] != receipts[1]["process_observations"]
     assert receipts[0]["read_only"] and receipts[0]["admitted"]
-    assert all(call[0] == "get_task" for call in service.method_calls)
+    assert all(call[0] in ("get_task", "get_node") for call in service.method_calls)
 
 
 def test_pinned_monthly_cpu_projection(monkeypatch):
@@ -574,23 +575,33 @@ def test_staging_three_failures_exclusive_claim_and_changed_bytes(monkeypatch, t
     assert transfer.empty_generation_bundle(original) != bundle
 
 
-@pytest.mark.parametrize("unavailable", ["origin", "target", "ledger", "lease"])
-def test_dual_idle_evidence_cannot_be_inferred(unavailable):
+@pytest.mark.parametrize("unavailable,reason", [
+    ("origin", "native_execution_unresolved"), ("target", "native_execution_unresolved"),
+    ("ledger", "scheduler_response_invalid"), ("lease", "native_compute_still_active"),
+    ("running", "native_scheduler_not_idle"), ("pending", "native_scheduler_not_idle"),
+    ("unknown", "native_scheduler_not_idle"), ("idle", None)])
+def test_dual_idle_evidence_cannot_be_inferred(unavailable, reason):
     clients = [Mock(), Mock()]
     for index, client in enumerate(clients):
         busy = unavailable == ("origin", "target")[index]
         client.get_system_metrics = AsyncMock(return_value=dict(running_tasks=["busy"] if busy else []))
-        client.list_scheduler_tasks = AsyncMock(return_value={"tasks": []})
+        client.list_scheduler_tasks = AsyncMock(return_value={"items": []})
     if unavailable == "ledger":
         clients[0].list_scheduler_tasks.return_value = None
-    if unavailable == "lease":
-        clients[1].list_scheduler_tasks.return_value = {"tasks": [
+    elif unavailable == "lease":
+        clients[1].list_scheduler_tasks.return_value = {"items": [
             dict(task_type=retry.FULL, id="unknown", status="pending")]}
+    elif unavailable in ("running", "pending", "unknown"):
+        clients[1].list_scheduler_tasks.return_value = {"items": [
+            dict(task_type="fin_model", id=2, status=unavailable)]}
 
     async def verify():
         await asyncio.gather(*(retry.check_native_idle(client) for client in clients))
 
-    with pytest.raises(ValueError):
+    if reason:
+        with pytest.raises(ValueError, match=f"^{reason}$"):
+            asyncio.run(verify())
+    else:
         asyncio.run(verify())
 
 
@@ -672,13 +683,15 @@ def test_rebind_from_storage_into_frozen_target(monkeypatch):
         retry.bind_submission(service, state, operation, "approved")
 
 
-def test_controlled_insert_collector_and_timeout_replay(monkeypatch):
+@pytest.mark.parametrize("drift", [True, False])
+def test_controlled_insert_collector_and_timeout_replay(monkeypatch, drift):
     from backend.services import dispatch_service as dispatch
     from backend.services.quantevolver.factor_metrics_scheduler import factor_metrics_scheduler as scheduler
 
     origin = retry.lineage.SOURCE_DISPATCH
     service = Mock()
-    service.get_node.return_value = dict(node_id=route.REMOTE)
+    node = dict(node_id=route.REMOTE, api_base_url="https://verified.invalid")
+    service.get_node.return_value = dict(node, api_base_url="https://changed.invalid") if drift else node
     route_info = dict(worker_launch={"PATH": "/native/bin"}, monthly_tools=dict(commit="approved"))
     request = dict(target_node_id=route.REMOTE, authorization_ref="HC_single_12345678", idempotency_key="stable",
                    preview_receipt_sha256="a"*64, expected_source_config_sha256="b"*64,
@@ -686,15 +699,20 @@ def test_controlled_insert_collector_and_timeout_replay(monkeypatch):
     operation = dict(request, source_dispatch_id=origin)
     issued = dict(operation=operation, sha256="approved")
     payload = dict(task_id="next", host_continuation=dict(grant=issued))
-    existing = dict(task_id="successor", status="pending", replayed=True)
-    replay = Mock(side_effect=[None, existing])
+    existing = retry.receipt_status(dict(task_id="successor", status="unknown", remote_task_id=None,
+                                         job_status="queued", publication_status="pending", job_id="next"), replayed=True)
+    replay = Mock(side_effect=[None, None] if drift else [None, existing, existing])
     monkeypatch.setattr(retry, "lookup_dispatch", replay)
     monkeypatch.setattr(retry, "verify_grant", lambda _: "approved")
 
     async def rebuild(service, source, destination, *, submission):
         assert source == origin and destination == route.REMOTE
-        submission.update(pins={k: v for k, v in request.items() if "expected" in k or k == "preview_receipt_sha256"},
-                          record=dict(ancestor_configs={"first": ("remote", "config")}), destination=route_info,
+        submission.update(node=retry.node_snapshot(node),
+                          pins={k: v for k, v in request.items() if "expected" in k or k == "preview_receipt_sha256"},
+                          record=dict(ancestor_configs={"first": ("remote", "config")},
+                                      node_sha256=retry.digest(retry.node_snapshot(node)),
+                                      launch_sha256=retry.digest(route_info["worker_launch"]),
+                                      worker_release=route_info["monthly_tools"]), destination=route_info,
                           plan=dict(dataset_binding=dict(node_id=destination)))
 
     monkeypatch.setattr(retry, "preview_empty_retry", rebuild)
@@ -708,16 +726,34 @@ def test_controlled_insert_collector_and_timeout_replay(monkeypatch):
     monkeypatch.setattr(scheduler, "monitor_continuation", monitor)
     created = dict(task_id="successor", status="pending")
     service._insert_task.return_value = created
-    service._launch_custom = AsyncMock(return_value=created)
+    service._launch_custom = dispatch.DispatchService._launch_custom.__get__(service)
+    client = AsyncMock()
+    client.create_task.side_effect = TimeoutError("response lost")
+    client.list_scheduler_tasks.return_value = {"items": []}
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(dispatch, "ComputeNodeClient", factory)
+    if drift:
+        with pytest.raises(ValueError, match="^continuation_destination_changed$"):
+            asyncio.run(retry.submit_controlled(service, origin, request))
+        service._insert_task.assert_not_called()
+        factory.assert_not_called()
+        monitor.assert_not_called()
+        return
     first = asyncio.run(retry.submit_controlled(service, origin, request))
-    assert first["status"] == "pending" and not first["replayed"]
+    assert first["status"] == "UNKNOWN" and not first["replayed"]
+    service._update_observed_task_fields.assert_called_once_with(created, status="unknown")
+    service._update_task_fields.assert_not_called()
+    service.get_task.return_value = dict(created, task_name="monthly_continuation_next",
+                                         config=service._insert_task.call_args.args[0]["config"],
+                                         node_id=route.REMOTE)
     assert asyncio.run(retry.submit_controlled(service, origin, request)) == existing
     service._insert_task.assert_called_once()
     data = service._insert_task.call_args.args[0]
     assert data["retry_source"]["node_id"] == route.LOCAL and data["node_id"] == route.REMOTE
     assert data["config"]["continuation_grant"] == issued and data["_insert_metrics_job"] == insert
     assert data["verified_ancestors"]["first"] == ("remote", "config")
-    service._launch_custom.assert_awaited_once()
+    client.create_task.assert_awaited_once()
+    client.list_scheduler_tasks.assert_awaited_once()
     monitor.assert_called_once_with(created, payload)
 
 
@@ -745,16 +781,18 @@ def test_native_missing_worker_exit_and_live_lease(monkeypatch):
                 retry.inspect_native_processes(route.LOCAL)
 
 
-def test_approval_source_and_ancestor_lock_before_insert(monkeypatch, tmp_path):
+@pytest.mark.parametrize("expired", [True, False])
+def test_approval_source_and_ancestor_lock_before_insert(monkeypatch, tmp_path, expired):
     from backend.services.quantevolver import factor_identity, factor_zero_base as lineage
 
     # No connection is opened. The cursor models RealDictCursor under a single transaction.
     cur = Mock()
     cur.fetchall.return_value = []
-    cur.fetchone.side_effect = [None, None, {"job_id": "reconciled"}, None,
+    cur.fetchone.side_effect = [None, None, None, {"job_id": "reconciled"}, None,
                                 {"remote_task_id": lineage.INCIDENT["remote"], "config": {"payload": {}}},
                                 {"remote_task_id": lineage.LEGACY_RETRY["remote"], "config": {"payload": {}}},
-                                {"task_id": lineage.SOURCE_DISPATCH}]
+                                {"task_id": lineage.SOURCE_DISPATCH},
+                                dict(node_id=route.REMOTE, api_base_url="https://verified.invalid")]
     plan = dict(dataset_binding=dict(node_id=route.LOCAL), release_id="r", manifest_sha256="a"*64,
                 backtest_end="2026-12-01", binding_digest="b"*64)
     prior = dict(task_id="tip", monthly_binding=plan, factor_names=["f"])
@@ -771,7 +809,30 @@ def test_approval_source_and_ancestor_lock_before_insert(monkeypatch, tmp_path):
     payload = dict(monthly_binding=dict(plan, dataset_binding=dict(node_id=route.REMOTE)), factor_names=["f"],
                    task_id="new", resumed_from_task_id=source["task_id"], resume_attempt_id="tip",
                    zero_base=proof, logical_binding_digest="c"*64, host_continuation=evidence)
-    monkeypatch.setattr(retry, "verify_grant", lambda _: "granted")
+    evidence["receipt"] = dict(node_sha256=retry.digest(retry.node_snapshot(
+        dict(node_id=route.REMOTE, api_base_url="https://verified.invalid"))))
+    from datetime import datetime, timezone
+    import datetime as clock
+
+    class TestClock(datetime):
+        now_value = datetime(2027, 1, 1, tzinfo=timezone.utc)
+
+        @classmethod
+        def now(cls, tz):
+            return cls.now_value
+
+    monkeypatch.setattr(clock, "datetime", TestClock)
+    monkeypatch.setenv("AISTOCK_HOST_CONTINUATION_GRANTS", str(tmp_path))
+    grant = dict(action=retry.AUTH_ACTION, operation=operation, status="approved", consumed=0, limit=1,
+                 expires_at="2027-01-01T00:00:01+00:00")
+    (tmp_path / (operation["authorization_ref"] + ".json")).write_text(json.dumps(grant))
+    evidence["grant"]["sha256"] = retry.verify_grant(operation)
+
+    def acquire(query, args):
+        if expired and "FOR UPDATE" in query and args[0] == source["task_id"]:
+            TestClock.now_value = datetime(2027, 1, 1, 0, 0, 2, tzinfo=timezone.utc)
+
+    cur.execute.side_effect = acquire
     monkeypatch.setattr(compute, "cache_plan", lambda *_a, **_k: {})
     monkeypatch.setattr(compute, "generation_root", lambda _: tmp_path / "empty")
     monkeypatch.setattr(factor_identity, "verify_continuation", lambda _: prior)
@@ -780,6 +841,11 @@ def test_approval_source_and_ancestor_lock_before_insert(monkeypatch, tmp_path):
     monkeypatch.setattr(lineage, "verify_ancestor_entry", Mock())
     hashes = {item["dispatch"]: (item["remote"], retry.digest({"payload": {}}))
               for item in (lineage.INCIDENT, lineage.LEGACY_RETRY)}
+    if expired:
+        with pytest.raises(ValueError, match="continuation_authority_invalid"):
+            compute.lock_compute_submission(cur, route.REMOTE, payload, source, hashes)
+        assert "FOR SHARE" in cur.execute.call_args.args[0]
+        return
     compute.lock_compute_submission(cur, route.REMOTE, payload, source, hashes)
     commands = [c.args for c in cur.execute.call_args_list]
     assert "advisory_xact_lock" in commands[0][0] and "factor-batch:" in commands[0][1][0]
@@ -817,3 +883,146 @@ def test_controller_monitor_rejects_unverified_worker_before_transfer(monkeypatc
     promote.assert_not_called()
     assert instance._update_job_status.call_args.args[1] == "failed"
     assert instance._update_job_status.call_args.args[2]["error"] == "continuation_result_unpublishable"
+    assert instance._update_job_status.call_args.args[2]["publication_status"] == "failed"
+
+
+@pytest.mark.parametrize("scenario", ["missing", "corrupt", "dead_unit_live", "unknown", "stale", "idle"])
+def test_embedded_native_ledger_probe(monkeypatch, tmp_path, scenario):
+    import hashlib
+    import os
+    import subprocess
+    from types import SimpleNamespace
+    from backend.services.dataset_release import monthly_subprocess
+    from backend.services.quantevolver import qe_wsl_workload_guard as guard
+
+    runtime = tmp_path / "user"
+    folder = runtime / "aistock-qe-memory"
+    folder.mkdir(parents=True)
+    ledger = folder / "leases.json"
+    key = hashlib.sha256(b"native-operation").hexdigest()
+    entry = dict(pid=123, start="456", unit="qe-job-" + key[:40] + ".scope", peak_bytes=100, kind="cpu")
+    if scenario != "missing":
+        ledger.write_text("{" if scenario == "corrupt" else json.dumps({} if scenario == "idle" else {key: entry}))
+    monkeypatch.setattr(route, "node_runtime_settings", lambda: SimpleNamespace(wsl_distro="dev", wsl_python="python"))
+    monkeypatch.setattr(os, "getuid", lambda: runtime.stat().st_uid, raising=False)
+    monkeypatch.setattr(os, "getpid", lambda: 9999)
+    for pid in ("1", "2"):
+        root = tmp_path / "proc" / pid
+        root.mkdir(parents=True)
+        (root / "cmdline").write_bytes(b"sleep")
+        (root / "cgroup").write_bytes(b"0::/idle")
+    parent = dict(LoadState="loaded", ActiveState="active", ControlGroup="/user.slice/x/qe-training.slice",
+                  MemoryHigh="infinity", MemoryMax=str(guard.MEMORY_BYTES), MemorySwapMax=str(guard.SWAP_BYTES))
+    scope = dict(LoadState="loaded", ActiveState={"dead_unit_live": "active", "unknown": "uncertain"}.get(
+        scenario, "inactive"))
+
+    def run(command, *, input, **kwargs):
+        script = input.decode().replace("Path('/run/user') / str(os.getuid())", "runtime_dir")
+        script = script.replace("Path('/proc')", "proc_dir").replace('Path(f"/proc/', 'Path(f"{proc_dir}/')
+        script = script.replace("parent = show_unit(SLICE, env)", "show_unit = probe_unit\nparent = show_unit(SLICE, env)")
+        output = []
+        scope_env = dict(runtime_dir=runtime, proc_dir=tmp_path / "proc", print=output.append,
+                         probe_unit=lambda unit, env: parent if unit == guard.SLICE else scope)
+        try:
+            exec(script, scope_env)
+        except (RuntimeError, OSError, ValueError) as error:
+            raise subprocess.CalledProcessError(1, command) from error
+        return SimpleNamespace(stdout=output[0])
+
+    monkeypatch.setattr(monthly_subprocess, "run_headless", run)
+    if scenario in ("idle", "stale"):
+        assert retry.inspect_native_processes(route.LOCAL)["leases"] == 0
+    else:
+        reason = "native_job_active" if scenario == "dead_unit_live" else "native_observation_unavailable"
+        with pytest.raises(ValueError, match="^continuation_" + reason + "$"):
+            retry.inspect_native_processes(route.LOCAL)
+
+
+@pytest.mark.parametrize("state", ["unknown", "queued", "failed", "success"])
+def test_archived_successor_blocks_legacy_retry_under_common_lock(state):
+    cur = Mock()
+    cur.fetchone.side_effect = [None, dict(job_id="consumed", status=state)]
+    plan = dict(dataset_binding=dict(node_id=route.LOCAL), release_id="r", manifest_sha256="a"*64,
+                backtest_end="2026-12-01")
+    payload = dict(monthly_binding=plan, resumed_from_task_id=retry.lineage.SOURCE_DISPATCH, factor_names=["alpha"])
+    with pytest.raises(ValueError, match="^continuation_successor_consumed$"):
+        compute.lock_compute_submission(cur, route.LOCAL, payload)
+    commands = cur.execute.call_args_list
+    assert "advisory_xact_lock" in commands[0].args[0]
+    assert "infra.dispatch_tasks" in commands[1].args[0]
+    assert "market.ingestion_jobs" in commands[2].args[0]
+    assert "continuation_grant" in commands[2].args[0]
+    assert commands[2].args[1] == (retry.lineage.SOURCE_DISPATCH,) * 2
+
+
+@pytest.mark.parametrize("match", ["exact", "ambiguous", "different"])
+def test_recovery_attaches_only_one_matching_native_attempt(monkeypatch, match):
+    from unittest.mock import MagicMock
+    from backend.services import dispatch_service as dispatch
+    from backend.services.quantevolver.factor_metrics_scheduler import factor_metrics_scheduler as scheduler
+
+    service = Mock()
+    service.get_node.return_value = dict(node_id=route.REMOTE, api_base_url="https://verified.invalid")
+    grant = dict(operation=dict(target_node_id=route.REMOTE, idempotency_key="one"))
+    payload = dict(task_id="worker", host_continuation=dict(grant=grant))
+    config = dict(continuation_grant=grant, payload=payload, endpoint_sha256=retry.digest("https://verified.invalid"))
+    task = dict(task_id="dispatch", task_name="monthly_continuation_worker", node_id=route.REMOTE,
+                config=config, status="unknown")
+    service.get_task.return_value = task
+    request = retry.custom_scheduler_request(task, retry.FULL, payload, {})
+    native = dict(request, status="running", id=99)
+    client = AsyncMock()
+    client.list_scheduler_tasks.return_value = dict(items=[native, native] if match == "ambiguous" else [native])
+    if match == "different":
+        native["payload"] = dict(payload, host_continuation=dict(grant={"operation": {}}))
+    client.get_scheduler_task.return_value = dict(task=native)
+    monkeypatch.setattr(dispatch, "ComputeNodeClient", lambda _: client)
+    conn = MagicMock()
+    monkeypatch.setattr(dispatch, "get_conn", lambda **kwargs: conn)
+    monitor = Mock()
+    monkeypatch.setattr(scheduler, "monitor_continuation", monitor)
+    recovered = asyncio.run(retry.reconcile_unknown(service, "dispatch"))
+    client.create_task.assert_not_awaited()
+    assert recovered == (match == "exact")
+    if recovered:
+        assert task["remote_task_id"] == "99" and task["status"] == "running"
+        service._start_collector.assert_called_once_with("dispatch", client, "99")
+        monitor.assert_called_once_with(task, payload)
+        assert not asyncio.run(retry.reconcile_unknown(service, "dispatch"))
+    else:
+        conn.assert_not_called()
+        service._start_collector.assert_not_called()
+        monitor.assert_not_called()
+
+
+@pytest.mark.parametrize("job,publication,expected", [
+    ("failed", "pending", "failed"), ("running", "pending", "running"),
+    ("success", "published", "success"), ("success", None, "unknown")])
+def test_replay_requires_confirmed_business_publication(job, publication, expected):
+    cur = Mock()
+    operation = dict(idempotency_key="one", authorization_ref="HC_approved", source_dispatch_id="source")
+    cur.fetchall.return_value = [dict(task_id="dispatch", status="success", remote_task_id="99",
+                                     grant=dict(operation=operation), job_id="worker", job_status=job,
+                                     publication_status=publication)]
+    receipt = retry.existing_dispatch(cur, operation)
+    assert "market.ingestion_jobs" in cur.execute.call_args.args[0]
+    assert receipt["dispatch_status"] == "success" and receipt["job_id"] == "worker"
+    assert receipt["job_status"] == job and receipt["status"] == expected
+    assert (receipt["publication_status"] == "published") == (expected == "success")
+
+
+def test_continuation_history_contains_dataset_and_frozen_identity():
+    from backend.services.quantevolver.factor_metrics_scheduler import factor_metrics_scheduler as scheduler
+
+    plan = dict(release_id="release", binding_digest="f"*64, dataset_binding={"node_id": route.REMOTE})
+    payload = dict(task_id="worker", factor_names=["value"], monthly_binding=plan, zero_base=dict(version="v"),
+                   host_continuation=dict(grant={"operation": {}}), host_runtime_binding=dict(node_id=route.REMOTE),
+                   resumed_from_task_id=retry.lineage.SOURCE_DISPATCH)
+    cur = Mock()
+    scheduler.continuation_job(payload)(cur, "dispatch")
+    query, params = cur.execute.call_args.args
+    assert "'factor_metrics_compute'" in query and params[0] == "worker"
+    summary = json.loads(params[1])
+    assert summary["dataset"] == "factor_metrics_compute" and summary["dispatch_task_id"] == "dispatch"
+    assert summary["binding_digest"] == plan["binding_digest"] and summary["release_id"] == "release"
+    assert summary["publication_status"] == "pending" and summary["required_version"] == "v"

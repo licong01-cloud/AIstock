@@ -735,6 +735,7 @@ class DispatchService:
                           jsonb_build_object(
                             'task_id', task.task_id,
                             'task_name', task.task_name,
+                            'endpoint_sha256', task.config ->> 'endpoint_sha256',
                             'task_type', task.task_type,
                             'node_id', task.node_id,
                             'status', task.status,
@@ -754,6 +755,8 @@ class DispatchService:
                         )
                         FROM infra.dispatch_tasks AS task
                         WHERE task.status IN ('running', 'queued', 'paused')
+                           OR (task.config ? 'continuation_grant' AND (task.status = 'unknown'
+                               OR (task.status = 'pending' AND task.created_at < NOW() - interval '2 minutes')))
                       ), '[]'::jsonb) AS tasks
                 """)
                 row = dict(cur.fetchone() or {})
@@ -1487,13 +1490,11 @@ class DispatchService:
         return await self._launch_custom(task, data, node, config, env_overrides)
 
     async def _launch_custom(self, task, data, node, config, env_overrides):
-        task_type, payload = config["task_type"], config["payload"]
+        from .quantevolver.factor_host_continuation import custom_scheduler_request, mark_unknown
+
         task_id = task["task_id"]
         self._add_event(task_id, "created", {"config": config})
-
-        from .quantevolver.factor_host_continuation import custom_scheduler_request
-
-        scheduler_payload = custom_scheduler_request(data, task_type, payload, env_overrides)
+        scheduler_payload = custom_scheduler_request(data, config["task_type"], config["payload"], env_overrides)
         try:
             client = ComputeNodeClient(node["api_base_url"])
             resp = await client.create_task(scheduler_payload)
@@ -1501,12 +1502,9 @@ class DispatchService:
             remote_task_id = str(task_data.get("id") or task_data.get("name") or "")
             if not remote_task_id:
                 raise ValueError("节点未返回有效的任务标识")
-            self._update_task_fields(
-                task_id,
-                status="running",
-                remote_task_id=remote_task_id,
-                started_at=datetime.now(timezone.utc).isoformat(),
-            )
+            self._update_task_fields(task_id, status="running", remote_task_id=remote_task_id,
+                                     started_at=datetime.now(timezone.utc).isoformat())
+            task.update(status="running", remote_task_id=remote_task_id)
             self._add_event(task_id, "submitted", {"remote_task_id": remote_task_id})
             with get_conn() as conn:
                 with conn.cursor() as cur:
@@ -1514,12 +1512,10 @@ class DispatchService:
                         "UPDATE infra.compute_nodes SET current_task_id = %s WHERE node_id = %s",
                         (task_id, node["node_id"]),
                     )
-            task["status"] = "running"
-            task["remote_task_id"] = remote_task_id
             self._start_collector(task_id, client, remote_task_id)
         except Exception as e:
             if config.get("continuation_grant"):
-                self._add_event(task_id, "submission_unknown", {"outcome": "unconfirmed"})
+                mark_unknown(self, task)
                 return task
             logger.error("提交自定义任务到节点失败: %s", e)
             self._update_task_fields(task_id, status="failed", error_message=str(e))
@@ -1902,10 +1898,16 @@ class DispatchService:
             self.publish_task_observation(task)
         synced = 0
         for task in tasks:
-            if not task.get("remote_task_id") or not task.get("node_id"):
+            if not task.get("node_id"):
                 continue
             try:
                 node = node_by_id.get(str(task["node_id"]))
+                if task.get("endpoint_sha256"):
+                    from .quantevolver.factor_host_continuation import observe_continuation
+
+                    await observe_continuation(self, task, node)
+                if not task.get("remote_task_id"):
+                    continue
                 if node is None:
                     raise RuntimeError(f"dispatch node missing from observer snapshot: {task['node_id']}")
                 client = ComputeNodeClient(str(node["api_base_url"]))

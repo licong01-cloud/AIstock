@@ -181,7 +181,7 @@ def logical_conflict(cur, payload, task_type, *, lock=False):
           AND config #>> '{payload,monthly_binding,pit_digest}' IS NOT DISTINCT FROM %s
           AND config #>> '{payload,monthly_binding,backtest_end}' = %s
           AND (config #> '{payload,factor_names}') ?| %s::text[]
-          AND (status IN ('pending','queued','running','paused')
+          AND (status IN ('pending','unknown','queued','running','paused')
                OR (config #>> '{payload,resumed_from_task_id}' = %s)
                OR (config #>> '{payload,cache_generation}' IS NOT DISTINCT FROM %s
                    AND (config #>> '{payload,logical_binding_digest}' = %s
@@ -194,6 +194,16 @@ def logical_conflict(cur, payload, task_type, *, lock=False):
           not payload.get("resumed_from_task_id") and task_type == "official_factor_full_compute",
           plan["dataset_binding"]["node_id"]))
     row = cur.fetchone()
+    if not row and payload.get("resumed_from_task_id") and task_type == "official_factor_full_compute":
+        # Both physical retry routes hold the same batch lock until their insert commits.
+        cur.execute("""
+            SELECT job_id FROM market.ingestion_jobs
+            WHERE summary #>> '{continuation_grant,operation,source_dispatch_id}' = %s
+               OR summary ->> 'resumed_from_task_id' = %s
+            LIMIT 1
+        """, (payload["resumed_from_task_id"], payload["resumed_from_task_id"]))
+        if cur.fetchone():
+            raise ValueError("continuation_successor_consumed")
     if row:
         return dict(status="busy", error_code="logical_batch_already_submitted", task_id=str(row["task_id"]),
                     node_id=row["node_id"], job_status=row["status"], remote_task_id=row["remote_task_id"])
@@ -213,7 +223,7 @@ def _submission_conflict(cur, node, payload):
     cur.execute("""
         SELECT task_id, status, remote_task_id FROM infra.dispatch_tasks
         WHERE node_id = %s AND task_type = 'official_factor_full_compute'
-          AND (status IN ('pending', 'queued', 'running', 'paused')
+          AND (status IN ('pending', 'unknown', 'queued', 'running', 'paused')
                OR (config -> 'payload' ->> 'resumed_from_task_id' = %s
                    AND config -> 'payload' -> 'zero_base' IS NOT NULL)
                OR (status = 'failed' AND task_id IS DISTINCT FROM %s
@@ -416,6 +426,10 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
               config if isinstance(config, str) else json.dumps(config)))
         if not cur.fetchone():
             raise ValueError("original failed dispatch changed during admission")
+        if payload.get("host_continuation"):
+            from .factor_host_continuation import verify_final_admission
+
+            verify_final_admission(cur, envelope)
 
 
 def active_compute(plan, payload=None, task_type="official_factor_full_compute"):

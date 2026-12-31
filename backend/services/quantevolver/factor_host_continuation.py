@@ -15,9 +15,11 @@ FULL = "official_factor_full_compute"
 
 def inspect_native_processes(node):
     """A scheduler tombstone cannot exclude an orphaned custom scope after a disconnect."""
+    import inspect
     import shlex
     import subprocess
     from ..dataset_release.monthly_subprocess import run_headless
+    from . import qe_wsl_workload_guard as guard
     from .task_admission import _node1_ssh, node_runtime_settings
 
     settings = node_runtime_settings()
@@ -30,7 +32,9 @@ def inspect_native_processes(node):
     else:
         raise ValueError("continuation_node_unknown")
     # Only return counts. Never export process command lines or environments.
-    program = """
+    # Run the controller's exact lease semantics on both hosts, including before a worker upgrade.
+    program = inspect.getsource(guard).partition('if __name__ == "__main__":')[0] + """
+import re
 from pathlib import Path
 import json, os, time
 observed = active = 0
@@ -51,21 +55,32 @@ for process in Path('/proc').glob('[0-9]*'):
 # Stale, provably dead owners are not active. Unreadable state is not idle.
 runtime = Path('/run/user') / str(os.getuid())
 ledger = runtime / "aistock-qe-memory" / "leases.json"
-leases = 0
-if not runtime.is_dir() or runtime.stat().st_uid != os.getuid() or ledger.parent.is_symlink():
-    raise RuntimeError("runtime authority unavailable")
-if ledger.is_symlink():
-    raise RuntimeError("invalid lease ledger")
-if ledger.exists():
-    records = json.loads(ledger.read_bytes())
-    if not isinstance(records, dict) or ledger.stat().st_uid != os.getuid():
+for path in (runtime, ledger.parent, ledger):
+    if path.is_symlink() or path.stat().st_uid != os.getuid():
         raise RuntimeError("invalid lease owner")
-    for entry in records.values():
-        pid = entry["pid"]
-        if type(pid) is not int or pid < 1 or not entry["unit"] or not entry["start"]:
-            raise RuntimeError("unidentified lease")
-        if (Path("/proc") / str(pid)).exists():
-            leases += 1
+if not ledger.is_file():
+    raise RuntimeError("invalid lease ledger")
+records = json.loads(ledger.read_bytes())
+if not isinstance(records, dict):
+    raise RuntimeError("invalid ledger")
+for key, entry in records.items():
+    if (type(entry["pid"]) is not int or entry["pid"] < 1 or not isinstance(entry["start"], str)
+            or not entry["start"].isdigit() or not re.fullmatch("[a-f0-9]{64}", key)
+            or entry["unit"] != "qe-job-" + key[:40] + ".scope"
+            or type(entry["peak_bytes"]) is not int or entry["peak_bytes"] <= 0
+            or entry.get("kind") not in PEAK_BYTES):
+        raise RuntimeError("unidentified lease")
+env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus")
+parent = show_unit(SLICE, env)
+validate_slice(parent)
+if parent.get("ActiveState") != "active" or not parent.get("ControlGroup"):
+    raise RuntimeError("unverified training slice")
+def read_scope(unit):
+    state = show_unit(unit, env)
+    if state.get("LoadState") not in ("loaded", "not-found"):
+        raise RuntimeError("unverified scope")
+    return state
+leases = len(live_records(records, unit_reader=read_scope))
 print(json.dumps(dict(scanned=observed,active=active,leases=leases,observed_at=int(time.time()))))
 """
     try:
@@ -83,8 +98,11 @@ print(json.dumps(dict(scanned=observed,active=active,leases=leases,observed_at=i
 async def check_native_idle(client):
     """A negative controller observation alone cannot prove a native exit."""
     metrics = await client.get_system_metrics()
-    rows = scheduler_records(await client.list_scheduler_tasks())
-    raw = metrics.get("running_tasks")
+    response = await client.list_scheduler_tasks()
+    if not isinstance(response, dict):
+        raise ValueError("scheduler_response_invalid")
+    rows = scheduler_records(response)
+    raw = metrics.get("running_tasks") if isinstance(metrics, dict) else None
     # The old scheduler exports a literal "None" for a manual discovery
     # with a null id. Resolve the whole list; a missing or anonymous compute is busy.
     if not isinstance(raw, list) or any(x != "None" for x in raw):
@@ -94,15 +112,31 @@ async def check_native_idle(client):
             r["task_type"] != "rdagent" or r.get("source") != "scheduler" or r.get("command") not in COMMANDS
             for r in placeholders):
         raise ValueError("unresolved_native_scheduler_identity")
+    compute_types = (FULL, "official_evaluation", "correlation_compute")
     for row in rows:
-        if (row["task_type"] in (FULL, "official_evaluation", "correlation_compute")
-                or row.get("command") in (FULL, "official_evaluation", "correlation_compute")):
-            if row["status"] not in ("success", "completed", "fail", "failed", "cancelled", "canceled"):
-                raise ValueError("native_compute_still_active")
+        if row["status"] in ("success", "completed", "fail", "failed", "cancelled", "canceled"):
+            continue
+        if row["task_type"] in compute_types or row.get("command") in compute_types:
+            raise ValueError("native_compute_still_active")
+        if row not in placeholders:
+            raise ValueError("native_scheduler_not_idle")
 
 
-async def audit_empty_retry(service, source_id, target_node):
+def node_snapshot(node):
+    keys = ("node_id", "api_base_url", "workspace_base", "factor_data_dir", "qlib_data_path",
+            "qlib_minute_path", "qlib_rdagent_root", "ssh_user", "capabilities", "callback_url",
+            "cpu_count", "gpu_vram_mb", "memory_total_mb")
+    if not node or not isinstance(node.get("api_base_url"), str) or not node["api_base_url"].strip():
+        raise ValueError("continuation_destination_changed")
+    if node.get("status") == "offline":
+        raise ValueError("continuation_destination_changed")
+    return json.loads(json.dumps({key: node.get(key) for key in keys}))
+
+
+async def audit_empty_retry(service, source_id, target_node, *, verified_node):
     """Resolve only from persisted keys. Never accept a caller-supplied binding or worker identity."""
+    from ..dispatch_service import ComputeNodeClient
+
     if source_id != lineage.SOURCE_DISPATCH or target_node != REMOTE:
         raise ValueError("invalid_continuation_source")
     row = service.get_task(source_id)
@@ -136,7 +170,7 @@ async def audit_empty_retry(service, source_id, target_node):
             or any(row.get("state") != "enabled" for row in prior["definitions"].values())):
         raise ValueError("continuation_resource_or_catalog_changed")
     origin = service.get_node_client(row["node_id"])
-    destination = service.get_node_client(target_node)
+    destination = ComputeNodeClient(verified_node["api_base_url"])
     candidate = dict(prior, resumed_from_task_id=source_id)
     verified = await lineage.verify_retry(origin, row, prior, candidate, get_dispatch=service.get_task)
     proof = candidate.get("zero_base")
@@ -171,7 +205,12 @@ async def preview_empty_retry(service, source_id, target_node, *, submission=Non
     """Read-only. Target envelope is regenerated after validation, never parsed from a submission."""
     from .node_execution import preflight_task_candidates
 
-    record = await audit_empty_retry(service, source_id, target_node)
+    node = node_snapshot(await asyncio.to_thread(service.get_node, target_node))
+    if node["node_id"] != target_node:
+        raise ValueError("continuation_destination_changed")
+    record = await audit_empty_retry(service, source_id, target_node, verified_node=node)
+    record["node_sha256"] = digest(node)
+    record["endpoint_sha256"] = digest(node["api_base_url"])
     plan = record.pop("target_plan")
     config = service.get_task(source_id)["config"]
     if isinstance(config, str):
@@ -202,7 +241,8 @@ async def preview_empty_retry(service, source_id, target_node, *, submission=Non
     record["roster_digest"] = digest(sorted(prior["factor_names"]))
     options.update(_for_submission=True, task_id=(submission or {}).get("worker", prior["task_id"]),
                    max_workers=1)
-    result = await preflight_task_candidates(FULL, options, get_node=service.get_node)
+    result = await preflight_task_candidates(
+        FULL, options, get_node=lambda key: dict(node) if key == target_node else None)
     if result["selected_node_id"] and (result["selected_node_id"] != target_node
                                        or result["dataset_binding"] != envelope):
         raise ValueError("continuation_destination_changed")
@@ -224,7 +264,7 @@ async def preview_empty_retry(service, source_id, target_node, *, submission=Non
     if submission is not None:
         if not result["selected_node_id"]:
             raise ValueError("continuation_target_unavailable")
-        submission.update(plan=plan, record=record, projection=verify_projection(
+        submission.update(node=node, plan=plan, record=record, projection=verify_projection(
             prior, plan, dict(names={k: v[0] for k, v in roster.items()}, definitions=prior["definitions"],
                               batches=record["catalog_batches"], logical_roster=roster)),
             prior=prior, roster=roster, bundle=bundle, destination=destination, pins=pins)
@@ -280,11 +320,15 @@ def lookup_dispatch(operation):
 def existing_dispatch(cur, operation):
     """The dispatch itself is the durable consumption receipt, even on an ambiguous network exit."""
     cur.execute("""
-        SELECT task_id, status, remote_task_id, config -> 'continuation_grant' AS grant
-        FROM infra.dispatch_tasks
-        WHERE config -> 'continuation_grant' -> 'operation' ->> 'idempotency_key' = %s
-           OR config -> 'continuation_grant' -> 'operation' ->> 'authorization_ref' = %s
-           OR config #>> '{payload,resumed_from_task_id}' = %s
+        SELECT d.task_id, d.status, d.remote_task_id, d.config -> 'continuation_grant' AS grant,
+               j.job_id, j.status AS job_status, j.summary ->> 'publication_status' AS publication_status
+        FROM infra.dispatch_tasks d
+        LEFT JOIN market.ingestion_jobs j ON j.job_id::text = d.config #>> '{payload,task_id}'
+          AND j.summary ->> 'dispatch_task_id' = d.task_id::text
+          AND j.summary -> 'continuation_grant' = d.config -> 'continuation_grant'
+        WHERE d.config -> 'continuation_grant' -> 'operation' ->> 'idempotency_key' = %s
+           OR d.config -> 'continuation_grant' -> 'operation' ->> 'authorization_ref' = %s
+           OR d.config #>> '{payload,resumed_from_task_id}' = %s
     """, (operation["idempotency_key"], operation["authorization_ref"], operation["source_dispatch_id"]))
     rows = cur.fetchall()
     if not rows:
@@ -305,8 +349,134 @@ def existing_dispatch(cur, operation):
     if len(rows) != 1 or (stored or {}).get("operation") != operation:
         raise ValueError("continuation_already_claimed")
     row = rows[0]
-    return dict(task_id=str(row["task_id"]), status=row["status"], remote_task_id=row["remote_task_id"],
-                replayed=True)
+    return receipt_status(row, replayed=True)
+
+
+def receipt_status(row, *, replayed):
+    dispatch = row["status"]
+    job = row.get("job_status")
+    publication = row.get("publication_status") or "unknown"
+    if job in ("failed", "canceled"):
+        publication = "failed"
+    elif publication == "published" and (dispatch != "success" or job != "success"):
+        publication = "unknown"
+    status = job or "unknown"
+    if dispatch == "unknown":
+        status = "UNKNOWN"
+    elif publication == "failed" or dispatch in ("failed", "canceled"):
+        status = "failed"
+    elif job == "success" and publication != "published":
+        status = "unknown"
+    return dict(task_id=str(row["task_id"]), status=status, dispatch_status=dispatch,
+                submission_status="UNKNOWN" if dispatch == "unknown" else (
+                    "CONFIRMED" if row.get("remote_task_id") else "PENDING"),
+                remote_task_id=row.get("remote_task_id"), job_id=str(row["job_id"]) if row.get("job_id") else None,
+                job_status=job or "unknown", publication_status=publication, replayed=replayed)
+
+
+def continuation_name(worker):
+    return "monthly_continuation_" + worker
+
+
+def mark_unknown(service, task):
+    if task.get("remote_task_id"):
+        return
+    task_id = task["task_id"]
+    updated = service._update_observed_task_fields(task, status="unknown")
+    if not updated:
+        return
+    task["status"] = "unknown"
+    service._add_event(task_id, "submission_unknown", {"outcome": "UNKNOWN"})
+
+
+async def observe_continuation(service, task, node):
+    import logging
+
+    if task.get("remote_task_id"):
+        if not node or digest(node["api_base_url"]) != task["endpoint_sha256"]:
+            raise ValueError("continuation_destination_changed")
+        return
+    try:
+        await reconcile_unknown(service, task["task_id"])
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Continuation unresolved task=%s error=%s",
+                                            task["task_id"], type(exc).__name__)
+
+
+async def reconcile_unknown(service, task_id):
+    """Discover one frozen native attempt using GETs only. Race-safe against concurrent replay."""
+    from ..dispatch_service import ComputeNodeClient, get_conn
+    from .factor_metrics_scheduler import factor_metrics_scheduler as scheduler
+
+    task = await asyncio.to_thread(service.get_task, task_id)
+    if not task or task["status"] not in ("pending", "unknown") or task.get("remote_task_id"):
+        return False
+    config = task["config"]
+    if isinstance(config, str):
+        config = json.loads(config)
+    payload = config["payload"]
+    worker = payload["task_id"]
+    name = continuation_name(worker)
+    grant = config["continuation_grant"]
+    operation = grant["operation"]
+    node = node_snapshot(await asyncio.to_thread(service.get_node, task["node_id"]))
+    if (node["node_id"] != operation["target_node_id"] or task["task_name"] != name
+            or digest(node["api_base_url"]) != config["endpoint_sha256"]
+            or payload["host_continuation"]["grant"] != grant):
+        raise ValueError("continuation_destination_changed")
+    client = ComputeNodeClient(node["api_base_url"])
+    rows = scheduler_records(await client.list_scheduler_tasks())
+    matches = [r for r in rows if r.get("name") == name or (r.get("payload") or {}).get("task_id") == worker]
+    if len(matches) != 1 or not matches[0].get("id"):
+        return False
+    remote = str(matches[0]["id"])
+    native = (await client.get_scheduler_task(remote)).get("task")
+    expected = custom_scheduler_request(task, FULL, payload, {})
+    if (not native or str(native.get("id")) != remote or native.get("name") != name
+            or native.get("task_type") != expected["task_type"] or native.get("payload") != expected["payload"]):
+        return False
+    with get_conn(manage_transaction=True, autocommit=False) as conn, conn.cursor() as cur:
+        cur.execute("""
+            UPDATE infra.dispatch_tasks SET remote_task_id = %s, status = 'running',
+                started_at = COALESCE(started_at, NOW())
+            WHERE task_id = %s AND status IN ('pending','unknown') AND remote_task_id IS NULL
+              AND config = %s::jsonb RETURNING task_id
+        """, (remote, task_id, json.dumps(config)))
+        if not cur.fetchone():
+            return False
+        cur.execute("UPDATE infra.compute_nodes SET current_task_id = %s WHERE node_id = %s AND api_base_url = %s",
+                    (task_id, task["node_id"], node["api_base_url"]))
+        if not cur.rowcount:
+            raise ValueError("continuation_destination_changed")
+    task.update(status="running", remote_task_id=remote)
+    service.publish_task_observation(task)
+    scheduler.monitor_continuation(task, payload)
+    service._start_collector(task_id, client, remote)
+    return True
+
+
+async def replay_receipt(service, operation, existing):
+    if existing.get("dispatch_status") == "unknown":
+        try:
+            recovered = await reconcile_unknown(service, existing["task_id"])
+        except Exception as exc:
+            return dict(existing, reconciliation_error=type(exc).__name__)
+        if recovered:
+            updated = await asyncio.to_thread(lookup_dispatch, operation)
+            if not updated:
+                raise ValueError("continuation_receipt_missing")
+            return updated
+    return existing
+
+
+def verify_final_admission(cur, envelope):
+    grant = envelope["grant"]
+    operation = grant["operation"]
+    cur.execute("SELECT * FROM infra.compute_nodes WHERE node_id = %s FOR SHARE", (operation["target_node_id"],))
+    if digest(node_snapshot(cur.fetchone())) != envelope["receipt"]["node_sha256"]:
+        raise ValueError("continuation_destination_changed")
+    if verify_grant(operation) != grant["sha256"]:
+        raise ValueError("continuation_authority_changed")
 
 
 def lock_authority(cur, payload):
@@ -360,7 +530,7 @@ async def submit_controlled(service, source_id, request):
         raise ValueError("invalid_continuation_source")
     existing = await asyncio.to_thread(lookup_dispatch, operation)
     if existing:
-        return existing
+        return await replay_receipt(service, operation, existing)
     grant = verify_grant(operation)
     state = dict(worker=str(uuid.uuid4()))
     try:
@@ -369,8 +539,11 @@ async def submit_controlled(service, source_id, request):
             raise ValueError("continuation_preview_changed")
         payload, original = bind_submission(service, state, operation, grant)
         candidate = state["destination"]
-        node = service.get_node(request["target_node_id"])
-        if not node or node["node_id"] != REMOTE:
+        node = state["node"]
+        if (node_snapshot(service.get_node(REMOTE)) != node
+                or digest(node) != state["record"]["node_sha256"]
+                or digest(candidate["worker_launch"]) != state["record"]["launch_sha256"]
+                or candidate["monthly_tools"] != state["record"]["worker_release"]):
             raise ValueError("continuation_destination_changed")
         envelope = state["plan"]["dataset_binding"]
         environment = _custom_worker_env(candidate["worker_launch"])
@@ -378,8 +551,9 @@ async def submit_controlled(service, source_id, request):
         _require_active_dispatch_payload(payload, dataset_env)
         _merge_dataset_environment(environment, dataset_env)
         config = dict(task_type=FULL, payload=payload, dataset_binding=envelope, monthly_tools=candidate["monthly_tools"],
-                      continuation_grant=payload["host_continuation"]["grant"])
-        data = dict(task_type=FULL, task_name="monthly_continuation_" + state["worker"], node_id=REMOTE,
+                      continuation_grant=payload["host_continuation"]["grant"],
+                      endpoint_sha256=digest(node["api_base_url"]))
+        data = dict(task_type=FULL, task_name=continuation_name(state["worker"]), node_id=REMOTE,
                     config=config, retry_source=original, env_overrides=environment, total_loops=1,
                     verified_ancestors=state["record"]["ancestor_configs"], time_limit="72:00:00",
                     _insert_metrics_job=scheduler.continuation_job(payload))
@@ -387,14 +561,16 @@ async def submit_controlled(service, source_id, request):
     except Exception:
         existing = await asyncio.to_thread(lookup_dispatch, operation)
         if existing:
-            return existing
+            return await replay_receipt(service, operation, existing)
         raise
     try:
-        task = await service._launch_custom(created, data, node, config, environment)
+        await service._launch_custom(created, data, node, config, environment)
     finally:
         scheduler.monitor_continuation(created, payload)
-    return dict(task_id=str(task["task_id"]), status=task["status"], remote_task_id=task.get("remote_task_id"),
-                replayed=False)
+    receipt = await asyncio.to_thread(lookup_dispatch, operation)
+    if not receipt:
+        raise ValueError("continuation_receipt_missing")
+    return dict(receipt, replayed=False)
 
 
 def custom_scheduler_request(data, task_type, payload, env_overrides):

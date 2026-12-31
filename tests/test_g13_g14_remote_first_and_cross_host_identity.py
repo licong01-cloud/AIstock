@@ -476,7 +476,7 @@ def test_cross_host_resume_verifies_original_worker_and_locks_failed_row(isolate
                dataset_binding=target["dataset_binding"])
     node = dict(node_id=R, api_base_url="isolated")
     cur = Mock()
-    cur.fetchone.side_effect = [None, None, {"task_id": "dispatch"}]
+    cur.fetchone.side_effect = [None, None, None, {"task_id": "dispatch"}]
 
     class InsertVerified(Exception):
         pass
@@ -1286,7 +1286,7 @@ def test_r1_08_same_host_resume_rejects_full_set_and_rechecks_marker(isolated, m
     def insert(data):
         attempted = data["config"]["payload"]
         cur = Mock()
-        cur.fetchone.side_effect = [None, None, dict(task_id="failed")]
+        cur.fetchone.side_effect = [None, None, None, dict(task_id="failed")]
         checks.lock_compute_submission(cur, W, attempted, data["retry_source"])
         assert attempted["factor_names"] == ["factor_2"] and "FOR UPDATE" in cur.execute.call_args.args[0]
         raise RuntimeError("verified insert boundary")
