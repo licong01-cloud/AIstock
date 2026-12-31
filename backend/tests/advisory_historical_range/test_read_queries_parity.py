@@ -8,6 +8,7 @@ import importlib.abc
 import inspect
 import json
 import os
+import re
 import runpy
 import socket
 import subprocess
@@ -378,7 +379,13 @@ def test_read_queries_parity():
         expected = capture("base", subprocess.check_output(["git", "show", f"{BASE}:{SOURCE}"], cwd=ROOT))
     actual = capture("head")
     if expected is None:
-        assert hashlib.sha256(actual).hexdigest() == "09d0460efe13900e6dff1a4448c32f62b985df9093cf353e699912d69e30cf90"
+        # Pydantic embeds its minor version in validation error documentation links.
+        frozen_trace = re.sub(
+            rb"https://errors\.pydantic\.dev/2\.[0-9]+/v/",
+            b"https://errors.pydantic.dev/<ver>/v/",
+            actual,
+        )
+        assert hashlib.sha256(frozen_trace).hexdigest() == "1a31c312a44515f11b257d5431ba92c0ba0d6624d638d10e9af1eb05ac3a2e2c"
     else:
         observed = json.loads(actual)
         for key, value in json.loads(expected).items():
