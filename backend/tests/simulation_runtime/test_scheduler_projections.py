@@ -709,14 +709,20 @@ def trace(side, banner=False):
             OMP_NUM_THREADS="1",
             BANNER_CONTROL="1" if banner else "",
         )
-        proc = subprocess.run(
-            [sys.executable, "-B", __file__, side, str(output)], cwd=ROOT, env=env, capture_output=True
-        )
+        # Pipes with communicate() start reader threads on Windows. Keep diagnostics
+        # in files so the runner works under the same no-worker boundary as the matrix.
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            proc = subprocess.run(
+                [sys.executable, "-B", __file__, side, str(output)], cwd=ROOT, env=env, stdout=stdout, stderr=stderr
+            )
+            stdout.seek(0)
+            stderr.seek(0)
+            diagnostics = stdout.read() + stderr.read()
         if proc.returncode:
-            sys.stderr.buffer.write(proc.stdout + proc.stderr)
+            sys.stderr.buffer.write(diagnostics)
             proc.check_returncode()
         if banner:
-            assert b"library v9.99" in proc.stderr
+            assert b"library v9.99" in diagnostics
         return output.read_bytes()
 
 
