@@ -274,6 +274,31 @@ def _ssh_failure_reason(stderr):
     return "ssh_unknown"
 
 
+def factor_column_sets(payload):
+    """Use exactly the requested roster, including zero-base retries with no committed delta."""
+    from .backtest_base_data_memory_cache import static_columns
+    from .factor_eligibility_service import FactorEligibilityService
+
+    names = payload.get("factor_names")
+    definitions = payload.get("definitions")
+    if not names and definitions and payload.get("logical_roster"):
+        names = [payload["logical_roster"][key][0] for key in definitions]
+    if not names:
+        return None
+    rows = FactorEligibilityService().list_eligible_factors(
+        factor_names=names, include_disabled=bool(payload.get("include_disabled", False))
+    )
+    if len(rows) != len(names) or {r["factor_name"] for r in rows} != set(names):
+        raise AdmissionError("factor_projection_roster_mismatch")
+    for row in rows:
+        if not definitions:
+            continue
+        digest = hashlib.sha256(row["code_text"].encode("utf-8")).hexdigest()[:16]
+        if definitions.get(str(row["id"]), {}).get("digest") != digest:
+            raise AdmissionError("factor_projection_definition_mismatch")
+    return [static_columns(row["code_text"]) for row in rows]
+
+
 def native_observation(node_id, request):
     """Use only the operator's existing node endpoints and fixed module, never request-supplied paths."""
     from ..dataset_release.monthly_subprocess import run_headless
@@ -287,6 +312,7 @@ def native_observation(node_id, request):
         if request.get("factor_directory"):
             request["factor_base"] = dict(directory=request.pop("factor_directory"),
                                           supplemental=request.pop("factor_supplemental", None),
+                                          column_sets=request.pop("factor_columns", None),
                                           workers=request.pop("factor_workers"),
                                           worker_mb=request.pop("factor_worker_mb", None))
         body = json.dumps(request).encode()
@@ -315,9 +341,12 @@ def native_observation(node_id, request):
         proof = observed.get("factor_headroom")
         override = request["factor_base"].get("worker_mb")
         if (not isinstance(proof, dict) or not proof.get("load_plan")
+                or type(proof.get("compute_peak_bytes")) is not int
                 or type(proof.get("first_worker_peak_bytes")) is not int
                 or type(proof.get("estimated_worker_peak_bytes")) is not int
-                or (override is not None and proof["estimated_worker_peak_bytes"] != factor_worker_peak(worker_mb=override))
+                or proof["estimated_worker_peak_bytes"] != proof["first_worker_peak_bytes"]
+                or proof["estimated_worker_peak_bytes"] < proof["compute_peak_bytes"]
+                or (override is not None and proof["compute_peak_bytes"] != factor_worker_peak(worker_mb=override))
                 or type(proof.get("kernel_additional_workers")) is not int
                 or type(proof.get("additional_workers")) is not int
                 or (not proof.get("windows_error") and type(proof.get("windows_available_bytes")) is not int)):
@@ -557,6 +586,7 @@ async def observe_node(node, spec, envelope, options):
                 if posixpath.commonpath([root, posixpath.normpath(supplemental)]) != root:
                     raise AdmissionError("factor_base_binding_mismatch")
             resource_probe = dict(factor_directory=directory,
+                                  factor_columns=await asyncio.to_thread(factor_column_sets, payload),
                                   factor_supplemental=supplemental,
                                   factor_worker_mb=launch.get(FACTOR_WORKER_ENV),
                                   factor_workers=max(1, int(payload.get("workers") or payload.get("max_workers") or 1)))
@@ -569,7 +599,7 @@ async def observe_node(node, spec, envelope, options):
         obs.update(native)
         if resource_probe and native.get("factor_headroom"):
             # Pin the WSL-side default too. The controller's process environment is not the worker's.
-            launch[FACTOR_WORKER_ENV] = str(native["factor_headroom"]["estimated_worker_peak_bytes"] // MIB)
+            launch[FACTOR_WORKER_ENV] = str(native["factor_headroom"]["compute_peak_bytes"] // MIB)
         if task in COMMANDS and native.get("handler_available") is True:
             # Do not accept a pre-upgrade probe that merely checked a sibling
             # executable without resolving the scheduler's search path.

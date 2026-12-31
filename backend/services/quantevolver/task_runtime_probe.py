@@ -54,7 +54,7 @@ def code_digest(task):
     paths.extend(f"services/quantevolver/{name}.py" for name in (
         "factor_identity", "monthly_factor_plan", "factor_compute_preflight", "wsl_custom_compute",
         "official_factor_batch_compute_service", "backtest_base_data_memory_cache",
-        "factor_official_evaluation_service", "task_admission",
+        "factor_official_evaluation_service", "task_admission", "offline_code_text_factor_executor",
         "qe_eval_v2_metric_engine", "correlation_compute_service",
         "correlation_chunks", "factor_zero_base", "qe_wsl_workload_guard", "wsl_runtime_guard"))
     return digest_files(ROOT / "backend", paths)
@@ -122,7 +122,10 @@ def isolation_reason(runtime, kind, *, factor=None, result=None):
     if factor:
         from .backtest_base_data_memory_cache import projected_load_plan
 
-        plan = projected_load_plan(factor["directory"], supplemental_data_dir=factor.get("supplemental"))
+        inputs = {"supplemental_data_dir": factor.get("supplemental")}
+        if factor.get("column_sets"):
+            inputs["column_sets"] = factor["column_sets"]
+        plan = projected_load_plan(factor["directory"], **inputs)
     snapshot = guard.memory_snapshot(parent["ControlGroup"])
     if factor:
         from .wsl_custom_compute import FACTOR_WORKER_ENV, factor_preflight

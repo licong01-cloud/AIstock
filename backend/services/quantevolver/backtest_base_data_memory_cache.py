@@ -1,6 +1,7 @@
 """Read-once base-data cache for official offline factor computation."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -27,7 +28,7 @@ _MARGIN_DATA_FILE = "margin_detail.h5"
 _STATIC_DATA_FILE = "static_factors.parquet"
 _MARGIN_COLUMN_PREFIX = "md_"
 STATIC_GROUP_SIZE = 4
-PROJECTED_POLICY = "shared_hdf_worker_projected_parquet_v1"
+PROJECTED_POLICY = "shared_hdf_worker_projected_parquet_v2"
 
 
 def _static_layout(reader):
@@ -73,12 +74,245 @@ def _static_reader(path, expected=None):
             raise RuntimeError(changed)
 
 
-def projected_load_plan(factor_data_dir, *, supplemental_data_dir=None):
-    """Read table headers only. Charge even cold file pages and a full-width worker."""
+def _literal_columns(node, tree):
+    """Resolve only single-assignment string lists. Never evaluate catalog code."""
+    if isinstance(node, ast.Name):
+        bindings = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == node.id
+                    and isinstance(n.ctx, ast.Store)]
+        if len(bindings) != 1:
+            return None
+        assignment = next((n for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                           and n.targets == bindings and n.lineno < node.lineno), None)
+        if assignment is None:
+            return None
+        parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+        for ref in ast.walk(tree):
+            if not isinstance(ref, ast.Name) or ref.id != node.id or ref.lineno >= node.lineno or ref is bindings[0]:
+                continue
+            use = parents[ref]
+            if not isinstance(use, (ast.FormattedValue, ast.comprehension, ast.Subscript, ast.keyword)):
+                return None
+        node = assignment.value
+    if isinstance(node, ast.List) and all(isinstance(n, ast.Constant) and isinstance(n.value, str)
+                                          for n in node.elts):
+        return [n.value for n in node.elts]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add) and isinstance(node.right, ast.ListComp):
+        prefix = _literal_columns(node.left, tree) if isinstance(node.left, ast.List) else None
+        comp = node.right
+        if not prefix or len(comp.generators) != 1 or not isinstance(comp.elt, ast.JoinedStr):
+            return None
+        gen = comp.generators[0]
+        if gen.ifs or not isinstance(gen.iter, ast.List) or not isinstance(gen.target, ast.Name):
+            return None
+        for item in gen.iter.elts:
+            if not isinstance(item, ast.Constant) or type(item.value) is not int:
+                return None
+            label = ""
+            for part in comp.elt.values:
+                if isinstance(part, ast.Constant):
+                    label += part.value
+                elif (isinstance(part, ast.FormattedValue) and isinstance(part.value, ast.Name)
+                      and part.value.id == gen.target.id and part.conversion == -1 and part.format_spec is None):
+                    label += str(item.value)
+                else:
+                    return None
+            prefix.append(label)
+        return prefix
+    return None
+
+
+def _joined_columns(tree, read):
+    """Accept only a sorted static frame consumed by a single left index join."""
+    parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    frame = read
+    static = parent[read]
+    if isinstance(static, ast.Attribute) and static.attr == "sort_index":
+        call = parent[static]
+        if not isinstance(call, ast.Call) or call.args or call.keywords:
+            return None
+        frame = call
+        static = parent[call]
+    if isinstance(static, ast.Subscript) and static.value is frame:
+        if isinstance(static.slice, ast.Constant) and isinstance(static.slice.value, str):
+            return [static.slice.value]
+        return _literal_columns(static.slice, tree)
+    if not isinstance(static, ast.Assign) or len(static.targets) != 1 or not isinstance(static.targets[0], ast.Name):
+        return None
+    name = static.targets[0].id
+    columns = set()
+    joined = None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Name) or node.id != name or node is static.targets[0]:
+            continue
+        use = parent[node]
+        if isinstance(use, ast.Assign) and ast.unparse(use.value) == f"{name}[~{name}.index.duplicated(keep='last')]":
+            continue
+        if isinstance(use, ast.Attribute) and use.attr == "index" and ast.unparse(parent[use]) == f"{name}.index.duplicated":
+            continue
+        if isinstance(use, ast.Subscript) and use.value is node:
+            if ast.unparse(use) == f"{name}[~{name}.index.duplicated(keep='last')]":
+                continue
+            labels = _literal_columns(use.slice, tree)
+            if isinstance(use.slice, ast.Constant) and isinstance(use.slice.value, str):
+                labels = [use.slice.value]
+            if labels is None:
+                return None
+            columns.update(labels)
+            continue
+        if isinstance(use, ast.Attribute) and use.attr == "columns":
+            comparison = parent[use]
+            if not isinstance(comparison, ast.Compare) or not isinstance(parent[comparison], ast.comprehension):
+                return None
+            labels = _literal_columns(parent[comparison].iter, tree)
+            if not labels:
+                return None
+            columns.update(labels)
+            continue
+        if (isinstance(use, ast.Call) and isinstance(use.func, ast.Attribute) and use.func.attr == "join"
+                and use.args == [node] and ast.unparse(use) in (
+                    f"df.join({name}, how='left')", f"df.sort_index().join({name}, how='left')")):
+            if joined or not isinstance(parent[use], ast.Assign) or ast.unparse(parent[use].targets[0]) != "df":
+                return None
+            joined = use
+            continue
+        return None
+    if joined:
+        # Require the left side to come from the known daily frame. Reject
+        # aliases and schema-sensitive operations after the join.
+        sources = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and n.func.attr == "read_hdf"]
+        if len(sources) != 1 or not sources[0].args or ast.unparse(sources[0].args[0]) != "'daily_pv.h5'":
+            return None
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Name) or node.id != "df" or node.lineno <= joined.lineno:
+                continue
+            use = parent[node]
+            if isinstance(node.ctx, ast.Store):
+                if not isinstance(use, ast.Assign) or ast.unparse(use.value) != "df.sort_index()":
+                    return None
+            elif isinstance(use, ast.Subscript) and use.value is node:
+                if isinstance(use.slice, ast.Constant) and isinstance(use.slice.value, str):
+                    columns.add(use.slice.value)
+                else:
+                    labels = _literal_columns(use.slice, tree)
+                    if labels is None:
+                        return None
+                    columns.update(labels)
+            elif isinstance(use, ast.Attribute) and use.attr == "groupby":
+                apply = parent.get(parent.get(parent[use]))
+                if not isinstance(apply, ast.Call) or not apply.args or not isinstance(apply.args[0], ast.Name):
+                    return None
+                if (not isinstance(apply.func, ast.Attribute) or apply.func.attr != "apply"
+                        or ast.unparse(apply.func.value) != "df.groupby(level='instrument', group_keys=False)"):
+                    return None
+                functions = [f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
+                             and f.name == apply.args[0].id]
+                if len(functions) != 1 or len(functions[0].body) != 1 or not functions[0].args.args:
+                    return None
+                parameter = functions[0].args.args[0].arg
+                for arg in ast.walk(functions[0]):
+                    if isinstance(arg, ast.Name) and arg.id == parameter:
+                        item = parent[arg]
+                        if not isinstance(item, ast.Subscript) or not isinstance(item.slice, ast.Constant):
+                            return None
+                        columns.add(item.slice.value)
+            elif isinstance(use, ast.Attribute) and use.attr == "index":
+                continue
+            elif isinstance(use, ast.Attribute) and use.attr == "columns":
+                comparison = parent[use]
+                if not isinstance(comparison, ast.Compare) or not isinstance(comparison.ops[0], (ast.In, ast.NotIn)):
+                    return None
+                if isinstance(comparison.left, ast.Constant):
+                    columns.add(comparison.left.value)
+                else:
+                    comp = parent[comparison]
+                    if not isinstance(comp, ast.comprehension):
+                        return None
+                    labels = _literal_columns(comp.iter, tree)
+                    if labels is None:
+                        return None
+                    columns.update(labels)
+            elif isinstance(use, ast.Attribute) and use.attr == "sort_index" and ast.unparse(parent[use]) == "df.sort_index()":
+                continue
+            else:
+                return None
+    return sorted(columns) if columns and all(isinstance(c, str) for c in columns) else None
+
+
+def static_columns(code):
+    """None means unbounded. An empty list means no static reads."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, TypeError, ValueError):
+        return None
+    if any(isinstance(n, ast.Name) and n.id in {"exec", "eval", "getattr", "globals", "locals"}
+           for n in ast.walk(tree)):
+        return None
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "read_parquet"]
+    if not calls:
+        return None if "read_parquet" in code or _STATIC_DATA_FILE in code else []
+    if len(calls) != 1 or code.count("read_parquet") != 1 or any(
+            isinstance(n, (ast.For, ast.While, ast.AsyncFor)) and calls[0] in ast.walk(n) for n in ast.walk(tree)):
+        return None
+    read = next((n for n in ast.walk(tree) if isinstance(n, ast.Call) and n.func is calls[0]), None)
+    if read is None or len(read.args) != 1 or any(k.arg != "columns" for k in read.keywords):
+        return None
+    if read.keywords:
+        labels = _literal_columns(read.keywords[0].value, tree)
+        return labels if labels and len(labels) == len(set(labels)) else None
+    if not isinstance(read.args[0], ast.Constant) or read.args[0].value != _STATIC_DATA_FILE:
+        return None
+    return _joined_columns(tree, read)
+
+
+def _read_shared_hdf(path):
+    """Use the same pandas decoder, without retaining all cold HDF pages in WSL.
+
+    PyTables resolves /proc/self/fd symlinks, so use a private tmpfs name only
+    until the read-only HDFStore is open. Nothing is staged beside the inputs.
+    """
+    import mmap
+    import tempfile
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_DIRECT)) as source:
+            before = os.fstat(source.fileno())
+            length = (before.st_size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+            with tempfile.NamedTemporaryFile(dir="/dev/shm", suffix=".h5") as stage:
+                stage.truncate(length)
+                with mmap.mmap(stage.fileno(), length) as buffer, memoryview(buffer) as view:
+                    offset = 0
+                    while offset < before.st_size:
+                        with view[offset:offset + 8 * 1024**2] as block:
+                            count = os.preadv(source.fileno(), [block], offset)
+                        if count <= 0 or (count % mmap.PAGESIZE and offset + count != before.st_size):
+                            raise RuntimeError("incomplete monthly HDF read")
+                        offset += count
+                stage.truncate(before.st_size)
+                if _file_identity(path.stat()) != _file_identity(before):
+                    raise RuntimeError("monthly HDF changed during read")
+                store = stack.enter_context(pd.HDFStore(stage.name, mode="r"))
+        return pd.read_hdf(store)
+
+
+def _release_decode_buffers():
+    """Return unused glibc arenas before sampling the Windows physical gate."""
+    import ctypes
+    import gc
+
+    gc.collect()
+    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+    if trim is not None:
+        trim(0)
+
+
+def projected_load_plan(factor_data_dir, *, supplemental_data_dir=None, column_sets=None):
+    """Project the largest single read. Missing roster or ambiguous access costs full width."""
     import pyarrow as pa
 
     root = Path(factor_data_dir).expanduser().resolve(strict=True)
-    hdf_bytes = hdf_files = static_files = static_bytes = 0
+    hdf_bytes = hdf_files = largest_file = full_bytes = 0
     files = [(root, name) for name in ALLOWED_BASE_DATA_FILES]
     if supplemental_data_dir:
         extra = Path(supplemental_data_dir).expanduser().resolve(strict=True)
@@ -101,24 +335,44 @@ def projected_load_plan(factor_data_dir, *, supplemental_data_dir=None):
                 widths = [8 if pa.types.is_integer(schema.field(n).type)
                           else schema.field(n).type.bit_width // 8 for n in names]
                 rows = reader.metadata.num_rows
-                static_bytes = rows * (sum(widths) + 3 * STATIC_GROUP_SIZE * max(widths))
+                # Ambiguous reads may immediately copy or sort the whole result.
+                full_bytes = rows * (2 * sum(widths) + 3 * STATIC_GROUP_SIZE * max(widths))
+                full_width = not column_sets or any(cols is None for cols in column_sets)
                 static_files = static_identity[2]
+                selected = set(names)
+                static_bytes = full_bytes
+                if not full_width:
+                    sizes = dict(zip(names, widths))
+                    reads = [set(cols).intersection(names) for cols in column_sets]
+                    selected = set.union(*reads)
+                    # Include group temporaries and a sorted copy of the widest read.
+                    static_bytes = max(rows * (2 * sum(sizes[c] for c in cols)
+                                               + 3 * min(len(cols), STATIC_GROUP_SIZE) * max(widths))
+                                       for cols in reads)
+                    if len(selected) < len(names):
+                        indices = [schema.get_field_index(n) for n in selected]
+                        static_files = min(static_files, 2**20 + sum(
+                            reader.metadata.row_group(group).column(i).total_compressed_size + 8192
+                            for group in range(reader.metadata.num_row_groups) for i in indices)) if indices else 0
         else:
             with pd.HDFStore(path, mode="r") as store:
                 key, = store.keys()
                 table = store.get_storer(key).table
                 # Includes raw datetime/instrument and row-id fields, larger than MultiIndex codes.
                 hdf_bytes += int(table.nrows) * int(table.rowsize)
-                hdf_files += path.stat().st_size
-    if not hdf_bytes or not static_bytes:
+                size = path.stat().st_size
+                largest_file = max(largest_file, size)
+                hdf_files += size
+    if not hdf_bytes or not full_bytes:
         raise ValueError("monthly factor base unavailable")
-    # Index, PIT and interpreter overhead plus the largest transient HDF decode.
-    # HDF decode and the worker's projected read are disjoint phases.
+    # Raw HDF row widths overstate the resident MultiIndex. Decode is complete
+    # before Qlib or a child starts. Re-sample actual cgroup charges after loading.
     gib = 1024 ** 3
-    shared = hdf_files + hdf_bytes + 2 * gib
+    shared = hdf_bytes + 2 * gib
     return dict(policy=PROJECTED_POLICY, hdf_file_bytes=hdf_files, hdf_table_bytes=hdf_bytes,
                 static_file_bytes=static_files, static_worker_bytes=static_bytes, static_identity=static_identity,
-                shared_base_bytes=shared, projected_current_bytes=shared + static_files + max(4 * gib, static_bytes))
+                full_width=full_width, static_columns=len(selected), full_worker_bytes=full_bytes,
+                shared_base_bytes=shared, projected_current_bytes=shared + largest_file + 4 * gib)
 
 
 @dataclass
@@ -195,12 +449,15 @@ class BacktestBaseDataMemoryCache:
         parquet_reader: Callable[..., pd.DataFrame] | None = None,
         supplemental_data_dir: str | os.PathLike[str] | None = None,
         project_static: bool = False,
+        direct_hdf: bool = False,
         static_identity: tuple | None = None,
     ) -> "BacktestBaseDataMemoryCache":
         root = Path(factor_data_dir).expanduser().resolve()
         if not root.is_dir():
             raise FileNotFoundError(f"factor_data_dir not found: {root}")
         cache = cls(root, start_date, end_date)
+        if direct_hdf and hdf_reader is None:
+            hdf_reader = _read_shared_hdf
         hdf_reader = hdf_reader or pd.read_hdf
         parquet_reader = parquet_reader or pd.read_parquet
         inputs = [(root, name) for name in allowed_files]
@@ -223,6 +480,8 @@ class BacktestBaseDataMemoryCache:
                 cache._prepare_static(path, t0, static_identity)
                 continue
             if name.endswith(".h5"):
+                if direct_hdf:
+                    _release_decode_buffers()
                 df = hdf_reader(path)
             elif name.endswith(".parquet"):
                 df = parquet_reader(path)
@@ -268,6 +527,8 @@ class BacktestBaseDataMemoryCache:
                 rows=original_rows,
                 columns=original_columns,
             )
+        if direct_hdf:
+            _release_decode_buffers()
         if project_static and cache._static is None:
             raise RuntimeError("monthly static factors changed after load")
         if not cache.entries:
@@ -293,6 +554,14 @@ class BacktestBaseDataMemoryCache:
         self.entries[_STATIC_DATA_FILE] = BaseDataEntry(
             _STATIC_DATA_FILE, path, pd.DataFrame(index=sliced), round(time.time() - started, 3),
             round(identity[2] / 1024**2, 3), len(index), len(names))
+
+    def projected_columns(self, code):
+        if self._static is None:
+            return None
+        columns = static_columns(code)
+        if not columns:
+            return None
+        return [name for name in self._static.names if name in columns]
 
     def get(self, name_or_path: str | os.PathLike[str], *, columns: Any = None) -> pd.DataFrame:
         name = Path(str(name_or_path)).name

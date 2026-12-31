@@ -86,7 +86,8 @@ class OfflineCodeTextFactorExecutor:
         return results
 
     def _run_factor_file(self, factor_py: Path) -> dict[str, Any]:
-        panda_proxy = self._build_pandas_proxy()
+        code = factor_py.read_text(encoding="utf-8")
+        panda_proxy = self._build_pandas_proxy(self.base_cache.projected_columns(code))
         os_proxy = self._build_os_proxy()
         real_import = _builtins.__import__
 
@@ -109,7 +110,6 @@ class OfflineCodeTextFactorExecutor:
             "__cached__": None,
             "__builtins__": safe_builtins,
         }
-        code = factor_py.read_text(encoding="utf-8")
         exec(compile(code, str(factor_py), "exec"), namespace)
         return namespace
 
@@ -121,7 +121,7 @@ class OfflineCodeTextFactorExecutor:
                 continue
             marker.touch()
 
-    def _build_pandas_proxy(self):
+    def _build_pandas_proxy(self, projected=None):
         original_read_hdf = pd.read_hdf
 
         def read_hdf(path_or_buf, *args, **kwargs):
@@ -137,6 +137,8 @@ class OfflineCodeTextFactorExecutor:
         def read_parquet(path, *args, **kwargs):
             path_s = str(path)
             columns = kwargs.get("columns")
+            if columns is None and Path(path_s).name == "static_factors.parquet":
+                columns = projected
             return self.base_cache.get(path_s, columns=columns)
 
         proxy = types.ModuleType("pandas")

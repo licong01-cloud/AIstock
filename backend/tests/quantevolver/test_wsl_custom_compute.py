@@ -181,7 +181,7 @@ def test_287_after_shared_context(headroom, monkeypatch, pressure):
     (job / "memory.swap.max").write_text(str(24 * G))
     worker = batch.OfficialFactorBatchComputeService()
     snap = batch.ResourceSnapshot(100, 80, 0, 39000, 90)
-    assert scope.load_estimates() == dict(base=24 * G, peak=12 * G)
+    assert scope.load_estimates() == dict(base=scope.CONTEXT_RESERVE, peak=12 * G)
     monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_ESTIMATED_WORKER_MB", "1")
     monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_METRIC_ESTIMATED_WORKER_MB", "1")
     assert worker._select_metric_workers(2, snap) == 1
@@ -516,6 +516,7 @@ def test_manager_identity_and_session_survive_reexec(monkeypatch, tmp_path, caps
     monkeypatch.setattr(scope, "_peak", scope.PEAK)
     if official:
         monkeypatch.setattr(sys, "argv", [run_official_evaluation_wsl.__file__])
+        monkeypatch.setattr(scope, "windows_available", lambda: 42 * G)
     ram_limit, swap_limit, kind = (40, 24, scope.guard.OFFICIAL) if official else (20, 16, "cpu")
     record = dict(unit=unit, pid=os.getpid(), start="42", peak_bytes=ram_limit * G, kind=kind)
     leases.write_text(json.dumps({identity: record}))
@@ -2041,6 +2042,9 @@ def test_dispatch_288_rejects_stale_probe_and_projects_only_the_bound_base(monke
     result = admission.native_observation(admission.LOCAL, request)
     assert result["factor_headroom"]["additional_workers"] == 1
     headers.assert_called_once_with("/release/factors", supplemental_data_dir=None)
+    narrow = dict(request, factor_columns=[["a"], ["b"]])
+    admission.native_observation(admission.LOCAL, narrow)
+    headers.assert_called_with("/release/factors", supplemental_data_dir=None, column_sets=[["a"], ["b"]])
     override = dict(request, factor_worker_mb="32768")
     denied = admission.native_observation(admission.LOCAL, override)
     assert denied["factor_headroom"]["estimated_worker_peak_bytes"] == 32 * G
@@ -2100,22 +2104,13 @@ def test_full_batch_rejects_gpu_before_placement_or_load(
 
 
 @pytest.mark.parametrize("projected,windows,override,expected", [
-    (19 * G, 52 * G, None, False),
-    (19 * G, 53 * G - 1, None, False),
-    (19 * G, 53 * G, None, True),
-    (22_412_748_772, 57_846_228_964 - 1, None, False),
-    (22_412_748_772, 57_846_228_964, None, False),
-    (22_412_748_772, 57_846_231_040, None, False),
-    (22_412_748_772, 57_846_387_728, None, False),
+    (19 * G, 52 * G - 1, None, False),
+    (19 * G, 52 * G, None, True),
+    (22_412_748_772, 53 * G, None, False),
     (22_412_748_772, 57_846_387_729, None, True),
-    (22_412_748_772, 59_993_714_688, "14336", False),
     (22_412_748_772, 59_993_871_376, "14336", False),
     (22_412_748_772, 59_993_871_377, "14336", True),
     (22_412_748_772, 60 * G, "32768", False),
-    (22_412_748_772, 79_321_224_208, "32768", False),
-    (22_412_748_772, 79_321_224_209, "32768", False),
-    (22_412_748_772, 60 * G, "15360", False),
-    (22_412_748_772, 60 * G, "14336", True),
     (33_926_344_704, 70 * G, None, False),
     (19 * G, 14 * G, None, False),
     (19 * G, None, None, False),
@@ -2135,16 +2130,16 @@ def test_batch_probe_and_preload_enforce_identical_envelope(
     host.return_value = snapshot
     monkeypatch.setattr(scope, "windows_available", lambda: windows)
     monkeypatch.delenv(scope.FACTOR_WORKER_ENV, raising=False)
-    plan = dict(projected_current_bytes=projected, static_file_bytes=3_277_479_379,
-                static_worker_bytes=5_384_648_192, static_identity=("fixture",))
+    plan = dict(projected_current_bytes=projected, static_identity=("fixture",))
     if projected == 22_412_748_772:
-        plan.update(hdf_file_bytes=6_030_337_007, hdf_table_bytes=5_572_800_546, shared_base_bytes=13_750_621_201)
+        plan.update(static_file_bytes=3_277_479_379, static_worker_bytes=5_384_648_192,
+                    hdf_file_bytes=6_030_337_007, hdf_table_bytes=5_572_800_546, shared_base_bytes=13_750_621_201)
     launch, _ = task_admission.launch_environment(scope.guard.OFFICIAL, {}, dict(
         custom_env={scope.FACTOR_WORKER_ENV: override}), dict(log_root="/root/log"))
     proof = scope.factor_preflight(plan, snapshot, 1, worker_mb=launch.get(scope.FACTOR_WORKER_ENV))
     assert bool(proof["additional_workers"]) is expected
-    shared = projected - 8_662_127_571
-    assert proof["estimated_base_bytes"] == max(24 * G, shared + 8_662_286_336 + 4 * G)
+    shared = plan.get("shared_base_bytes", projected)
+    assert proof["estimated_base_bytes"] == shared + 4 * G
     if override:
         monkeypatch.setenv(scope.FACTOR_WORKER_ENV, override)
     assert proof == scope.factor_preflight(plan, snapshot, 1)
@@ -2165,12 +2160,13 @@ def test_batch_probe_and_preload_enforce_identical_envelope(
     assert loader.called is expected
     if expected:
         assert loader.call_args.kwargs["project_static"] is True
+        assert loader.call_args.kwargs["direct_hdf"] is True
     for key in ("windows_required_bytes", "net_headroom_bytes", "estimated_worker_peak_bytes", "additional_workers"):
         assert scope.last_proof[key] == proof[key]
     if override == "32768":
         with pytest.raises(scope.InsufficientHeadroom):
             worker._select_batch_workers(1, batch.ResourceSnapshot(100, 80, 0, 56000))
-        assert scope.last_proof["estimated_worker_peak_bytes"] == proof["first_worker_peak_bytes"] == 43_022_024_704
+        assert scope.last_proof["estimated_worker_peak_bytes"] == proof["first_worker_peak_bytes"] == 32 * G + 8_662_286_336
     # Replay the actual pending allocations against fresh kernel and host samples.
     for resident in (shared, shared // 4096 * 4096):
         for context in (0, 4 * G):
@@ -2195,11 +2191,11 @@ def test_batch_probe_and_preload_enforce_identical_envelope(
 
 
 def test_hdf_transient_peak_can_exceed_first_worker_base():
-    plan = dict(projected_current_bytes=22 * G, shared_base_bytes=17 * G,
+    plan = dict(projected_current_bytes=43 * G, shared_base_bytes=17 * G,
                 static_file_bytes=G, static_worker_bytes=G + 1)
     estimates, reserve = scope.factor_estimates(plan)
     assert reserve == 2 * G + scope.MIB
-    assert estimates == dict(base=26 * G, peak=12 * G)
+    assert estimates == dict(base=43 * G - 12 * G - reserve, peak=12 * G + reserve)
 
 
 @pytest.mark.parametrize("bad", ["", "0", "-1", "12.5", "NaN"])
@@ -2212,3 +2208,88 @@ def test_factor_estimate_invalid_at_both_ends(monkeypatch, bad):
     with pytest.raises(task_admission.AdmissionError, match="invalid_official_factor_worker_estimate"):
         task_admission.launch_environment(scope.guard.OFFICIAL, {}, dict(custom_env={scope.FACTOR_WORKER_ENV: bad}),
                                           dict(log_root="/root/log"))
+
+
+def test_288_one_cpu_actual_headers_and_floor(monkeypatch):
+    snapshot = dict(training_memory=0, training_swap=0, available=56 * G)
+    shared = 5_572_800_546 + 2 * G
+    plan = dict(shared_base_bytes=shared, projected_current_bytes=shared + 6_030_337_007 + 4 * G,
+                static_worker_bytes=1_622_770_688, static_file_bytes=2_077_998_172, full_width=False)
+    monkeypatch.delenv(scope.FACTOR_WORKER_ENV, raising=False)
+    monkeypatch.setattr(scope, "windows_available", lambda: 44_156_260_352)
+    proof = scope.factor_preflight(plan, snapshot, 1)
+    assert proof["additional_workers"] == 1
+    assert proof["windows_required_bytes"] == shared + (4 + 12 + 1 + 16) * G
+    assert proof["windows_after_one_bytes"] >= 16 * G
+    assert proof["first_worker_peak_bytes"] == proof["estimated_worker_peak_bytes"] == 12 * G
+    assert proof["job"]["max"] == 40 * G
+    for available, error in [(20 * G - 1, "windows_physical_memory_below_watermark"),
+                             (proof["windows_required_bytes"] - 1, "windows_projected_headroom_insufficient")]:
+        monkeypatch.setattr(scope, "windows_available", lambda: available)
+        denied = scope.factor_preflight(plan, snapshot, 1)
+        assert denied["additional_workers"] == 0 and denied["windows_error"] == error
+    monkeypatch.setattr(scope, "windows_available", lambda: 44_156_260_352)
+    full = dict(plan, full_width=True, static_file_bytes=3_277_479_379, static_worker_bytes=5_384_648_192)
+    blocked = scope.factor_preflight(full, snapshot, 1)
+    assert blocked["additional_workers"] == 0
+    assert blocked["estimated_worker_peak_bytes"] == 12 * G + 8_662_286_336
+
+
+def test_retry_plan_uses_only_request_and_rejects_drift(monkeypatch):
+    from backend.services.quantevolver import task_admission as admission
+    from backend.services.quantevolver.factor_eligibility_service import FactorEligibilityService
+
+    code = "frame = pd.read_parquet(path, columns=['a', 'b'])"
+    catalog = Mock(return_value=[dict(id=1, factor_name="pending", code_text=code)])
+    monkeypatch.setattr(FactorEligibilityService, "list_eligible_factors", catalog)
+    payload = dict(resumed_from_task_id="288", zero_base={"worker": "288"}, factor_names=["pending"],
+                   definitions={"1": dict(digest=hashlib.sha256(code.encode()).hexdigest()[:16])})
+    assert admission.factor_column_sets(payload) == [["a", "b"]]
+    catalog.assert_called_once_with(factor_names=["pending"], include_disabled=False)
+    assert admission.factor_column_sets({"factor_names": ["pending"]}) == [["a", "b"]]
+    assert admission.factor_column_sets({}) is None
+    with pytest.raises(admission.AdmissionError, match="definition_mismatch"):
+        admission.factor_column_sets(dict(payload, definitions={"1": {"digest": "stale"}}))
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_post_load_requires_new_measurement_before_first_fork(monkeypatch, recovers):
+    from backend.services.quantevolver import official_factor_batch_compute_service as batch
+
+    worker = batch.OfficialFactorBatchComputeService()
+    worker._projected_worker_bytes = 0
+    reads = []
+    monkeypatch.setattr(batch.time, "sleep", lambda _: None)
+    monkeypatch.setattr(scope, "last_proof", dict(windows_error="windows_projected_headroom_insufficient",
+                                                 sampled_additional_workers=1))
+
+    def check(count, **kwargs):
+        reads.append(kwargs)
+        if len(reads) == 2 and recovers:
+            return count
+        raise scope.InsufficientHeadroom()
+
+    monkeypatch.setattr(worker, "_capacity", check)
+    if recovers:
+        assert worker._check_loaded_base() == 1 and len(reads) == 2
+    else:
+        with pytest.raises(scope.InsufficientHeadroom):
+            worker._check_loaded_base()
+        assert len(reads) == 5
+    assert reads == [dict(base=4 * G, peak=12 * G)] * len(reads)
+
+
+def test_probe_digest_covers_implicit_projection(monkeypatch):
+    from backend.services.quantevolver import task_runtime_probe as probe
+
+    task = scope.guard.OFFICIAL
+    before = probe.code_digest(task)
+    real = probe.digest_files
+
+    def changed(root, paths):
+        target = "services/quantevolver/offline_code_text_factor_executor.py"
+        assert target in paths
+        return real(root, [path for path in paths if path != target])
+
+    monkeypatch.setattr(probe, "digest_files", changed)
+    assert probe.code_digest(task) != before
