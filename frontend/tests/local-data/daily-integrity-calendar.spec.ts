@@ -221,20 +221,36 @@ test.describe("Jobs and logs parity", () => {
     });
   });
 
-  test("toggling retry alone preserves the original PDF download options", async ({ page }) => {
-    await page.goto("/local-data");
-    await page.getByText("任务监视器", { exact: true }).first().click();
-    const retry = page.getByRole("checkbox", { name: "同时重试上次失败记录" });
-    await retry.check();
-    await expect(retry).toBeChecked();
-    const request = page.waitForRequest(req =>
-      req.method() === "POST" && new URL(req.url()).pathname === "/api/ingestion/run"
-    );
-    await page.getByText("开始下载公告 PDF", { exact: true }).click();
-    expect((await request).postDataJSON().options).toEqual({
-      limit: 200, sleep: 0, timeout: 25, retry_failed: false
+  for (const scenario of [
+    { name: "retry alone", pdfLimit: 200, retryFailed: false },
+    { name: "retry then PDF limit", pdfLimit: 201, retryFailed: true },
+    { name: "retry then active filter", pdfLimit: 200, activeOnly: false, retryFailed: true },
+    { name: "retry then job limit", pdfLimit: 200, jobLimit: 60, retryFailed: true },
+    { name: "clear retry after PDF limit then toggle filter", pdfLimit: 201, clearRetry: true, activeOnly: false, retryFailed: false },
+  ]) {
+    test(`PDF download options: ${scenario.name}`, async ({ page }) => {
+      await page.goto("/local-data");
+      await page.getByText("任务监视器", { exact: true }).first().click();
+      const retry = page.getByRole("checkbox", { name: "同时重试上次失败记录" });
+      await retry.check();
+      await expect(retry).toBeChecked();
+      if (scenario.pdfLimit === 201) {
+        await page.locator('input[type="number"][max="5000"]').fill("201");
+      }
+      if (scenario.clearRetry) await retry.uncheck();
+      if (scenario.activeOnly === false) {
+        await page.getByLabel("仅显示运行中/排队").uncheck();
+      }
+      if (scenario.jobLimit) await page.getByLabel("最多显示").fill(String(scenario.jobLimit));
+      const request = page.waitForRequest(req =>
+        req.method() === "POST" && new URL(req.url()).pathname === "/api/ingestion/run"
+      );
+      await page.getByText("开始下载公告 PDF", { exact: true }).click();
+      expect((await request).postDataJSON().options).toEqual({
+        limit: scenario.pdfLimit, sleep: 0, timeout: 25, retry_failed: scenario.retryFailed
+      });
     });
-  });
+  }
 
   test("jobs and logs preserve controls, requests and rendered tables", async ({ page }) => {
     const writes: unknown[] = [];

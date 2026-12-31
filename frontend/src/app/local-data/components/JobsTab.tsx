@@ -66,6 +66,7 @@ export function JobsTab() {
     }
   }, [refreshJobs]);
 
+  // loadJobs preserves the original retry capture on filter changes. refreshJobs reads the latest filters after POST.
   const handleRunAnnsPdf = useCallback(async () => {
     setError(null);
     setAnnsPdfSubmitting(true);
@@ -92,7 +93,7 @@ export function JobsTab() {
     } finally {
       setAnnsPdfSubmitting(false);
     }
-  }, [annsPdfLimit, annsPdfSleep, annsPdfTimeout, refreshJobs]);
+  }, [annsPdfLimit, annsPdfSleep, annsPdfTimeout, loadJobs, refreshJobs]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
