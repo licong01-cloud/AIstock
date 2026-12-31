@@ -101,6 +101,21 @@ class CanonicalItemizedFeeCalculator:
         qty: int,
         price: Decimal,
     ) -> ItemizedFeeBreakdown:
+        breakdown = self.preview(
+            parent_order_id=parent_order_id, symbol=symbol, side=side, qty=qty, price=price
+        )
+        self.record(breakdown)
+        return breakdown
+
+    def preview(
+        self,
+        *,
+        parent_order_id: str,
+        symbol: str,
+        side: OrderSide,
+        qty: int,
+        price: Decimal,
+    ) -> ItemizedFeeBreakdown:
         if qty <= 0 or price <= 0:
             raise ValueError("qty and price must be positive")
         notional = _money(Decimal(qty) * price)
@@ -108,7 +123,6 @@ class CanonicalItemizedFeeCalculator:
         state = self._states.get(key)
         if state is None:
             state = ParentOrderFeeState(parent_order_id=parent_order_id, symbol=symbol, side=side)
-            self._states[key] = state
 
         new_cum_notional = _money(state.cumulative_notional + notional)
         raw_cum_comm = _money(new_cum_notional * self.schedule.commission_rate)
@@ -128,11 +142,6 @@ class CanonicalItemizedFeeCalculator:
         transfer_fee = _money(notional * transfer_rate)
         total_fee = _money(delta_comm + stamp_tax + transfer_fee)
 
-        state.cumulative_notional = new_cum_notional
-        state.charged_commission = _money(state.charged_commission + delta_comm)
-        state.charged_stamp_tax = _money(state.charged_stamp_tax + stamp_tax)
-        state.charged_transfer_fee = _money(state.charged_transfer_fee + transfer_fee)
-
         return ItemizedFeeBreakdown(
             parent_order_id=parent_order_id,
             symbol=symbol,
@@ -143,6 +152,18 @@ class CanonicalItemizedFeeCalculator:
             transfer_fee=transfer_fee,
             total_fee=total_fee,
         )
+
+    def record(self, breakdown: ItemizedFeeBreakdown) -> None:
+        """Commit an accepted fill before previewing the next fill for this parent."""
+        key = (breakdown.parent_order_id, breakdown.symbol, breakdown.side)
+        state = self._states.get(key)
+        if state is None:
+            state = ParentOrderFeeState(*key)
+            self._states[key] = state
+        state.cumulative_notional = _money(state.cumulative_notional + breakdown.notional)
+        state.charged_commission = _money(state.charged_commission + breakdown.delta_commission)
+        state.charged_stamp_tax = _money(state.charged_stamp_tax + breakdown.stamp_tax)
+        state.charged_transfer_fee = _money(state.charged_transfer_fee + breakdown.transfer_fee)
 
     def restore_parent_order_fee_state(
         self,
@@ -433,14 +454,13 @@ class ManualAccountLedger:
         """Apply fill with SINGLE canonical itemized fee debit and strict cash/seat separation."""
         if symbol in self.delisted_positions:
             raise ValueError(f"cannot trade DELISTED_FROZEN position {symbol}")
-        breakdown = self.fee_calculator.calculate_and_record(
+        breakdown = self.fee_calculator.preview(
             parent_order_id=parent_order_id,
             symbol=symbol,
             side=side,
             qty=qty,
             price=price,
         )
-        self.fee_breakdowns.append(breakdown)
         trade_date = trade_time.date()
 
         if side == OrderSide.BUY:
@@ -494,6 +514,8 @@ class ManualAccountLedger:
                     detail=f"BUY qty={qty} price={price} fee={breakdown.total_fee}",
                 )
             )
+            self.fee_calculator.record(breakdown)
+            self.fee_breakdowns.append(breakdown)
             return breakdown
 
         # SELL side
@@ -568,6 +590,8 @@ class ManualAccountLedger:
                     "available_quantity": remaining_avail,
                 }
             )
+        self.fee_calculator.record(breakdown)
+        self.fee_breakdowns.append(breakdown)
         return breakdown
 
     def settle_trade_date(self, settlement_date: date) -> None:

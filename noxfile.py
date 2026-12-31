@@ -2395,6 +2395,7 @@ def manual_offline_sim_backend(session: nox.Session) -> None:
     _run_pytest(
         session,
         "tests/manual_offline_sim",
+        "backend/tests/manual_offline_sim/test_ledger_accounting.py",
         "-q",
         "-p",
         "no:cacheprovider",

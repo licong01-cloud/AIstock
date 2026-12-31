@@ -1166,6 +1166,7 @@ rules:
     priority: 125
     include:
       - backend/services/manual_offline_sim/**
+      - backend/tests/manual_offline_sim/test_ledger_accounting.py
       - scripts/manual_offline_sim_cli.py
       - tests/manual_offline_sim/**
     primary_module: simulation.manual_offline_sim
