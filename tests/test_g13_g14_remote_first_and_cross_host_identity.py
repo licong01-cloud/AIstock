@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from hashlib import sha256
+from pathlib import Path
+import numpy as np
 import json
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
@@ -16,6 +18,7 @@ from backend.services import dispatch_service
 from backend.services.quantevolver import factor_compute_preflight as checks
 from backend.services.quantevolver import factor_identity as identity
 from backend.services.quantevolver import node_execution, qe_batch_execution_policy as policy
+from backend.services.quantevolver.node_execution import preflight_task_candidates
 from backend.services.quantevolver import official_factor_batch_compute_service as batch
 from backend.services.quantevolver import task_admission as admission
 from backend.services.quantevolver.factor_zero_base import INCIDENT
@@ -233,8 +236,8 @@ def test_semantic_drift_invalidates_identity(isolated):
     assert identity.batch_identity(frozen, roster)["logical_binding_digest"] != original
 
 
-def cache(rows, *, failed=False, failed_name="factor_2", worker="worker"):
-    original = plan(W)
+def cache(rows, *, failed=False, failed_name="factor_2", worker="worker", producer=W, consumer=R):
+    original = plan(producer)
     receipt = identity.batch_identity(original, identity.logical_roster(rows))
     root, previous = checks.stage_generation(original)
     version = root.parent.name
@@ -242,7 +245,7 @@ def cache(rows, *, failed=False, failed_name="factor_2", worker="worker"):
     entries, metrics = {}, []
     for row in rows:
         name = row["factor_name"]
-        if failed and name == failed_name:
+        if failed and (name in failed_name if isinstance(failed_name, set) else name == failed_name):
             entries[name] = dict(status="error", code_hash=row["code_text_hash"])
             continue
         pd.DataFrame({"x": [1., 2.]}).to_parquet(root / "single" / f"{name}.parquet")
@@ -253,13 +256,82 @@ def cache(rows, *, failed=False, failed_name="factor_2", worker="worker"):
         metrics.extend(dict(factor_name=name, eval_window=w) for w in EVAL_WINDOWS)
     checks.write_index(root / "_meta.json", {"factors": entries, "snapshot_status": "pending" if failed else "complete"})
     checks.stage_metrics(original, root, list(entries), metrics, calc, worker, identity=receipt)
-    options = dict(node_id=R, source_binding_digest=original["binding_digest"], cache_generation=version,
+    options = dict(node_id=consumer, source_binding_digest=original["binding_digest"], cache_generation=version,
                    logical_binding_digest=receipt["logical_binding_digest"])
     if failed:
         options.update(resumed_from_task_id="dispatch", source_attempt_id=worker)
     else:
         checks.publish_generation(original, root, previous)
     return root, options
+
+
+@pytest.mark.parametrize("producer,consumer", [(W, R), (R, W)])
+def test_ssh_generation_promoted_and_consumed_across_hosts(isolated, tmp_path, monkeypatch, producer, consumer):
+    import io
+    import json
+    from backend.services.quantevolver import compute_generation_transfer as xfer
+    from backend.services.quantevolver.monthly_factor_plan import preview
+
+    root, options = cache(isolated, producer=producer, consumer=consumer)
+    source = plan(producer)
+    request = dict(monthly_binding=source, task_id="worker", cache_generation=None, **preview(source),
+                   factor_names=[row["factor_name"] for row in isolated],
+                   definitions={str(row["id"]): {"digest": row["code_text_hash"]} for row in isolated},
+                   **identity.batch_identity(source, identity.logical_roster(isolated)))
+    stream = io.BytesIO()
+    version = root.parent.name
+    binding = source["binding_digest"]
+    worker = request["task_id"]
+    logical = request["logical_binding_digest"]
+    # Reproduce the final attempt seal written by the controller-facing worker after staging.
+    marker = checks.attempt_path(source, worker)
+    attempt = json.loads(marker.read_bytes())
+    attempt.update(publish_only=sorted(request["factor_names"]),
+                   publication_meta_sha256=json.loads((root.parent / "published.json").read_bytes())["meta_sha256"])
+    checks.write_index(marker, attempt)
+    proof = xfer.export_monthly(batch.OFFICIAL_FACTOR_CACHE_ROOT, binding, version, worker, logical, stream)
+    controller = tmp_path / "isolated_consumer"
+    controller.mkdir()
+    monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", controller)
+    monkeypatch.setattr(xfer, "require_controller", lambda: None)
+    result = dict(success=True, worker_task_id=worker, binding_digest=binding, published_generation=version,
+                  requested_factors=request["factor_names"],
+                  cache_generation=version, calc_batch_id=str(UUID(version)), execution_binding_digest=binding,
+                  host_runtime_binding=request["host_runtime_binding"], logical_binding_digest=logical)
+    for defect in (dict(host_runtime_binding={}), dict(requested_factors=[]),
+                   dict(requested_factors=request["factor_names"][:-1]),
+                   dict(requested_factors=request["factor_names"] * 2)):
+        stream.seek(0)
+        with pytest.raises(ValueError):
+            xfer.import_publication(stream, proof, request, dict(result, **defect), max_bytes=1024**2)
+        assert not checks.published_root(source)
+        assert not checks.attempt_path(source, worker).exists()
+        assert not (checks.generation_root(source) / version).exists()
+    stream.seek(0)
+    xfer.import_publication(stream, proof, request, result, max_bytes=1024**2)
+    delivered = checks.published_root(source)
+    assert delivered.parent.name == version
+    before = {p: sha256(p.read_bytes()).digest() for p in checks.generation_root(source).rglob("*") if p.is_file()}
+    for defect in (dict(host_runtime_binding=dict(node_id="unbound")), dict(requested_factors=[])):
+        stream.seek(0)
+        with pytest.raises(ValueError):
+            xfer.import_publication(stream, proof, request, dict(result, **defect), max_bytes=1024**2)
+        assert checks.published_root(source) == delivered
+        assert all(sha256(p.read_bytes()).digest() == seal for p, seal in before.items())
+    assert json.loads((delivered.parent / "published.json").read_bytes())["version"] == version
+    checks.verify_terminal_publication(checks.metric_publication_expectation(request), result)
+    projected = checks.batch_inputs(options, correlation=True)
+    assert identity.cache_plan(projected)["binding_digest"] == binding
+    assert projected["cache_generation"] == version
+    assert request["monthly_binding"]["dataset_binding"]["node_id"] == producer
+    assert projected["monthly_binding"]["dataset_binding"]["node_id"] == consumer
+    values = [pd.read_parquet(delivered / "single" / f"{name}.parquet").iloc[:, 0]
+              for name in projected["factor_names"]]
+    assert pd.concat(values, axis=1).corr(method="spearman").eq(1).all().all()
+    assert len(list(checks.metric_rows(delivered))) == len(EVAL_WINDOWS) * len(isolated)
+    (delivered / "single/factor_1.parquet").write_bytes(b"corrupt")
+    with pytest.raises(identity.BindingConflict, match="cache_readback_failed"):
+        identity.cache_plan(projected)
 
 
 def test_published_correlation_and_worker_readback(isolated):
@@ -1310,3 +1382,454 @@ def test_r1_07_missing_default_is_locatable_and_not_success(isolated, monkeypatc
         assert not response["ok"] and response["status"] == "pending"
         assert response["binding_digest"] == plan(R)["binding_digest"]
         assert response["error_code"].endswith("_publication_unavailable")
+
+
+@pytest.mark.parametrize("fault, parked_subset", [
+    ("runtime", False), pytest.param("runtime", True, id="parked-subset-preview-submit"),
+    ("missing_psi", False), ("strict_swap", False), ("fork_missing_psi", False),
+])
+def test_same_generation_pressure_continuation(isolated, tmp_path, monkeypatch, fault, parked_subset):
+    import sys
+
+    from backend.services.quantevolver import monthly_factor_plan as monthly
+    from backend.services.quantevolver import qe_eval_v2_metric_engine as engine
+    from backend.services.quantevolver import native_custom_host, wsl_custom_compute as scope
+    from backend.services.quantevolver.offline_code_text_factor_executor import OfflineCodeTextFactorExecutor
+
+    dates = pd.bdate_range(end="2026-11-30", periods=145)
+    index = pd.MultiIndex.from_product([dates, [f"{i:06d}.SZ" for i in range(40)]],
+                                       names=["datetime", "instrument"])
+    data = pd.DataFrame(dict(close=100 + np.random.default_rng(1729).normal(size=len(index))), index=index)
+    close = data.close.unstack()
+    data.to_hdf(tmp_path / "daily_pv.h5", key="data", format="table")
+    for i, row in enumerate(isolated):
+        code = f"import pandas as pd\nd = pd.read_hdf('daily_pv.h5')\nresult = (d.close-100)**{i+1}"
+        row.update(code_text=code, code_text_hash=batch._code_hash(code))
+    mask = Mock(metadata=Mock(return_value={}), build_eligible_index=Mock(return_value=index))
+    monkeypatch.setattr(monthly, "verify_worker", lambda _: mask)
+    monkeypatch.setattr(batch, "assert_wsl_runtime", lambda op: None)
+    monkeypatch.setattr(batch, "get_conn", lambda: pytest.fail("external DB access"))
+    monkeypatch.setattr(batch, "_resource_snapshot", lambda **kw: batch.ResourceSnapshot(120, 50, 0, 48000, 100))
+    monkeypatch.setattr(engine, "prepare_shared_context", lambda **kw: dict(
+        close_unstacked=close, fwd_ret_mats={f"{n}d": close.shift(-n)/close-1 for n in (1, 5, 10, 20)},
+        data_start=str(dates[0].date()), data_end="2026-11-30", calc_batch_id="isolated"))
+    pinned = plan(R)
+    pinned.update(calendar=list(dates.strftime("%Y-%m-%d")))
+    monkeypatch.setattr(checks, "current_plan", lambda opts: pinned)
+    request = checks.batch_inputs(dict(node_id=R))
+    plan_here = request["monthly_binding"]
+    monkeypatch.setenv("AISTOCK_DATASET_BINDING_SHA256", plan_here["dataset_binding"]["binding_sha256"])
+    calls = []
+    execute = OfflineCodeTextFactorExecutor.compute_factor
+
+    def counted(executor, name, source):
+        calls.append(name)
+        return execute(executor, name, source)
+
+    monkeypatch.setattr(OfflineCodeTextFactorExecutor, "compute_factor", counted)
+    monkeypatch.setattr(scope, "_scope", None)
+
+    monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_SWAP_GROWTH_HARD_STOP_MB", "4096")
+    job_dir = tmp_path / "slice" / "job"
+    job_dir.mkdir(parents=True)
+    for group, limit, swap in ((job_dir, scope.OFFICIAL_PEAK, scope.guard.job_swap_bytes(scope.guard.OFFICIAL)),
+                               (job_dir.parent, scope.guard.MEMORY_BYTES, scope.guard.SWAP_BYTES)):
+        for field, value in {"max": limit, "current": scope.GIB, "swap.current": 0, "swap.max": swap}.items():
+            (group / ("memory." + field)).write_text(str(value))
+    for resource in ("memory", "io"):
+        (job_dir / (resource + ".pressure")).write_text("full avg10=0 avg60=0 total=0")
+    monkeypatch.setattr(scope, "ROOT", tmp_path)
+    monkeypatch.setattr(scope, "_peak", scope.OFFICIAL_PEAK)
+    monkeypatch.setattr(scope, "current_group", lambda: "/slice/job")
+    monkeypatch.setattr(scope, "_pressure", None)
+    monkeypatch.setattr(scope, "last_proof", None)
+
+    def run_attempt(options, park):
+        monkeypatch.setattr(scope, "_scope", None)
+        worker = batch.OfficialFactorBatchComputeService()
+        worker._eligibility_service = Mock(list_eligible_factors=Mock(side_effect=lambda **kw: [
+            r for r in isolated if not kw.get("factor_names") or r["factor_name"] in kw["factor_names"]]))
+        worker._load_factor_ids = lambda: {r["factor_name"]: r["id"] for r in isolated}
+        worker._resolve_qlib_bin_path = lambda _: tmp_path
+        assert worker._resource_limits.swap_growth_hard_stop_mb == 4096
+        window = scope.PressureWindow()
+        job = {"swap.current": 0, "swap.max": 24 * scope.GIB}
+        parent = {"swap.current": 0, "swap.max": 32 * scope.GIB}
+        sequence = 0
+
+        def telemetry(limit, directory):
+            nonlocal sequence
+            sequence += 1
+            if park and sequence >= 2 and fault == "runtime":
+                job["swap.current"] = 8 * scope.GIB
+            snapshot = dict(sample_time=sequence, swap_in_bytes=0, swap_out_bytes=0,
+                            disk_free_bytes=20 * scope.GIB, swap_free=32 * scope.GIB,
+                            memory_full_avg10=0, io_full_avg10=0)
+            if park and calls and fault in ("missing_psi", "strict_swap") and scope._scope is None:
+                snapshot.update(available=48 * scope.GIB)
+                monkeypatch.setattr(scope.guard, "memory_snapshot", lambda _: snapshot)
+                monkeypatch.setattr(scope, "_scope", job_dir)
+                assert worker._capacity(1) == 1
+                if fault == "missing_psi":
+                    (job_dir / "io.pressure").unlink()
+                else:
+                    (job_dir / "memory.swap.current").write_text(str(5 * scope.GIB))
+                snapshot_now = batch.ResourceSnapshot(120, 50, 0, 48000, 100)
+                for gate in (worker._select_batch_workers, worker._select_metric_workers, worker._worker_limit):
+                    with pytest.raises(scope.InsufficientHeadroom):
+                        gate(2, snapshot_now)
+                    assert scope.last_proof["additional_workers"] == 0
+                with pytest.raises(scope.InsufficientHeadroom):
+                    worker._worker_limit(1, snapshot_now, running=1)
+                assert scope.last_proof["effective_max_workers"] == 1
+            return window.observe(job, parent, snapshot, limit)
+
+        monkeypatch.setattr(scope, "runtime_pressure", telemetry)
+        if park and fault == "fork_missing_psi":
+            from queue import Queue
+
+            # Keep the real fork admission and drain loop on Windows. Only the child runs inline.
+            queue = Queue()
+            queue.close = Mock()
+            queue.join_thread = Mock()
+
+            def process(target, args, name):
+                def start():
+                    target(*args)
+                    (job_dir / "io.pressure").unlink()
+
+                return Mock(start=start, pid=None, is_alive=Mock(return_value=False))
+
+            context = Mock(Queue=lambda: queue, Process=process)
+            monkeypatch.setattr(batch.multiprocessing, "get_context", lambda method: context)
+            monkeypatch.setattr(scope.guard, "memory_snapshot", lambda _: dict(
+                available=48 * scope.GIB, sample_time=1, swap_in_bytes=0, swap_out_bytes=0,
+                disk_free_bytes=20 * scope.GIB, swap_free=32 * scope.GIB,
+                memory_full_avg10=0, io_full_avg10=0))
+            monkeypatch.setattr(native_custom_host, "native_profile", lambda: True)
+            monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_WORKER_METRIC_PRECOMPUTE", "1")
+
+            def fork_batch(executor, rows, *, workers, timeout_per_factor, **kwargs):
+                assert workers >= 2
+                monkeypatch.setattr(scope, "_scope", job_dir)
+                assert worker._capacity(workers) >= 2
+                return worker._compute_batch_frames_with_process_timeouts(
+                    executor, rows, max_workers=workers, timeout_sec=timeout_per_factor, **kwargs)
+
+            worker._compute_batch_frames = fork_batch
+        parallel = park and fault == "fork_missing_psi"
+        return worker.compute(dict(options, batch_size=3 if parallel else 1, workers=2 if parallel else 1,
+                                   factor_data_dir=str(tmp_path),
+                                   start_date=plan_here["start_date"], end_date=plan_here["backtest_end"]))
+
+    monkeypatch.setattr(scope, "last_proof", None)
+    monkeypatch.setattr(batch.multiprocessing, "get_all_start_methods", lambda: ["spawn"])
+    first = run_attempt(dict(request, task_id="first"), True)
+    assert first["parked"] and not first["success"] and calls == ["factor_0"], first
+    assert not checks.published_root(plan_here)
+    attempt = json.loads(checks.attempt_path(plan_here, "first").read_bytes())
+    checkpoint = json.loads(Path(first["checkpoint"]["path"]).read_bytes())
+    assert checkpoint["parked"] and checkpoint["completed_factor_names"] == ["factor_0"]
+    assert checkpoint["retry_factor_names"] == ["factor_1", "factor_2"]
+    failure = checkpoint["resource_failures"][0]
+    if fault == "runtime":
+        assert failure["pressure"]["swap_growth_bytes"] == 8 * scope.GIB
+    else:
+        assert scope.last_proof["additional_workers"] == 0
+        if fault in ("missing_psi", "fork_missing_psi"):
+            assert failure["reason"] == "pressure_unavailable"
+            assert "io.pressure" in failure["scope"]["pressure"]["error"]
+            if fault == "fork_missing_psi":
+                assert failure["scope"]["running_workers"] == 1
+                assert scope.last_proof["running_workers"] == 0
+                assert scope.last_proof["pending_running_bytes"] == 0
+        else:
+            assert failure["scope"]["pressure"]["swap_growth_bytes"] == 5 * scope.GIB
+            assert failure["scope"]["pressure"]["growth_limit_mb"] == 4096
+    assert set(attempt["failed"]) == {"factor_1", "factor_2"}
+    original = Path(first["cache_root"])
+    done = sha256((original / "single/factor_0.parquet").read_bytes()).hexdigest()
+    from backend.services.quantevolver import compute_generation_transfer as wire
+    from backend.services.quantevolver.wsl_custom_compute import scheduler_result
+
+    producer = batch.OFFICIAL_FACTOR_CACHE_ROOT
+    controller = tmp_path / "controller"
+    controller.mkdir()
+    monkeypatch.setattr(wire, "require_controller", lambda: None)
+
+    def deliver(payload, terminal):
+        import tempfile
+
+        receipt = scheduler_result(terminal, payload)
+        with tempfile.TemporaryFile(dir=tmp_path) as stream:
+            checksum = wire.export_monthly(producer, plan_here["binding_digest"], terminal["cache_generation"],
+                                           payload["task_id"], payload["logical_binding_digest"], stream,
+                                           partial=terminal["parked"])
+            monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", controller)
+            stream.seek(0)
+            wire.import_publication(stream, checksum, payload, receipt, max_bytes=32 * 1024**2)
+
+    deliver(dict(request, task_id="first"), first)
+    assert not checks.published_root(plan_here)
+    assert json.loads(checks.attempt_path(plan_here, "first").read_bytes()) == attempt
+    replica = checks.generation_root(plan_here) / attempt["version"] / "factor_values"
+    assert sha256((replica / "single/factor_0.parquet").read_bytes()).hexdigest() == done
+    resume = dict(node_id=R, resumed_from_task_id="failed", source_attempt_id="first",
+                  source_binding_digest=plan_here["binding_digest"], cache_generation=attempt["version"],
+                  logical_binding_digest=request["logical_binding_digest"])
+    if parked_subset:
+        # Catalog ABCD, parked ABC with A complete. D must stay outside the retry identity.
+        rows = [*isolated, catalog(4)[3]]
+        monkeypatch.setattr(checks.FactorEligibilityService, "list_eligible_factors",
+                            lambda self, factor_names=None, **kw: [
+                                row for row in rows if not factor_names or row["factor_name"] in factor_names])
+        resume.update(factor_names=[" factor_0 ", "", "factor_1", "factor_2"],
+                      release_id=pinned["release_id"], binding_digest=pinned["binding_digest"])
+    if fault == "runtime":
+        from backend.services.dataset_release import active_task_binding
+
+        preview_payload = {}
+
+        async def observe(node, spec, envelope, payload):
+            assert node["node_id"] == R == "rdagent-node1"
+            preview_payload.update(payload)
+            ref, digest = admission.cache_reference(payload)
+            measured = dict(transport="generation_stream_v1", storage_writable=True, isolation_verified=True,
+                            readback_sha256=digest)
+            obs = evidence()
+            obs["controller_headroom"] = dict(admitted=True)
+            native_custom_host.remote_transport(spec["task_type"], payload, measured, obs, controller, ref, digest)
+            assert obs["consumer_ready"], obs
+            return obs
+
+        with monkeypatch.context() as preview:
+            preview.setattr(node_execution, "preflight_task_candidates", preflight_task_candidates)
+            preview.setattr(dispatch_service.DispatchService, "get_node", lambda self, key: dict(node_id=key))
+            preview.setattr(active_task_binding, "require_frozen_dataset_task_binding", lambda value, **kw: value)
+            preview.setattr(admission, "require_host_binding", lambda *args: None)
+            preview.setattr(admission, "observe_node", observe)
+            preview.setattr(factor_metrics, "current_plan", lambda opts: pinned)
+            validated = factor_metrics.validate_inputs(factor_metrics.FactorMetricsPlanRequest(**resume))
+            assert validated["ok"], validated["plan"]["task_admission"]["candidates"]
+            assert validated["plan"]["task_admission"]["selected_node_id"] == R
+            if parked_subset:
+                submit = Mock(side_effect=lambda schedule, dataset, options, **kw: checks.batch_inputs(options))
+                preview.setattr(factor_metrics.factor_metrics_scheduler, "submit_job", submit)
+                retry = factor_metrics.submit_confirmed(factor_metrics.FactorMetricsSubmitRequest(
+                    **resume, confirm=factor_metrics.SUBMIT_FACTOR_METRICS_CONFIRM))
+                assert submit.call_args.args[2]["factor_names"] == request["factor_names"]
+    monkeypatch.setattr(scope, "last_proof", None)
+    if not parked_subset:
+        retry = checks.batch_inputs(resume)
+    if fault == "runtime":
+        for key in ("monthly_binding", "source_cache", "factor_names", "definitions", "cache_generation"):
+            assert preview_payload.get(key) == retry[key]
+    assert retry["factor_names"] == ["factor_1", "factor_2"]
+    if parked_subset:
+        return
+    successor = dict(retry, task_id="second", resumed_from_task_id="failed", resume_attempt_id="first")
+    reference, checksum = admission.cache_reference(successor)
+    measured = dict(transport="generation_stream_v1", storage_writable=True, isolation_verified=True,
+                    readback_sha256=checksum)
+    observed = dict(handler_available=True, controller_headroom=dict(admitted=True), code_match=True)
+    native_custom_host.remote_transport("official_factor_full_compute", dict(successor, _for_submission=True),
+                                        measured, observed, controller, reference, checksum)
+    assert observed["consumer_ready"], observed
+    monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", producer)
+    result = run_attempt(successor, False)
+    assert result["success"] and calls == request["factor_names"], result
+    deliver(successor, result)
+    assert sha256((replica / "single/factor_0.parquet").read_bytes()).hexdigest() == done
+    assert sha256((original / "single/factor_0.parquet").read_bytes()).hexdigest() == done
+    published = checks.published_root(plan_here)
+    assert sha256((published / "single/factor_0.parquet").read_bytes()).hexdigest() == done
+    assert len(list(checks.metric_rows(published))) == 3 * len(EVAL_WINDOWS)
+
+    from backend.services.quantevolver import correlation_compute_service as matrix
+    from backend.scripts import run_correlation_compute_wsl as runner
+    from backend.services.quantevolver.correlation_engine import CorrelationEngine
+    from backend.services.quantevolver.factor_value_loader import FactorValueLoader
+
+    frozen = checks.batch_inputs(dict(node_id=R), correlation=True)
+    monkeypatch.setattr(matrix, "assert_wsl_runtime", lambda op: None)
+
+    def temporary_publisher(names, as_of, job_id, date, plan, root, meta):
+        assert root == published and meta["cache_generation"] == published.parent.name
+        reader = FactorValueLoader(source="single", pipeline_dir=str(root))
+        result = CorrelationEngine(reader, window=len(dates), half_life=10, min_stocks=20, min_days=2,
+                                   hdf5_dir=str(root / "matrices"), compute_device="cpu").compute_full_matrix(
+                                       names, as_of_date=as_of, save_hdf5=False)
+        matrix_path = tmp_path / "remote.npy"
+        np.save(matrix_path, result.matrix, allow_pickle=False)
+        np.testing.assert_array_equal(np.load(matrix_path, allow_pickle=False), result.matrix)
+        assert len(result.factor_names) == 3 and np.isfinite(result.matrix).all()
+        return dict(success=True, matrix_digest=sha256(result.matrix.tobytes()).hexdigest())
+
+    monkeypatch.setattr(matrix, "_compute_verified_matrix", temporary_publisher)
+    payload_file = tmp_path / "frozen.json"
+    payload_file.write_text(json.dumps(dict(frozen, data_date=frozen["backtest_end"].replace("-", ""),
+                                             task_id="correlation", job_id=str(uuid4()), compute_device="cpu")))
+    events = []
+    monkeypatch.setattr(sys, "argv", [runner.__file__, str(payload_file)])
+    monkeypatch.setattr(runner, "assert_wsl_runtime", lambda operation: None)
+    monkeypatch.setattr(runner, "_emit", events.append)
+    monkeypatch.setattr(scope, "enter", lambda payload: None)
+    rc = runner.main()
+    outcome = events[-1]["data"]
+    assert rc == 0 and outcome["success"] and outcome["cache_generation"] == published.parent.name, outcome
+    assert outcome["worker_task_id"] == "correlation"
+    with pytest.raises(identity.BindingConflict):
+        identity.cache_plan(dict(retry, factor_names=["factor_0"]))
+    print("PARK_RESUME", calls, done, outcome["matrix_digest"])
+
+
+def test_monthly_route_and_read_only_projection_use_generation_consumer(tmp_path, monkeypatch):
+    from backend.services.dataset_release import active_task_binding
+    from backend.services.quantevolver import native_custom_host
+
+    rows = catalog(3)
+    monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", tmp_path)
+    monkeypatch.setattr(checks.FactorEligibilityService, "list_eligible_factors", lambda *a, **k: rows)
+    monkeypatch.setattr(dispatch_service.DispatchService, "get_node", lambda self, key: dict(node_id=key))
+    monkeypatch.setattr(active_task_binding, "freeze_active_dataset_task_binding",
+                        lambda **kw: plan(kw["node_id"])["dataset_binding"])
+    measured = dict(transport="generation_stream_v1", storage_writable=True, isolation_verified=True,
+                    cache_nonempty=False)
+    task = "official_factor_full_compute"
+
+    def admit(options):
+        facts = evidence() | dict(controller_headroom=dict(admitted=True))
+        native_custom_host.remote_transport(task, options, measured, facts, tmp_path, None, None)
+        return facts
+
+    # The offline dataset and probe inputs stand in for the two network endpoints.
+    # Run the real node loop, identity verifier, cache transport and candidate evaluator.
+    async def observe(node, spec, envelope, options):
+        if node["node_id"] != R:
+            return dict(errors=["offline"])
+        return admit(options)
+
+    monkeypatch.setattr(admission, "observe_node", observe)
+    frozen, selected = checks.factor_route(plan(W), {}, correlation=False, resolver=lambda opts: plan(opts["node_id"]))
+    assert selected["selected_node_id"] == R, selected
+    assert selected["candidates"][0]["admitted"]
+    roster = identity.logical_roster(rows)
+    projection = dict(monthly_binding=frozen, **identity.batch_identity(frozen, roster),
+                      definitions={str(r["id"]): dict(digest=r["code_text_hash"]) for r in rows},
+                      factor_names=[r["factor_name"] for r in rows])
+    assert admit(projection)["consumer_ready"]
+    assert not admit(dict(projection, _for_submission=True, task_id="../other"))["consumer_ready"]
+    assert not admit(dict(projection, _for_submission=True))["consumer_ready"]
+    assert admit(dict(projection, _for_submission=True, task_id="authorized-attempt"))["consumer_ready"]
+    with pytest.raises(identity.BindingConflict):
+        admit(dict(projection, task_id="changed", _for_submission=True, logical_binding_digest="0" * 64))
+
+
+def test_pinned_readback_process_preserves_pointer_on_terminal_mismatch(tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    from backend.services.quantevolver import compute_generation_transfer as xfer
+    from backend.services.quantevolver import native_custom_host as host
+    from backend.services.quantevolver.monthly_factor_plan import preview
+
+    settings = SimpleNamespace(node1_project_root=(tmp_path / "checkout").as_posix(), node1_python=sys.executable)
+    revision = "a" * 40
+    release, _ = host.pinned_release(settings, dict(commit=revision, manifest_sha256="0" * 64))
+    root = Path(release)
+    producer = host.native_cache_root(root)
+    controller = tmp_path / "readback"
+    roster = catalog(3)
+    frozen = plan(R)
+    initial = batch.OFFICIAL_FACTOR_CACHE_ROOT
+    try:
+        batch.OFFICIAL_FACTOR_CACHE_ROOT = producer
+        values, _ = cache(roster, producer=R, consumer=R)
+        request = dict(monthly_binding=frozen, task_id="worker", cache_generation=None, **preview(frozen),
+                       factor_names=[row["factor_name"] for row in roster],
+                       definitions={str(row["id"]): {"digest": row["code_text_hash"]} for row in roster},
+                       **identity.batch_identity(frozen, identity.logical_roster(roster)))
+        marker = checks.attempt_path(frozen, "worker")
+        attempt = json.loads(marker.read_bytes())
+        version = values.parent.name
+        attempt.update(publish_only=sorted(request["factor_names"]),
+                       publication_meta_sha256=json.loads((values.parent / "published.json").read_bytes())["meta_sha256"])
+        checks.write_index(marker, attempt)
+        files = []
+        repo = Path(batch.__file__).resolve().parents[3]
+        for module in list(sys.modules.values()):
+            source = getattr(module, "__file__", None)
+            if not source:
+                continue
+            path = Path(source).resolve()
+            if not path.is_relative_to(repo / "backend") or path.suffix != ".py" or "tests" in path.parts:
+                continue
+            relative = path.relative_to(repo)
+            target = root / relative
+            if target.exists():
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = path.read_bytes()
+            target.write_bytes(data)
+            files.append(dict(path=relative.as_posix(), sha256=sha256(data).hexdigest()))
+        manifest = json.dumps(dict(source_commit=revision, files=files)).encode()
+        (root / "node_tools_manifest.json").write_bytes(manifest)
+        tools = dict(commit=revision, manifest_sha256=sha256(manifest).hexdigest())
+        stored = json.dumps(dict(payload=request, dataset_binding=frozen["dataset_binding"], monthly_tools=tools))
+        latest = dict(success=True, worker_task_id="worker", cache_generation=version, published_generation=version,
+                      calc_batch_id=str(UUID(version)), requested_factors=request["factor_names"],
+                      binding_digest=frozen["binding_digest"], execution_binding_digest=frozen["binding_digest"],
+                      host_runtime_binding=request["host_runtime_binding"],
+                      logical_binding_digest=request["logical_binding_digest"])
+        batch.OFFICIAL_FACTOR_CACHE_ROOT = controller
+        # Move the controller workspace to a second release after persisting the submitted config.
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        (checkout / "HEAD").write_text("b" * 40)
+        command, body = xfer.monthly_export_command(settings, stored, latest)
+        spec = json.loads(body.splitlines()[0])
+        assert spec["release"] == release and spec["manifest"] == tools["manifest_sha256"]
+        for invalid in (dict(host_runtime_binding={}), dict(requested_factors=[])):
+            with pytest.raises(ValueError, match="metric_result_identity"):
+                xfer.receive_monthly_command(command, None, body, stored, dict(latest, **invalid))
+            assert not checks.published_root(frozen)
+        xfer.receive_monthly_command(command, None, body, stored, latest)
+        checks.verify_terminal_publication(checks.metric_publication_expectation(request), latest)
+        pointer = checks.generation_root(frozen) / "current.json"
+        original = pointer.read_bytes()
+        archive = checks.published_root(frozen)
+        before = {item: sha256(item.read_bytes()).digest() for item in archive.rglob("*") if item.is_file()}
+        with pytest.raises(ValueError, match="metric_result_identity"):
+            xfer.receive_monthly_command(command, None, body, stored, dict(latest, requested_factors=[]))
+        assert pointer.read_bytes() == original
+        assert all(sha256(item.read_bytes()).digest() == seal for item, seal in before.items())
+        # A second producer attempt parks on the same base. Neither its receipt
+        # nor the failed delta may supersede the previously published version.
+        batch.OFFICIAL_FACTOR_CACHE_ROOT = producer
+        missing = request["factor_names"][1:]
+        partial, info = cache(roster, producer=R, consumer=R, worker="paused", failed=True,
+                              failed_name=set(missing))
+        partial_id = partial.parent.name
+        retry_request = dict(request, task_id="paused", cache_generation=version)
+        retry_config = dict(json.loads(stored), payload=retry_request)
+        parked = dict(latest, success=False, worker_task_id="paused", cache_generation=partial_id,
+                      calc_batch_id=str(UUID(partial_id)), retry_factor_names=missing, parked=True, status="failed")
+        del parked["published_generation"]
+        batch.OFFICIAL_FACTOR_CACHE_ROOT = controller
+        command, body = xfer.monthly_export_command(settings, retry_config, parked)
+        xfer.receive_monthly_command(command, None, body, retry_config, parked)
+        assert pointer.read_bytes() == original and checks.published_root(frozen) == archive
+        assert all(sha256(item.read_bytes()).digest() == seal for item, seal in before.items())
+        proof, _, source = identity.inspect_source(frozen, info, request["logical_roster"])
+        assert proof["failed"] == missing
+        assert sha256((source / "single/factor_0.parquet").read_bytes()).hexdigest() == sha256(
+            (partial / "single/factor_0.parquet").read_bytes()).hexdigest()
+        batch.OFFICIAL_FACTOR_CACHE_ROOT = producer
+        preview_retry = dict(request, factor_names=missing, source_cache=proof, cache_generation=version,
+                             resumed_from_task_id="dispatch", task_id="delta")
+        identity.cache_plan(preview_retry)
+        sequel, _ = checks.stage_generation(frozen, "paused", frozen_source=proof, requested=missing)
+        assert (sequel / "single/factor_0.parquet").read_bytes() == (source / "single/factor_0.parquet").read_bytes()
+        assert checks.published_root(frozen).parent.name == version
+    finally:
+        batch.OFFICIAL_FACTOR_CACHE_ROOT = initial

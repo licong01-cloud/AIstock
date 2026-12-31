@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -151,8 +152,9 @@ def admission_reason(records, policy, snapshot):
                 or min(snapshot["swap_free"] - HOST_RESERVE_BYTES,
                        SWAP_BYTES - snapshot["training_swap"]) < policy["job_swap_bytes"]):
             return "official_slice_headroom"
-    if snapshot["memory_full_avg10"] >= 10 or snapshot["io_full_avg10"] >= 20:
-        return "sustained_memory_or_io_pressure"
+    reason = pressure_reason(snapshot, official=policy["kind"] == OFFICIAL)
+    if reason:
+        return reason
     if snapshot["available"] < HOST_RESERVE_BYTES:
         return "physical_host_reserve"
     # Only unused QE swap allowance can back another reservation, never all WSL swap.
@@ -176,6 +178,27 @@ def pressure_full(path):
     raise RuntimeError("qe_wsl_pressure_full_unavailable")
 
 
+# Additional paging and disk protections derive from the existing growth
+# stop, PSI averaging interval and host reserve. Swap never funds official RAM.
+SWAP_GROWTH_STOP_MB = 8192
+
+
+def pressure_reason(sample, *, official=True):
+    if sample["memory_full_avg10"] >= 10 or sample["io_full_avg10"] >= 20:
+        return "sustained_memory_or_io_pressure"
+    if official and "disk_free_bytes" in sample and sample["disk_free_bytes"] < HOST_RESERVE_BYTES:
+        return "disk_reserve_exhausted"
+    return None
+
+
+def paging_sample(directory):
+    counters = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+    page = os.sysconf("SC_PAGE_SIZE")
+    return dict(sample_time=time.monotonic(), swap_in_bytes=int(counters["pswpin"]) * page,
+                swap_out_bytes=int(counters["pswpout"]) * page,
+                disk_free_bytes=shutil.disk_usage(directory).free)
+
+
 def memory_snapshot(group):
     meminfo = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
     def kib(name):
@@ -184,8 +207,10 @@ def memory_snapshot(group):
         raise RuntimeError("qe_wsl_host_too_small_for_approved_profile")
     cg = Path("/sys/fs/cgroup") / group.lstrip("/")
     return {
+        **paging_sample(Path.cwd()),
         "available": kib("MemAvailable"),
         "swap_free": kib("SwapFree"),
+        "swap_used": kib("SwapTotal") - kib("SwapFree"),
         "training_memory": int((cg / "memory.current").read_text()),
         "training_swap": int((cg / "memory.swap.current").read_text()),
         "memory_full_avg10": max(pressure_full(Path("/proc/pressure/memory")), pressure_full(cg / "memory.pressure")),

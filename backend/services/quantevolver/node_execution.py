@@ -5,6 +5,7 @@ silently fall back to the local RD-Agent API when a selected node is unavailable
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import posixpath
 from typing import Any, Iterable
@@ -247,13 +248,14 @@ async def preflight_task_candidates(task_type, options, *, get_node=None):
     from ..dispatch_service import DispatchService, _TASK_TYPE_DATASET_CONSUMER
     from ..dataset_release.active_task_binding import require_frozen_dataset_task_binding
     from .task_admission import (
-        candidate_nodes, dispatch_binding, dispatch_payload, evaluate_candidate, observe_node, require_host_binding,
+        REMOTE, candidate_nodes, dispatch_binding, dispatch_payload, evaluate_candidate, observe_node, require_host_binding,
         requirements,
     )
 
     lookup = get_node or DispatchService().get_node
     payload = options.get("payload") or {}
     request = {**payload, **{k: v for k, v in options.items() if v is not None}}
+    monthly_preview = request.pop("_monthly_preview", None)
     binding = dispatch_binding(options)
     request.update(binding)
     spec = requirements(task_type, request, worker_payload=dispatch_payload(task_type, options, binding))
@@ -274,7 +276,13 @@ async def preflight_task_candidates(task_type, options, *, get_node=None):
             if envelope["node_id"] != node_id:
                 raise ValueError("node binding differs")
             require_host_binding(binding, envelope)
-            evidence = await observe_node(node, spec, envelope, request)
+            candidate_request = request
+            if not request.get("_for_submission") and node_id == REMOTE and callable(monthly_preview):
+                projection = await asyncio.to_thread(monthly_preview)
+                if projection["monthly_binding"]["dataset_binding"] != envelope:
+                    raise ValueError("route_snapshot_changed")
+                candidate_request = {**request, **projection}
+            evidence = await observe_node(node, spec, envelope, candidate_request)
         except Exception as exc:
             code = getattr(exc, "reason_code", None) or getattr(exc, "error_code", None)
             evidence = dict(errors=[code or "node_preflight_failed:" + type(exc).__name__])
@@ -283,7 +291,10 @@ async def preflight_task_candidates(task_type, options, *, get_node=None):
             selected_binding = envelope
         candidates.append(candidate)
     selected = next((row["node_id"] for row in candidates if row["admitted"]), None)
+    fallback = selected is not None and selected != nodes[0]
     return dict(task_type=task_type, preferred_node_id=nodes[0], selected_node_id=selected,
+                fallback_from=nodes[0] if fallback else None,
+                fallback_reasons=candidates[0]["blockers"] if fallback else [],
                 pinned=len(nodes) == 1, candidates=candidates, dataset_binding=selected_binding)
 
 

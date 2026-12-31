@@ -73,4 +73,7 @@ def is_wsl_runtime() -> bool:
 def assert_wsl_runtime(operation: str) -> None:
     info = runtime_info()
     if not info.is_wsl:
-        raise WslRuntimeRequiredError(operation, info)
+        from .native_custom_host import native_profile
+
+        if not native_profile():
+            raise WslRuntimeRequiredError(operation, info)

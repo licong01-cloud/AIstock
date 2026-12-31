@@ -1065,6 +1065,12 @@ class DispatchService:
 
     # ── 创建并提交任务 ──
 
+    async def preview_host_continuation(self, source_id: str, target_node: str) -> Dict[str, Any]:
+        """Forensic controller-only projection. No generic retry may rewrite a legacy host pin."""
+        from .quantevolver.factor_host_continuation import preview_empty_retry
+
+        return await preview_empty_retry(self, source_id, target_node)
+
     async def plan_task(self, data: Dict[str, Any], *, _for_submission=False) -> Dict[str, Any]:
         from .quantevolver.factor_identity import OPTIONAL_IDENTITY, canonical_monthly_payload, monthly_identity
         from .quantevolver.node_execution import preflight_task_candidates
@@ -1189,6 +1195,11 @@ class DispatchService:
 
         task_type = data["task_type"]
         data = copy.deepcopy(data)
+        if (data.get("task_type") == "official_factor_full_compute"
+                and (data.get("payload") or {}).get("monthly_binding")):
+            payload = dict(data["payload"])
+            payload["task_id"] = str(payload.get("task_id") or "").strip() or str(uuid.uuid4())
+            data = dict(data, payload=payload)
         admission = await self.plan_task(data, _for_submission=True)
         node_id = admission["selected_node_id"]
         if not node_id:
@@ -1201,6 +1212,7 @@ class DispatchService:
         selected = next(row for row in admission["candidates"] if row["node_id"] == node_id)
         if selected.get("worker_launch"):
             data["custom_env"] = {**_normalize_env_overrides(data.get("custom_env")), **selected["worker_launch"]}
+        data["_monthly_tools"] = selected.get("monthly_tools")
         payload = dispatch_payload(task_type, data, binding)
         data.update(node_id=node_id, dataset_binding=admission["dataset_binding"], payload=payload)
         data.pop("dataset_profile_path", None)
@@ -1452,6 +1464,7 @@ class DispatchService:
         if payload.get("monthly_binding") and payload["monthly_binding"]["dataset_binding"] != frozen_dataset_binding:
             raise ValueError("monthly input differs from dispatch envelope")
         config = {
+            **({"monthly_tools": data["_monthly_tools"]} if data.get("_monthly_tools") else {}),
             "task_type": task_type,
             "payload": payload,
         }

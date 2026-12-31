@@ -51,17 +51,42 @@ def requirements(task, options, *, worker_payload=None):
     if task not in TASKS:
         raise AdmissionError("unsupported_task_type", task_type=task)
     device = options.get("compute_device")
+    nested = (options.get("payload") or {}).get("compute_device")
+    if nested is not None and nested not in ("cpu", "cuda", "gpu"):
+        raise AdmissionError("unsupported_compute_device")
+    if device is not None and nested is not None and device != nested and (device, nested) not in (
+            ("cuda", "gpu"), ("gpu", "cuda")):
+        raise AdmissionError("conflicting_compute_device")
+    if device is None:
+        device = nested
     if device not in (None, "cpu", "cuda", "gpu"):
         raise AdmissionError("unsupported_compute_device")
     vram = options.get("required_vram_mb") or 0
+    nested_vram = (options.get("payload") or {}).get("required_vram_mb")
+    if nested_vram is not None:
+        if type(nested_vram) is not int or nested_vram < 0 or (vram and vram != nested_vram):
+            raise AdmissionError("conflicting_vram_requirement")
+        vram = nested_vram
     cpu = options.get("required_cpu") or 1
     ram = options.get("required_memory_mb") or 0
+    for key in ("required_cpu", "required_memory_mb"):
+        inner = (options.get("payload") or {}).get(key)
+        if inner is None:
+            continue
+        if type(inner) is not int or inner < 0 or options.get(key) not in (None, inner):
+            raise AdmissionError("conflicting_hardware_requirement", field=key)
+        if key == "required_cpu":
+            cpu = inner or 1
+        else:
+            ram = inner
     if any(type(v) is not int or v < 0 for v in (vram, cpu, ram)):
         raise AdmissionError("invalid_hardware_requirements")
     training = task in {"fin_model", "model_training", "qe_evolution"}
     if device == "cpu" and (vram or task in ("light_gpu", "heavy_gpu")):
         raise AdmissionError("conflicting_compute_device")
-    if task == "heavy_gpu" or (training and device != "cpu" and not vram):
+    # A declared size without a device is a frozen hardware contract. Explicit
+    # device requests for training continue to reserve the heavy profile.
+    if task == "heavy_gpu" or (training and device != "cpu" and (not vram or device is not None)):
         vram = max(8192, vram)
     elif device in ("cuda", "gpu") or task == "light_gpu":
         vram = vram or 4096
@@ -220,9 +245,12 @@ def evaluate_candidate(node, spec, evidence):
     return dict(node_id=node_id, **spec, hardware=hardware, route_eligible=not route,
                 **({"factor_headroom": headroom} if headroom is not None else {}),
                 **({"worker_launch": evidence["worker_launch"]} if not blockers and evidence.get("worker_launch") else {}),
+                **({"monthly_tools": evidence["monthly_tools"]} if not blockers and evidence.get("monthly_tools") else {}),
                 executable_verified=not (route or execute), publish_readback_ready=not publish,
                 running_tasks_state=evidence.get("running_tasks_state", "unknown"),
                 readback_source=evidence.get("readback_source"),
+                **{k: evidence[k] for k in ("readback_task_id", "readback_failure", "readback_loops",
+                                            "controller_headroom", "native_compute", "historical_success") if k in evidence},
                 blockers=blockers, admitted=not blockers)
 
 
@@ -305,25 +333,37 @@ def native_observation(node_id, request):
     from ..dataset_release.monthly_subprocess import run_headless
 
     settings = node_runtime_settings()
+    if request.get("factor_directory"):
+        request = dict(request)
+        request["factor_base"] = dict(directory=request.pop("factor_directory"),
+                                      supplemental=request.pop("factor_supplemental", None),
+                                      column_sets=request.pop("factor_columns", None),
+                                      workers=request.pop("factor_workers"),
+                                      worker_mb=request.pop("factor_worker_mb", None))
     module = "backend.services.quantevolver.task_runtime_probe"
     env = None
     if node_id == LOCAL:
         if request["task_type"] in CUSTOM:
             request = dict(request, runner_root=settings.wsl_project_root, interpreter=settings.wsl_python)
-        if request.get("factor_directory"):
-            request["factor_base"] = dict(directory=request.pop("factor_directory"),
-                                          supplemental=request.pop("factor_supplemental", None),
-                                          column_sets=request.pop("factor_columns", None),
-                                          workers=request.pop("factor_workers"),
-                                          worker_mb=request.pop("factor_worker_mb", None))
         body = json.dumps(request).encode()
         command = ["wsl.exe", "-d", settings.wsl_distro, "--cd", settings.wsl_project_root,
                    "--", settings.wsl_python, "-B", "-m", module]
     elif node_id == REMOTE and not settings.node1_host.startswith("-"):
-        # The configured legacy checkout is not an AIstock deployment. Stream the
-        # fixed stdlib probe only. The worker code it measures comes from the serving release.
+        # Only the controller selects a custom release. Never import the legacy checkout.
         body = Path(__file__).with_name("task_runtime_probe.py").read_bytes()
-        remote = "exec " + shlex.join([settings.node1_python, "-I", "-B", "-", json.dumps(request)])
+        if request["task_type"] in CUSTOM:
+            from .native_custom_host import release_root
+            root, checksum = release_root(settings)
+            request.update(runner_root=root, interpreter=settings.node1_python, runner_manifest=checksum)
+            # A full roster can exceed the Windows CreateProcess command-line limit.
+            # Feed it over stdin, separately from the immutable controller probe.
+            # The bootstrap reads the body before executing any Python on the checkout.
+            bootstrap = ("import json,sys; sys.argv=['-',sys.stdin.buffer.readline().decode()]; "
+                         "exec(compile(sys.stdin.buffer.read(),'<task_runtime_probe>','exec'))")
+            body = json.dumps(request).encode() + b"\n" + body
+            remote = "exec " + shlex.join([settings.node1_python, "-I", "-B", "-c", bootstrap])
+        else:
+            remote = "exec " + shlex.join([settings.node1_python, "-I", "-B", "-", json.dumps(request)])
         command, env = _node1_ssh(settings.node1_host, remote)
     else:
         raise AdmissionError("node_probe_unconfigured")
@@ -336,6 +376,14 @@ def native_observation(node_id, request):
             raise AdmissionError("ssh_client_missing") from None
         raise
     observed = json.loads(result.stdout)
+    if node_id == REMOTE and request["task_type"] in CUSTOM:
+        if (observed.get("handler_available") is True
+                and (observed.get("runner_root") != request["runner_root"]
+                     or observed.get("interpreter") != settings.node1_python
+                     or observed.get("release_manifest_sha256") != request["runner_manifest"])):
+            observed.update(worker_error="worker_environment_mismatch", handler_available=False, isolation_verified=False)
+        if observed.get("handler_available") is not True:
+            return observed
     if request.get("factor_base"):
         from .wsl_custom_compute import factor_worker_peak
 
@@ -350,7 +398,8 @@ def native_observation(node_id, request):
                 or (override is not None and proof["compute_peak_bytes"] != factor_worker_peak(worker_mb=override))
                 or type(proof.get("kernel_additional_workers")) is not int
                 or type(proof.get("additional_workers")) is not int
-                or (not proof.get("windows_error") and type(proof.get("windows_available_bytes")) is not int)):
+                or (node_id == LOCAL and not proof.get("windows_error")
+                    and type(proof.get("windows_available_bytes")) is not int)):
             observed.pop("factor_headroom", None)
             observed.setdefault("worker_error", "factor_base_memory_unverified")
             observed["isolation_verified"] = False
@@ -491,14 +540,19 @@ def launch_environment(task, node, options, paths):
     return launch, search
 
 
-async def ordinary_readback(client, task, records, native, obs):
-    from ..dispatch_service import DispatchService
-
+def latest_success(task, records):
     # Manual discovery assigns a default command even when the original command is unknown.
     matches = [r for r in records if r["status"] in ("success", "completed") and r.get("source") != "manual"
                and (r.get("task_type") == task or
                     (r.get("task_type") == "rdagent" and r.get("command") == task))]
-    if not matches:
+    return max(matches, key=lambda r: str(r.get("updated_at") or ""), default=None)
+
+
+async def ordinary_readback(client, task, records, native, obs):
+    from ..dispatch_service import DispatchService
+
+    prior = latest_success(task, records)
+    if prior is None:
         # The reader and handler share state_path("log"). This is readiness only,
         # never proof that an experiment has produced any metrics.
         obs["readback_source"] = "result_directory"
@@ -506,13 +560,85 @@ async def ordinary_readback(client, task, records, native, obs):
                  and native.get("storage_writable") is True and native.get("storage_readable") is True)
         obs["readback_verified"] = obs["consumer_ready"] = ready
         return
-    prior = max(matches, key=lambda r: str(r.get("updated_at") or ""))
     obs["readback_source"] = "scheduler_success"
     if not prior.get("id"):
         raise AdmissionError("scheduler_success_identity_missing")
-    verified, _, meta = await DispatchService()._validate_remote_rdagent_success(
+    verified, reason, meta = await DispatchService()._validate_remote_rdagent_success(
         task=dict(task_type=task, remote_task_id=prior["id"]), client=client, progress=prior)
     obs["consumer_ready"] = obs["readback_verified"] = verified and bool(meta.get("loop_count"))
+    obs["readback_task_id"] = prior["id"]
+    obs["readback_failure"] = reason
+    obs["readback_loops"] = meta.get("loop_count")
+    folder = native.get("legacy_factor_directory")
+    if (task == "fin_factor" and folder and reason == "remote_success_without_rdagent_log_dir"
+            and not prior.get("rdagent_log_dir") and prior.get("source") == "scheduler"
+            and prior.get("command") == task and type(prior.get("loop_n")) is int and 0 < prior["loop_n"] <= 128
+            and not meta.get("scheduler_task_error") and meta.get("scheduler_status") == prior["status"]
+            and native.get("storage_writable") is True and native.get("storage_readable") is True
+            and obs["code_match"] and obs["handler_available"]):
+        # Legacy scheduler did not index the log. Cross-check every parsed experiment
+        # against the attempt-specific native log. Global result-file scans mix jobs.
+        response = await client.get_rdagent_loops(folder)
+        loops = response.get("loops") if isinstance(response, dict) else None
+        if (not isinstance(response, dict) or response.get("ok") is not True or response.get("task_id") != folder
+                or not isinstance(loops, list) or len(loops) != prior["loop_n"]
+                or any(not isinstance(row, dict) or type(row.get("loop_id")) is not int
+                       or row.get("exp_type") != "QlibFactorExperiment"
+                       or not isinstance(row.get("tested_factors"), list) or not row["tested_factors"]
+                       or row.get("tested_count") != len(row["tested_factors"]) for row in loops)
+                or sorted(row["loop_id"] for row in loops) != list(range(len(loops)))):
+            return
+        names = [name for loop in loops for name in loop["tested_factors"]]
+        if any(not isinstance(name, str) or not 4 <= len(name.strip()) <= 512
+               or any(not char.isprintable() for char in name) for name in names):
+            return
+        groups = [row["tested_factors"] for row in sorted(loops, key=lambda item: item["loop_id"])]
+        verified = await asyncio.to_thread(match_factor_log, prior["id"], groups, native["log_root"])
+        if verified:
+            from ..dispatch_service import _loop_has_success_evidence
+
+            obs.update(readback_source="verified_legacy_factor_loops", readback_loops=len(loops),
+                       readback_verified=True, consumer_ready=True,
+                       historical_success=any(_loop_has_success_evidence(row) for row in loops))
+
+
+FACTOR_LOG_PROBE = r"""
+import json, pathlib, re, sys
+path = pathlib.Path(sys.argv[1]).parent / 'scheduler/logs' / (sys.argv[2] + '.log')
+if (path.resolve() != path.absolute() or not path.is_file() or path.stat().st_size > 128 * 1024**2):
+    raise ValueError('invalid native log')
+groups = json.load(sys.stdin)
+pending = [set(group) for group in groups]
+if not pending or any(not group for group in pending):
+    raise ValueError('empty loop')
+current = None
+with path.open('r', encoding='utf-8', errors='replace') as stream:
+    for line in stream:
+        marker = re.search(r'(?i)\bloop(?:_id)?[ #:=\[]+(\d+)\b', line)
+        if marker:
+            current = int(marker[1])
+        if current is None or current >= len(pending):
+            continue
+        remaining = pending[current]
+        remaining.difference_update([name for name in remaining
+                                     if re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', line)])
+print(json.dumps(not any(pending)))
+"""
+
+
+def match_factor_log(remote_id, names, log_root):
+    """Compare names on the node. Keep the scheduler log off the controller."""
+    from ..dataset_release.monthly_subprocess import run_headless
+
+    settings = node_runtime_settings()
+    if (not str(remote_id).isdecimal() or not isinstance(log_root, str) or not log_root.startswith("/")
+            or posixpath.basename(log_root) != "log" or posixpath.normpath(log_root) != log_root):
+        return False
+    command, env = _node1_ssh(settings.node1_host, "exec " + shlex.join(
+        [settings.node1_python, "-I", "-B", "-c", FACTOR_LOG_PROBE, log_root, str(remote_id)]))
+    result = run_headless(command, input=json.dumps(names).encode(), env=env,
+                          capture_output=True, timeout=12, check=True)
+    return json.loads(result.stdout) is True
 
 
 def cutoff_date(value):
@@ -566,6 +692,13 @@ async def observe_node(node, spec, envelope, options):
     try:
         paths, versions, records = await serving_protocol(client, node, task, workspace_config, obs)
         launch, search = launch_environment(task, node, options, paths)
+        historical = {}
+        if task == "fin_factor" and node_id == REMOTE:
+            legacy = latest_success(task, records)
+            if (legacy and legacy.get("id") and not legacy.get("rdagent_log_dir")
+                    and legacy.get("command") == task and legacy.get("source") == "scheduler"
+                    and legacy.get("created_at") and legacy.get("updated_at") and legacy.get("loop_n")):
+                historical["legacy_factor"] = {k: legacy[k] for k in ("id", "created_at", "updated_at", "loop_n")}
         ref, checksum = None, None
         if task in CUSTOM:
             try:
@@ -575,7 +708,7 @@ async def observe_node(node, spec, envelope, options):
         api = urlsplit(node["api_base_url"])
         resource_probe = {}
         payload = options.get("payload") or options
-        if node_id == LOCAL and factor_batch(task, payload):
+        if task in CUSTOM and node_id in (LOCAL, REMOTE) and factor_batch(task, payload):
             from ..dataset_release.active_task_binding import frozen_dataset_environment
 
             directory = frozen_dataset_environment(envelope)["RDAGENT_FACTOR_DATA_WSL"]
@@ -595,9 +728,24 @@ async def observe_node(node, spec, envelope, options):
             task_type=task, gpu=bool(spec["required_vram_mb"]), compute_device=spec.get("compute_device"),
             scheduler_port=api.port or (443 if api.scheme == "https" else 80),
             cache_ref=ref, workspace_base=node.get("workspace_base"), paths=paths, search_path=search,
-            **resource_probe,
+            **resource_probe, **historical,
+            **({"cache_binding": options.get("binding_digest")} if task in CUSTOM and node_id == REMOTE else {}),
         ))
+        failures = native.get("errors") or []
+        prior_errors = obs["errors"]
         obs.update(native)
+        obs["errors"] = [*prior_errors, *failures]
+        if node_id == REMOTE and task in CUSTOM:
+            from .native_custom_host import controller_memory
+
+            try:
+                obs["controller_headroom"] = controller_memory()
+                if not obs["controller_headroom"]["admitted"]:
+                    obs["errors"].append("controller_memory_insufficient")
+            except (RuntimeError, OSError, ValueError):
+                obs["errors"].append("controller_memory_unknown")
+            if resource_probe and not native.get("factor_headroom"):
+                obs["errors"].append("factor_base_memory_unverified")
         if resource_probe and native.get("factor_headroom"):
             # Pin the WSL-side default too. The controller's process environment is not the worker's.
             launch[FACTOR_WORKER_ENV] = str(native["factor_headroom"]["compute_peak_bytes"] // MIB)
@@ -606,7 +754,7 @@ async def observe_node(node, spec, envelope, options):
             # executable without resolving the scheduler's search path.
             if native.get("cli_path") not in {posixpath.join(d, "rdagent") for d in search.split(":")}:
                 raise AdmissionError("worker_environment_mismatch")
-        if task in CUSTOM and node_id == LOCAL and native.get("handler_available") is True:
+        if task in CUSTOM and native.get("handler_available") is True:
             from ..dispatch_service import _normalize_env_overrides
 
             runner = native.get("runner_root")
@@ -631,8 +779,14 @@ async def observe_node(node, spec, envelope, options):
                 elif not ref.endswith("/published.json"):
                     obs["cache_error"] = "correlation_requires_publication"
             if node_id != LOCAL:
-                obs.update(worker_error="wsl_runtime_required", handler_available=False,
-                           readback_verified=False, consumer_ready=False)
+                from .native_custom_host import remote_transport
+
+                remote_transport(task, {**options, **payload, "_for_submission": options.get("_for_submission")},
+                                 native, obs, cache, ref, checksum)
+                if (options.get("_for_submission") and task == "official_factor_full_compute"
+                        and obs.get("consumer_ready") and obs.get("handler_available")):
+                    obs["monthly_tools"] = dict(commit=posixpath.basename(native["runner_root"]),
+                                                manifest_sha256=native["release_manifest_sha256"])
                 return obs
             if obs.get("cache_error"):
                 obs.update(readback_verified=False, consumer_ready=False)

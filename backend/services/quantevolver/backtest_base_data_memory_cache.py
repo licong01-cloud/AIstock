@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+import numpy as np
 import pandas as pd
 
 ALLOWED_BASE_DATA_FILES: tuple[str, ...] = (
@@ -28,6 +29,7 @@ _MARGIN_DATA_FILE = "margin_detail.h5"
 _STATIC_DATA_FILE = "static_factors.parquet"
 _MARGIN_COLUMN_PREFIX = "md_"
 STATIC_GROUP_SIZE = 4
+DECODE_ROWS = 65536
 PROJECTED_POLICY = "shared_hdf_worker_projected_parquet_v2"
 
 
@@ -332,7 +334,57 @@ def _read_shared_hdf(path):
                 if _file_identity(path.stat()) != _file_identity(before):
                     raise RuntimeError("monthly HDF changed during read")
                 store = stack.enter_context(pd.HDFStore(stage.name, mode="r"))
+        return _decode_table(store)
+
+
+def _decode_table(store):
+    """Fill final numeric columns once, retaining only compact index codes between reads."""
+    key, = store.keys()
+    storer = store.get_storer(key)
+    if not storer.is_table or storer.nrows <= DECODE_ROWS:
         return pd.read_hdf(store)
+    total = int(storer.nrows)
+    offset = 0
+    for start in range(0, total, DECODE_ROWS):
+        part = store.select(key, start=start, stop=min(total, start + DECODE_ROWS))
+        index = part.index
+        if not offset:
+            if (not isinstance(index, pd.MultiIndex) or not part.columns.is_unique
+                    or any(getattr(dtype, "kind", "") not in "biufc"
+                           or isinstance(dtype, pd.api.extensions.ExtensionDtype) for dtype in part.dtypes)):
+                del part, index
+                return pd.read_hdf(store)
+            columns = part.columns
+            dtypes = part.dtypes
+            buffers = {k: np.empty(total, dtype=dtypes[k]) for k in columns}
+            levels = [level[:0] for level in index.levels]
+            codes = [np.empty(total, dtype=np.int32) for _ in levels]
+            names = index.names
+        if not part.dtypes.equals(dtypes) or index.names != names:
+            raise ValueError("monthly HDF schema changed between blocks")
+        end = offset + len(part)
+        for name in columns:
+            buffers[name][offset:end] = part[name].to_numpy(copy=False)
+        for i, level in enumerate(index.levels):
+            levels[i] = levels[i].union(level, sort=False)
+            mapping = levels[i].get_indexer(level)
+            mapping = np.append(mapping, -1)
+            codes[i][offset:end] = mapping[index.codes[i]]
+        offset = end
+        del part, index
+    if offset != total:
+        raise ValueError("incomplete monthly HDF table")
+    # pandas factorizes the complete table with sorted levels. Keep the same
+    # level order as well as the same row order for groupby and unstack.
+    for i, level in enumerate(levels):
+        if not level.is_monotonic_increasing:
+            levels[i] = level.sort_values()
+            mapping = np.append(levels[i].get_indexer(level), -1)
+            for start in range(0, total, DECODE_ROWS):
+                block = codes[i][start:start + DECODE_ROWS]
+                block[:] = mapping[block]
+    index = pd.MultiIndex(levels=levels, codes=codes, names=names)
+    return pd.DataFrame(buffers, columns=columns, index=index, copy=False)
 
 
 def _release_decode_buffers():
@@ -442,11 +494,34 @@ class _StaticProjection:
         with _static_reader(self.path, self.identity) as (reader, _):
             for i in range(0, len(physical), STATIC_GROUP_SIZE):
                 group = physical[i:i + STATIC_GROUP_SIZE]
-                frame = reader.read(columns=group, use_threads=False).to_pandas(
-                    use_threads=False, ignore_metadata=True)
-                for name in group:
-                    series[name] = frame[name].to_numpy(copy=False)[self.mask]
-                del frame
+                if len(self.mask) <= DECODE_ROWS:
+                    frame = reader.read(columns=group, use_threads=False).to_pandas(
+                        use_threads=False, ignore_metadata=True)
+                    for name in group:
+                        series[name] = frame[name].to_numpy(copy=False)[self.mask]
+                    del frame
+                    continue
+                # Only decode is segmented. Factors see one ordered window, even for
+                # non-causal access patterns or an unbounded rolling lookback.
+                start = written = 0
+                for batch in reader.iter_batches(batch_size=DECODE_ROWS, columns=group, use_threads=False):
+                    stop = start + batch.num_rows
+                    keep = self.mask[start:stop]
+                    end = written + int(keep.sum())
+                    for name in group:
+                        values = batch.column(name).to_pandas().to_numpy(copy=False)
+                        if name not in series:
+                            series[name] = np.empty(len(self.index), dtype=values.dtype)
+                        elif series[name].dtype != values.dtype:
+                            # A single null widens the entire integer column in pandas.
+                            if values.dtype.kind == "f":
+                                series[name] = series[name].astype(values.dtype)
+                        series[name][written:end] = values[keep]
+                        del values
+                    start, written = stop, end
+                    del batch
+                if start != len(self.mask) or written != len(self.index):
+                    raise ValueError("incomplete monthly static read")
         output = pd.DataFrame({k: series[k] for k in requested}, index=self.index, copy=False)
         output.columns = pd.Index(output.columns, dtype=object)
         if len(requested) != len(output.columns):
@@ -658,10 +733,10 @@ class BacktestBaseDataMemoryCache:
 
 
 def _copy_slice_releasing_parent(df: pd.DataFrame, mask: Any) -> pd.DataFrame:
-    sliced = df.loc[mask]
-    if len(sliced) < len(df):
-        return sliced.copy(deep=True)
-    return sliced.copy(deep=False)
+    if mask.all():
+        return df.copy(deep=False)
+    # Integer take owns the selected blocks, including contiguous subsets.
+    return df.take(np.flatnonzero(mask))
 
 
 def _trading_calendar(df: pd.DataFrame) -> pd.DatetimeIndex:

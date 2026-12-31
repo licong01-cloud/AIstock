@@ -41,12 +41,32 @@ def factor_route(plan, options, *, correlation, resolver, submit=False):
               or options.get("qlib_bin_path") or generation_root(plan).exists())
     if pinned:
         request.update(node_id=envelope["node_id"], dataset_binding=envelope, binding_digest=plan["binding_digest"])
+        if source and not correlation and not submit:
+            request.update(_batch_payload(plan, options, correlation=False))
         if not source and not options.get("cache_generation"):
             current = published_root(plan)
             if current:
                 request["cache_generation"] = current.parent.name
     if submit and pinned:
         return plan, {}  # Dispatch rechecks this exact envelope immediately before insertion.
+    if not pinned and not correlation:
+        from .task_admission import REMOTE
+
+        def remote_preview():
+            candidate = resolver(dict(options, node_id=REMOTE))
+            if logical_inputs(candidate) != logical_inputs(plan):
+                raise BindingConflict("route_snapshot_changed")
+            names = options.get("factor_names")
+            if isinstance(names, str):
+                names = [name.strip() for name in names.split(",") if name.strip()]
+            delta = input_delta(candidate, names, options, False)
+            roster = delta["logical_roster"]
+            if not roster:
+                raise BindingConflict("empty_logical_roster")
+            return dict(monthly_binding=candidate, **preview(candidate), **batch_identity(candidate, roster),
+                        factor_names=delta["pending"], definitions=delta["definitions"])
+
+        request["_monthly_preview"] = remote_preview
     admission = asyncio.run(preflight_task_candidates(task, request))
     selected = admission["selected_node_id"]
     if not selected and submit:
@@ -260,10 +280,14 @@ def staging_conflict(payload):
 
 def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=None, *,
                             task_type="official_factor_full_compute"):
-    if payload.get("logical_binding_digest") or (payload.get("monthly_binding") and monthly_identity(payload)):
+    # Pre-portable attempts must take the same transaction lock as their logical
+    # successors. A per-node lock cannot exclude a concurrent retry on another host.
+    portable = payload.get("logical_binding_digest") or (payload.get("monthly_binding") and monthly_identity(payload))
+    if portable or (payload.get("monthly_binding") and task_type == "official_factor_full_compute"):
         conflict = logical_conflict(cur, payload, task_type, lock=True)
         if conflict:
             raise ComputeConflict(conflict)
+    if portable:
         # Dispatch has hashed every file before opening the transaction. Recheck the
         # exact pointer, marker and metric receipts here. The worker re-hashes the files.
         pinned = cache_plan(payload, verify_files=False)
@@ -531,6 +555,11 @@ def require_cache_bytes(root, delta):
 
 def batch_inputs(options, *, correlation=False):
     plan, _ = factor_route(current_plan(options), options, correlation=correlation, resolver=current_plan, submit=True)
+    return _batch_payload(plan, options, correlation=correlation)
+
+
+def _batch_payload(plan, options, *, correlation):
+    """Bind preview and submission to the same resolved plan and verified retry delta."""
     requested = options.get("factor_names")
     if isinstance(requested, str):
         requested = [name.strip() for name in requested.split(",") if name.strip()]
@@ -966,13 +995,16 @@ def metric_publication_expectation(payload):
                 resume_proof=payload.get("resume_proof"))
 
 
-def _verify_metric_attempt(expected, result, root, receipt, plan):
-    from .monthly_factor_plan import digest
-
+def verify_metric_result(expected, result, version, *, strict=False):
+    """Validate the terminal envelope before remote staging. Local legacy receipts can omit echoes."""
     worker = expected.get("worker_task_id")
-    version = root.parent.name
     logical = expected["logical_binding_digest"]
     names = expected["requested_factors"]
+    if strict and (not names or not expected["host_runtime_binding"]
+                   or result.get("host_runtime_binding") != expected["host_runtime_binding"]
+                   or not isinstance(result.get("requested_factors"), list)
+                   or result.get("calc_batch_id") != str(uuid.UUID(version))):
+        raise BindingConflict("metric_result_identity_mismatch")
     if (not worker or result.get("worker_task_id") != worker
             or result.get("execution_binding_digest") != expected["execution_binding_digest"]
             or result.get("host_runtime_binding", expected["host_runtime_binding"]) != expected["host_runtime_binding"]
@@ -980,6 +1012,16 @@ def _verify_metric_attempt(expected, result, root, receipt, plan):
             or version_hex(result.get("calc_batch_id")) != version
             or ("requested_factors" in result and sorted(result["requested_factors"]) != names)):
         raise BindingConflict("metric_result_identity_mismatch")
+
+
+def _verify_metric_attempt(expected, result, root, receipt, plan):
+    from .monthly_factor_plan import digest
+
+    version = root.parent.name
+    verify_metric_result(expected, result, version)
+    worker = expected["worker_task_id"]
+    logical = expected["logical_binding_digest"]
+    names = expected["requested_factors"]
 
     # Only a controller-verified pointer retry can acknowledge another producer.
     producer = worker
@@ -1004,12 +1046,20 @@ def _verify_metric_attempt(expected, result, root, receipt, plan):
     # The attempt roster may be a subset of the promoted catalog. Verify the latter
     # under its own seal, then prove coverage and batch ownership of the delta.
     meta = verify_publication(plan, root, requested=roster)
+    verify_metric_coverage(meta, expected, producer, version, roster)
+
+
+def verify_metric_coverage(meta, expected, producer, version, roster, *, failed=()):
+    """Require the submitted host and establish ownership of every completed delta row."""
+    names = expected["requested_factors"]
     if (meta.get("producer_attempt") != producer or meta.get("producer_generation") != version
             or meta.get("host_runtime_binding") != expected["host_runtime_binding"]
             or any(meta.get("logical_roster", {}).get(k) != v for k, v in (roster or {}).items())):
         raise BindingConflict("metric_producer_mismatch")
     batch = str(uuid.UUID(version))
     for name in names:
+        if name in failed:
+            continue
         entry = meta["factors"].get(name)
         if not entry or entry.get("calc_batch_id") != batch:
             raise BindingConflict("metric_publication_coverage_mismatch", factor=name)
