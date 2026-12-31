@@ -20,7 +20,7 @@ _BASE = "2f748ce0248a5c2d0552bc3029ec0f811a0db01b"
 _SOURCE = "backend/services/advisory_program.py"
 _MODULE = "backend.services.advisory_program"
 _DIGEST = "08b4d3f1fee081dfa72db7c38b0d29fc967d06029dbfb7d8eab89cdd2387e89c"
-_TRACE_SHA256 = "5d71c83e8e492e2b849220e3b250fdf54b5fe5612bc7ea62005374d6da079f7c"
+_TRACE_SHA256 = "f1d01f0d230407f0d8962f5fcfae0759e9fd8a23a5e5367019b7054dd1623a01"
 
 
 def _snapshot_child():
@@ -64,7 +64,7 @@ def _snapshot_child():
             assert b"import advisory_program_snapshots" in source
         trace = suite["_snapshot_trace"]()
         connect.assert_not_called()
-    sys.stdout.buffer.write(b"\nSNAPSHOT=" + trace)
+    Path(sys.argv[2]).write_bytes(trace)
 
 
 if __name__ == "__main__":
@@ -493,24 +493,22 @@ def _snapshot_trace():
     return b"\n".join(trace)
 
 
-def test_program_snapshot_bytes():
+def test_program_snapshot_bytes(tmp_path):
     root = Path(__file__).resolve().parents[2]
     env = dict(os.environ, PYTHONHASHSEED="0", PYTHONUTF8="1", TZ="UTC")
 
     def capture(version):
-        output = subprocess.check_output([sys.executable, "-B", __file__, version], cwd=root, env=env)
-        prefix, marker, data = output.partition(b"SNAPSHOT=")
-        assert marker and data, prefix
-        return data
+        # Buffered startup logs may flush after the trace on stdout.
+        snapshot = tmp_path / f"{version}.jsonl"
+        subprocess.run([sys.executable, "-B", __file__, version, str(snapshot)], cwd=root, env=env, check=True)
+        return snapshot.read_bytes()
 
     # Shallow CI without the pinned object checks the entire ordered trace against its frozen digest.
     shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=root).strip()
+    actual = capture("candidate")
     if os.environ.get("BASE") or shallow == b"false":
         expected = capture("baseline")
-        actual = capture("candidate")
         for index, (left, right) in enumerate(zip(expected.splitlines(), actual.splitlines(), strict=True)):
             assert left == right, f"snapshot case {index}"
         assert actual == expected
-        print(f"snapshot bytes={len(actual)} sha256={hashlib.sha256(actual).hexdigest()}")
-    else:
-        assert hashlib.sha256(capture("candidate")).hexdigest() == _TRACE_SHA256
+    assert hashlib.sha256(actual).hexdigest() == _TRACE_SHA256
