@@ -58,6 +58,12 @@ requesting production acceptance. A source commit cannot provision worker state 
 ## Rollout and rollback
 Independent review precedes merge. Roll back source through a revert. Keep original claims and receipts.
 
+## Independent evidence checks
+The remote scheduler and controller both supply status and native identity. Check both native
+process tables and isolation groups as well. Missing ledger data, controller capacity or temporary
+workspaces reject the candidate. Crash recovery uses the exact sealed marker and previous pointer.
+Never equate historical result consumption with a newly completed experiment.
+
 ## Risks
 A disconnect leaves an unresolved native attempt. Reject concurrent retries and pointer races.
 Controller admission must fail when host telemetry or worker isolation is unavailable.

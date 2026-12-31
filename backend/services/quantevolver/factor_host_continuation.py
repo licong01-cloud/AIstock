@@ -42,6 +42,53 @@ def verify_projection(prior, target, catalog):
                 roster_sha256=digest(roster), frozen_batch=lineage.frozen(prior))
 
 
+def inspect_native_processes(node):
+    """A scheduler tombstone cannot exclude an orphaned custom scope after a disconnect."""
+    import shlex
+    import subprocess
+    from ..dataset_release.monthly_subprocess import run_headless
+    from .task_admission import _node1_ssh, node_runtime_settings
+
+    settings = node_runtime_settings()
+    env = None
+    if node == LOCAL:
+        command = ["wsl.exe", "-d", settings.wsl_distro, "--", settings.wsl_python, "-I", "-B", "-"]
+    elif node == REMOTE and not settings.node1_host.startswith("-"):
+        command, env = _node1_ssh(settings.node1_host, "exec " + shlex.join(
+            [settings.node1_python, "-I", "-B", "-"]))
+    else:
+        raise ValueError("continuation_node_unknown")
+    # Only return counts. Never export process command lines or environments.
+    program = """
+from pathlib import Path
+import json, os, time
+observed = active = 0
+patterns = (b'run_official_factor_full_compute_wsl.py', b'run_official_evaluation_wsl.py',
+            b'run_correlation_compute_wsl.py')
+for process in Path('/proc').glob('[0-9]*'):
+    if process.name == str(os.getpid()):
+        continue
+    try:
+        command = (process/'cmdline').read_bytes()
+        group = (process/'cgroup').read_bytes()
+    except (ProcessLookupError, FileNotFoundError):
+        continue
+    observed += 1
+    if any(name in command for name in patterns) or b'/qe-training.slice/qe-job-' in group:
+        active += 1
+print(json.dumps(dict(scanned=observed,active=active,observed_at=int(time.time()))))
+"""
+    try:
+        result = run_headless(command, input=program.encode(), env=env, capture_output=True, timeout=12, check=True)
+        evidence = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+        raise ValueError("continuation_native_observation_unavailable") from None
+    if (not isinstance(evidence, dict) or type(evidence.get("scanned")) is not int or evidence["scanned"] < 2
+            or type(evidence.get("active")) is not int or evidence["active"] != 0):
+        raise ValueError("continuation_native_job_active")
+    return evidence
+
+
 async def check_native_idle(client):
     """A negative controller observation alone cannot prove a native exit."""
     metrics = await client.get_system_metrics()
@@ -100,10 +147,12 @@ async def audit_empty_retry(service, source_id, target_node):
     if not verified or not proof or proof["worker"] != prior["task_id"]:
         raise ValueError("empty_staging_unverified")
     ancestors = proof.get("ancestors", [])
-    chain = [verified[item["dispatch"]][0] for item in ancestors] + [str(row["remote_task_id"])]
+    chain = [str(verified[item["dispatch"]][0]) for item in ancestors] + [str(row["remote_task_id"])]
     if len(set(chain)) != len(chain) or len(verified) != len(ancestors):
         raise ValueError("ambiguous_native_attempt")
     await asyncio.gather(check_native_idle(origin), check_native_idle(destination))
+    scans = await asyncio.gather(*(asyncio.to_thread(inspect_native_processes, node) for node in (LOCAL, REMOTE)))
+    record["process_observations"] = dict(zip((LOCAL, REMOTE), scans))
 
     # Also look for a submitted successor, including one with unknown submission outcome.
     # Admission rechecks under the logical transaction lock before inserting a generation claim.
@@ -137,7 +186,7 @@ async def preview_empty_retry(service, source_id, target_node):
     options = dict(node_id=target_node, dataset_binding=envelope, monthly_binding=plan,
                    compute_device="cpu", **preview(plan), **physical,
                    workers=record["workers"], factor_names=prior["factor_names"], definitions=prior["definitions"])
-    if prior.get("supplemental_data_dir"):
+    if prior.get("supplemental_data_dir") or prior.get("supplemental_data_dir_wsl"):
         raise ValueError("continuation_supplemental_unmapped")
     record["frozen_recovery"] = proof
     record["roster_digest"] = digest(sorted(prior["factor_names"]))

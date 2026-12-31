@@ -294,3 +294,19 @@ def test_generation_floor_must_hold_through_readback(sealed, monkeypatch):
                                     verify=lambda path: None, publish=publish)
     assert not list(cache.iterdir())
     publish.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["running", "starting", "unknown"])
+def test_ambiguous_native_compute_with_null_worker_id_is_busy(status):
+    client = AsyncMock()
+    client.get_system_metrics.return_value = dict(running_tasks=["None"])
+    client.list_scheduler_tasks.return_value = dict(items=[dict(
+        task_type="rdagent", source="scheduler", command=retry.FULL, id=None, status=status)])
+    with pytest.raises(ValueError):
+        asyncio.run(retry.check_native_idle(client))
+
+
+def test_missing_receipt_never_infers_a_native_worker(monkeypatch):
+    monkeypatch.setattr(route, "node_runtime_settings", lambda: None)
+    with pytest.raises(ValueError, match="continuation_node_unknown"):
+        retry.inspect_native_processes("unknown")
