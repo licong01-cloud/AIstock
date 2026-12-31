@@ -77,6 +77,9 @@ def _static_reader(path, expected=None):
 def _literal_columns(node, tree):
     """Resolve only single-assignment string lists. Never evaluate catalog code."""
     if isinstance(node, ast.Name):
+        if any((isinstance(n, ast.arg) and n.arg == node.id)
+               or (isinstance(n, ast.ExceptHandler) and n.name == node.id) for n in ast.walk(tree)):
+            return None
         bindings = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == node.id
                     and isinstance(n.ctx, ast.Store)]
         if len(bindings) != 1:
@@ -87,10 +90,25 @@ def _literal_columns(node, tree):
             return None
         parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
         for ref in ast.walk(tree):
-            if not isinstance(ref, ast.Name) or ref.id != node.id or ref.lineno >= node.lineno or ref is bindings[0]:
+            if not isinstance(ref, ast.Name) or ref.id != node.id or ref is bindings[0]:
                 continue
             use = parents[ref]
-            if not isinstance(use, (ast.FormattedValue, ast.comprehension, ast.Subscript, ast.keyword)):
+            if isinstance(use, ast.BinOp) and isinstance(use.op, ast.Add):
+                continue  # List concatenation creates a new list.
+            if isinstance(use, ast.For) and use.iter is ref:
+                continue
+            if isinstance(use, ast.Assign) and len(use.targets) == 1 and isinstance(use.targets[0], ast.Name):
+                # Some factors alias the list solely to iterate over missing columns.
+                alias = use.targets[0]
+                if all(isinstance(parents[n], ast.comprehension) and parents[n].iter is n
+                       for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == alias.id and n is not alias):
+                    continue
+                return None
+            if isinstance(use, ast.Subscript):
+                if use.slice is ref or (use.value is ref and isinstance(use.ctx, ast.Load)):
+                    continue
+                return None
+            if not isinstance(use, (ast.FormattedValue, ast.comprehension, ast.keyword)):
                 return None
         node = assignment.value
     if isinstance(node, ast.List) and all(isinstance(n, ast.Constant) and isinstance(n.value, str)
@@ -121,6 +139,26 @@ def _literal_columns(node, tree):
     return None
 
 
+def _reassigns(statement, name):
+    return (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name) and statement.targets[0].id == name)
+
+
+def _membership_columns(use, parent, tree):
+    comparison = parent[use]
+    if (not isinstance(comparison, ast.Compare) or len(comparison.ops) != 1
+            or not isinstance(comparison.ops[0], (ast.In, ast.NotIn)) or comparison.comparators != [use]):
+        return None
+    left = comparison.left
+    if isinstance(left, ast.Constant) and isinstance(left.value, str):
+        return [left.value]
+    comp = parent[comparison]
+    if (isinstance(comp, ast.comprehension) and isinstance(left, ast.Name)
+            and isinstance(comp.target, ast.Name) and left.id == comp.target.id):
+        return _literal_columns(comp.iter, tree)
+    return None
+
+
 def _joined_columns(tree, read):
     """Accept only a sorted static frame consumed by a single left index join."""
     parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -145,12 +183,14 @@ def _joined_columns(tree, read):
         if not isinstance(node, ast.Name) or node.id != name or node is static.targets[0]:
             continue
         use = parent[node]
-        if isinstance(use, ast.Assign) and ast.unparse(use.value) == f"{name}[~{name}.index.duplicated(keep='last')]":
+        if _reassigns(use, name) and ast.unparse(use.value) == f"{name}[~{name}.index.duplicated(keep='last')]":
             continue
         if isinstance(use, ast.Attribute) and use.attr == "index" and ast.unparse(parent[use]) == f"{name}.index.duplicated":
             continue
         if isinstance(use, ast.Subscript) and use.value is node:
             if ast.unparse(use) == f"{name}[~{name}.index.duplicated(keep='last')]":
+                if not _reassigns(parent[use], name):
+                    return None
                 continue
             labels = _literal_columns(use.slice, tree)
             if isinstance(use.slice, ast.Constant) and isinstance(use.slice.value, str):
@@ -160,10 +200,7 @@ def _joined_columns(tree, read):
             columns.update(labels)
             continue
         if isinstance(use, ast.Attribute) and use.attr == "columns":
-            comparison = parent[use]
-            if not isinstance(comparison, ast.Compare) or not isinstance(parent[comparison], ast.comprehension):
-                return None
-            labels = _literal_columns(parent[comparison].iter, tree)
+            labels = _membership_columns(use, parent, tree)
             if not labels:
                 return None
             columns.update(labels)
@@ -171,7 +208,7 @@ def _joined_columns(tree, read):
         if (isinstance(use, ast.Call) and isinstance(use.func, ast.Attribute) and use.func.attr == "join"
                 and use.args == [node] and ast.unparse(use) in (
                     f"df.join({name}, how='left')", f"df.sort_index().join({name}, how='left')")):
-            if joined or not isinstance(parent[use], ast.Assign) or ast.unparse(parent[use].targets[0]) != "df":
+            if joined or not _reassigns(parent[use], "df"):
                 return None
             joined = use
             continue
@@ -183,8 +220,18 @@ def _joined_columns(tree, read):
                    and n.func.attr == "read_hdf"]
         if len(sources) != 1 or not sources[0].args or ast.unparse(sources[0].args[0]) != "'daily_pv.h5'":
             return None
+        enclosing = set()
+        ancestor = joined
+        while ancestor in parent:
+            ancestor = parent[ancestor]
+            enclosing.add(ancestor)
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Name) or node.id != "df" or node.lineno <= joined.lineno:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and node not in enclosing:
+                if any(isinstance(ref, ast.Name) and ref.id == "df" for ref in ast.walk(node)):
+                    return None
+            if not isinstance(node, ast.Name) or node.id != "df":
+                continue
+            if (node.lineno, node.col_offset) <= (joined.end_lineno, joined.end_col_offset):
                 continue
             use = parent[node]
             if isinstance(node.ctx, ast.Store):
@@ -219,21 +266,13 @@ def _joined_columns(tree, read):
             elif isinstance(use, ast.Attribute) and use.attr == "index":
                 continue
             elif isinstance(use, ast.Attribute) and use.attr == "columns":
-                comparison = parent[use]
-                if not isinstance(comparison, ast.Compare) or not isinstance(comparison.ops[0], (ast.In, ast.NotIn)):
+                labels = _membership_columns(use, parent, tree)
+                if not labels:
                     return None
-                if isinstance(comparison.left, ast.Constant):
-                    columns.add(comparison.left.value)
-                else:
-                    comp = parent[comparison]
-                    if not isinstance(comp, ast.comprehension):
-                        return None
-                    labels = _literal_columns(comp.iter, tree)
-                    if labels is None:
-                        return None
-                    columns.update(labels)
+                columns.update(labels)
             elif isinstance(use, ast.Attribute) and use.attr == "sort_index" and ast.unparse(parent[use]) == "df.sort_index()":
-                continue
+                if not _reassigns(parent[parent[use]], "df"):
+                    return None
             else:
                 return None
     return sorted(columns) if columns and all(isinstance(c, str) for c in columns) else None
