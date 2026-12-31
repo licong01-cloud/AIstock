@@ -92,7 +92,7 @@ export function JobsTab() {
     } finally {
       setAnnsPdfSubmitting(false);
     }
-  }, [annsPdfLimit, annsPdfSleep, annsPdfTimeout, annsPdfRetryFailed, refreshJobs]);
+  }, [annsPdfLimit, annsPdfSleep, annsPdfTimeout, refreshJobs]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>

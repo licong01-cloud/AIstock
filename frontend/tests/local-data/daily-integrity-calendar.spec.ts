@@ -221,6 +221,21 @@ test.describe("Jobs and logs parity", () => {
     });
   });
 
+  test("toggling retry alone preserves the original PDF download options", async ({ page }) => {
+    await page.goto("/local-data");
+    await page.getByText("任务监视器", { exact: true }).first().click();
+    const retry = page.getByRole("checkbox", { name: "同时重试上次失败记录" });
+    await retry.check();
+    await expect(retry).toBeChecked();
+    const request = page.waitForRequest(req =>
+      req.method() === "POST" && new URL(req.url()).pathname === "/api/ingestion/run"
+    );
+    await page.getByText("开始下载公告 PDF", { exact: true }).click();
+    expect((await request).postDataJSON().options).toEqual({
+      limit: 200, sleep: 0, timeout: 25, retry_failed: false
+    });
+  });
+
   test("jobs and logs preserve controls, requests and rendered tables", async ({ page }) => {
     const writes: unknown[] = [];
     const reads: string[] = [];
