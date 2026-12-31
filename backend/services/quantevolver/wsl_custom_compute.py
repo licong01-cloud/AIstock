@@ -217,10 +217,6 @@ def factor_estimates(plan, *, worker_mb=None):
     """Charge disjoint load and compute phases once, including the first child."""
     compute = factor_worker_peak(worker_mb=worker_mb)
     static = _static_reserve(plan.get("static_file_bytes", 0) + plan.get("static_worker_bytes", 0))
-    if "shared_base_bytes" not in plan:
-        # No phase breakdown. Keep the complete legacy projection.
-        return dict(base=plan["projected_current_bytes"] + CONTEXT_RESERVE, peak=compute), static
-
     # A bounded read and conversion fit inside the 12 GiB factor envelope
     # only while leaving at least a metric worker's worth for arithmetic.
     # A dynamic/full-width read has no such guarantee.
@@ -228,7 +224,13 @@ def factor_estimates(plan, *, worker_mb=None):
         peak = compute + static
     else:
         peak = max(compute, METRIC_PEAK + static)
-    resident = plan["shared_base_bytes"] + CONTEXT_RESERVE
+    # Legacy headers bundled one unrounded full read with the parent. Split
+    # those exact bytes out before reserving the rounded peak in the worker.
+    shared = plan.get("shared_base_bytes")
+    if shared is None:
+        read = plan.get("static_file_bytes", 0) + plan.get("static_worker_bytes", 0)
+        shared = max(0, plan["projected_current_bytes"] - read)
+    resident = shared + CONTEXT_RESERVE
     base = max(resident, plan["projected_current_bytes"] - peak)
     return dict(base=base, peak=peak), peak - compute
 

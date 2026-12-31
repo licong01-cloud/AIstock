@@ -283,7 +283,10 @@ def factor_column_sets(payload):
     definitions = payload.get("definitions")
     if not names and definitions and payload.get("logical_roster"):
         names = [payload["logical_roster"][key][0] for key in definitions]
-    if not names:
+    # A legacy roster with no code digests is still routable, but cannot
+    # prove a width before the worker resolves the catalog. Use full width.
+    if not names or not definitions or not all(isinstance(d, dict) and d.get("digest")
+                                                for d in definitions.values()):
         return None
     rows = FactorEligibilityService().list_eligible_factors(
         factor_names=names, include_disabled=bool(payload.get("include_disabled", False))
@@ -291,8 +294,6 @@ def factor_column_sets(payload):
     if len(rows) != len(names) or {r["factor_name"] for r in rows} != set(names):
         raise AdmissionError("factor_projection_roster_mismatch")
     for row in rows:
-        if not definitions:
-            continue
         digest = hashlib.sha256(row["code_text"].encode("utf-8")).hexdigest()[:16]
         if definitions.get(str(row["id"]), {}).get("digest") != digest:
             raise AdmissionError("factor_projection_definition_mismatch")

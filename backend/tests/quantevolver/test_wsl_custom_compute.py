@@ -2246,7 +2246,8 @@ def test_retry_plan_uses_only_request_and_rejects_drift(monkeypatch):
                    definitions={"1": dict(digest=hashlib.sha256(code.encode()).hexdigest()[:16])})
     assert admission.factor_column_sets(payload) == [["a", "b"]]
     catalog.assert_called_once_with(factor_names=["pending"], include_disabled=False)
-    assert admission.factor_column_sets({"factor_names": ["pending"]}) == [["a", "b"]]
+    assert admission.factor_column_sets({"factor_names": ["pending"]}) is None
+    assert admission.factor_column_sets(dict(payload, definitions={"1": {}})) is None
     assert admission.factor_column_sets({}) is None
     with pytest.raises(admission.AdmissionError, match="definition_mismatch"):
         admission.factor_column_sets(dict(payload, definitions={"1": {"digest": "stale"}}))
