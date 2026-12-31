@@ -20,6 +20,7 @@ _BASE = "2f748ce0248a5c2d0552bc3029ec0f811a0db01b"
 _SOURCE = "backend/services/advisory_program.py"
 _MODULE = "backend.services.advisory_program"
 _DIGEST = "08b4d3f1fee081dfa72db7c38b0d29fc967d06029dbfb7d8eab89cdd2387e89c"
+_TRACE_SHA256 = "5d71c83e8e492e2b849220e3b250fdf54b5fe5612bc7ea62005374d6da079f7c"
 
 
 def _snapshot_child():
@@ -502,7 +503,7 @@ def test_program_snapshot_bytes():
         assert marker and data, prefix
         return data
 
-    # Full checkouts must carry the pinned object. Shallow CI still executes all local assertions.
+    # Shallow CI without the pinned object checks the entire ordered trace against its frozen digest.
     shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=root).strip()
     if os.environ.get("BASE") or shallow == b"false":
         expected = capture("baseline")
@@ -512,4 +513,4 @@ def test_program_snapshot_bytes():
         assert actual == expected
         print(f"snapshot bytes={len(actual)} sha256={hashlib.sha256(actual).hexdigest()}")
     else:
-        assert capture("candidate")
+        assert hashlib.sha256(capture("candidate")).hexdigest() == _TRACE_SHA256
