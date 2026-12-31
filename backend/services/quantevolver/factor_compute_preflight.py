@@ -260,10 +260,14 @@ def staging_conflict(payload):
 
 def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=None, *,
                             task_type="official_factor_full_compute"):
-    if payload.get("logical_binding_digest") or (payload.get("monthly_binding") and monthly_identity(payload)):
+    # Pre-portable attempts must take the same transaction lock as their logical
+    # successors. A per-node lock cannot exclude a concurrent retry on another host.
+    portable = payload.get("logical_binding_digest") or (payload.get("monthly_binding") and monthly_identity(payload))
+    if portable or (payload.get("monthly_binding") and task_type == "official_factor_full_compute"):
         conflict = logical_conflict(cur, payload, task_type, lock=True)
         if conflict:
             raise ComputeConflict(conflict)
+    if portable:
         # Dispatch has hashed every file before opening the transaction. Recheck the
         # exact pointer, marker and metric receipts here. The worker re-hashes the files.
         pinned = cache_plan(payload, verify_files=False)

@@ -31,12 +31,14 @@ from .factor_universe_mask_service import OFFICIAL_FACTOR_UNIVERSE_KEY, FactorUn
 from .factor_value_loader import FactorValueLoader
 from .offline_code_text_factor_executor import FactorExecutionResult
 from .offline_code_text_factor_executor import OfflineCodeTextFactorExecutor
+from .native_custom_host import native_cache_root
 from .wsl_runtime_guard import assert_wsl_runtime
 
 logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-OFFICIAL_FACTOR_CACHE_ROOT = REPO_ROOT / "rdagent_assets" / "factor_values"
+OFFICIAL_FACTOR_CACHE_ROOT = (native_cache_root(REPO_ROOT) if REPO_ROOT.parent.name == ".aistock-monthly-tools"
+                              else REPO_ROOT / "rdagent_assets" / "factor_values")
 OFFICIAL_FACTOR_CACHE_SINGLE_DIR = OFFICIAL_FACTOR_CACHE_ROOT / "single"
 OFFICIAL_FACTOR_CACHE_META_PATH = OFFICIAL_FACTOR_CACHE_ROOT / "_meta.json"
 OFFICIAL_FACTOR_CACHE_CHECKPOINT_DIR = OFFICIAL_FACTOR_CACHE_ROOT / "checkpoints"

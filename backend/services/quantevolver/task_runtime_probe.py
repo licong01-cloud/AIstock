@@ -52,7 +52,8 @@ def code_digest(task):
         return WORKER_DIGESTS.get(task)
     paths = ["services/quantevolver/task_runtime_probe.py", f"scripts/run_{CUSTOM[task]}_wsl.py"]
     paths.extend(f"services/quantevolver/{name}.py" for name in (
-        "factor_identity", "monthly_factor_plan", "factor_compute_preflight", "wsl_custom_compute",
+        "native_custom_host", "compute_generation_transfer", "factor_identity", "monthly_factor_plan",
+        "factor_compute_preflight", "wsl_custom_compute",
         "official_factor_batch_compute_service", "backtest_base_data_memory_cache",
         "factor_official_evaluation_service", "task_admission", "offline_code_text_factor_executor",
         "qe_eval_v2_metric_engine", "correlation_compute_service",
@@ -135,7 +136,8 @@ def isolation_reason(runtime, kind, *, factor=None, result=None):
             from dotenv import dotenv_values
 
             worker_mb = dotenv_values(ROOT / ".env").get(FACTOR_WORKER_ENV)
-        result["factor_headroom"] = factor_preflight(plan, snapshot, factor["workers"], worker_mb=worker_mb)
+        result["factor_headroom"] = factor_preflight(plan, snapshot, factor["workers"], worker_mb=worker_mb,
+                                                    native_linux=ROOT.parent.name == ".aistock-monthly-tools")
     return guard.admission_reason(records, lease_policy(kind), snapshot)
 
 
@@ -243,6 +245,128 @@ def observe_release(request, result):
         result["storage_writable"] = accessible(Path(request["workspace_base"]))
 
 
+def archived_factor_log(paths, job):
+    """Recover an unindexed legacy run only from its own log and unique UTC session."""
+    from datetime import datetime, timezone
+    import re
+
+    remote = str(job["id"])
+    count = job["loop_n"]
+    if not remote.isdecimal() or type(count) is not int or not 1 <= count <= 128:
+        return None
+    start = datetime.fromisoformat(job["created_at"])
+    end = datetime.fromisoformat(job["updated_at"])
+    if not start.tzinfo or not end.tzinfo or end <= start:
+        return None
+    logs = Path(paths["log_root"])
+    run = logs.parent / "scheduler/logs" / (remote + ".log")
+    if (not run.is_file() or run.is_symlink() or run.resolve() != run.absolute()
+            or logs.resolve() != logs.absolute() or not logs.is_dir()):
+        return None
+    with run.open("rb") as stream:
+        command = stream.readline(4096)
+    if b"fin_factor" not in command or not re.search(rb"--loop-n +%d\b" % count, command):
+        return None
+    candidates = []
+    for child in logs.iterdir():
+        if not re.fullmatch(r"\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d-\d{6}", child.name):
+            continue
+        stamp = datetime.strptime(child.name, "%Y-%m-%d_%H-%M-%S-%f").replace(tzinfo=timezone.utc)
+        if 0 <= (stamp - start).total_seconds() <= 30 and stamp < end:
+            candidates.append(child)
+    if len(candidates) != 1 or candidates[0].is_symlink():
+        return None
+    folder = candidates[0]
+    if {d.name for d in folder.glob("Loop_*")} != {f"Loop_{i}" for i in range(count)}:
+        return None
+    # Never deserialize worker pickles in the probe. The pinned reader decodes the loops.
+    for i in range(count):
+        for section in ("feedback/feedback", "running/Qlib_execute_log"):
+            files = list((folder / f"Loop_{i}" / section).glob("*/*.pkl"))
+            if (len(files) != 1 or not files[0].resolve().is_relative_to(folder.resolve())
+                    or files[0].is_symlink() or not files[0].stat().st_size):
+                return None
+    return folder.name
+
+
+def probe_native_custom(request, result):
+    """Measure native capacity even when no approved runner is installed."""
+    result.update(handler_available=False, isolation_verified=False)
+    root = request.get("runner_root")
+    if not root:
+        return dict(result, worker_error="native_release_missing", storage_writable=False)
+    from importlib.util import find_spec
+
+    profile = subprocess.run(["systemctl", "--user", "show", "qe-training.slice",
+                              "-p", "MemoryMax", "-p", "MemorySwapMax", "-p", "ControlGroup"],
+                             check=True, timeout=4, capture_output=True, text=True)
+    limits = dict(line.split("=", 1) for line in profile.stdout.splitlines())
+    result["native_compute"] = dict(
+        slice=limits, memory_available_mb=result["memory_available_mb"], memory_total_mb=result["memory_total_mb"],
+        release=Path(root).name, interpreter=sys.executable,
+        cgroup_v2=Path("/sys/fs/cgroup/cgroup.controllers").is_file(),
+        isolation_limits_verified=(limits.get("MemoryMax") == str(56 * 1024**3)
+                                   and limits.get("MemorySwapMax") == str(32 * 1024**3)
+                                   and bool(limits.get("ControlGroup"))),
+    )
+    if not result["native_compute"]["isolation_limits_verified"]:
+        result.setdefault("errors", []).append("native_slice_limits_unverified")
+    if not result["native_compute"]["cgroup_v2"] or not shutil.which("systemd-run"):
+        return dict(result, worker_error="isolation_runner_unavailable")
+    if any(find_spec(dep) is None for dep in ("pandas", "pyarrow", "numpy", "scipy", "dotenv", "psycopg2", "qlib")):
+        return dict(result, worker_error="worker_dependency_missing")
+    checkout = Path(root)
+    if (not checkout.is_dir() or checkout.is_symlink() or checkout.resolve() != checkout.absolute()
+            or checkout.parent.name != ".aistock-monthly-tools"):
+        return dict(result, worker_error="native_release_missing")
+    try:
+        verify_checkout(checkout, request["runner_manifest"])
+    except (KeyError, TypeError, ValueError, OSError):
+        return dict(result, worker_error="native_release_mismatch")
+    sys.path.insert(0, str(checkout))
+    from backend.services.quantevolver.task_runtime_probe import observe
+    approved = dict(request)
+    approved.pop("legacy_factor", None)
+    verified = observe(approved)
+    verified["native_compute"] = result["native_compute"]
+    if not result["native_compute"]["isolation_limits_verified"]:
+        verified.update(worker_error="native_slice_limits_unverified", isolation_verified=False)
+    verified["transport"] = "generation_stream_v1"
+    verified["release_manifest_sha256"] = request["runner_manifest"]
+    return verified
+
+
+def verify_checkout(root, expected_digest):
+    """All imports must be covered by the controller-pinned committed file inventory."""
+    manifest = (root / "node_tools_manifest.json").read_bytes()
+    if hashlib.sha256(manifest).hexdigest() != expected_digest:
+        raise ValueError("release manifest mismatch")
+    rows = json.loads(manifest)
+    if rows["source_commit"] != root.name:
+        raise ValueError("release commit mismatch")
+    expected = {row["path"]: row["sha256"] for row in rows["files"]}
+    observed = set()
+
+    def fail(error):
+        raise error
+
+    for directory, dirs, files in os.walk(root, onerror=fail):
+        for name in dirs + files:
+            path = Path(directory) / name
+            if path.is_symlink():
+                raise ValueError("linked deployment")
+        for name in files:
+            path = Path(directory) / name
+            key = path.relative_to(root).as_posix()
+            if key == "node_tools_manifest.json":
+                continue
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected.get(key):
+                raise ValueError("deployed code changed")
+            observed.add(key)
+    if observed != set(expected):
+        raise ValueError("deployment incomplete")
+
+
 def observe(request):
     task = request["task_type"]
     mem = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
@@ -259,10 +383,14 @@ def observe(request):
         except (OSError, ValueError, IndexError, subprocess.SubprocessError):
             result["gpu_probe_error"] = "gpu_telemetry_unavailable"
     observe_release(request, result)
+    if task == "fin_factor" and request.get("legacy_factor") and request.get("paths"):
+        result["log_root"] = request["paths"]["log_root"]
+        try:
+            result["legacy_factor_directory"] = archived_factor_log(request["paths"], request["legacy_factor"])
+        except (ValueError, KeyError, TypeError, OSError, OverflowError):
+            result["legacy_factor_directory"] = None
     if task in CUSTOM and ROOT is None:
-        # The native Linux host has neither the WSL runner nor its shared mount.
-        return dict(result, worker_error="wsl_runtime_required", handler_available=False,
-                    storage_writable=False, isolation_verified=False)
+        return probe_native_custom(request, result)
     if not request.get("paths"):
         return result
     qe_wsl = task == "qe_evolution" and ROOT is not None
@@ -277,7 +405,8 @@ def observe(request):
             handler = ROOT / "backend/scripts" / f"run_{CUSTOM[task]}_wsl.py"
             result.update(runner_root=str(ROOT), interpreter=sys.executable)
             result["handler_available"] = handler.is_file() and os.access(handler, os.R_OK)
-        if not is_wsl_runtime():
+        native_custom = task in CUSTOM and ROOT.parent.name == ".aistock-monthly-tools" and request.get("runner_manifest")
+        if not is_wsl_runtime() and not native_custom:
             result["worker_error"] = "wsl_runtime_required"
         elif not shutil.which("systemd-run", path=request.get("search_path")):
             result["worker_error"] = "isolation_runner_unavailable"
@@ -303,8 +432,22 @@ def observe(request):
                 result["worker_error"] = "isolation_capacity_unverified"
     if task in CUSTOM:
         cache = ROOT / "rdagent_assets/factor_values"
+        if request.get("runner_manifest"):
+            from .native_custom_host import native_cache_root
+
+            cache = native_cache_root(ROOT)
+            if cache.resolve() != cache.absolute() or cache.is_symlink():
+                return dict(result, storage_writable=False, worker_error="native_output_root_mismatch")
         result.update(cache_path=str(cache), storage_writable=result["storage_writable"] and cache.is_dir()
                       and os.access(cache, os.W_OK | os.X_OK))
+        if request.get("runner_manifest"):
+            result["cache_nonempty"] = True
+            key = request.get("cache_binding")
+            if (isinstance(key, str) and len(key) == 64 and bytes.fromhex(key).hex() == key
+                    and cache.is_dir() and cache.resolve() == cache.absolute()):
+                folder = cache / "monthly" / key
+                result["cache_nonempty"] = (folder.is_symlink() or (folder.exists()
+                                           and (not folder.is_dir() or any(folder.iterdir()))))
         if cache.is_dir():
             stat = cache.stat()
             result["cache_stat"] = [stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns]

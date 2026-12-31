@@ -24,6 +24,8 @@ def fixture(directory, worker):
         if limits != {"memory.max": 4 * 1024**3, "memory.swap.max": 0, "memory.oom.group": 1}:
             raise RuntimeError("fixture_scope_unverified")
         print(json.dumps(dict(event="isolation", **limits)), flush=True)
+    from backend.services.quantevolver.task_runtime_probe import CUSTOM, code_digest
+    print(json.dumps(dict(event="measured", handlers={name: code_digest(name) for name in CUSTOM})), flush=True)
     cache = BacktestBaseDataMemoryCache(directory, "2020-01-02", "2020-01-02")
     offline = OfflineCodeTextFactorExecutor(cache)
     frame = pd.DataFrame()

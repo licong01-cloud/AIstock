@@ -167,7 +167,10 @@ def test_actual_dispatch_branches(protocol, task):
                          "/api/v1/qe_workspace/execution-environment", "/api/v1/qe_workspace/dataset-identity"):
             assert (node, endpoint) in protocol.requests
     if task in probe.CUSTOM:
-        assert "wsl_runtime_required" in codes(both[R])
+        # A legacy worker without controller-pinned native tooling remains ineligible.
+        assert "worker_environment_mismatch" in codes(both[R])
+        assert not both[R]["admitted"]
+        assert not both[R]["publish_readback_ready"]
         if task == CORR:
             assert report["selected_node_id"] is None
             assert "cache_generation_required" in codes(both[W])

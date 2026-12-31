@@ -262,6 +262,50 @@ def cache(rows, *, failed=False, failed_name="factor_2", worker="worker"):
     return root, options
 
 
+def test_ssh_generation_promoted_and_consumed_across_hosts(isolated, tmp_path, monkeypatch):
+    import io
+    import json
+    from backend.services.quantevolver import compute_generation_transfer as xfer
+    from backend.services.quantevolver.monthly_factor_plan import preview
+
+    root, options = cache(isolated)
+    source = plan(W)
+    request = dict(monthly_binding=source, task_id="worker", cache_generation=None, **preview(source),
+                   factor_names=[row["factor_name"] for row in isolated],
+                   **identity.batch_identity(source, identity.logical_roster(isolated)))
+    stream = io.BytesIO()
+    version = root.parent.name
+    binding = source["binding_digest"]
+    worker = request["task_id"]
+    logical = request["logical_binding_digest"]
+    # Reproduce the final attempt seal written by the controller-facing worker after staging.
+    marker = checks.attempt_path(source, worker)
+    attempt = json.loads(marker.read_bytes())
+    attempt.update(publish_only=sorted(request["factor_names"]),
+                   publication_meta_sha256=json.loads((root.parent / "published.json").read_bytes())["meta_sha256"])
+    checks.write_index(marker, attempt)
+    proof = xfer.export_monthly(batch.OFFICIAL_FACTOR_CACHE_ROOT, binding, version, worker, logical, stream)
+    controller = tmp_path / "isolated_consumer"
+    controller.mkdir()
+    monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", controller)
+    monkeypatch.setattr(xfer, "require_controller", lambda: None)
+    result = dict(success=True, worker_task_id=worker, binding_digest=binding, published_generation=version,
+                  cache_generation=version, calc_batch_id=str(UUID(version)), execution_binding_digest=binding,
+                  host_runtime_binding=request["host_runtime_binding"], logical_binding_digest=logical)
+    stream.seek(0)
+    xfer.import_publication(stream, proof, request, result, max_bytes=1024**2)
+    delivered = checks.published_root(source)
+    assert delivered.parent.name == version
+    assert json.loads((delivered.parent / "published.json").read_bytes())["version"] == version
+    checks.verify_terminal_publication(checks.metric_publication_expectation(request), result)
+    projected = checks.batch_inputs(options, correlation=True)
+    assert identity.cache_plan(projected)["binding_digest"] == binding
+    assert projected["cache_generation"] == version
+    (delivered / "single/factor_1.parquet").write_bytes(b"corrupt")
+    with pytest.raises(identity.BindingConflict, match="cache_readback_failed"):
+        identity.cache_plan(projected)
+
+
 def test_published_correlation_and_worker_readback(isolated):
     root, options = cache(isolated)
     result = factor_correlation.validate_inputs(factor_correlation.FactorCorrelationPlanRequest(**options))

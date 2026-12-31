@@ -445,6 +445,18 @@ class FactorMetricsScheduler:
                     local_status = "failed"
                 if local_status == "success" and expected_publication:
                     from .factor_compute_preflight import verify_terminal_publication
+                    from .task_admission import REMOTE
+
+                    config = task.get("config") or {}
+                    if isinstance(config, str):
+                        config = json.loads(config)
+                    submitted = config.get("payload") or {}
+                    if (task.get("node_id") == REMOTE and latest_result.get("published_generation")
+                            and submitted.get("logical_roster") and not submitted.get("source_cache")
+                            and latest_result.get("recovery") != "publication_readback_only"):
+                        from .compute_generation_transfer import pull_completed_monthly
+
+                        pull_completed_monthly(config, latest_result)
                     verify_terminal_publication(expected_publication, latest_result)
                 final_summary = self._build_terminal_summary(task, latest_result, local_status)
                 self._update_job_status(job_id, local_status, final_summary)

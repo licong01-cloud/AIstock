@@ -71,7 +71,7 @@ def main():
     settings = node_runtime_settings()
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
     manifest, archive = _bundle(REPO, revision)
-    fixture = (REPO / "tests/node1_isolated_compute_fixture.py").read_bytes()
+    fixture = subprocess.check_output(["git", "show", revision + ":tests/node1_isolated_compute_fixture.py"], cwd=REPO)
     version = uuid.uuid4().hex
     identity = dict(version=version, task_id="aistock-fixture-" + version, commit=revision,
                     archive=manifest["archive_sha256"], fixture=hashlib.sha256(fixture).hexdigest())
@@ -80,16 +80,28 @@ def main():
     body = json.dumps(dict(identity=identity, archive=archive, fixture=base64.b64encode(fixture).decode())).encode()
     response = run_headless(command, input=body, env=env, capture_output=True, timeout=135)
     if response.returncode:
-        raise RuntimeError(response.stderr.decode(errors="replace")[-900:])
+        raise RuntimeError(f"validation_worker_exit_{response.returncode}")
     receipt = json.loads(response.stderr.splitlines()[-1])
     if receipt.get("clean") is not True:
         raise ValueError("fixture_cleanup_unverified")
 
     def check(folder):
+        from backend.services.quantevolver.task_runtime_probe import CUSTOM, code_digest
+
+        progress = [json.loads(line) for line in (folder / "progress.jsonl").read_bytes().splitlines()]
+        if ([event["event"] for event in progress] != ["start", "isolation", "measured", "factors", "metric", "correlation"]
+                or progress[0]["attempt"] != identity["task_id"] or identity["task_id"] not in progress[0]["cgroup"]
+                or progress[2]["handlers"] != {name: code_digest(name) for name in CUSTOM}):
+            raise ValueError("isolated_attempt_identity_mismatch")
         factors = pd.read_parquet(folder / "fixture.parquet")
         metric = json.loads((folder / "evaluation.json").read_bytes())
         matrix = np.load(folder / "correlation.npy", allow_pickle=False)
+        from backend.services.quantevolver.correlation_engine import CorrelationEngine
+        controller = CorrelationEngine(None, compute_device="cpu", hdf5_dir=str(folder))
+        winsorized = controller._winsorize_cross_section(factors)
+        downstream = controller._cross_sectional_spearman_gemm(winsorized)
         if (factors.shape != (40, 2) or not np.isclose(metric["ic"], factors.corr().iloc[0, 1])
+                or not np.allclose(downstream, matrix)
                 or matrix.shape != (2, 2) or not np.allclose(matrix, matrix.T)
                 or not np.isfinite(matrix).all() or not np.allclose(np.diag(matrix), 1)):
             raise ValueError("controller_fixture_readback_failed")

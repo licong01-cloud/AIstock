@@ -2075,6 +2075,7 @@ def qe_read_backend(session: nox.Session) -> None:
     targets = [
         "backend/tests/test_compute_node_client_direct_transport.py",
         "backend/tests/test_dispatch_observer_quiet.py",
+        "tests/test_node1_monthly_controller.py",
         "backend/tests/quantevolver/test_qe_l2_risk_consumer.py",
         "backend/tests/unified_engine/test_qe_l2_risk_strategy.py",
         "backend/tests/unified_engine/test_qe_terminal_interval_executor.py",
@@ -2146,6 +2147,7 @@ def qe_read_backend(session: nox.Session) -> None:
             "backend/tests/strategy_package/test_multi_alpha_*.py",
             "backend/tests/test_compute_node_client_direct_transport.py",
             "backend/tests/test_dispatch_observer_quiet.py",
+            "tests/test_node1_monthly_controller.py",
             "backend/tests/test_dispatch_service_env.py",
             "backend/tests/test_correlation_compute_independence.py",
         ),

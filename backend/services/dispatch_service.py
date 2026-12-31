@@ -1065,6 +1065,12 @@ class DispatchService:
 
     # ── 创建并提交任务 ──
 
+    async def preview_host_continuation(self, source_id: str, target_node: str) -> Dict[str, Any]:
+        """Forensic controller-only projection. No generic retry may rewrite a legacy host pin."""
+        from .quantevolver.factor_host_continuation import preview_empty_retry
+
+        return await preview_empty_retry(self, source_id, target_node)
+
     async def plan_task(self, data: Dict[str, Any], *, _for_submission=False) -> Dict[str, Any]:
         from .quantevolver.factor_identity import OPTIONAL_IDENTITY, canonical_monthly_payload, monthly_identity
         from .quantevolver.node_execution import preflight_task_candidates

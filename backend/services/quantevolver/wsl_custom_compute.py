@@ -235,7 +235,7 @@ def factor_estimates(plan, *, worker_mb=None):
     return dict(base=base, peak=peak), peak - compute
 
 
-def factor_preflight(plan, snapshot, requested, *, worker_mb=None):
+def factor_preflight(plan, snapshot, requested, *, worker_mb=None, native_linux=False):
     """Apply the runner's pre-load envelope to an empty job in the observed slice."""
     estimates, read_reserve = factor_estimates(plan, worker_mb=worker_mb)
     job = dict(max=OFFICIAL_PEAK, current=0)
@@ -246,7 +246,7 @@ def factor_preflight(plan, snapshot, requested, *, worker_mb=None):
                  compute_peak_bytes=estimates["peak"] - read_reserve,
                  first_worker_peak_bytes=estimates["peak"],
                  kernel_additional_workers=proof["additional_workers"])
-    return check_windows(proof)
+    return proof if native_linux else check_windows(proof)
 
 
 def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None, running_peak=None,
@@ -269,7 +269,10 @@ def capacity(requested, *, base=0, peak=4 * GIB, running=0, resident_bytes=None,
     proof = budget(job, parent, snapshot["available"], requested, base, peak,
                    running=running, resident_bytes=resident_bytes, running_peak=running_peak)
     if check_host:
-        check_windows(proof)
+        from .native_custom_host import native_profile
+
+        if not native_profile():
+            check_windows(proof)
     last_proof = {"cgroup": current_group(), **proof}
     print(json.dumps({"type": "progress", "phase": "scope_verified", **last_proof}), flush=True)
     if not proof["additional_workers"]:

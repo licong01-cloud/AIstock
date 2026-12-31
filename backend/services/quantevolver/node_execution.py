@@ -283,7 +283,10 @@ async def preflight_task_candidates(task_type, options, *, get_node=None):
             selected_binding = envelope
         candidates.append(candidate)
     selected = next((row["node_id"] for row in candidates if row["admitted"]), None)
+    fallback = selected is not None and selected != nodes[0]
     return dict(task_type=task_type, preferred_node_id=nodes[0], selected_node_id=selected,
+                fallback_from=nodes[0] if fallback else None,
+                fallback_reasons=candidates[0]["blockers"] if fallback else [],
                 pinned=len(nodes) == 1, candidates=candidates, dataset_binding=selected_binding)
 
 
