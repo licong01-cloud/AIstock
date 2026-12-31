@@ -37,8 +37,12 @@ CANONICAL_AST_SHA256 = "f7611295d05f93997498c010674da95ba841cc821da662fcacc01678
 RUNNER_VERSION = 1
 BASELINE_PYTHON = (3, 13, 5)
 COUNT = 117
-BYTE_LENGTH = 205033
-EXPECTED_TRACE_SHA256 = "1cd666353d4af3dfbbeee237f80087c4d5b8dc2c65d2b431bdd183ee8aa491ee"
+# CPython 3.12 profiles extra generator resumes. Pin the full trace from BASE
+# for each interpreter so both versions still check every recorded call.
+FROZEN_TRACES = {
+    (3, 12): (205551, "aa6b1f912c7236ea2fdface6930c66045018e0ed3bbc376d8254adc393cc30d8"),
+    (3, 13): (205033, "1cd666353d4af3dfbbeee237f80087c4d5b8dc2c65d2b431bdd183ee8aa491ee"),
+}
 FIXTURE_SHA256 = "216dd8e0922f0ae259526ea1b275464a172a70c3a5242f21a2fb459db0fb477e"
 # First physical line (including decorators), owner, symbol, original definition digest.
 MANIFEST = {
@@ -811,7 +815,7 @@ def fixture_hash(data):
 
 def verify_frozen(data):
     assert fixture_hash(data) == FIXTURE_SHA256
-    assert len(data) == BYTE_LENGTH and sha(data) == EXPECTED_TRACE_SHA256
+    assert (len(data), sha(data)) == FROZEN_TRACES[sys.version_info[:2]]
 
 
 def first_difference(a, b):
@@ -839,7 +843,7 @@ def compare(left, right):
 
 def test_parity():
     assert RUNNER_VERSION == 1 and BASELINE_PYTHON == (3, 13, 5)
-    assert sys.version_info[:2] in {(3, 12), (3, 13)}
+    assert sys.version_info[:2] in FROZEN_TRACES
     lock = (ROOT / "requirements.lock.txt").read_bytes().replace(b"\r\n", b"\n")
     assert sha(lock) == LOCK_SHA256
     reference = None
