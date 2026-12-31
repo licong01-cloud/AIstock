@@ -639,6 +639,17 @@ rules:
     layer: validation_catalog
     risk_level: high
     ownership_reason: Ownership, module, and UI target catalogs select direct module validation plans.
+  - rule_id: architecture_ratchet
+    priority: 110
+    include:
+      - scripts/arch_ratchet_check.py
+      - tests/aistock_validation/catalog/arch_ratchet_baseline.json
+      - tests/test_arch_ratchet_check.py
+    primary_module: validation.center
+    impact_modules: [validation.guardrails]
+    layer: validation_catalog
+    risk_level: medium
+    ownership_reason: Architecture regression checks and their frozen limits run in the validation center suite.
   - rule_id: validation_services
     priority: 100
     include:
