@@ -96,7 +96,10 @@ class Unqualify(ast.NodeTransformer):
 
 def check_structure():
     original = ast.parse(baseline())
-    facade = ast.parse((ROOT / PATH).read_bytes())
+    spec = importlib.util.spec_from_file_location("projection_oracle", Path(__file__).with_name("test_scheduler_projections.py"))
+    oracle = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(oracle)
+    facade = oracle.restore_projections(ast.parse((ROOT / PATH).read_bytes()))
     domain = ast.parse((ROOT / PATH).with_name("scheduler_domain.py").read_bytes())
     wrappers = dict(definitions(facade))
     impls = dict(definitions(domain))
