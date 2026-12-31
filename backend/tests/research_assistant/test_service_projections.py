@@ -37,9 +37,9 @@ CANONICAL_AST_SHA256 = "f7611295d05f93997498c010674da95ba841cc821da662fcacc01678
 RUNNER_VERSION = 1
 BASELINE_PYTHON = (3, 13, 5)
 COUNT = 117
-BYTE_LENGTH = 204174
-EXPECTED_TRACE_SHA256 = "7144619606d94dea14c42c9889a410125d275bb63e09ec4db5e5179f9a7b314d"
-FIXTURE_SHA256 = "c48f133aa5b51642cbc24c6f83697399608550d25ee7ea0b12c5400c47fae34f"
+BYTE_LENGTH = 205033
+EXPECTED_TRACE_SHA256 = "1cd666353d4af3dfbbeee237f80087c4d5b8dc2c65d2b431bdd183ee8aa491ee"
+FIXTURE_SHA256 = "216dd8e0922f0ae259526ea1b275464a172a70c3a5242f21a2fb459db0fb477e"
 # First physical line (including decorators), owner, symbol, original definition digest.
 MANIFEST = {
     1509: ("module", "_litellm_message_content", "9933f3a9fd12faaac5fa05892cc31d2de540eea085c279d69402ad387b44b99d"),
@@ -499,12 +499,12 @@ class Probe:
 
 
 def fixtures(s):
-    call = s.McpToolCall("local", "read", {"code": "??"}, "id1")
+    call = s.McpToolCall("local", "read", {"code": "\u4e2d\u6587"}, "id1")
     skill = s.SkillFunctionCall("s", "skill", {}, "id2", "learn")
     registry = {"query": {"server_key": "local", "tool_name": "read"}, "learn": {"kind": "skill", "skill_id": "s"}}
     message = {
         "role": "tool",
-        "content": "??\n?",
+        "content": "\u6570\u636e\n\u03b2",
         "content_json": {"schema_version": "v3"},
         "tool_calls": [
             {"function": {"name": "query", "arguments": '{"x":1}'}},
@@ -540,21 +540,21 @@ def fixtures(s):
         for m, n in zip(["A", "B", "C"], [0, 2, 2], strict=True)
     ]
     stamp = datetime(2026, 12, 31, 23, tzinfo=timezone.utc)
-    error = {"reason_code": "unavailable", "message": "??\nerror", "error": {"code": "bad"}}
+    error = {"reason_code": "unavailable", "message": "\u5931\u8d25\nerror", "error": {"code": "bad"}}
     cards = {
         "schema_version": "v7",
         "intent_type": "qa",
         "secret": "hidden",
         "tool_error": error,
         "safety": {"allowed": False},
-        "status_rail": ["??", "??"],
+        "status_rail": ["\u68c0\u67e5", "\u5b8c\u6210"],
     }
-    text = "?? A?\n<assistant_tool_choice>??</assistant_tool_choice>\n?? 3.0\n"
+    text = "\u7814\u7a76 A\u80a1\n<assistant_tool_choice>\u9009\u62e9</assistant_tool_choice>\n\u4e8b\u5b9e 3.0\n"
     values = dict(
         value={"usage": [1, None]},
-        messages=[message, {"role": "user", "content": "??"}],
+        messages=[message, {"role": "user", "content": "\u4f60\u597d"}],
         key="unknown_key",
-        arguments='{"??":"A"}',
+        arguments='{"\u80a1\u7968":"A"}',
         text=text,
         message=message,
         registry=registry,
@@ -649,12 +649,12 @@ def fixtures(s):
         yield name, function, args, kwargs
     yield "diagnostics", cls._public_chat_cards, (cards,), {"developer_diagnostics": True}
     yield "denied", cls._react_grounding_card, (SimpleNamespace(**(vars(react) | {"tool_results": [failure]})),), {}
-    yield "marker", cls._clean_mcp_business_forbidden_markers, ("Evidence: source=test\n?? 3.5\n??",), {}
+    yield "marker", cls._clean_mcp_business_forbidden_markers, ("Evidence: source=test\n\u6570\u636e 3.5\n\u4e8b\u5b9e",), {}
     for index, samples in {
         1: [([],)],
         2: [(SimpleNamespace(x=None), "x", 4), ({}, "x", 4)],
         3: [("",), ("{invalid",), ({"x": []},), ("[2]",), (None,)],
-        4: [('prefix ```json\n{"??":"v2"}\n```',), ("{bad",), (None,)],
+        4: [('prefix ```json\n{"\u7248\u672c":"v2"}\n```',), ("{bad",), (None,)],
         7: [(Probe("model"),), (Probe("dict"),), (Probe("iso"),), (Probe("fallback"),), (stamp,), ({"a": (1, 2)},)],
         9: [(-4,), (None,), (0,), ("oops",)],
         13: [(KeyError("approved capability not found for tool"),)],
@@ -667,8 +667,8 @@ def fixtures(s):
         45: [({},)],
         43: [({},)],
         31: [([{}], set(), "day")],
-        48: [("????\nAction: query",)],
-        54: [("??\nEnglish\n\n" + "server_key=local",)],
+        48: [("\u5b9e\u6d4b\u7ed3\u679c\nAction: query",)],
+        54: [("\u4e2d\u6587\nEnglish\n\n" + "server_key=local",)],
         67: [(None,)],
     }.items():
         owner, name, _ = list(MANIFEST.values())[index]
@@ -682,9 +682,20 @@ def run_case(name, function, args, kwargs):
     calls = []
     logs = []
 
+    # Facade entries already trace each dispatch. Attribute nested comprehensions
+    # and closures to their original owner even after the implementation moves.
     def profile(frame, event, arg):
-        if event == "call" and frame.f_globals["__name__"] == MODULE:
-            calls.append(frame.f_code.co_qualname)
+        if event != "call":
+            return
+        module = frame.f_globals["__name__"]
+        qualified = frame.f_code.co_qualname
+        if module == MODULE:
+            calls.append(qualified)
+        elif module == LEAF and ".<locals>." in qualified:
+            outer, suffix = qualified.split(".<locals>.", 1)
+            owner, symbol = outer.removeprefix("_impl_").split("__", 1)
+            original = symbol if owner == "module" else owner + "." + symbol
+            calls.append(original + ".<locals>." + suffix)
 
     def record(log):
         logs.append((log.levelno, log.msg, log.args))
@@ -827,7 +838,7 @@ def compare(left, right):
 
 
 def test_parity():
-    assert RUNNER_VERSION == 1
+    assert RUNNER_VERSION == 1 and BASELINE_PYTHON == (3, 13, 5)
     assert sys.version_info[:2] in {(3, 12), (3, 13)}
     lock = (ROOT / "requirements.lock.txt").read_bytes().replace(b"\r\n", b"\n")
     assert sha(lock) == LOCK_SHA256
@@ -854,3 +865,162 @@ def test_parity():
             compare(head, changed)
         with pytest.raises(AssertionError):
             verify_frozen(changed)
+
+
+class RestoreNames(ast.NodeTransformer):
+    def visit_Attribute(self, node):
+        if isinstance(node.value, ast.Name) and node.value.id == "_origin":
+            assert isinstance(node.ctx, ast.Load)
+            return ast.Name(id=node.attr, ctx=node.ctx)
+        return self.generic_visit(node)
+
+    def visit_Name(self, node):
+        assert node.id != "_origin"
+        return node
+
+
+def definitions(tree):
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            yield ("module", node.name), node
+        if isinstance(node, ast.ClassDef):
+            for member in node.body:
+                if isinstance(member, ast.FunctionDef):
+                    yield (node.name, member.name), member
+
+
+def test_reconstructed_module():
+    tree = ast.parse((ROOT / PATH).read_bytes())
+    leaf = ast.parse((ROOT / PATH).with_name("service_projections.py").read_bytes())
+    assert ast.get_docstring(leaf)
+    assert all(isinstance(n, ast.FunctionDef) for n in leaf.body[1:])
+    assert len(leaf.body) == 81 and len(MANIFEST) == 80
+    for statement in ["import sys as _sys", "from . import service_projections as _projections"]:
+        matches = [n for n in tree.body if ast.dump(n) == ast.dump(ast.parse(statement).body[0])]
+        assert len(matches) == 1
+        tree.body.remove(matches[0])
+    # timedelta is still part of the original import surface, now an explicit re-export.
+    imports = [
+        a
+        for n in tree.body
+        if isinstance(n, ast.ImportFrom) and n.module == "datetime"
+        for a in n.names
+        if a.name == "timedelta"
+    ]
+    assert len(imports) == 1 and imports[0].asname == "timedelta"
+    imports[0].asname = None
+    exported = dict(definitions(tree))
+    original = baseline()
+    if original:
+        original_defs = dict(definitions(ast.parse(original)))
+    for (line, (owner, name, expected)), impl in zip(MANIFEST.items(), leaf.body[1:], strict=True):
+        facade = exported[owner, name]
+        if original:
+            base = original_defs[owner, name]
+            assert (base.decorator_list or [base])[0].lineno == line
+            assert structural_digest(base) == expected
+        assert impl.name == f"_impl_{owner}__{name}"
+        assert not impl.decorator_list and not impl.returns and not ast.get_docstring(impl)
+        arguments = facade.args
+        regular = [a.arg for a in arguments.args]
+        if arguments.vararg:
+            regular.append("*" + arguments.vararg.arg)
+        named = [a.arg for a in arguments.kwonlyargs]
+        signature = ["_origin", "/", *regular]
+        if named and not arguments.vararg:
+            signature.append("*")
+        signature.extend(named)
+        expected_args = ast.parse(f"def f({', '.join(signature)}): pass").body[0].args
+        assert ast.dump(impl.args) == ast.dump(expected_args)
+        forwarded = ["_sys.modules[__name__]", *regular, *(f"{key}={key}" for key in named)]
+        expected_return = ast.parse(f"return _projections.{impl.name}({', '.join(forwarded)})").body[0]
+        start = int(bool(ast.get_docstring(facade)))
+        assert len(facade.body) == start + 1
+        assert ast.dump(facade.body[-1]) == ast.dump(expected_return)
+        facade.body[start:] = [RestoreNames().visit(n) for n in impl.body]
+        assert structural_digest(facade) == expected, name
+    assert structural_digest(tree) == CANONICAL_AST_SHA256
+    if original:
+        assert ast.dump(tree) == ast.dump(ast.parse(original))
+
+
+def test_legacy_entry_points_and_signatures():
+    from backend.services.research_assistant import ResearchAssistantService, service
+    from backend.services.research_assistant import service_projections as projections
+
+    assert ResearchAssistantService is service.ResearchAssistantService
+    for (owner, name, _), case in zip(MANIFEST.values(), list(fixtures(service))[:80], strict=True):
+        target = service if owner == "module" else ResearchAssistantService
+        descriptor = vars(target)[name]
+        function = descriptor if owner == "module" else descriptor.__func__
+        expected_name = name if owner == "module" else owner + "." + name
+        assert (function.__module__, function.__qualname__) == (MODULE, expected_name)
+        assert inspect.signature(function).return_annotation == function.__annotations__["return"]
+        symbol = f"_impl_{owner}__{name}"
+        delegate = getattr(projections, symbol)
+        _, invoke, args, kwargs = case
+        with patch.object(projections, symbol, wraps=delegate) as spy:
+            invoke(*args, **kwargs)
+            # Recursive calls are separate facade invocations.
+            assert spy.call_count == (4 if name == "_safe_jsonable" else 1)
+            assert spy.call_args.args[0] is service
+
+
+def test_original_lookups_and_restoration():
+    from backend.services.research_assistant import service as s
+
+    cls = s.ResearchAssistantService
+    message = {"tool_calls": [{"function": {"name": "query", "arguments": "{}"}}]}
+    registry = {"query": {"server_key": "local", "tool_name": "read"}}
+    for key in ("_attr_or_key", "_parse_tool_arguments"):
+        original = getattr(s, key)
+        with patch.object(s, key, wraps=original) as spy:
+            assert s._extract_litellm_tool_calls(message, registry)
+            assert spy.call_count == (5 if key == "_attr_or_key" else 1)
+        assert getattr(s, key) is original
+        assert s._extract_litellm_tool_calls(message, registry)[0].payload_json == {}
+    recursive = s._safe_jsonable
+    with patch.object(s, "_safe_jsonable", wraps=recursive) as spy:
+        assert recursive({"x": [1, 2]}) == {"x": [1, 2]}
+        assert spy.call_count == 3
+    assert recursive is s._safe_jsonable
+    with patch.object(cls, "_friendly_field_label", return_value="patched") as label:
+        assert "patched" in cls._render_generic_business_item({"title": "\u4e2d\u6587"})
+        label.assert_called_once_with("title")
+    assert "patched" not in cls._render_generic_business_item({"title": "\u4e2d\u6587"})
+
+    class Child(cls):
+        pass
+
+    call = s.McpToolCall("local", "read")
+    error = ValueError("bad")
+    with patch.object(Child, "_exception_reason_code", return_value="custom") as reason:
+        assert Child._tool_error_payload(call, error, stage="test")["reason_code"] == "custom"
+        reason.assert_called_once_with(error, server_key="local", tool_name="read")
+    assert Child._tool_error_payload(call, error, stage="test")["reason_code"] == "tool_execution_error"
+
+
+def test_interleaved_reads_and_aliases():
+    from backend.services.research_assistant import service as s
+
+    cls = s.ResearchAssistantService
+    cases = list(fixtures(s))[:80]
+    before = [encode((args, kwargs)) for _, _, args, kwargs in cases]
+
+    def replay(case):
+        _, func, args, kwargs = case
+        return encode(func(*args, **kwargs))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(replay, case) for case in cases * 2]
+        results = [f.result() for f in futures]
+    assert results[:80] == results[80:]
+    assert [encode((args, kwargs)) for _, _, args, kwargs in cases] == before
+    payload = {"x": []}
+    copied = s._parse_tool_arguments(payload)
+    assert copied is not payload and copied["x"] is payload["x"]
+    result = cases[46][2][0]
+    card = cls._react_grounding_card(result)
+    assert card["tool_errors"][0] is not result.tool_results[0].error_json
+    assert card["tool_errors"][0]["diagnostic_only"] is True
+    assert cls._chat_turn_config_error_payload(cases[27][2][0]) is not cases[27][2][0].error_payload
