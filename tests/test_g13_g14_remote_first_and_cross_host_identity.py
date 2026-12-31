@@ -1384,8 +1384,11 @@ def test_r1_07_missing_default_is_locatable_and_not_success(isolated, monkeypatc
         assert response["error_code"].endswith("_publication_unavailable")
 
 
-@pytest.mark.parametrize("fault", ["runtime", "missing_psi", "strict_swap", "fork_missing_psi"])
-def test_same_generation_pressure_continuation(isolated, tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("fault, parked_subset", [
+    ("runtime", False), pytest.param("runtime", True, id="parked-subset-preview-submit"),
+    ("missing_psi", False), ("strict_swap", False), ("fork_missing_psi", False),
+])
+def test_same_generation_pressure_continuation(isolated, tmp_path, monkeypatch, fault, parked_subset):
     import sys
 
     from backend.services.quantevolver import monthly_factor_plan as monthly
@@ -1574,6 +1577,14 @@ def test_same_generation_pressure_continuation(isolated, tmp_path, monkeypatch, 
     resume = dict(node_id=R, resumed_from_task_id="failed", source_attempt_id="first",
                   source_binding_digest=plan_here["binding_digest"], cache_generation=attempt["version"],
                   logical_binding_digest=request["logical_binding_digest"])
+    if parked_subset:
+        # Catalog ABCD, parked ABC with A complete. D must stay outside the retry identity.
+        rows = [*isolated, catalog(4)[3]]
+        monkeypatch.setattr(checks.FactorEligibilityService, "list_eligible_factors",
+                            lambda self, factor_names=None, **kw: [
+                                row for row in rows if not factor_names or row["factor_name"] in factor_names])
+        resume.update(factor_names=[" factor_0 ", "", "factor_1", "factor_2"],
+                      release_id=pinned["release_id"], binding_digest=pinned["binding_digest"])
     if fault == "runtime":
         from backend.services.dataset_release import active_task_binding
 
@@ -1601,12 +1612,21 @@ def test_same_generation_pressure_continuation(isolated, tmp_path, monkeypatch, 
             validated = factor_metrics.validate_inputs(factor_metrics.FactorMetricsPlanRequest(**resume))
             assert validated["ok"], validated["plan"]["task_admission"]["candidates"]
             assert validated["plan"]["task_admission"]["selected_node_id"] == R
+            if parked_subset:
+                submit = Mock(side_effect=lambda schedule, dataset, options, **kw: checks.batch_inputs(options))
+                preview.setattr(factor_metrics.factor_metrics_scheduler, "submit_job", submit)
+                retry = factor_metrics.submit_confirmed(factor_metrics.FactorMetricsSubmitRequest(
+                    **resume, confirm=factor_metrics.SUBMIT_FACTOR_METRICS_CONFIRM))
+                assert submit.call_args.args[2]["factor_names"] == request["factor_names"]
     monkeypatch.setattr(scope, "last_proof", None)
-    retry = checks.batch_inputs(resume)
+    if not parked_subset:
+        retry = checks.batch_inputs(resume)
     if fault == "runtime":
         for key in ("monthly_binding", "source_cache", "factor_names", "definitions", "cache_generation"):
             assert preview_payload.get(key) == retry[key]
     assert retry["factor_names"] == ["factor_1", "factor_2"]
+    if parked_subset:
+        return
     successor = dict(retry, task_id="second", resumed_from_task_id="failed", resume_attempt_id="first")
     reference, checksum = admission.cache_reference(successor)
     measured = dict(transport="generation_stream_v1", storage_writable=True, isolation_verified=True,

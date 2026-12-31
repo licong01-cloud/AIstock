@@ -92,6 +92,8 @@ def plan_metrics(req: FactorMetricsPlanRequest) -> dict[str, Any]:
         eligible_count = int(count_row.get("total") or 0)
     try:
         options = request_options(req)
+        if req.factor_names is not None:
+            options["factor_names"] = names
         plan, admission = factor_route(current_plan(options), options, correlation=False, resolver=current_plan)
         cache_preflight = build_official_cache_preflight(
             plan=plan, factor_names=names, eligible_factor_count=eligible_count, options=options, correlation=False,
