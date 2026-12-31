@@ -41,6 +41,8 @@ def factor_route(plan, options, *, correlation, resolver, submit=False):
               or options.get("qlib_bin_path") or generation_root(plan).exists())
     if pinned:
         request.update(node_id=envelope["node_id"], dataset_binding=envelope, binding_digest=plan["binding_digest"])
+        if source and not correlation and not submit:
+            request.update(_batch_payload(plan, options, correlation=False))
         if not source and not options.get("cache_generation"):
             current = published_root(plan)
             if current:
@@ -553,6 +555,11 @@ def require_cache_bytes(root, delta):
 
 def batch_inputs(options, *, correlation=False):
     plan, _ = factor_route(current_plan(options), options, correlation=correlation, resolver=current_plan, submit=True)
+    return _batch_payload(plan, options, correlation=correlation)
+
+
+def _batch_payload(plan, options, *, correlation):
+    """Bind preview and submission to the same resolved plan and verified retry delta."""
     requested = options.get("factor_names")
     if isinstance(requested, str):
         requested = [name.strip() for name in requested.split(",") if name.strip()]

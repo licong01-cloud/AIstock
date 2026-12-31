@@ -359,7 +359,11 @@ def capacity(requested, *, growth_limit_mb=guard.SWAP_GROWTH_STOP_MB, base=0, pe
     except InsufficientHeadroom:
         raise
     except (OSError, KeyError, ValueError, RuntimeError, TypeError) as exc:
+        # Without a sample, reserve each live worker's full peak until it exits.
+        worker_peak = peak if running_peak is None else running_peak
         last_proof = dict(additional_workers=0, effective_max_workers=running,
+                          running_workers=running, running_worker_peak_bytes=worker_peak,
+                          pending_running_bytes=running * worker_peak,
                           pressure=dict(reason="pressure_unavailable", error=f"{type(exc).__name__}: {exc}"))
         print(json.dumps(dict(type="progress", phase="scope_denied", **last_proof)), flush=True)
         raise InsufficientHeadroom(f"pressure_unavailable: {exc}") from exc

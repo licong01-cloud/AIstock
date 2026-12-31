@@ -18,6 +18,7 @@ from backend.services import dispatch_service
 from backend.services.quantevolver import factor_compute_preflight as checks
 from backend.services.quantevolver import factor_identity as identity
 from backend.services.quantevolver import node_execution, qe_batch_execution_policy as policy
+from backend.services.quantevolver.node_execution import preflight_task_candidates
 from backend.services.quantevolver import official_factor_batch_compute_service as batch
 from backend.services.quantevolver import task_admission as admission
 from backend.services.quantevolver.factor_zero_base import INCIDENT
@@ -1383,13 +1384,13 @@ def test_r1_07_missing_default_is_locatable_and_not_success(isolated, monkeypatc
         assert response["error_code"].endswith("_publication_unavailable")
 
 
-@pytest.mark.parametrize("fault", ["runtime", "missing_psi", "strict_swap"])
+@pytest.mark.parametrize("fault", ["runtime", "missing_psi", "strict_swap", "fork_missing_psi"])
 def test_same_generation_pressure_continuation(isolated, tmp_path, monkeypatch, fault):
     import sys
 
     from backend.services.quantevolver import monthly_factor_plan as monthly
     from backend.services.quantevolver import qe_eval_v2_metric_engine as engine
-    from backend.services.quantevolver import wsl_custom_compute as scope
+    from backend.services.quantevolver import native_custom_host, wsl_custom_compute as scope
     from backend.services.quantevolver.offline_code_text_factor_executor import OfflineCodeTextFactorExecutor
 
     dates = pd.bdate_range(end="2026-11-30", periods=145)
@@ -1461,7 +1462,7 @@ def test_same_generation_pressure_continuation(isolated, tmp_path, monkeypatch, 
             snapshot = dict(sample_time=sequence, swap_in_bytes=0, swap_out_bytes=0,
                             disk_free_bytes=20 * scope.GIB, swap_free=32 * scope.GIB,
                             memory_full_avg10=0, io_full_avg10=0)
-            if park and calls and fault != "runtime" and scope._scope is None:
+            if park and calls and fault in ("missing_psi", "strict_swap") and scope._scope is None:
                 snapshot.update(available=48 * scope.GIB)
                 monkeypatch.setattr(scope.guard, "memory_snapshot", lambda _: snapshot)
                 monkeypatch.setattr(scope, "_scope", job_dir)
@@ -1481,7 +1482,41 @@ def test_same_generation_pressure_continuation(isolated, tmp_path, monkeypatch, 
             return window.observe(job, parent, snapshot, limit)
 
         monkeypatch.setattr(scope, "runtime_pressure", telemetry)
-        return worker.compute(dict(options, batch_size=1, workers=1, factor_data_dir=str(tmp_path),
+        if park and fault == "fork_missing_psi":
+            from queue import Queue
+
+            # Keep the real fork admission and drain loop on Windows. Only the child runs inline.
+            queue = Queue()
+            queue.close = Mock()
+            queue.join_thread = Mock()
+
+            def process(target, args, name):
+                def start():
+                    target(*args)
+                    (job_dir / "io.pressure").unlink()
+
+                return Mock(start=start, pid=None, is_alive=Mock(return_value=False))
+
+            context = Mock(Queue=lambda: queue, Process=process)
+            monkeypatch.setattr(batch.multiprocessing, "get_context", lambda method: context)
+            monkeypatch.setattr(scope.guard, "memory_snapshot", lambda _: dict(
+                available=48 * scope.GIB, sample_time=1, swap_in_bytes=0, swap_out_bytes=0,
+                disk_free_bytes=20 * scope.GIB, swap_free=32 * scope.GIB,
+                memory_full_avg10=0, io_full_avg10=0))
+            monkeypatch.setattr(native_custom_host, "native_profile", lambda: True)
+            monkeypatch.setenv("AISTOCK_OFFICIAL_FACTOR_WORKER_METRIC_PRECOMPUTE", "1")
+
+            def fork_batch(executor, rows, *, workers, timeout_per_factor, **kwargs):
+                assert workers >= 2
+                monkeypatch.setattr(scope, "_scope", job_dir)
+                assert worker._capacity(workers) >= 2
+                return worker._compute_batch_frames_with_process_timeouts(
+                    executor, rows, max_workers=workers, timeout_sec=timeout_per_factor, **kwargs)
+
+            worker._compute_batch_frames = fork_batch
+        parallel = park and fault == "fork_missing_psi"
+        return worker.compute(dict(options, batch_size=3 if parallel else 1, workers=2 if parallel else 1,
+                                   factor_data_dir=str(tmp_path),
                                    start_date=plan_here["start_date"], end_date=plan_here["backtest_end"]))
 
     monkeypatch.setattr(scope, "last_proof", None)
@@ -1498,9 +1533,13 @@ def test_same_generation_pressure_continuation(isolated, tmp_path, monkeypatch, 
         assert failure["pressure"]["swap_growth_bytes"] == 8 * scope.GIB
     else:
         assert scope.last_proof["additional_workers"] == 0
-        if fault == "missing_psi":
+        if fault in ("missing_psi", "fork_missing_psi"):
             assert failure["reason"] == "pressure_unavailable"
             assert "io.pressure" in failure["scope"]["pressure"]["error"]
+            if fault == "fork_missing_psi":
+                assert failure["scope"]["running_workers"] == 1
+                assert scope.last_proof["running_workers"] == 0
+                assert scope.last_proof["pending_running_bytes"] == 0
         else:
             assert failure["scope"]["pressure"]["swap_growth_bytes"] == 5 * scope.GIB
             assert failure["scope"]["pressure"]["growth_limit_mb"] == 4096
@@ -1508,7 +1547,6 @@ def test_same_generation_pressure_continuation(isolated, tmp_path, monkeypatch, 
     original = Path(first["cache_root"])
     done = sha256((original / "single/factor_0.parquet").read_bytes()).hexdigest()
     from backend.services.quantevolver import compute_generation_transfer as wire
-    from backend.services.quantevolver import native_custom_host, task_admission
     from backend.services.quantevolver.wsl_custom_compute import scheduler_result
 
     producer = batch.OFFICIAL_FACTOR_CACHE_ROOT
@@ -1533,19 +1571,50 @@ def test_same_generation_pressure_continuation(isolated, tmp_path, monkeypatch, 
     assert json.loads(checks.attempt_path(plan_here, "first").read_bytes()) == attempt
     replica = checks.generation_root(plan_here) / attempt["version"] / "factor_values"
     assert sha256((replica / "single/factor_0.parquet").read_bytes()).hexdigest() == done
-    retry = checks.batch_inputs(dict(node_id=R, resumed_from_task_id="failed", source_attempt_id="first",
-                                    source_binding_digest=plan_here["binding_digest"],
-                                    cache_generation=attempt["version"],
-                                    logical_binding_digest=request["logical_binding_digest"]))
+    resume = dict(node_id=R, resumed_from_task_id="failed", source_attempt_id="first",
+                  source_binding_digest=plan_here["binding_digest"], cache_generation=attempt["version"],
+                  logical_binding_digest=request["logical_binding_digest"])
+    if fault == "runtime":
+        from backend.services.dataset_release import active_task_binding
+
+        preview_payload = {}
+
+        async def observe(node, spec, envelope, payload):
+            assert node["node_id"] == R == "rdagent-node1"
+            preview_payload.update(payload)
+            ref, digest = admission.cache_reference(payload)
+            measured = dict(transport="generation_stream_v1", storage_writable=True, isolation_verified=True,
+                            readback_sha256=digest)
+            obs = evidence()
+            obs["controller_headroom"] = dict(admitted=True)
+            native_custom_host.remote_transport(spec["task_type"], payload, measured, obs, controller, ref, digest)
+            assert obs["consumer_ready"], obs
+            return obs
+
+        with monkeypatch.context() as preview:
+            preview.setattr(node_execution, "preflight_task_candidates", preflight_task_candidates)
+            preview.setattr(dispatch_service.DispatchService, "get_node", lambda self, key: dict(node_id=key))
+            preview.setattr(active_task_binding, "require_frozen_dataset_task_binding", lambda value, **kw: value)
+            preview.setattr(admission, "require_host_binding", lambda *args: None)
+            preview.setattr(admission, "observe_node", observe)
+            preview.setattr(factor_metrics, "current_plan", lambda opts: pinned)
+            validated = factor_metrics.validate_inputs(factor_metrics.FactorMetricsPlanRequest(**resume))
+            assert validated["ok"], validated["plan"]["task_admission"]["candidates"]
+            assert validated["plan"]["task_admission"]["selected_node_id"] == R
+    monkeypatch.setattr(scope, "last_proof", None)
+    retry = checks.batch_inputs(resume)
+    if fault == "runtime":
+        for key in ("monthly_binding", "source_cache", "factor_names", "definitions", "cache_generation"):
+            assert preview_payload.get(key) == retry[key]
     assert retry["factor_names"] == ["factor_1", "factor_2"]
     successor = dict(retry, task_id="second", resumed_from_task_id="failed", resume_attempt_id="first")
-    reference, checksum = task_admission.cache_reference(successor)
+    reference, checksum = admission.cache_reference(successor)
     measured = dict(transport="generation_stream_v1", storage_writable=True, isolation_verified=True,
                     readback_sha256=checksum)
-    evidence = dict(handler_available=True, controller_headroom=dict(admitted=True), code_match=True)
+    observed = dict(handler_available=True, controller_headroom=dict(admitted=True), code_match=True)
     native_custom_host.remote_transport("official_factor_full_compute", dict(successor, _for_submission=True),
-                                        measured, evidence, controller, reference, checksum)
-    assert evidence["consumer_ready"], evidence
+                                        measured, observed, controller, reference, checksum)
+    assert observed["consumer_ready"], observed
     monkeypatch.setattr(batch, "OFFICIAL_FACTOR_CACHE_ROOT", producer)
     result = run_attempt(successor, False)
     assert result["success"] and calls == request["factor_names"], result
