@@ -378,7 +378,7 @@ def test_read_queries_parity():
         expected = capture("base", subprocess.check_output(["git", "show", f"{BASE}:{SOURCE}"], cwd=ROOT))
     actual = capture("head")
     if expected is None:
-        assert json.loads(actual)["sql"] == "b438e3c9da36ff50b2d60ee06925d5b24c3591e915a0a9686c0bcc3b80a22df6"
+        assert hashlib.sha256(actual).hexdigest() == "09d0460efe13900e6dff1a4448c32f62b985df9093cf353e699912d69e30cf90"
     else:
         observed = json.loads(actual)
         for key, value in json.loads(expected).items():
