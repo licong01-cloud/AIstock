@@ -34,6 +34,9 @@ def test_size_limits_count_physical_lines(path, baseline):
     "self.cursor.execute(sql)",
     "conn.cursor().execute(sql)",
     "cur.execute(sql)",
+    'with conn.cursor() as c: c.execute("SELECT 1")',
+    'with conn.cursor() as c:\n    c.execute("SELECT 1")',
+    'db = conn.cursor()\ndb.execute("SELECT 1")',
 ])
 def test_sql_is_restricted_to_new_routers(code, baseline):
     path = "backend/routers/sub/new.py"
@@ -44,7 +47,21 @@ def test_sql_is_restricted_to_new_routers(code, baseline):
 
 
 def test_router_ast_ignores_text_and_non_cursor_calls(baseline):
-    source = b'# import psycopg2\nmessage = "cursor.execute()"\nservice.execute()'
+    source = b"""
+# import psycopg2
+message = "cursor.execute()"
+with conn.cursor() as c:
+    service.execute()
+def other(c):
+    c.execute()
+def handler():
+    service = conn.cursor()
+    service.close()
+    service = get_service()
+    service.execute()
+def unrelated():
+    service.execute()
+"""
     assert not ratchet.check_file("backend/routers/new.py", source, baseline)
 
 

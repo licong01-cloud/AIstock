@@ -35,13 +35,60 @@ def python_files(root, base):
     return sorted(tracked | paths("ls-files", "--others", "--exclude-standard"))
 
 
-def router_violation(node):
+def is_cursor_call(value):
+    return isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "cursor"
+
+
+class CursorAliases(ast.NodeVisitor):
+    def __init__(self):
+        self.names = set()
+        self.references = set()
+
+    def visit_FunctionDef(self, node):
+        # A local cursor name must not affect an unrelated handler.
+        outer = self.names
+        self.names = outer.copy()
+        args = node.args
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
+            if arg:
+                self.names.discard(arg.arg)
+        self.generic_visit(node)
+        self.names = outer
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def bind(self, target, value):
+        if isinstance(target, ast.Name):
+            if is_cursor_call(value):
+                self.names.add(target.id)
+            else:
+                self.names.discard(target.id)
+        elif target is not None:
+            self.visit(target)
+
+    def visit_withitem(self, node):
+        self.visit(node.context_expr)
+        self.bind(node.optional_vars, node.context_expr)
+
+    def visit_Assign(self, node):
+        self.visit(node.value)
+        for target in node.targets:
+            self.bind(target, node.value)
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load) and node.id in self.names:
+            self.references.add(node)
+
+
+def router_violation(node, cursor_references):
     if isinstance(node, ast.Import):
         return any(alias.name.split(".")[0] == "psycopg2" for alias in node.names)
     if isinstance(node, ast.ImportFrom):
         return (node.module or "").split(".")[0] == "psycopg2"
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "execute":
         receiver = node.func.value
+        if receiver in cursor_references:
+            return True
         if isinstance(receiver, ast.Call):
             receiver = receiver.func
         if isinstance(receiver, (ast.Name, ast.Attribute)):
@@ -67,9 +114,12 @@ def check_file(path, source, baseline):
     except (SyntaxError, ValueError) as exc:
         return errors + [f"{path}: cannot parse: {exc}"]
 
+    aliases = CursorAliases()
+    if new_router:
+        aliases.visit(tree)
     allowed = baseline["datetime_utc"].get(path, 0)
     for node in ast.walk(tree):
-        if new_router and router_violation(node):
+        if new_router and router_violation(node, aliases.references):
             errors.append(f"{path}:{node.lineno}: direct router SQL or psycopg2 import")
         if isinstance(node, ast.ImportFrom) and node.module == "datetime" and not node.level:
             for alias in node.names:
