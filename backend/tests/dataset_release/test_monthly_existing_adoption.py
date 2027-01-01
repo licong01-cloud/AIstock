@@ -53,7 +53,10 @@ def _financing_successor(tmp_path, service):
         for root, content in ((base, b"old"), (candidate, b"old" if relative == "untouched.bin" else b"new")):
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content)
+            if relative.endswith(".json"):
+                _canonical(path, {"end": active["cutoff"], "revision": content.decode()})
+            else:
+                path.write_bytes(content)
         before[relative] = {"path": relative, **file_pin(base / relative)}
         after[relative] = {"path": relative, **file_pin(candidate / relative)}
     old = {"release_id": active["release_id"], "cutoff_trade_date": active["cutoff"],

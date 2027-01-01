@@ -543,6 +543,7 @@ class ImmutableFilesystemNodeTransport:
                     raise MonthlyImmutableDeployError(
                         f"deployment copy readback differs: {self.node_id}"
                     )
+            require_publishable(staging, MonthlyImmutableDeployError)
             staging.rename(target)
         except BaseException:
             if staging.exists():

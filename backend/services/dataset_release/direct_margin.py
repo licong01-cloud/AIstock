@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 import json
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -230,7 +232,8 @@ def revalidate_ready(layout: DirectMonthlyLayout, validator) -> dict:
     from .direct_monthly import DirectMonthlyError
 
     require_publishable(layout.candidate_root, DirectMonthlyError)
-    receipt = dict(validator(layout))
+    reports = tempfile.mkdtemp(prefix=f".{layout.candidate_root.name}.recheck-", dir=layout.candidate_parent)
+    receipt = dict(validator(replace(layout, smoke_reports_root=Path(reports))))
     target = layout.cutoff.isoformat()
     if (
         receipt.get("status") != "PASS" or not receipt.get("source_partition_digests")

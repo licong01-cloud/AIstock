@@ -2776,7 +2776,8 @@ class MonthlyReleaseService:
             }:
                 raise MonthlyReleaseNotReady("operation is not ready for activation")
             plan = self.store.read_plan(operation_id)
-            require_publishable(Path(plan["candidate_root"]), MonthlyReleaseConflict)
+            candidate_root = Path(plan["candidate_root"])
+            require_publishable(candidate_root, MonthlyReleaseConflict)
             ready = _read_json(root / "receipts" / "ready.json", label="ready receipt")
             ready_canonical = str(ready.get("canonical_sha256") or "")
             ready_without_digest = dict(ready)
@@ -2815,10 +2816,7 @@ class MonthlyReleaseService:
                     plan.get("activation_predecessor_profile_ref", plan["predecessor_profile_ref"]),
                     field="old_profile_ref"
                 ),
-                "new_profile_ref": _content_ref(
-                    profile_candidate,
-                    ref_id=profile_candidate.name,
-                ),
+                "new_profile_ref": _content_ref(profile_candidate, ref_id=profile_candidate.name),
                 "ready_ref": _content_ref(ready_path, ref_id="receipts/ready.json"),
                 "authorization_ref": authorization_ref,
                 "authorization_evidence": authorization,
@@ -2865,19 +2863,16 @@ class MonthlyReleaseService:
                         handle.flush()
                         os.fsync(handle.fileno())
                 _atomic_copy_cas(
-                    source=Path(str(plan["profile_candidate"])),
+                    source=profile_candidate,
                     target=self.active_profile,
                     expected_current_sha256=expected_old,
                     expected_source_sha256=expected_new,
+                    candidate_root=candidate_root,
                 )
                 apply_state = "APPLIED"
             self.store.update_state(operation_id, status=ReleaseState.ACTIVATED.value)
             activation.update(
-                {
-                    "status": ReleaseState.ACTIVATED.value,
-                    "apply_state": apply_state,
-                    "readback_state": "PENDING",
-                }
+                status=ReleaseState.ACTIVATED.value, apply_state=apply_state, readback_state="PENDING"
             )
             activation.pop("canonical_sha256", None)
             activation["canonical_sha256"] = _digest(activation)
@@ -3003,6 +2998,7 @@ class MonthlyReleaseService:
                     target=self.active_profile,
                     expected_current_sha256=current_sha,
                     expected_source_sha256=target_sha,
+                    candidate_root=None,
                 )
                 apply_state = "APPLIED"
             receipt.update({"apply_state": apply_state, "readback_state": "PENDING"})
@@ -3158,7 +3154,8 @@ class ActionAuthorizationStore:
 
 
 def _atomic_copy_cas(
-    *, source: Path, target: Path, expected_current_sha256: str, expected_source_sha256: str
+    *, source: Path, target: Path, expected_current_sha256: str, expected_source_sha256: str,
+    candidate_root: Path | None,
 ) -> None:
     _require_plain_existing_chain(source, label="profile candidate")
     _require_plain_existing_chain(target, label="active profile")
@@ -3180,6 +3177,8 @@ def _atomic_copy_cas(
             raise MonthlyReleaseError("profile temporary copy identity differs")
         if _file_sha256(target) != expected_current:
             raise MonthlyReleaseConflict("active profile changed during activation")
+        if candidate_root is not None:
+            require_publishable(candidate_root, MonthlyReleaseConflict)
         os.replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)

@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from datetime import date
 import hashlib
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -1183,6 +1184,59 @@ def test_resume_rebuilds_only_factor_when_factor_contract_changed(tmp_path) -> N
 
     assert result["status"] == DIRECT_TERMINAL_STATUS
     assert calls == ["factor_h5_static"]
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_ready_smoke_preserves_candidate_evidence(tmp_path, monkeypatch, exit_code):
+    from backend.services.dataset_release import direct_monthly
+
+    layout = _layout(tmp_path)
+    layout.candidate_root.mkdir()
+    state = initial_state(layout)
+    state.update(status=DIRECT_TERMINAL_STATUS, validation={"status": "PASS", "receipt": "original"})
+    for component in state["components"].values():
+        component["status"] = "PASS"
+    write_state(layout, state)
+    history = layout.reports_root / "consumer_smoke"
+    history.mkdir(parents=True)
+    for name in ("wsl_smoke.log", "minute_nested_executor.json"):
+        (history / name).write_bytes(b"historical receipt")
+
+    def snapshot():
+        return {path.relative_to(layout.candidate_root): path.read_bytes()
+                for path in layout.candidate_root.rglob("*") if path.is_file()}
+
+    before = snapshot()
+    day = layout.cutoff.isoformat()
+    monkeypatch.setattr(direct_monthly, "validate_direct_candidate", lambda _: {
+        "status": "PASS", "source_partition_digests": {"source": "a" * 64},
+        "margin_detail_through": day, "minute_240_bar_date": day,
+    })
+    monkeypatch.setattr(pd, "read_hdf", lambda *args, **kwargs: pd.DataFrame({
+        "trade_date": [day] * len(DIRECT_INDEX_CODES), "ts_code": list(DIRECT_INDEX_CODES),
+    }))
+    logs = []
+
+    def run_smoke(command, *, stdout, **kwargs):
+        logs.append(Path(stdout.name))
+        stdout.write("current validation")
+        assert direct_monthly._windows_to_wsl(logs[-1].parent) in command[-1]
+        return direct_monthly.subprocess.CompletedProcess(command, exit_code)
+
+    monkeypatch.setattr(direct_monthly.subprocess, "run", run_smoke)
+    runner = DirectMonthlyRunner(
+        {name: lambda _: pytest.fail("unexpected rebuild") for name in DIRECT_COMPONENTS},
+        validator=lambda current: validate_direct_candidate_with_smoke(current, project_root=tmp_path),
+    )
+    if exit_code:
+        with pytest.raises(DirectMonthlyError, match="WSL smoke failed"):
+            runner.run(layout)
+    else:
+        validation = runner.run(layout)["validation"]
+        assert validation["status"] == "PASS"
+        assert Path(validation["smoke_reports"]) == logs[0].parent
+    assert logs and all(not log.is_relative_to(layout.candidate_root) for log in logs)
+    assert snapshot() == before
 
 
 def test_direct_consumer_smoke_uses_contract_mode_without_strategy_thresholds(tmp_path, monkeypatch) -> None:

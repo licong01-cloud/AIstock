@@ -107,6 +107,7 @@ class DirectMonthlyLayout:
     cutoff: date
     baseline_root: Path | None
     deferred_margin_cutoff: date | None = None
+    smoke_reports_root: Path | None = None
 
     @classmethod
     def create(
@@ -2404,7 +2405,7 @@ def validate_direct_candidate_with_smoke(
     import pandas as pd
 
     structural = validate_direct_candidate(layout)
-    reports = layout.reports_root / "consumer_smoke"
+    reports = layout.smoke_reports_root or layout.reports_root / "consumer_smoke"
     reports.mkdir(parents=True, exist_ok=True)
     daily = layout.components_root / "daily_bin_candidate"
     minute = layout.components_root / "minute_bin_candidate"

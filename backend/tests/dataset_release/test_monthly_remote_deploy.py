@@ -252,6 +252,20 @@ def test_deferred_archive_never_published_or_registered(tmp_path, flags):
     assert not (Path(request["allowed_parent"]) / ".aistock-release-registry").exists()
 
 
+def test_filesystem_deploy_rejects_deferred_before_rename(tmp_path):
+    files = _files(tmp_path, deployable=False, reason_code="USER_DEFERRED_COLLECTION")
+    request = _request(tmp_path, files)
+    parent = Path(request["allowed_parent"])
+    transport = deploy_transport.ImmutableFilesystemNodeTransport(request["node_id"], parent)
+    context = ProducerContext(stage="DEPLOY", operation_id=request["operation_id"], attempt=1,
+                              request={}, plan={}, prior_receipts={})
+    with pytest.raises(MonthlyImmutableDeployError, match="LOCAL_VALIDATE"):
+        transport.deploy(context, candidate_root=request["candidate_root"], files=files)
+    assert not Path(request["candidate_root"]).exists()
+    assert not (parent / ".aistock-release-registry").exists()
+    assert not list(parent.iterdir())
+
+
 def test_remote_endpoint_streams_verifies_and_resumes_exact_tree(tmp_path: Path) -> None:
     source_files = _files(tmp_path)
     files = (source_files[1], source_files[0], source_files[2])
