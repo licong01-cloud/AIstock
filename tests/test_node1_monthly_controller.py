@@ -10,6 +10,7 @@ import pytest
 from backend.services.quantevolver import (
     compute_generation_transfer as transfer,
     factor_compute_preflight as compute,
+    factor_dispatch_admission as admission,
     factor_host_continuation as retry,
     native_custom_host as host,
     task_admission as route,
@@ -439,7 +440,8 @@ def test_exact_grant_and_durable_replay(monkeypatch, tmp_path, change):
         retry.lock_authority(cur, payload)
 
 
-def test_read_only_projection_receipt_excludes_observation(monkeypatch):
+@pytest.mark.parametrize("change", ["idle", "busy", "unknown", "endpoint"])
+def test_read_only_projection_receipt_excludes_observation(monkeypatch, change):
     from backend.services.quantevolver import node_execution as routing
 
     original = dict(task_id="worker", factor_names=["A"], definitions={})
@@ -459,14 +461,72 @@ def test_read_only_projection_receipt_excludes_observation(monkeypatch):
     monkeypatch.setattr(transfer, "empty_generation_bundle", lambda *_: dict(proof=proof, sha256="d"*64))
     monkeypatch.setattr(probe, "code_digest", lambda *_: "f"*64)
     candidate = dict(node_id=route.REMOTE, monthly_tools={"commit": "r"}, worker_launch={"path": "/run"},
-                     blockers=[], admitted=True)
+                     blockers=[], admitted=True, running_tasks_state="verified_idle")
     result = dict(selected_node_id=route.REMOTE, dataset_binding=envelope, pinned=True, candidates=[candidate])
     monkeypatch.setattr(routing, "preflight_task_candidates", AsyncMock(return_value=result))
+    if change != "idle":
+        if change == "endpoint":
+            service.get_node.side_effect = [service.get_node.return_value,
+                                            dict(service.get_node.return_value, api_base_url="https://other.invalid"),
+                                            service.get_node.return_value]
+            reason = "continuation_destination_changed"
+        else:
+            candidate["running_tasks_state"] = change
+            reason = "continuation_scheduler_not_idle"
+        monkeypatch.setattr(retry, "lookup_dispatch", Mock(return_value=None))
+        monkeypatch.setattr(retry, "verify_grant", Mock(return_value="approved"))
+        with pytest.raises(ValueError, match=reason):
+            asyncio.run(retry.submit_controlled(service, retry.lineage.SOURCE_DISPATCH, dict(target_node_id=route.REMOTE)))
+        service._insert_task.assert_not_called()
+        service._launch_custom.assert_not_called()
+        return
     receipts = [asyncio.run(retry.preview_empty_retry(service, "origin", route.REMOTE)) for _ in range(2)]
     assert receipts[0]["preview_receipt_sha256"] == receipts[1]["preview_receipt_sha256"]
     assert receipts[0]["process_observations"] != receipts[1]["process_observations"]
     assert receipts[0]["read_only"] and receipts[0]["admitted"]
     assert all(call[0] in ("get_task", "get_node") for call in service.method_calls)
+
+
+@pytest.mark.parametrize("metrics,rows,reason", [
+    ([], [dict(task_type="fin_model", id=2, status="running")], "native_scheduler_not_idle"),
+    ([], [dict(task_type="fin_model", id=2, status="unknown")], "native_scheduler_not_idle"),
+    (["None"], [], "unresolved_native_scheduler_identity"),
+    (None, [], "native_execution_unresolved"),
+])
+def test_continuation_second_probe_uses_frozen_workspace_and_fails_closed(monkeypatch, metrics, rows, reason):
+    from unittest.mock import MagicMock
+    from backend.infra import compute_node_client
+    from backend.services.quantevolver import qe_workspace_client
+
+    node = dict(node_id=route.REMOTE, api_base_url="https://a.invalid/")
+    client = AsyncMock()
+    client.probe_health.return_value = dict(online=True, status="ok")
+    client.get_system_metrics.side_effect = [dict(running_tasks=[]), dict(running_tasks=metrics)]
+    client.list_scheduler_tasks.side_effect = [dict(items=[]), dict(items=rows)]
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(compute_node_client, "ComputeNodeClient", factory)
+    workspace = MagicMock()
+    probe = workspace.return_value.__aenter__.return_value
+    evidence_data = dict(cutoff_trade_date="2026-12-01", resolved_node_id=route.REMOTE,
+                         resolved_data_root_uri="/data", dataset_manifest_sha256="f"*64)
+    probe.get_dataset_identity = AsyncMock(return_value=Mock(dataset=evidence_data, complete=True))
+    probe.get_execution_environment = AsyncMock()
+    monkeypatch.setattr(qe_workspace_client, "QEWorkspaceClient", workspace)
+    asyncio.run(retry.check_native_idle(client))
+    evidence = asyncio.run(route.observe_node(
+        node, dict(task_type=retry.FULL), dict(binding={"candidate_root": "/data"}, dataset_manifest_sha256="f"*64, cutoff="2026-12-01"),
+        dict(_continuation_probe=True)))
+    factory.assert_called_once_with(node["api_base_url"])
+    workspace.for_node.assert_not_called()
+    workspace.assert_called_once_with(base_url="https://a.invalid/api/v1/qe_workspace", node_id=route.REMOTE)
+    probe.get_dataset_identity.assert_awaited_once()
+    probe.get_execution_environment.assert_awaited_once()
+    assert evidence["errors"] == [reason] and evidence.get("running_tasks_state") != "verified_idle"
+    client.proxy_request.assert_not_awaited()
+    spec = route.requirements(retry.FULL, {"compute_device": "cpu"})
+    candidate = route.evaluate_candidate(node, spec, evidence)
+    assert not candidate["admitted"]
+    assert "continuation_scheduler_not_idle" in {b["code"] for b in candidate["blockers"]}
 
 
 def test_pinned_monthly_cpu_projection(monkeypatch):
@@ -692,7 +752,7 @@ def test_controlled_insert_collector_and_timeout_replay(monkeypatch, drift):
     service = Mock()
     node = dict(node_id=route.REMOTE, api_base_url="https://verified.invalid")
     service.get_node.return_value = dict(node, api_base_url="https://changed.invalid") if drift else node
-    route_info = dict(worker_launch={"PATH": "/native/bin"}, monthly_tools=dict(commit="approved"))
+    route_info = dict(running_tasks_state="verified_idle", worker_launch={"PATH": "/native/bin"}, monthly_tools=dict(commit="approved"))
     request = dict(target_node_id=route.REMOTE, authorization_ref="HC_single_12345678", idempotency_key="stable",
                    preview_receipt_sha256="a"*64, expected_source_config_sha256="b"*64,
                    expected_recovery_digest="c"*64, expected_cache_generation=retry.lineage.INCIDENT["version"])
@@ -938,6 +998,40 @@ def test_embedded_native_ledger_probe(monkeypatch, tmp_path, scenario):
             retry.inspect_native_processes(route.LOCAL)
 
 
+def test_jobless_retry_archived_before_worker_claim_blocks_controlled_submission(monkeypatch):
+    source = retry.lineage.SOURCE_DISPATCH
+    plan = dict(dataset_binding=dict(node_id=route.LOCAL), release_id="r", manifest_sha256="a"*64,
+                backtest_end="2026-12-01")
+    legacy = dict(monthly_binding=plan, resumed_from_task_id=source, task_id="legacy-worker", factor_names=["alpha"])
+    cur = Mock()
+    # No worker staging claim exists. Only the cache and physical staging checks are isolated.
+    monkeypatch.setattr(compute, "cache_plan", Mock())
+    monkeypatch.setattr(compute, "_submission_conflict", Mock(return_value=None))
+    legacy["resume_attempt_id"] = "source-worker"
+    prior = dict(legacy, task_id="source-worker")
+    original = dict(config=dict(payload=prior), node_id=route.LOCAL, task_id=source, remote_task_id="288")
+    cur.fetchone.side_effect = [None, None, {"task_id": source}]
+    admission.admit_dispatch(cur, dict(config=dict(payload=legacy), node_id=route.LOCAL, task_type=retry.FULL,
+                                      retry_source=original), "legacy")
+    commands = cur.execute.call_args_list
+    assert "advisory_xact_lock" in commands[0].args[0]
+    query, params = commands[-1].args
+    assert "INSERT INTO market.ingestion_jobs" in query
+    summary = json.loads(params[1])
+    assert summary["dispatch_task_id"] == "legacy" and summary["resumed_from_task_id"] == source
+    archived = Mock()
+    archived.fetchall.side_effect = [[], [dict(job_id=params[0])]]
+    with pytest.raises(ValueError, match="continuation_receipt_archived"):
+        retry.existing_dispatch(archived, dict(source_dispatch_id=source, authorization_ref="ref", idempotency_key="key"))
+    assert "summary ->> 'resumed_from_task_id'" in archived.execute.call_args.args[0]
+    target = dict(legacy, monthly_binding=dict(plan, dataset_binding=dict(node_id=route.REMOTE)),
+                  host_continuation={"grant": {}})
+    cur.fetchone.side_effect = [None, dict(job_id=params[0])]
+    with pytest.raises(ValueError, match="continuation_successor_consumed"):
+        compute.lock_compute_submission(cur, route.REMOTE, target)
+    assert commands[0].args == cur.execute.call_args_list[-3].args
+
+
 @pytest.mark.parametrize("state", ["unknown", "queued", "failed", "success"])
 def test_archived_successor_blocks_legacy_retry_under_common_lock(state):
     cur = Mock()
@@ -955,7 +1049,7 @@ def test_archived_successor_blocks_legacy_retry_under_common_lock(state):
     assert commands[2].args[1] == (retry.lineage.SOURCE_DISPATCH,) * 2
 
 
-@pytest.mark.parametrize("match", ["exact", "ambiguous", "different"])
+@pytest.mark.parametrize("match", ["exact", "ambiguous", "different", "interrupted"])
 def test_recovery_attaches_only_one_matching_native_attempt(monkeypatch, match):
     from unittest.mock import MagicMock
     from backend.services import dispatch_service as dispatch
@@ -981,6 +1075,36 @@ def test_recovery_attaches_only_one_matching_native_attempt(monkeypatch, match):
     monkeypatch.setattr(dispatch, "get_conn", lambda **kwargs: conn)
     monitor = Mock()
     monkeypatch.setattr(scheduler, "monitor_continuation", monitor)
+    if match == "interrupted":
+        service.publish_task_observation.side_effect = RuntimeError("controller interrupted after commit")
+        with pytest.raises(RuntimeError, match="after commit"):
+            asyncio.run(retry.reconcile_unknown(service, "dispatch"))
+        assert task["remote_task_id"] == "99"
+        monitor.assert_not_called()
+        service._start_collector.assert_not_called()
+        service.publish_task_observation.side_effect = None
+        receipt = dict(dispatch_status="running", job_status="queued", task_id="dispatch", remote_task_id="99",
+                       publication_status="pending")
+        assert asyncio.run(retry.replay_receipt(service, grant["operation"], receipt)) == receipt
+        monitor.assert_called_once_with(task, payload)
+        service._start_collector.assert_called_once_with("dispatch", client, "99")
+        client.create_task.assert_not_awaited()
+        client.list_scheduler_tasks.assert_awaited_once()
+        service._active_collectors = {}
+        asyncio.run(retry.observe_continuation(service, dict(task, continuation_worker="worker",
+                                                            endpoint_sha256=config["endpoint_sha256"]),
+                                                service.get_node.return_value))
+        assert monitor.call_count == service._start_collector.call_count == 2
+        service._active_collectors["dispatch"] = Mock()
+        service._active_collectors["dispatch"].done.return_value = False
+        monkeypatch.setattr(scheduler, "continuation_monitored", Mock(return_value=True))
+        asyncio.run(retry.observe_continuation(service, dict(task, continuation_worker="worker",
+                                                            endpoint_sha256=config["endpoint_sha256"]),
+                                                service.get_node.return_value))
+        assert monitor.call_count == service._start_collector.call_count == 2
+        client.list_scheduler_tasks.assert_awaited_once()
+        client.create_task.assert_not_awaited()
+        return
     recovered = asyncio.run(retry.reconcile_unknown(service, "dispatch"))
     client.create_task.assert_not_awaited()
     assert recovered == (match == "exact")
@@ -988,7 +1112,8 @@ def test_recovery_attaches_only_one_matching_native_attempt(monkeypatch, match):
         assert task["remote_task_id"] == "99" and task["status"] == "running"
         service._start_collector.assert_called_once_with("dispatch", client, "99")
         monitor.assert_called_once_with(task, payload)
-        assert not asyncio.run(retry.reconcile_unknown(service, "dispatch"))
+        assert asyncio.run(retry.reconcile_unknown(service, "dispatch"))
+        client.list_scheduler_tasks.assert_awaited_once()
     else:
         conn.assert_not_called()
         service._start_collector.assert_not_called()
@@ -1011,7 +1136,7 @@ def test_replay_requires_confirmed_business_publication(job, publication, expect
     assert (receipt["publication_status"] == "published") == (expected == "success")
 
 
-def test_continuation_history_contains_dataset_and_frozen_identity():
+def test_continuation_history_contains_dataset_and_frozen_identity(monkeypatch):
     from backend.services.quantevolver.factor_metrics_scheduler import factor_metrics_scheduler as scheduler
 
     plan = dict(release_id="release", binding_digest="f"*64, dataset_binding={"node_id": route.REMOTE})
@@ -1019,10 +1144,14 @@ def test_continuation_history_contains_dataset_and_frozen_identity():
                    host_continuation=dict(grant={"operation": {}}), host_runtime_binding=dict(node_id=route.REMOTE),
                    resumed_from_task_id=retry.lineage.SOURCE_DISPATCH)
     cur = Mock()
-    scheduler.continuation_job(payload)(cur, "dispatch")
+    data = dict(node_id=route.REMOTE, task_type=retry.FULL, config=dict(payload=payload),
+                _insert_metrics_job=scheduler.continuation_job(payload))
+    monkeypatch.setattr(admission, "lock_compute_submission", Mock())
+    admission.admit_dispatch(cur, data, "dispatch")
     query, params = cur.execute.call_args.args
     assert "'factor_metrics_compute'" in query and params[0] == "worker"
     summary = json.loads(params[1])
     assert summary["dataset"] == "factor_metrics_compute" and summary["dispatch_task_id"] == "dispatch"
     assert summary["binding_digest"] == plan["binding_digest"] and summary["release_id"] == "release"
     assert summary["publication_status"] == "pending" and summary["required_version"] == "v"
+    assert summary["resumed_from_task_id"] == retry.lineage.SOURCE_DISPATCH

@@ -213,6 +213,8 @@ def evaluate_candidate(node, spec, evidence):
         if error == "ssh_transport_failed" and evidence.get("ssh_failure_reason"):
             blocker["reason"] = evidence["ssh_failure_reason"]
         execute.append(blocker)
+    if evidence.get("continuation_probe") and evidence.get("running_tasks_state") != "verified_idle":
+        execute.append(dict(code="continuation_scheduler_not_idle"))
     if evidence.get("cache_error"):
         execute.append(dict(code=evidence["cache_error"]))
     if evidence.get("worker_error"):
@@ -457,14 +459,22 @@ def scheduler_records(response):
     return rows
 
 
-async def serving_protocol(client, node, task, workspace_config, obs):
+async def serving_protocol(client, node, task, workspace_config, obs, *, continuation=False):
     from ..dispatch_service import running_tasks_state
 
     metrics = await client.get_system_metrics()
     obs["running_tasks_state"] = running_tasks_state(metrics)
-    records = scheduler_records(await client.list_scheduler_tasks())
+    response = await client.list_scheduler_tasks()
+    records = scheduler_records(response)
+    if continuation:
+        from .factor_host_continuation import require_native_idle
+
+        if not isinstance(response, dict):
+            raise AdmissionError("scheduler_response_invalid")
+        require_native_idle(metrics, records)
+        obs["running_tasks_state"] = "verified_idle"
     active = [r.get("id") for r in records if r["status"] == "running"]
-    if active and obs["running_tasks_state"] != "busy":
+    if not continuation and active and obs["running_tasks_state"] != "busy":
         obs["running_tasks_state"] = running_tasks_state({"running_tasks": active})
     response = await client.proxy_request("GET", "/_debug/paths", timeout=10)
     response.raise_for_status()
@@ -656,7 +666,8 @@ async def observe_node(node, spec, envelope, options):
     from .wsl_custom_compute import FACTOR_WORKER_ENV, MIB, factor_batch
 
     task, node_id = spec["task_type"], node["node_id"]
-    obs = {"errors": []}
+    continuation = options.get("_continuation_probe") is True
+    obs = {"errors": [], "continuation_probe": continuation}
     if not node.get("api_base_url") or node.get("status") == "offline":
         return dict(errors=["node_api_unavailable"])
     client = ComputeNodeClient(node["api_base_url"])
@@ -666,7 +677,12 @@ async def observe_node(node, spec, envelope, options):
         return obs
     manifest, workspace_config = {}, {}
     try:
-        async with QEWorkspaceClient.for_node(node_id) as workspace:
+        if continuation:
+            base = node["api_base_url"].rstrip("/")
+            probe = QEWorkspaceClient(base_url=f"{base}/api/v1/qe_workspace", node_id=node_id)
+        else:
+            probe = QEWorkspaceClient.for_node(node_id)
+        async with probe as workspace:
             root = envelope["binding"]["candidate_root"]
             snapshot = await workspace.get_dataset_identity(node_id=node_id, data_root_uri=root)
             data = snapshot.dataset or {}
@@ -690,7 +706,8 @@ async def observe_node(node, spec, envelope, options):
             obs["errors"].append("dataset_cutoff_unverified")
         obs["errors"].append(getattr(exc, "reason_code", None) or "snapshot_probe_failed")
     try:
-        paths, versions, records = await serving_protocol(client, node, task, workspace_config, obs)
+        paths, versions, records = await serving_protocol(
+            client, node, task, workspace_config, obs, continuation=continuation)
         launch, search = launch_environment(task, node, options, paths)
         historical = {}
         if task == "fin_factor" and node_id == REMOTE:

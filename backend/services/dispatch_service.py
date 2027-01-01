@@ -376,6 +376,36 @@ def dispatch_config_binding(data):
             if key not in ("node_id", "dataset_binding")}
 
 
+# Project only the frozen endpoint and worker keys needed for continuation recovery.
+_ACTIVE_TASKS_AGGREGATE = """
+COALESCE((
+  SELECT jsonb_agg(
+    jsonb_build_object(
+      'task_id', task.task_id, 'task_name', task.task_name,
+      'endpoint_sha256', task.config ->> 'endpoint_sha256',
+      'continuation_worker', CASE WHEN task.config ? 'continuation_grant'
+                                  THEN task.config #>> '{payload,task_id}' END,
+      'task_type', task.task_type,
+      'node_id', task.node_id,
+      'status', task.status,
+      'current_loop', task.current_loop, 'total_loops', task.total_loops,
+      'progress_pct', task.progress_pct,
+      'remote_task_id', task.remote_task_id,
+      'best_ic', task.best_ic, 'best_sharpe', task.best_sharpe,
+      'best_ann_return', task.best_ann_return, 'best_max_dd', task.best_max_dd,
+      'log_tail', task.log_tail,
+      'started_at', task.started_at, 'finished_at', task.finished_at,
+      'updated_at', task.updated_at
+    ) ORDER BY task.created_at
+  )
+  FROM infra.dispatch_tasks AS task
+  WHERE task.status IN ('running', 'queued', 'paused')
+     OR (task.config ? 'continuation_grant' AND (task.status = 'unknown'
+         OR (task.status = 'pending' AND task.created_at < NOW() - interval '2 minutes')))
+), '[]'::jsonb)
+"""
+
+
 class DispatchService:
     """调度中心核心服务。"""
 
@@ -730,34 +760,7 @@ class DispatchService:
                         )
                         FROM infra.compute_nodes AS node
                       ), '[]'::jsonb) AS nodes,
-                      COALESCE((
-                        SELECT jsonb_agg(
-                          jsonb_build_object(
-                            'task_id', task.task_id,
-                            'task_name', task.task_name,
-                            'endpoint_sha256', task.config ->> 'endpoint_sha256',
-                            'task_type', task.task_type,
-                            'node_id', task.node_id,
-                            'status', task.status,
-                            'current_loop', task.current_loop,
-                            'total_loops', task.total_loops,
-                            'progress_pct', task.progress_pct,
-                            'remote_task_id', task.remote_task_id,
-                            'best_ic', task.best_ic,
-                            'best_sharpe', task.best_sharpe,
-                            'best_ann_return', task.best_ann_return,
-                            'best_max_dd', task.best_max_dd,
-                            'log_tail', task.log_tail,
-                            'started_at', task.started_at,
-                            'finished_at', task.finished_at,
-                            'updated_at', task.updated_at
-                          ) ORDER BY task.created_at
-                        )
-                        FROM infra.dispatch_tasks AS task
-                        WHERE task.status IN ('running', 'queued', 'paused')
-                           OR (task.config ? 'continuation_grant' AND (task.status = 'unknown'
-                               OR (task.status = 'pending' AND task.created_at < NOW() - interval '2 minutes')))
-                      ), '[]'::jsonb) AS tasks
+                      """ + _ACTIVE_TASKS_AGGREGATE + """ AS tasks
                 """)
                 row = dict(cur.fetchone() or {})
         return {
@@ -867,12 +870,9 @@ class DispatchService:
                 if monthly:
                     if conn.autocommit:
                         raise RuntimeError("official compute admission requires a transaction")
-                    from .quantevolver.factor_compute_preflight import lock_compute_submission
+                    from .quantevolver.factor_dispatch_admission import admit_dispatch
 
-                    lock_compute_submission(cur, data["node_id"], config["payload"], data.get("retry_source"),
-                                            data.get("verified_ancestors"), task_type=data["task_type"])
-                    if data.get("_insert_metrics_job") is not None:
-                        data["_insert_metrics_job"](cur, task_id)
+                    admit_dispatch(cur, data, task_id)
                 cur.execute(
                     """
                     INSERT INTO infra.dispatch_tasks

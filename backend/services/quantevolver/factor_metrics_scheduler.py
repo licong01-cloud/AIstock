@@ -250,6 +250,8 @@ class FactorMetricsScheduler:
         def insert_job(cur, dispatch_id):
             # Called locally only, after admission, inside the dispatch transaction.
             summary = dict(summary_payload, dispatch_task_id=dispatch_id)
+            if payload.get("resumed_from_task_id"):
+                summary["resumed_from_task_id"] = payload["resumed_from_task_id"]
             cur.execute(
                 """INSERT INTO market.ingestion_jobs
                    (job_id, job_type, status, created_at, summary)
@@ -420,13 +422,16 @@ class FactorMetricsScheduler:
 
         return insert
 
+    def continuation_monitored(self, worker):
+        return self._tracker.is_running("factor_metrics-manual:" + worker)
+
     def monitor_continuation(self, task, payload):
         from .factor_compute_preflight import metric_publication_expectation
 
         key = "factor_metrics-manual:" + payload["task_id"]
         tracker = self._tracker
         with self._lock:
-            if tracker.is_running(key):
+            if self.continuation_monitored(payload["task_id"]):
                 return
             future = self._executor.submit(self._monitor_dispatch_task, payload["task_id"], None, str(task["task_id"]),
                                            False, None, metric_publication_expectation(payload))

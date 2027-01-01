@@ -8,7 +8,7 @@ from . import factor_zero_base as lineage
 from .factor_compute_preflight import active_compute, generation_root, inspect_generation
 from .factor_identity import batch_identity, logical_inputs, verify_projection
 from .monthly_factor_plan import digest, preview, resolve_monthly_plan
-from .task_admission import COMMANDS, LOCAL, REMOTE, scheduler_records
+from .task_admission import AdmissionError, COMMANDS, LOCAL, REMOTE, scheduler_records
 
 FULL = "official_factor_full_compute"
 
@@ -101,25 +101,28 @@ async def check_native_idle(client):
     response = await client.list_scheduler_tasks()
     if not isinstance(response, dict):
         raise ValueError("scheduler_response_invalid")
-    rows = scheduler_records(response)
+    require_native_idle(metrics, scheduler_records(response))
+
+
+def require_native_idle(metrics, rows):
     raw = metrics.get("running_tasks") if isinstance(metrics, dict) else None
     # The old scheduler exports a literal "None" for a manual discovery
     # with a null id. Resolve the whole list; a missing or anonymous compute is busy.
     if not isinstance(raw, list) or any(x != "None" for x in raw):
-        raise ValueError("native_execution_unresolved")
+        raise AdmissionError("native_execution_unresolved")
     placeholders = [r for r in rows if r.get("id") is None and r["status"] == "running"]
     if len(placeholders) != len(raw) or any(
             r["task_type"] != "rdagent" or r.get("source") != "scheduler" or r.get("command") not in COMMANDS
             for r in placeholders):
-        raise ValueError("unresolved_native_scheduler_identity")
+        raise AdmissionError("unresolved_native_scheduler_identity")
     compute_types = (FULL, "official_evaluation", "correlation_compute")
     for row in rows:
         if row["status"] in ("success", "completed", "fail", "failed", "cancelled", "canceled"):
             continue
         if row["task_type"] in compute_types or row.get("command") in compute_types:
-            raise ValueError("native_compute_still_active")
+            raise AdmissionError("native_compute_still_active")
         if row not in placeholders:
-            raise ValueError("native_scheduler_not_idle")
+            raise AdmissionError("native_scheduler_not_idle")
 
 
 def node_snapshot(node):
@@ -239,8 +242,8 @@ async def preview_empty_retry(service, source_id, target_node, *, submission=Non
         raise ValueError("continuation_code_unverified")
     record["frozen_recovery"] = proof
     record["roster_digest"] = digest(sorted(prior["factor_names"]))
-    options.update(_for_submission=True, task_id=(submission or {}).get("worker", prior["task_id"]),
-                   max_workers=1)
+    options.update(_for_submission=True, _continuation_probe=True, max_workers=1,
+                   task_id=(submission or {}).get("worker", prior["task_id"]))
     result = await preflight_task_candidates(
         FULL, options, get_node=lambda key: dict(node) if key == target_node else None)
     if result["selected_node_id"] and (result["selected_node_id"] != target_node
@@ -251,6 +254,10 @@ async def preview_empty_retry(service, source_id, target_node, *, submission=Non
         raise ValueError("continuation_route_not_pinned")
     record["destination_envelope_sha256"] = digest(envelope)
     record["target_plan_sha256"] = digest(plan)
+    if destination.get("running_tasks_state") != "verified_idle":
+        raise ValueError("continuation_scheduler_not_idle")
+    if node_snapshot(await asyncio.to_thread(service.get_node, target_node)) != node:
+        raise ValueError("continuation_destination_changed")
     record["worker_release"] = destination.get("monthly_tools")
     record["launch_sha256"] = digest(destination.get("worker_launch"))
     if result["selected_node_id"] and (not destination.get("monthly_tools") or not destination.get("worker_launch")
@@ -318,7 +325,7 @@ def lookup_dispatch(operation):
 
 
 def existing_dispatch(cur, operation):
-    """The dispatch itself is the durable consumption receipt, even on an ambiguous network exit."""
+    """Replay a live dispatch or reject a grant consumed by an archived successor."""
     cur.execute("""
         SELECT d.task_id, d.status, d.remote_task_id, d.config -> 'continuation_grant' AS grant,
                j.job_id, j.status AS job_status, j.summary ->> 'publication_status' AS publication_status
@@ -339,7 +346,9 @@ def existing_dispatch(cur, operation):
             WHERE summary -> 'continuation_grant' -> 'operation' ->> 'idempotency_key' = %s
                OR summary -> 'continuation_grant' -> 'operation' ->> 'authorization_ref' = %s
                OR summary -> 'continuation_grant' -> 'operation' ->> 'source_dispatch_id' = %s
-        """, (operation["idempotency_key"], operation["authorization_ref"], operation["source_dispatch_id"]))
+               OR summary ->> 'resumed_from_task_id' = %s
+        """, (operation["idempotency_key"], operation["authorization_ref"], operation["source_dispatch_id"],
+              operation["source_dispatch_id"]))
         if cur.fetchall():
             raise ValueError("continuation_receipt_archived")
         return None
@@ -395,6 +404,12 @@ async def observe_continuation(service, task, node):
     if task.get("remote_task_id"):
         if not node or digest(node["api_base_url"]) != task["endpoint_sha256"]:
             raise ValueError("continuation_destination_changed")
+        from .factor_metrics_scheduler import factor_metrics_scheduler as scheduler
+
+        worker = task["continuation_worker"]
+        collector = service._active_collectors.get(task["task_id"])
+        if collector is None or collector.done() or not scheduler.continuation_monitored(worker):
+            await reconcile_unknown(service, task["task_id"])
         return
     try:
         await reconcile_unknown(service, task["task_id"])
@@ -409,7 +424,9 @@ async def reconcile_unknown(service, task_id):
     from .factor_metrics_scheduler import factor_metrics_scheduler as scheduler
 
     task = await asyncio.to_thread(service.get_task, task_id)
-    if not task or task["status"] not in ("pending", "unknown") or task.get("remote_task_id"):
+    if not task or task["status"] not in ("pending", "unknown", "running", "queued", "paused", "success"):
+        return False
+    if not task.get("remote_task_id") and task["status"] not in ("pending", "unknown"):
         return False
     config = task["config"]
     if isinstance(config, str):
@@ -425,6 +442,12 @@ async def reconcile_unknown(service, task_id):
             or payload["host_continuation"]["grant"] != grant):
         raise ValueError("continuation_destination_changed")
     client = ComputeNodeClient(node["api_base_url"])
+    if task.get("remote_task_id"):
+        # The identity CAS committed before the process could attach local consumers.
+        scheduler.monitor_continuation(task, payload)
+        if task["status"] != "success":
+            service._start_collector(task_id, client, str(task["remote_task_id"]))
+        return True
     rows = scheduler_records(await client.list_scheduler_tasks())
     matches = [r for r in rows if r.get("name") == name or (r.get("payload") or {}).get("task_id") == worker]
     if len(matches) != 1 or not matches[0].get("id"):
@@ -456,7 +479,10 @@ async def reconcile_unknown(service, task_id):
 
 
 async def replay_receipt(service, operation, existing):
-    if existing.get("dispatch_status") == "unknown":
+    if existing.get("remote_task_id") and existing.get("job_status") in ("queued", "running", "pending"):
+        if not await reconcile_unknown(service, existing["task_id"]):
+            raise ValueError("continuation_recovery_unavailable")
+    elif existing.get("dispatch_status") == "unknown":
         try:
             recovered = await reconcile_unknown(service, existing["task_id"])
         except Exception as exc:
@@ -540,6 +566,8 @@ async def submit_controlled(service, source_id, request):
         payload, original = bind_submission(service, state, operation, grant)
         candidate = state["destination"]
         node = state["node"]
+        if candidate.get("running_tasks_state") != "verified_idle":
+            raise ValueError("continuation_scheduler_not_idle")
         if (node_snapshot(service.get_node(REMOTE)) != node
                 or digest(node) != state["record"]["node_sha256"]
                 or digest(candidate["worker_launch"]) != state["record"]["launch_sha256"]
