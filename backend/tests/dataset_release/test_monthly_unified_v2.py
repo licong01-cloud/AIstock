@@ -2512,26 +2512,44 @@ def test_joint_restriction_loss_cannot_expand_stages(tmp_path, resume, refresh):
         service.resume(op)
 
 
-@pytest.mark.parametrize("file,tamper", [("predecessor-profile.json", False), ("request.json", False),
-                                         ("plan.json", False), ("predecessor-profile.json", True)])
-def test_transient_policy_read_waits_for_verified_resume(tmp_path, monkeypatch, file, tamper):
+@pytest.mark.parametrize("file,method,tamper", [
+    ("predecessor-profile.json", "read_bytes", False),
+    ("request.json", "read_text", False),
+    ("plan.json", "read_text", False),
+    ("predecessor-profile.json", "read_bytes", True),
+    ("predecessor-profile.json", "stat", False),
+    ("qe_dataset_manifest.json", "stat", False),
+])
+def test_transient_policy_read_waits_for_verified_resume(tmp_path, monkeypatch, file, method, tamper):
     pipeline = Pipeline()
     service = _service(tmp_path, pipeline)
     op = service.submit(replace(_request(), candidate_only=True, incremental_only=True))["operation_id"]
     root = service.store.operation_root(op)
     original = {p: p.read_bytes() for p in root.rglob("*.json") if p.name != "state.json"}
-    read_bytes, read_text = Path.read_bytes, Path.read_text
+    reader = getattr(Path, method)
+    target = root / file
+    if file == "qe_dataset_manifest.json":
+        target = ActiveProfileSnapshot.read(root / "predecessor-profile.json").dataset_manifest_path
+    injected = []
 
     def glitch(path, *args, **kwargs):
-        if path == root / file:
+        if path == target and not injected:
+            injected.append(path)
+            if method == "stat":
+                error = PermissionError(errno.EACCES, "device not ready")
+                error.winerror = 21
+                raise error
             raise OSError(errno.EIO, "temporary read failure")
         return reader(path, *args, **kwargs)
 
-    method, reader = ("read_bytes", read_bytes) if file.endswith("profile.json") else ("read_text", read_text)
     worker = MonthlyReleaseWorker(service)
     with monkeypatch.context() as patch:
         patch.setattr(Path, method, glitch)
         state = worker.run_once()
+    assert injected == [target]
+    if method == "stat":
+        assert state["last_error"]["type"] == "PermissionError"
+        assert state["last_error"]["exception_chain"][0]["errno"] == errno.EACCES
     assert state["status"] == "FAILED" and not state["policy_failure"]
     assert state["last_error"]["code"] == "MONTHLY_POLICY_READ_ERROR"
     assert worker.run_once() is None and service.run(op) == state and not pipeline.calls
@@ -2550,6 +2568,20 @@ def test_transient_policy_read_waits_for_verified_resume(tmp_path, monkeypatch, 
     assert recovered["status"] == "LOCAL_VALIDATED" and pipeline.calls.count("SOURCE") == 1
     assert recovered["last_policy_read_error"] == state["last_error"]
     assert all(p.read_bytes() == raw for p, raw in original.items() if p.name != "plan.json")
+
+
+@pytest.mark.parametrize("file", ["predecessor-profile.json", "qe_dataset_manifest.json"])
+def test_missing_frozen_input_is_permanent(tmp_path, file):
+    service = _service(tmp_path, Pipeline())
+    op = service.submit(replace(_request(), candidate_only=True, incremental_only=True))["operation_id"]
+    profile = service.store.operation_root(op) / "predecessor-profile.json"
+    target = profile if file == profile.name else ActiveProfileSnapshot.read(profile).dataset_manifest_path
+    target.unlink()
+    failed = MonthlyReleaseWorker(service).run_once()
+    assert failed["policy_failure"] and failed["last_error"]["code"] == "MONTHLY_POLICY_INVALID"
+    with pytest.raises(MonthlyReleaseConflict, match="invalid monthly binding"):
+        service.resume(op)
+    assert not service.pipeline.calls
 
 
 @pytest.mark.parametrize("boundary", ["request.json", "plan.json", "before_state", "state.json",
@@ -2621,6 +2653,105 @@ def test_replacement_commit_recovers_at_each_boundary(tmp_path, monkeypatch, bou
     service.allowed_cutoff_resolver = lambda: date(2026, 10, 30)
     later = replace(_request(key="later"), target_cutoff=date(2026, 10, 30))
     assert service.submit(later)["status"] == "PLANNED"
+
+
+def test_stale_worker_after_replacement_commit(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    service = _service(tmp_path, Pipeline())
+    store = service.store
+    request = replace(_request(), candidate_only=True, incremental_only=True)
+    old = service.submit(request)["operation_id"]
+    root = store.operation_root(old)
+    strict = replace(request, idempotency_key="replacement")
+    scanned, proceed = Event(), Event()
+    scan, rename, read = store.pending_operation_ids, Path.rename, Path.read_bytes
+    read_request = store.read_request
+    attempts = []
+
+    def pause_after_scan():
+        ids = scan()
+        scanned.set()
+        assert proceed.wait(15)
+        return ids
+
+    def crash_after_commit(path, destination):
+        rename(path, destination)
+        if destination.name == "committed":
+            raise OSError("crash after commit")
+
+    def transient(path):
+        if path == root / "predecessor-profile.json" and not attempts:
+            attempts.append(path)
+            raise OSError(errno.EIO, "temporary read failure")
+        return read(path)
+
+    def check_request(operation_id):
+        assert operation_id != old, "stale worker reopened the cancelled request"
+        return read_request(operation_id)
+
+    with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as patch:
+        patch.setattr(store, "pending_operation_ids", pause_after_scan)
+        stale = pool.submit(MonthlyReleaseWorker(service).run_once)
+        try:
+            assert scanned.wait(15)
+            patch.setattr(store, "pending_operation_ids", scan)
+            service.cancel(old)
+            cancelled = MonthlyReleaseWorker(service).run_once()
+            assert cancelled["status"] == "CANCELLED"
+            evidence = {p: p.read_bytes() for p in root.rglob("*.json") if p.name != "state.json"}
+            patch.setattr(Path, "rename", crash_after_commit)
+            with pytest.raises(OSError, match="crash after commit"):
+                service.submit(strict)
+            patch.setattr(Path, "read_bytes", transient)
+            patch.setattr(store, "read_request", check_request)
+        finally:
+            proceed.set()
+        assert stale.result(timeout=15) == cancelled
+        assert not attempts and not service.pipeline.calls
+    assert store.read_state(old) == cancelled
+    successor, = scan()
+    assert service.submit(strict)["operation_id"] == store.read_state(old)["superseded_by"] == successor
+    assert service.run(old)["status"] == "CANCELLED"
+    with pytest.raises(MonthlyReleaseConflict, match="superseded"):
+        service.resume(old)
+    with pytest.raises(MonthlyReleaseConflict, match="target cutoff"):
+        service.submit(replace(strict, idempotency_key="competitor"))
+    assert scan() == (successor,) and not service.pipeline.calls
+    assert all(path.read_bytes() == raw for path, raw in evidence.items())
+    assert MonthlyReleaseWorker(service).run_once()["status"] == "LOCAL_VALIDATED"
+
+
+def test_conflicting_replacement_only_blocks_its_product(tmp_path, monkeypatch):
+    service = _service(tmp_path, Pipeline())
+    store = service.store
+    request = replace(_request(), candidate_only=True, incremental_only=True)
+    old = service.submit(request)["operation_id"]
+    store.update_state(old, status="CANCELLED")
+    service.allowed_cutoff_resolver = lambda: date(2026, 10, 30)
+    other = service.submit(replace(request, product_profile="other_product", target_cutoff=date(2026, 10, 30),
+                                   incremental_only=False))["operation_id"]
+    service.allowed_cutoff_resolver = lambda: request.target_cutoff
+    strict = replace(request, idempotency_key="replacement")
+    rename = Path.rename
+
+    def conflict(path, destination):
+        rename(path, destination)
+        if destination.name == "committed":
+            store.update_state(old, status="PLANNED")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", conflict)
+        with pytest.raises(MonthlyReleaseConflict, match="no longer eligible"):
+            service.submit(strict)
+    with pytest.raises(monthly_subject.MonthlyReleaseBusy):
+        service.run(old)
+    assert store.pending_operation_ids() == (other,)
+    assert MonthlyReleaseWorker(service).run_once()["operation_id"] == other
+    assert store.read_state(old)["status"] == "PLANNED"
+    with pytest.raises(MonthlyReleaseConflict, match="no longer eligible"):
+        service.submit(strict)
 
 
 def test_ordinary_cancellation_retains_exclusive_cutoff(tmp_path):

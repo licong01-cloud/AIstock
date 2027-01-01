@@ -19,6 +19,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import time
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
@@ -33,7 +34,7 @@ from .errors import CanonicalizationError
 from .monthly_incremental import (
     REQUEST_SCHEMA, MonthlyReleaseRequest, bind_initial_policy, check_policy,
     bound_digest, close_local, ensure_prefix, finish_replacement, policy_failure, policy_fields, predecessor_fields,
-    recover_replacements,
+    recover_replacements, replacement_pending,
     legacy_source_digest, releases_cutoff, restricted_request, resume_operation, validate_previous_session,
 )
 from .monthly_error_diagnostics import monthly_error_diagnostics, monthly_error_message
@@ -204,8 +205,7 @@ class ActiveProfileSnapshot:
     @classmethod
     def read(cls, path: Path) -> "ActiveProfileSnapshot":
         requested = path.expanduser().absolute()
-        _require_plain_existing_chain(requested, label="active profile")
-        if not requested.is_file():
+        if not stat.S_ISREG(_require_plain_existing_chain(requested, label="active profile")):
             raise MonthlyReleaseError("active profile must be a regular non-link file")
         resolved = requested.resolve(strict=True)
         payload = resolved.read_bytes()
@@ -214,12 +214,10 @@ class ActiveProfileSnapshot:
             components = value["components"]
             controller = value["controller_paths"]
             candidate_root = Path(str(controller["candidate_root"])).expanduser().absolute()
-            _require_plain_existing_chain(candidate_root, label="controller candidate root")
-            if not candidate_root.is_dir():
+            if not stat.S_ISDIR(_require_plain_existing_chain(candidate_root, label="controller candidate root")):
                 raise ValueError("controller candidate root must be a regular non-link directory")
             requested_manifest = candidate_root / "qe_dataset_manifest.json"
-            _require_plain_existing_chain(requested_manifest, label="dataset manifest")
-            if not requested_manifest.is_file():
+            if not stat.S_ISREG(_require_plain_existing_chain(requested_manifest, label="dataset manifest")):
                 raise ValueError("dataset manifest must be a regular non-link file")
             manifest_path = requested_manifest.resolve(strict=True)
             manifest_file_sha256 = _file_sha256(manifest_path)
@@ -400,17 +398,18 @@ def _is_link_or_junction(path: Path) -> bool:
     return path.is_symlink() or bool(is_junction and is_junction())
 
 
-def _require_plain_existing_chain(path: Path, *, label: str) -> None:
+def _require_plain_existing_chain(path: Path, *, label: str) -> int:
     """Reject links/reparse points in every existing path segment."""
 
     requested = path.expanduser().absolute()
-    current = Path(requested.anchor)
-    for part in requested.parts[1:]:
-        current /= part
-        if not current.exists():
-            raise MonthlyReleaseError(f"{label} path is unavailable")
+    for current in reversed((requested, *requested.parents)):
+        try:
+            mode = current.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise MonthlyReleaseError(f"{label} path is unavailable") from exc
         if _is_link_or_junction(current):
             raise MonthlyReleaseError(f"{label} path traverses a link or junction")
+    return mode
 
 
 def _content_ref(path: Path, *, ref_id: str | None = None) -> dict[str, Any]:
@@ -647,6 +646,7 @@ class MonthlyOperationStore:
             state = {
                 "schema_version": STATE_SCHEMA,
                 "operation_id": operation_id,
+                "product_profile": request.product_profile,
                 "status": ReleaseState.PLANNED.value,
                 "request_digest": request_payload["semantic_digest"],
                 "attempt": 0,
@@ -701,8 +701,10 @@ class MonthlyOperationStore:
         pending: list[tuple[str, str]] = []
         if not self.operations.is_dir():
             return ()
-        recover_replacements(self)
+        conflicted = recover_replacements(self)
         for child in self.operations.iterdir():
+            if child.name in conflicted:
+                continue
             state_path = child / "state.json"
             if not state_path.is_file():
                 continue
@@ -2373,8 +2375,12 @@ class MonthlyReleaseService:
         root = self.store.operation_root(operation_id)
         with _exclusive_lock(root / ".writer.lock", blocking=False):
             state = self.store.read_state(operation_id)
-            if state.get("superseded_by") or state.get("policy_failure") or state.get("policy_read_error"):
+            if state["status"] == ReleaseState.CANCELLED or state.get("superseded_by"):
                 return state
+            if state.get("policy_failure") or state.get("policy_read_error"):
+                return state
+            if replacement_pending(self.store, state):
+                raise MonthlyReleaseBusy("monthly replacement awaits recovery")
             if ReleaseState(state["status"]) == ReleaseState.SOURCE_BLOCKED:
                 # A stale queue observation must not turn a blocked source into
                 # an implicit retry. A concurrent cancellation needs no producer.

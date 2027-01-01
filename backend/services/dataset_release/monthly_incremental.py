@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
@@ -213,13 +214,42 @@ def finish_replacement(store, product):
     committed.rename(destination)
 
 
-def recover_replacements(store):
-    from .monthly_unified import _exclusive_lock
+def replacement_pending(store, state):
+    """Check under the writer lock without reversing the product -> writer lock order."""
+    from .monthly_unified import _read_json
 
+    pending = store.root / ".pending"
+    product = state.get("product_profile")
+    # Older states lack the product. Never depend on a predecessor request to find its intent.
+    for directory in [pending / product] if product else pending.glob("*"):
+        committed = directory / "committed"
+        try:
+            committed.stat()
+        except FileNotFoundError:
+            continue
+        if product:
+            return True  # Only one operation per product may be active during retirement.
+        intent = _read_json(committed / "replacement.json", label="monthly replacement")
+        if state["operation_id"] in intent["predecessors"]:
+            return True
+    return False
+
+
+def recover_replacements(store):
+    from .monthly_unified import MonthlyReleaseConflict, _exclusive_lock, _read_json
+
+    conflicted = set()
     for directory in (store.root / ".pending").glob("*"):
         if (directory / "committed").is_dir():
             with _exclusive_lock(store.locks / f"{directory.name}.lock"):
-                finish_replacement(store, directory.name)
+                try:
+                    finish_replacement(store, directory.name)
+                except MonthlyReleaseConflict:
+                    # Leave the intent intact. Direct retries still surface the conflict.
+                    logging.getLogger(__name__).exception("Monthly replacement conflict for %s", directory.name)
+                    intent = _read_json(directory / "committed" / "replacement.json", label="monthly replacement")
+                    conflicted.update(intent["predecessors"])
+    return conflicted
 
 
 def resume_operation(store, operation_id):
