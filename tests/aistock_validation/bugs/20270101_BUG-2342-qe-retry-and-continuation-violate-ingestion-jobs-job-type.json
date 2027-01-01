@@ -186,8 +186,7 @@
     "business_smoke_ref": "http://127.0.0.1:8001/api/v1/dispatch/nodes",
     "database_readback_ref": "not_required",
     "fresh_process_evidence": [
-      "Fresh python -m pytest -q backend/tests/quantevolver/test_factor_ingestion_contract.py with isolated DEV pg_temp: 8 passed. Both writers loaded from this checkout, verified rollback, claims, list, detail and publication. No live activation.",
-      "Fresh python -m pytest backend/tests/quantevolver/test_factor_ingestion_contract.py in isolated loopback DEV pg_temp loaded factor_dispatch_admission and factor_metrics_scheduler, exercised both transactional writers and publication readback, 8 passed. Live backend-main pending user restart."
+      "Fresh python -m pytest -q backend/tests/quantevolver/test_factor_ingestion_contract.py with isolated DEV pg_temp: 8 passed. Both writers loaded from this checkout, verified rollback, claims, list, detail and publication. No live activation."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "changed_files",
@@ -214,6 +213,65 @@
     "fingerprint": "f7ffdf3cc39b8a1ef116731c",
     "source_event_id": "FE-20270101-f7ffdf3cc39b"
   },
+  "validation_evidence": [
+    {
+      "changed_files_digest": "91f9c4ba4702df6aaa0d337712e9985d9bd47a9d668a9ac28cb50f331083d84a",
+      "command": "python -m pytest -q -p no:cacheprovider tests/test_node1_monthly_controller.py backend/tests/quantevolver/test_wsl_custom_compute.py --tb=short --disable-warnings",
+      "commit": "c27e2302206eca267ee0fdf00e5e8b2cd75448ee",
+      "environment_identity": {
+        "executable": "python.exe",
+        "os": "nt",
+        "platform": "windows",
+        "python": "3.13.5"
+      },
+      "evidence_kind": "pytest",
+      "plan": null,
+      "receipt_id": "136ae9b793bedcc0",
+      "recorded_at": "2027-01-01T15:29:04.988768Z",
+      "result": "374 passed",
+      "reuse_key": "136ae9b793bedcc082128c8735ed8b9e1e9ede80c8031c78e475921ac07c865b",
+      "schema_version": "aistock_validation_receipt_v1",
+      "status": "passed"
+    },
+    {
+      "changed_files_digest": "91f9c4ba4702df6aaa0d337712e9985d9bd47a9d668a9ac28cb50f331083d84a",
+      "command": "python -m pytest -q backend/tests/quantevolver/test_factor_ingestion_contract.py --tb=short --disable-warnings",
+      "commit": "c27e2302206eca267ee0fdf00e5e8b2cd75448ee",
+      "environment_identity": {
+        "executable": "python.exe",
+        "os": "nt",
+        "platform": "windows",
+        "python": "3.13.5"
+      },
+      "evidence_kind": "pytest",
+      "plan": null,
+      "receipt_id": "c2448848437fb04d",
+      "recorded_at": "2027-01-01T15:29:04.988810Z",
+      "result": "8 passed, 1 warning (DEV pg_temp)",
+      "reuse_key": "c2448848437fb04d6a5f703d327948b2ee632bee81117a118f265d8a5b6e02e1",
+      "schema_version": "aistock_validation_receipt_v1",
+      "status": "passed"
+    },
+    {
+      "changed_files_digest": "91f9c4ba4702df6aaa0d337712e9985d9bd47a9d668a9ac28cb50f331083d84a",
+      "command": "python -m nox -s l0 -- backend/tests/quantevolver/test_factor_ingestion_contract.py tests/aistock_validation/bugs/20270101_BUG-2342-qe-retry-and-continuation-violate-ingestion-jobs-job-type.json backend/services/quantevolver/factor_dispatch_admission.py backend/services/quantevolver/factor_metrics_scheduler.py backend/tests/quantevolver/test_wsl_custom_compute.py tests/aistock_validation/bugs/.bug_id_allocator.json tests/test_node1_monthly_controller.py",
+      "commit": "c27e2302206eca267ee0fdf00e5e8b2cd75448ee",
+      "environment_identity": {
+        "executable": "python.exe",
+        "os": "nt",
+        "platform": "windows",
+        "python": "3.13.5"
+      },
+      "evidence_kind": "nox",
+      "plan": "l0",
+      "receipt_id": "e0d96960a532f760",
+      "recorded_at": "2027-01-01T15:29:04.988888Z",
+      "result": "passed",
+      "reuse_key": "e0d96960a532f760d8baff3eb680f6cfb56161723c7779392f8f48f444e76d21",
+      "schema_version": "aistock_validation_receipt_v1",
+      "status": "passed"
+    }
+  ],
   "verification_budget": {
     "budget": "standard",
     "ci_premerge_plans": [],
