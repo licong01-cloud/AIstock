@@ -484,17 +484,38 @@ def test_metrics_submit_receipt_lifecycle(ledger, monkeypatch, stage):
         scheduler.shutdown(wait=False)
 
 
-def test_expired_dataset_and_missing_receipt(ledger, monkeypatch):
-    job = uid()
+def test_go_init_keeps_its_own_timeout_policy(ledger, monkeypatch):
     ledger.execute("""
         INSERT INTO market.ingestion_jobs(job_id,job_type,status,started_at,summary)
-        VALUES (%s,'incremental','running',NOW()-interval '121 minutes','{"dataset":"daily"}')
-    """, (job,))
+        VALUES (%s,'init','running',NOW()-interval '3 hours','{"dataset":"kline_daily_raw","via":"go_init"}')
+    """, (uid(),))
+    assert reconcile(ledger, monkeypatch) == 0
+    ledger.execute("SELECT status,finished_at FROM market.ingestion_jobs")
+    assert ledger.fetchall() == [dict(status="running", finished_at=None)]
+
+
+@pytest.mark.parametrize("summary", [
+    {"dataset": "daily"},
+    {"dataset": "daily", "mode": "host_continuation"},
+    {"dataset": "factor_metrics_compute"},
+    {"dataset": "correlation_compute"},
+    {"dataset": "correlation_full", "status_source": "dispatch"},
+    {"dataset": "factor_metrics_full", "status_source": "dispatch"},
+])
+def test_expired_dataset_and_missing_receipt(ledger, monkeypatch, summary):
+    job, worker = uid(), uid()
+    ledger.execute("""
+        INSERT INTO market.ingestion_jobs(job_id,job_type,status,started_at,summary)
+        VALUES (%s,'incremental','running',NOW()-interval '121 minutes',%s)
+    """, (job, json.dumps(summary)))
     ledger.execute("""
         INSERT INTO market.ingestion_jobs(job_id,job_type,status,started_at,summary)
         VALUES (%s,'init','running',NOW()-interval '3 hours',
-                '{"dataset":"correlation_full","status_source":"dispatch"}')
-    """, (uid(),))
+                '{"dataset":"correlation_full","mode":"host_continuation","status_source":"dispatch"}')
+    """, (worker,))
+    ledger.execute("""INSERT INTO infra.dispatch_tasks(task_id,task_name,task_type,node_id,status,config)
+                      VALUES (%s,'synthetic','correlation_compute',%s,'running',%s)""",
+                   (uid(), host.LOCAL, json.dumps({"payload": {"job_id": worker}})))
     assert reconcile(ledger, monkeypatch) == 1
     ledger.execute("SELECT status,finished_at FROM market.ingestion_jobs WHERE job_id<>%s", (job,))
     assert ledger.fetchall() == [dict(status="running", finished_at=None)]

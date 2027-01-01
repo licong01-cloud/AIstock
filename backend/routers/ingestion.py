@@ -477,6 +477,10 @@ def refresh_stale_data_stats() -> Dict[str, Any]:
 
 
 SUPPORTED_INGESTION_MODES = {"init", "incremental"}
+_RESERVED_INGESTION_OPTIONS = {
+    "dataset", "mode", "job_type", "status_source", "dispatch_task_id", "continuation_grant",
+    "host_continuation", "publication_status", "resumed_from_task_id", "via",
+}
 
 
 class ToggleRequest(BaseModel):
@@ -1918,14 +1922,10 @@ def trigger_ingestion_run(payload: IngestionRunRequest) -> Dict[str, Any]:
     payload.validate_mode()
     dataset = (payload.dataset or "").strip().lower()
     mode = (payload.mode or "").strip().lower()
-    options = dict(payload.options or {})
+    request_options = {key: value for key, value in payload.options.items() if key not in _RESERVED_INGESTION_OPTIONS}
+    options = request_options.copy()
 
-    # 前复权日线、未复权日线、分钟线的初始化和增量
-    # 已统一为 Go 端实现：
-    #   - init:        /api/ingestion/init
-    #   - incremental: /api/ingestion/incremental
-    # 这里显式禁止通过 Python 调度入口 /api/ingestion/run 触发，
-    # 避免应用误走 Python 版脚本导致行为不一致或无法取消任务。
+    # Kline init and incremental jobs use the Go endpoints exclusively.
     if dataset in {"kline_daily_raw", "kline_minute_raw"} and mode in {"init", "incremental"}:
         raise HTTPException(
             status_code=400,
@@ -2079,7 +2079,7 @@ def trigger_ingestion_run(payload: IngestionRunRequest) -> Dict[str, Any]:
         if mode == "init" and not options.get("end_date"):
             raise HTTPException(status_code=400, detail="sector_data init requires end_date")
 
-    summary = {"dataset": payload.dataset, "mode": payload.mode, **(payload.options or {})}
+    summary = {**request_options, "dataset": payload.dataset, "mode": payload.mode}
     job_type = "init" if payload.mode == "init" else "incremental"
     job_id = _create_job(job_type, summary)
     options["job_id"] = str(job_id)

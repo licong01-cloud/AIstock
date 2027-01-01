@@ -830,11 +830,6 @@ class TDXScheduler:
                    summary = COALESCE(summary::jsonb, '{}'::jsonb) || %s::jsonb
              WHERE status = 'running'
                AND COALESCE(summary->>'via', '') <> 'go_init'
-               AND COALESCE(summary->>'mode', '') <> 'host_continuation'
-               AND COALESCE(summary->>'dataset', '') NOT IN ('factor_metrics_compute', 'correlation_compute')
-               AND NOT (COALESCE(summary->>'status_source', '') = 'dispatch'
-                        AND (starts_with(COALESCE(summary->>'dataset', ''), 'correlation_')
-                             OR starts_with(COALESCE(summary->>'dataset', ''), 'factor_metrics_')))
                AND started_at IS NOT NULL
                AND started_at < NOW() - (%s || ' minutes')::interval
                AND NOT EXISTS (

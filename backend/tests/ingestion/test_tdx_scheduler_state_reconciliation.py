@@ -1098,6 +1098,32 @@ def test_stale_target_queue_job_releases_target_without_deleting_history(monkeyp
     assert calls[1] == ("attempt", "retry", "target-1", str(job_id))
 
 
+def test_normal_ingestion_options_cannot_claim_compute_identity(monkeypatch):
+    from backend.routers import ingestion as api
+
+    injected = {
+        "dataset": "factor_metrics_compute", "mode": "host_continuation",
+        "job_type": "factor_metrics_compute", "status_source": "dispatch",
+        "dispatch_task_id": "copied", "continuation_grant": {}, "host_continuation": True,
+        "publication_status": "published", "via": "go_init", "resumed_from_task_id": "copied",
+    }
+    created = []
+    submitted = []
+    job = uuid.uuid4()
+
+    def create(job_type, summary):
+        created.append((job_type, summary))
+        return job
+
+    monkeypatch.setattr(api, "_create_job", create)
+    monkeypatch.setattr(api.scheduler, "run_ingestion_now", lambda **kwargs: submitted.append(kwargs) or "run")
+    api.trigger_ingestion_run(api.IngestionRunRequest(
+        dataset="sector_data", mode="incremental", options={**injected, "workers": 2},
+    ))
+    assert created == [("incremental", {"dataset": "sector_data", "mode": "incremental", "workers": 2})]
+    assert submitted[0]["options"] == {"workers": 2, "job_id": str(job)}
+
+
 def test_stale_running_reconciliation_times_out_only_expired_job_and_updates_schedule():
     scheduler = TDXScheduler.__new__(TDXScheduler)
     seen = {}
