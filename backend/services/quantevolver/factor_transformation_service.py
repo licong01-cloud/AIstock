@@ -65,18 +65,16 @@ def _call_llm(
     量化因子改造场景要求LLM调用必须成功，不允许静默降级。
     """
     import litellm
-    from .llm_client import get_llm_kwargs
+    from .llm_client import get_llm_kwargs, resolve_llm_model_override
 
     # 从数据库读取agent配置
-    db_model_id, db_system_prompt = _get_agent_config(agent_type)
+    _, db_system_prompt = _get_agent_config(agent_type)
 
     # system_prompt优先级：调用方传值 > 数据库配置
     if db_system_prompt:
         system_prompt = db_system_prompt
 
-    kwargs = get_llm_kwargs(agent_type)
-    if model_id:
-        kwargs["model"] = model_id
+    kwargs = resolve_llm_model_override(get_llm_kwargs(agent_type), model_id)
 
     last_error = None
     for attempt in range(1, max_retries + 1):
@@ -366,8 +364,8 @@ class FactorTransformationService:
                     sample = exec_result.head(60).reset_index()
                 sample = sample.astype(str)
                 return sample.to_dict(orient="records")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("提取执行结果样本失败，降级为文本截断: %s", exc)
         return str(exec_result)[:500]
 
     def _select_effective_test_window(

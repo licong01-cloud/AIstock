@@ -5,6 +5,7 @@ This module provides API endpoints for managing RD-Agent LLM configurations.
 It acts as a proxy to RD-Agent's LLM config API and manages local database records.
 """
 
+import logging
 import os
 from typing import Any, Optional
 from fastapi import APIRouter, HTTPException
@@ -13,9 +14,22 @@ from datetime import datetime
 from ..db.pg_pool import get_conn
 
 # Import RD-Agent LLM Config API client
+from backend.infra.deepseek_config import DEFAULT_DEEPSEEK_MODEL, enforce_deepseek_model_policy
+from backend.services.quantevolver.llm_client import (
+    LLMModelPolicyError,
+    effective_provider,
+    is_deepseek_model,
+    is_valid_deepseek_flash_route,
+    validate_model_identifier,
+)
 from ..services.rdagent_llm_config_client import get_llm_config_client
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/rdagent/llm-config", tags=["rdagent-llm-config"])
+
+_STRICT_BARE_PREFIX_PROVIDERS: frozenset[str] = frozenset(
+    {"deepseek", "openai", "anthropic", "gemini", "qwen"}
+)
 
 
 def _find_provider_api_config(
@@ -34,9 +48,9 @@ def _find_provider_api_config(
     purposes: list[str] = []
     if model_type in {"chat", "reasoner", "embedding"}:
         purposes.append(model_type)
-    for fallback in ("chat", "default"):
-        if fallback not in purposes:
-            purposes.append(fallback)
+    for credential_purpose in ("chat", "default"):
+        if credential_purpose not in purposes:
+            purposes.append(credential_purpose)
 
     for purpose in purposes:
         cursor.execute(
@@ -149,14 +163,61 @@ def _infer_model_litellm_prefix(
     return default_prefix
 
 
+def _validate_verification_model_id(full_model_id: Any) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Validate and enforce DeepSeek Flash-only & controlled provider policy for model verification requests.
+
+    Returns (verified_model_id, error_message, effective_model_id).
+    """
+    try:
+        validated = validate_model_identifier(full_model_id)
+    except LLMModelPolicyError as exc:
+        return None, str(exc), None
+
+    verified_model_id = enforce_deepseek_model_policy(validated)
+    if verified_model_id != validated:
+        effective = verified_model_id if is_valid_deepseek_flash_route(verified_model_id) else None
+        return (
+            None,
+            "DeepSeek Pro is disabled; select deepseek-v4-flash before verification",
+            effective,
+        )
+
+    if is_deepseek_model(verified_model_id) and not is_valid_deepseek_flash_route(verified_model_id):
+        prefix, sep, _ = verified_model_id.rpartition("/")
+        candidate_effective = f"{prefix}/{DEFAULT_DEEPSEEK_MODEL}" if sep else DEFAULT_DEEPSEEK_MODEL
+        effective = candidate_effective if is_valid_deepseek_flash_route(candidate_effective) else None
+        return (
+            None,
+            "Only approved DeepSeek Flash models (deepseek-v4-flash) are permitted before verification",
+            effective,
+        )
+
+    if not effective_provider(verified_model_id):
+        return (
+            None,
+            f"Unsupported or uncontrolled LLM provider route: '{verified_model_id}'",
+            None,
+        )
+    return verified_model_id, None, verified_model_id
+
+
 async def verify_model_api(full_model_id: str, api_key: str, api_base: Optional[str] = None, model_type: str = "chat") -> dict:
     """验证模型API可用性"""
+    verified_model_id, error_message, effective_model_id = _validate_verification_model_id(full_model_id)
+    if error_message or not verified_model_id:
+        payload: dict[str, Any] = {
+            "success": False,
+            "message": error_message or "Invalid model_id",
+        }
+        if effective_model_id:
+            payload["effective_model_id"] = effective_model_id
+        return payload
     try:
         import litellm
 
         if model_type == "embedding":
             kwargs = {
-                "model": full_model_id,
+                "model": verified_model_id,
                 "input": "test",
                 "timeout": 30,
                 "api_key": api_key,
@@ -167,7 +228,7 @@ async def verify_model_api(full_model_id: str, api_key: str, api_base: Optional[
             response = await litellm.aembedding(**kwargs)
         else:
             kwargs = {
-                "model": full_model_id,
+                "model": verified_model_id,
                 "messages": [{"role": "user", "content": "Test"}],
                 "max_tokens": 5,
                 "timeout": 30,
@@ -180,7 +241,7 @@ async def verify_model_api(full_model_id: str, api_key: str, api_base: Optional[
         return {
             "success": True,
             "message": "验证通过",
-            "response_model": response.model if hasattr(response, 'model') else full_model_id
+            "response_model": response.model if hasattr(response, 'model') else verified_model_id
         }
     except Exception as e:
         return {
@@ -272,7 +333,14 @@ async def comprehensive_model_verification(
         "rdagent_health_check": None,
         "errors": []
     }
-    
+
+    verified_model_id, error_message, effective_model_id = _validate_verification_model_id(full_model_id)
+    if error_message or not verified_model_id:
+        results["errors"].append(error_message or "Invalid model_id")
+        if effective_model_id:
+            results["effective_model_id"] = effective_model_id
+        return results
+
     # 1. LiteLLM验证
     if run_litellm_test:
         try:
@@ -285,7 +353,7 @@ async def comprehensive_model_verification(
             
             # 测试调用
             response = await litellm.acompletion(
-                model=full_model_id,
+                model=verified_model_id,
                 messages=[{"role": "user", "content": "Test"}],
                 max_tokens=5,
                 timeout=30
@@ -294,7 +362,7 @@ async def comprehensive_model_verification(
             results["litellm_test"] = {
                 "success": True,
                 "message": "LiteLLM验证通过",
-                "response_model": response.model if hasattr(response, 'model') else full_model_id
+                "response_model": response.model if hasattr(response, 'model') else verified_model_id
             }
             
         except Exception as e:
@@ -784,8 +852,8 @@ async def get_current_config() -> dict[str, Any]:
                 if embedding_row and embedding_row[0]:
                     embedding_stage_mappings["default"] = {"model": embedding_row[0]}
                 cursor.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("读取数据库 embedding 阶段映射失败，回退 RD-Agent 配置: %s", exc)
         
         if not embedding_stage_mappings:
             # Fallback to old embedding_config if DB fails
@@ -1109,9 +1177,15 @@ async def create_model(model: ModelCreate) -> dict[str, Any]:
                 if not verify_api_base:
                     verify_api_base = provider_api_config.get("api_base")
 
-            # 确保 full_model_id 包含 litellm provider 前缀
+            # 确保 full_model_id 非空且无非法字符/空段，再拼接 litellm provider 前缀
             # litellm 要求 model 格式为 <provider>/<model_name>
-            full_model_id = model.full_model_id
+            raw_full_model_id = model.full_model_id
+            try:
+                full_model_id = validate_model_identifier(raw_full_model_id)
+            except LLMModelPolicyError as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"无效的 full_model_id: {exc}"
+                ) from exc
             if "/" not in full_model_id:
                 cursor.execute(
                     "SELECT litellm_prefix FROM aistock_llm_providers WHERE id = %s",
@@ -1120,7 +1194,28 @@ async def create_model(model: ModelCreate) -> dict[str, Any]:
                 prefix_row = cursor.fetchone()
                 if prefix_row and prefix_row[0]:
                     db_prefix = prefix_row[0].rstrip("/")
+                    if db_prefix.lower() in _STRICT_BARE_PREFIX_PROVIDERS:
+                        verified_bare_id, bare_policy_error, _ = _validate_verification_model_id(
+                            full_model_id
+                        )
+                        if bare_policy_error or not verified_bare_id:
+                            raise HTTPException(
+                                status_code=400, detail=f"模型策略校验失败: {bare_policy_error}"
+                            )
+                        bare_provider = effective_provider(verified_bare_id)
+                        if bare_provider != db_prefix.lower():
+                            raise HTTPException(
+                                status_code=400,
+                                detail=(
+                                    "模型策略校验失败: bare model provider "
+                                    f"'{bare_provider or 'unknown'}' does not match provider prefix '{db_prefix}'"
+                                ),
+                            )
                     full_model_id = f"{db_prefix}/{full_model_id}"
+            verified_full_model_id, policy_error, _ = _validate_verification_model_id(full_model_id)
+            if policy_error or not verified_full_model_id:
+                raise HTTPException(status_code=400, detail=f"模型策略校验失败: {policy_error}")
+            full_model_id = verified_full_model_id
 
             if model.verify_on_add:
                 if verify_api_key:
@@ -1224,7 +1319,13 @@ def update_model(model_id: int, model_update: ModelUpdate) -> dict[str, Any]:
         # 验证描述长度
         if model_update.description and len(model_update.description) > 100:
             raise HTTPException(status_code=400, detail="模型说明不能超过100字")
-        
+
+        verified_full_model_id, policy_error, _ = _validate_verification_model_id(
+            model_update.full_model_id
+        )
+        if policy_error or not verified_full_model_id:
+            raise HTTPException(status_code=400, detail=f"模型策略校验失败: {policy_error}")
+
         with get_conn() as conn:
             cursor = conn.cursor()
             
@@ -1250,7 +1351,7 @@ def update_model(model_id: int, model_update: ModelUpdate) -> dict[str, Any]:
             """, (
                 model_update.model_name,
                 model_update.display_name,
-                model_update.full_model_id,
+                verified_full_model_id,
                 model_update.model_type,
                 model_update.model_category,
                 model_update.description,
@@ -1336,6 +1437,7 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
             if config.embedding_model_id:
                 models_to_verify.append(config.embedding_model_id)
 
+            verified_requested_models = []
             for model_id in models_to_verify:
                 cursor.execute(
                     "SELECT id, full_model_id, api_config_id, provider_id, model_type FROM aistock_llm_models WHERE id = %s",
@@ -1345,6 +1447,15 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
                 if not row:
                     raise HTTPException(status_code=400, detail=f"模型ID {model_id} 不存在")
 
+                verified_model_id, policy_error, _ = _validate_verification_model_id(row[1])
+                if policy_error or not verified_model_id:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"模型ID {model_id} 策略校验失败: {policy_error}",
+                    )
+                verified_requested_models.append(row)
+
+            for row in verified_requested_models:
                 api_config_id = row[2]
                 if not api_config_id:
                     provider_api = _find_provider_api_config(
@@ -1412,7 +1523,7 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
             
             # 4. 获取所有模型信息，用于构建API更新
             cursor.execute("""
-                SELECT sm.stage_name, m.full_model_id, sm.temperature, sm.max_tokens,
+                SELECT sm.stage_name, sm.model_id, m.full_model_id, sm.temperature, sm.max_tokens,
                        m.provider_id, m.model_type, m.api_config_id
                 FROM aistock_llm_stage_mappings sm
                 LEFT JOIN aistock_llm_models m ON sm.model_id = m.id
@@ -1421,19 +1532,79 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
             
             stage_map = {}
             api_credentials = {}
-            
+            pending_credential_targets: list[tuple[Any, Any, Any]] = []
+
+            # Pass 1: 先校验所有已绑定的活跃阶段映射，任一阶段失败即刻拒绝（零 API 凭证查询）
             for row in cursor.fetchall():
-                stage_name, full_model_id, temperature, max_tokens = row[0], row[1], row[2], row[3]
-                provider_id, model_type, model_api_config_id = row[4], row[5], row[6]
+                stage_name, stage_model_id, full_model_id, temperature, max_tokens = (
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                )
+                provider_id, model_type, model_api_config_id = row[5], row[6], row[7]
+
+                if (
+                    stage_model_id is None
+                    and provider_id is None
+                    and model_api_config_id is None
+                    and full_model_id is None
+                ):
+                    continue
+
+                verified_stage_model_id, policy_error, _ = _validate_verification_model_id(
+                    full_model_id
+                )
+                if policy_error or not verified_stage_model_id:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"阶段 '{stage_name}' 模型策略校验失败: {policy_error}",
+                    )
+                stage_map[stage_name] = {
+                    "model": verified_stage_model_id,
+                    "temperature": str(temperature) if temperature is not None else None,
+                    "max_tokens": str(max_tokens) if max_tokens is not None else None
+                }
+                pending_credential_targets.append(
+                    (model_api_config_id, provider_id, model_type)
+                )
+
+            # 5. 处理embedding模型配置（同样在任何 API 凭证查询前完成策略校验）
+            if config.embedding_model_id:
+                cursor.execute("""
+                    SELECT m.full_model_id, m.provider_id, m.model_type, m.api_config_id
+                    FROM aistock_llm_models m
+                    WHERE m.id = %s
+                """, (config.embedding_model_id,))
                 
-                if full_model_id:
-                    stage_map[stage_name] = {
-                        "model": full_model_id,
-                        "temperature": str(temperature) if temperature is not None else None,
-                        "max_tokens": str(max_tokens) if max_tokens is not None else None
+                row = cursor.fetchone()
+                if row:
+                    full_model_id, provider_id, model_type, model_api_config_id = row
+                    verified_emb_model_id, policy_error, _ = _validate_verification_model_id(
+                        full_model_id
+                    )
+                    if policy_error or not verified_emb_model_id:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"阶段 'embedding' 模型策略校验失败: {policy_error}",
+                        )
+                    stage_map["embedding"] = {
+                        "model": verified_emb_model_id,
                     }
-                
-                # 收集API凭证（优先模型级，回退服务商级）
+
+                    # 更新数据库中的 embedding 阶段映射
+                    cursor.execute("SELECT id FROM aistock_llm_stage_mappings WHERE stage_name = 'embedding'")
+                    if cursor.fetchone():
+                        cursor.execute("UPDATE aistock_llm_stage_mappings SET model_id = %s, updated_at = CURRENT_TIMESTAMP WHERE stage_name = 'embedding'", (config.embedding_model_id,))
+                    else:
+                        cursor.execute("INSERT INTO aistock_llm_stage_mappings (stage_name, model_id, is_active) VALUES ('embedding', %s, true)", (config.embedding_model_id,))
+                    pending_credential_targets.append(
+                        (model_api_config_id, provider_id, model_type)
+                    )
+
+            # Pass 2: 所有活跃阶段与 embedding 模型均通过校验后，再收集 API 凭证（优先模型级，回退服务商级）
+            for model_api_config_id, provider_id, model_type in pending_credential_targets:
                 selected_api_config = None
                 if model_api_config_id:
                     cursor.execute(
@@ -1467,66 +1638,21 @@ async def update_config(config: ConfigUpdate) -> dict[str, Any]:
                     if selected_api_config.get("api_key") and selected_api_config.get("env_api_key_name"):
                         api_credentials[selected_api_config["env_api_key_name"]] = selected_api_config["api_key"]
             
-            # 5. 处理embedding模型配置
-            if config.embedding_model_id:
-                cursor.execute("""
-                    SELECT m.full_model_id, m.provider_id, m.model_type, m.api_config_id
-                    FROM aistock_llm_models m
-                    WHERE m.id = %s
-                """, (config.embedding_model_id,))
-                
-                row = cursor.fetchone()
-                if row:
-                    full_model_id, provider_id, model_type, model_api_config_id = row
-                    if full_model_id:
-                        stage_map["embedding"] = {
-                            "model": full_model_id,
-                        }
-                        
-                        # 更新数据库中的 embedding 阶段映射
-                        cursor.execute("SELECT id FROM aistock_llm_stage_mappings WHERE stage_name = 'embedding'")
-                        if cursor.fetchone():
-                            cursor.execute("UPDATE aistock_llm_stage_mappings SET model_id = %s, updated_at = CURRENT_TIMESTAMP WHERE stage_name = 'embedding'", (config.embedding_model_id,))
-                        else:
-                            cursor.execute("INSERT INTO aistock_llm_stage_mappings (stage_name, model_id, is_active) VALUES ('embedding', %s, true)", (config.embedding_model_id,))
-                    selected_api_config = None
-                    if model_api_config_id:
-                        cursor.execute(
-                            """
-                            SELECT id, api_base, api_key, env_api_base_name, env_api_key_name
-                            FROM aistock_llm_api_configs
-                            WHERE id = %s AND is_active = true
-                            LIMIT 1
-                            """,
-                            (model_api_config_id,),
-                        )
-                        cfg = cursor.fetchone()
-                        if cfg:
-                            selected_api_config = {
-                                "id": cfg[0],
-                                "api_base": cfg[1],
-                                "api_key": cfg[2],
-                                "env_api_base_name": cfg[3],
-                                "env_api_key_name": cfg[4],
-                            }
-                    if not selected_api_config and provider_id:
-                        selected_api_config = _find_provider_api_config(
-                            cursor=cursor,
-                            provider_id=provider_id,
-                            model_type=model_type,
-                        )
-                    if selected_api_config:
-                        if selected_api_config.get("api_base") and selected_api_config.get("env_api_base_name"):
-                            api_credentials[selected_api_config["env_api_base_name"]] = selected_api_config["api_base"]
-                        if selected_api_config.get("api_key") and selected_api_config.get("env_api_key_name"):
-                            api_credentials[selected_api_config["env_api_key_name"]] = selected_api_config["api_key"]
-            
             # 6. 构建API请求
             api_stage_mappings = []
             for stage_name, stage_config in stage_map.items():
+                raw_stage_model_id = stage_config.get("full_model_id") or stage_config["model"]
+                verified_publish_model_id, policy_error, _ = _validate_verification_model_id(
+                    raw_stage_model_id
+                )
+                if policy_error or not verified_publish_model_id:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"阶段 '{stage_name}' 发布模型策略校验失败: {policy_error}",
+                    )
                 mapping = {
                     "stage_name": stage_name,
-                    "model_id": stage_config.get("full_model_id") or stage_config["model"],
+                    "model_id": verified_publish_model_id,
                 }
                 if stage_config.get("temperature"):
                     mapping["temperature"] = float(stage_config["temperature"])

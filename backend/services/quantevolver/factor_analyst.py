@@ -984,10 +984,8 @@ def _analyze_factor_v2(
         system_prompt = _get_default_v2_system_prompt(official_grade=official_grade)
 
     try:
-        from .llm_client import get_llm_kwargs
-        kwargs = get_llm_kwargs("factor_analyst")
-        if llm_model is not None:
-            kwargs["model"] = llm_model
+        from .llm_client import LLMModelPolicyError, get_llm_kwargs, resolve_llm_model_override
+        kwargs = resolve_llm_model_override(get_llm_kwargs("factor_analyst"), llm_model)
 
         response = llm.completion(
             messages=[
@@ -1045,6 +1043,8 @@ def _analyze_factor_v2(
                 result["sector_exposure_corr"] = None
 
         return result
+    except LLMModelPolicyError:
+        raise
     except Exception as e:
         logger.warning(f"LLM v2 分析失败 ({factor_name}): {e}")
         return None
