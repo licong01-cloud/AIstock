@@ -386,6 +386,104 @@ def reconcile(ledger, monkeypatch):
     return scheduler._reconcile_stale_running_ingestion_jobs(older_than_minutes=120)
 
 
+@pytest.mark.parametrize("domain", ["factor_metrics", "correlation"])
+def test_submission_dataset_domain(domain):
+    from backend.routers import factor_correlation, factor_metrics
+    from backend.services.quantevolver import correlation_scheduler as correlation
+
+    if domain == "factor_metrics":
+        request = factor_metrics.FactorMetricsSubmitRequest
+        scheduler = metrics.factor_metrics_scheduler
+        default, other = "factor_metrics_compute", "correlation_full"
+    else:
+        request = factor_correlation.FactorCorrelationSubmitRequest
+        scheduler = correlation.correlation_scheduler
+        default, other = "correlation_full", "factor_metrics_compute"
+    assert request().dataset == default
+    for dataset in ("daily", other, "", domain + "_", default + " "):
+        with pytest.raises(ValueError):
+            request(dataset=dataset)
+        with pytest.raises(ValueError, match="dataset"):
+            scheduler.submit_job(None, dataset, {})
+
+
+def test_legacy_dataset_readback(ledger):
+    from backend.routers import factor_correlation, factor_metrics
+
+    for router, dataset in ((factor_metrics, "factor_metrics_legacy-v1"), (factor_correlation, "correlation_legacy-v1")):
+        job = uid()
+        ledger.execute("""INSERT INTO market.ingestion_jobs(job_id,job_type,status,summary)
+                          VALUES (%s,'init','success',%s)""", (job, json.dumps(dict(dataset=dataset))))
+        assert router.get_job(job)["job"]["summary"]["dataset"] == dataset
+
+
+@pytest.mark.parametrize("task_type,key", [(host.FULL, "task_id"), ("correlation_compute", "job_id")])
+def test_dispatch_timeout_uses_worker_identity(ledger, monkeypatch, task_type, key):
+    worker, ordinary, dispatch = uid(), uid(), uid()
+    ledger.execute("""INSERT INTO infra.dispatch_tasks(task_id,task_name,task_type,node_id,status,config)
+                      VALUES (%s,'synthetic',%s,%s,'running',%s)""",
+                   (dispatch, task_type, host.LOCAL, json.dumps({"payload": {key: worker}})))
+    # Even a copied dispatch reference cannot transfer the worker's protection.
+    for job in (ordinary, worker):
+        ledger.execute("""INSERT INTO market.ingestion_jobs(job_id,job_type,status,started_at,summary)
+                          VALUES (%s,'init','running',NOW()-interval '121 minutes',%s)""",
+                       (job, json.dumps(dict(dataset="daily", dispatch_task_id=dispatch, status_source="dispatch"))))
+    assert reconcile(ledger, monkeypatch) == 1
+    ledger.execute("SELECT job_id::text,status FROM market.ingestion_jobs")
+    assert {r["job_id"]: r["status"] for r in ledger.fetchall()} == {ordinary: "timeout", worker: "running"}
+
+
+@pytest.mark.parametrize("stage", ["rejected", "rollback", "missing", "committed"])
+def test_metrics_submit_receipt_lifecycle(ledger, monkeypatch, stage):
+    from backend.services.quantevolver import factor_compute_preflight, monthly_factor_plan
+    from backend.services.quantevolver.task_admission import AdmissionError
+
+    scheduler = metrics.FactorMetricsScheduler()
+    schedule = Mock()
+    monkeypatch.setattr(scheduler, "_update_schedule_status", schedule)
+    monkeypatch.setattr(factor_compute_preflight, "batch_inputs", lambda *a, **kw: dict(
+        factor_names=["alpha"], monthly_binding={"dataset_binding": {"node_id": host.LOCAL}}))
+    monkeypatch.setattr(factor_compute_preflight, "active_compute", lambda *a: None)
+    monkeypatch.setattr(factor_compute_preflight, "metric_publication_expectation", lambda p: None)
+    monkeypatch.setattr(monthly_factor_plan, "publication_address", lambda *a, **kw: {})
+    monkeypatch.setattr(monthly_factor_plan, "preview", lambda plan: {})
+    monkeypatch.setattr(scheduler, "_build_official_full_compute_payload", lambda **kw: {"end_date": "2026-12-31"})
+    error = AdmissionError("bound_node_mismatch") if stage == "rejected" else ValueError("dispatch failed")
+
+    async def submit(data):
+        if stage == "rejected":
+            raise error
+        dispatch = uid()
+        data["_insert_metrics_job"](ledger, dispatch)
+        ledger.execute("""INSERT INTO infra.dispatch_tasks(task_id,task_name,task_type,node_id,status,config)
+                          VALUES (%s,'synthetic',%s,%s,'pending',%s)""",
+                       (dispatch, host.FULL, host.LOCAL, json.dumps(dict(payload=data["payload"]))))
+        if stage == "rollback":
+            ledger.connection.rollback()
+            raise error
+        ledger.connection.commit()
+        if stage == "missing":
+            ledger.execute("DELETE FROM market.ingestion_jobs WHERE job_id=%s", (data["payload"]["task_id"],))
+            ledger.connection.commit()
+            return dict(task_id=dispatch, status="pending")
+        raise error
+
+    monkeypatch.setattr(scheduler._dispatch_service, "create_and_submit_task", submit)
+    try:
+        if stage == "missing":
+            with pytest.raises(RuntimeError, match="Missing factor metrics ingestion receipt"):
+                scheduler.submit_job(None, "factor_metrics_compute", {})
+        else:
+            with pytest.raises(ValueError) as caught:
+                scheduler.submit_job("schedule", "factor_metrics_compute", {})
+            assert caught.value is error
+            schedule.assert_called_once_with("schedule", last_status="failed")
+        ledger.execute("SELECT status FROM market.ingestion_jobs")
+        assert ledger.fetchall() == ([dict(status="failed")] if stage == "committed" else [])
+    finally:
+        scheduler.shutdown(wait=False)
+
+
 def test_expired_dataset_and_missing_receipt(ledger, monkeypatch):
     job = uid()
     ledger.execute("""
@@ -428,6 +526,49 @@ def test_ordinary_deletion_and_compute_domains(ledger, monkeypatch):
     assert ingestion.delete_queued_ingestion_jobs() == {"deleted": 1}
     ledger.execute("SELECT job_id::text FROM market.ingestion_jobs")
     assert ledger.fetchall() == [dict(job_id=corr)]
+
+
+def test_forged_retry_for_host_continuation(ledger, successor):
+    from backend.services.dataset_release.monthly_repair_journal import ManagedRepairImpactJournal
+
+    db = ledger.connection
+    journal = ManagedRepairImpactJournal()
+    before = journal.initial_watermark(db)
+    db.commit()
+    data = successor[1](True)
+    payload = data["config"]["payload"]
+    dispatch = dispatch_service.DispatchService()._insert_task(data)["task_id"]
+    receipt = dict(mode="factor_retry_admission", job_type="factor_retry_admission",
+                   dispatch_task_id=dispatch, node_id=data["node_id"], worker_task_id=payload["task_id"],
+                   resumed_from_task_id=payload["resumed_from_task_id"],
+                   logical_binding_digest=payload["logical_binding_digest"],
+                   cache_generation=payload.get("cache_generation"), required_version=payload["zero_base"]["version"])
+    ledger.execute("""INSERT INTO market.ingestion_jobs(job_id,job_type,status,created_at,finished_at,summary)
+                      SELECT task_id::uuid,'init','success',created_at,created_at,%s
+                        FROM infra.dispatch_tasks WHERE task_id=%s""", (json.dumps(receipt), dispatch))
+    overlap = f"ingestion_jobs:{dispatch}:unclassified:success"
+    assert overlap in journal.overlapping_repairs(db, before)
+    # Isolate each veto while keeping the forged nine-field projection identical.
+    ledger.execute("DELETE FROM market.ingestion_jobs WHERE job_id=%s", (payload["task_id"],))
+    plain = dict(payload)
+    del plain["host_continuation"]
+
+    def set_config(config):
+        ledger.execute("UPDATE infra.dispatch_tasks SET config=%s WHERE task_id=%s", (json.dumps(config), dispatch))
+        return journal.overlapping_repairs(db, before)
+
+    assert overlap in set_config(dict(payload=payload))
+    assert overlap in set_config(dict(payload=plain, continuation_grant=data["config"]["continuation_grant"]))
+    assert set_config(dict(payload=plain)) == ()
+    for job in (payload["task_id"], uid()):
+        ledger.execute("""INSERT INTO market.ingestion_jobs(job_id,job_type,status,summary)
+                          VALUES (%s,'init','queued',%s)""",
+                       (job, json.dumps({} if job == payload["task_id"] else dict(dispatch_task_id=dispatch))))
+        assert overlap in journal.overlapping_repairs(db, before)
+        ledger.execute("DELETE FROM market.ingestion_jobs WHERE job_id=%s", (job,))
+    ledger.execute("UPDATE infra.dispatch_tasks SET created_at=created_at+interval '1 second' WHERE task_id=%s",
+                   (dispatch,))
+    assert overlap in journal.overlapping_repairs(db, before)
 
 
 @pytest.mark.parametrize("state", ["pending", "failed"])

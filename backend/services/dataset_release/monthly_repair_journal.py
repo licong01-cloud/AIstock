@@ -76,6 +76,15 @@ _PURE_RETRY_ADMISSION_SQL = """
          WHERE dispatch.task_id::text = job.job_id::text
            AND dispatch.task_type = 'official_factor_full_compute'
            AND dispatch.node_id IN ('wsl2-5080', 'rdagent-node1')
+           AND dispatch.created_at = job.created_at
+           AND NOT (dispatch.config ? 'continuation_grant')
+           AND NOT ((dispatch.config->'payload') ? 'host_continuation')
+           AND NOT EXISTS (
+               SELECT 1 FROM market.ingestion_jobs AS other
+                WHERE other.job_id <> job.job_id
+                  AND (other.job_id::text = dispatch.config #>> '{payload,task_id}'
+                       OR other.summary->>'dispatch_task_id' = dispatch.task_id::text)
+           )
            AND job.summary = jsonb_build_object(
                'mode', 'factor_retry_admission', 'job_type', 'factor_retry_admission',
                'dispatch_task_id', dispatch.task_id::text, 'node_id', dispatch.node_id,

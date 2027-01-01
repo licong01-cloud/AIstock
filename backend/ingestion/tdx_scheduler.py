@@ -837,6 +837,13 @@ class TDXScheduler:
                              OR starts_with(COALESCE(summary->>'dataset', ''), 'factor_metrics_')))
                AND started_at IS NOT NULL
                AND started_at < NOW() - (%s || ' minutes')::interval
+               AND NOT EXISTS (
+                   SELECT 1 FROM infra.dispatch_tasks AS dispatch
+                    WHERE (dispatch.task_type = 'official_factor_full_compute'
+                           AND dispatch.config #>> '{payload,task_id}' = ingestion_jobs.job_id::text)
+                       OR (dispatch.task_type = 'correlation_compute'
+                           AND dispatch.config #>> '{payload,job_id}' = ingestion_jobs.job_id::text)
+               )
                AND (%s IS NULL OR lower(summary->>'dataset') = %s)
                AND (%s IS NULL OR lower(COALESCE(summary->>'mode', '')) = %s)
              RETURNING job_id,

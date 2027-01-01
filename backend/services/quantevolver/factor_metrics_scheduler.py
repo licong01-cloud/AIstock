@@ -31,6 +31,7 @@ OFFICIAL_FACTOR_WINDOW_START = "2018-08-01"
 
 logger = logging.getLogger("aistock.factor_metrics_scheduler")
 
+FACTOR_METRICS_DATASET_PATTERN = r"^factor_metrics_[A-Za-z0-9_]+$"
 _TERMINAL_DISPATCH_STATUSES = {"success", "failed", "canceled"}
 _NUMERIC_TEXT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
 
@@ -197,6 +198,9 @@ class FactorMetricsScheduler:
         from .factor_compute_preflight import ComputeConflict, active_compute, batch_inputs, metric_publication_expectation
         from .monthly_factor_plan import preview, publication_address
 
+        if not isinstance(dataset, str) or not re.fullmatch(FACTOR_METRICS_DATASET_PATTERN, dataset):
+            raise ValueError("Expected a factor_metrics_ dataset")
+
         if triggered_by == "schedule" and not any(options.get(k) for k in (
                 "cache_generation", "source_binding_digest", "resumed_from_task_id", "logical_binding_digest")):
             from .monthly_factor_plan import frozen_job_identity
@@ -247,8 +251,10 @@ class FactorMetricsScheduler:
             "progress": 0,
         }
 
+        inserted_dispatch_id = None
+
         def insert_job(cur, dispatch_id):
-            # Called locally only, after admission, inside the dispatch transaction.
+            nonlocal inserted_dispatch_id
             summary = dict(summary_payload, dispatch_task_id=dispatch_id)
             if payload.get("resumed_from_task_id"):
                 summary["resumed_from_task_id"] = payload["resumed_from_task_id"]
@@ -258,6 +264,7 @@ class FactorMetricsScheduler:
                    VALUES (%s, %s, 'queued', NOW(), %s)""",
                 (str(job_id), job_type, json.dumps(summary, ensure_ascii=False, default=str)),
             )
+            inserted_dispatch_id = str(dispatch_id)
 
         payload["task_id"] = str(job_id)
         expected = metric_publication_expectation(payload)
@@ -275,14 +282,18 @@ class FactorMetricsScheduler:
             return dict(ok=False, **exc.conflict, pending=bound["factor_names"], **preview(bound["monthly_binding"]))
         except Exception as exc:
             logger.error("submit official factor full-compute dispatch task failed: %s", exc, exc_info=True)
-            self._update_job_status(str(job_id), "failed", {
-                "error": str(exc),
-                "node_id": node_id,
-                "counters": self._build_counters("failed", 0),
-                "progress": 0,
-            })
             if schedule_id:
                 self._update_schedule_status(schedule_id, last_status="failed")
+            if inserted_dispatch_id:
+                # The callback precedes commit. Only a durable dispatch proves the joint insert committed.
+                dispatch = self._dispatch_service.get_task(inserted_dispatch_id)
+                if dispatch and str(dispatch["task_id"]) == inserted_dispatch_id:
+                    self._update_job_status(str(job_id), "failed", {
+                        "error": str(exc),
+                        "node_id": node_id,
+                        "counters": self._build_counters("failed", 0),
+                        "progress": 0,
+                    })
             raise
 
         dispatch_task_id = str(created["task_id"])

@@ -13,7 +13,7 @@ from psycopg2.extras import RealDictCursor
 from backend.db.pg_pool import get_conn
 from backend.services.quantevolver.factor_compute_preflight import default_publication, factor_route
 from backend.services.mcp_payload_budget import artifact_ref, clamp_limit, clamp_offset, strip_forbidden_fields, summary_envelope
-from backend.services.quantevolver.factor_metrics_scheduler import factor_metrics_scheduler
+from backend.services.quantevolver.factor_metrics_scheduler import FACTOR_METRICS_DATASET_PATTERN, factor_metrics_scheduler
 from backend.services.quantevolver.monthly_factor_plan import current_plan, preview, frozen_job_identity
 from backend.services.quantevolver.factor_compute_preflight import build_official_cache_preflight
 
@@ -24,7 +24,7 @@ CALC_ENGINE = "qe_eval_v2"
 
 class FactorMetricsPlanRequest(BaseModel):
     factor_names: list[str] | None = None
-    dataset: str = "factor_metrics_compute"
+    dataset: str = Field(default="factor_metrics_compute", pattern=FACTOR_METRICS_DATASET_PATTERN)
     release_id: str | None = None
     binding_digest: str | None = None
     logical_binding_digest: str | None = None
