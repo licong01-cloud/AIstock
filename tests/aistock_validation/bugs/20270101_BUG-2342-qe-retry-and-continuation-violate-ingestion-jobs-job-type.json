@@ -1,0 +1,582 @@
+{
+  "actual": "P0 MSG_216A70CD442C4914 and MSG_032BD27DE7464F22. Both monthly successors violate varchar and CHECK.",
+  "allowed_write_scope": [
+    "backend/services/quantevolver/factor_dispatch_admission.py",
+    "backend/services/quantevolver/factor_metrics_scheduler.py",
+    "tests/test_node1_monthly_controller.py",
+    "backend/tests/quantevolver/test_factor_ingestion_contract.py",
+    "tests/aistock_validation/bugs/20270101_BUG-2342-qe-retry-and-continuation-violate-ingestion-jobs-job-type.json",
+    "tests/aistock_validation/bugs/.bug_id_allocator.json",
+    "backend/tests/quantevolver/test_wsl_custom_compute.py",
+    "backend/routers/qmt.py",
+    "backend/services/dataset_release/monthly_repair_journal.py",
+    "backend/ingestion/tdx_scheduler.py",
+    "backend/routers/ingestion.py",
+    "backend/routers/factor_metrics.py",
+    "backend/routers/factor_correlation.py",
+    "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py",
+    "backend/services/quantevolver/correlation_scheduler.py",
+    "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py"
+  ],
+  "assigned_agent": null,
+  "bug_id": "BUG-2342",
+  "closed_at": null,
+  "closure_requirements": [
+    "Fix the observed behavior.",
+    "Run required verification plans.",
+    "Keep BUG JSON and GitHub Issue synchronized."
+  ],
+  "created_at": "2027-01-01T15:05:52.362219Z",
+  "description": "P0 MSG_216A70CD442C4914 and MSG_032BD27DE7464F22. Both monthly successors violate varchar and CHECK.",
+  "events": [
+    {
+      "action": "promote_candidate_to_bug",
+      "actor": "issue_flow",
+      "note": "Promoted from IC-20270101-f7ffdf3cc39b",
+      "timestamp": "2027-01-01T15:05:52.362202Z"
+    },
+    {
+      "action": "expand_test_scope",
+      "actor": "codex",
+      "note": "WSL admission fixture must model the existing archived-successor query and retry receipt after 52 regression failures.",
+      "timestamp": "2027-01-01T15:16:20.475336+00:00"
+    },
+    {
+      "action": "expand_test_scope",
+      "actor": "codex",
+      "note": "R1 shared readers and lifecycle regression. The dispatch cursor fixture must report a successful UPDATE rowcount.",
+      "timestamp": "2027-01-01T16:04:54.526168+00:00"
+    },
+    {
+      "action": "runtime_contract_conflict",
+      "actor": "codex",
+      "note": "R2 adds monthly repair journal (worker-scheduler) alongside backend-main. BUG-2342 backend-main contract alone cannot cover both targets. Multi-target finish blocked pending separate runtime BUG and post-restart receipts. No activation.",
+      "timestamp": "2027-01-01T16:10:08.166072Z"
+    },
+    {
+      "action": "expand_write_scope",
+      "actor": "codex",
+      "note": "Owner R3 R2-P1-02 correlation scheduler writer domain validation",
+      "timestamp": "2027-01-01T16:48:20.210194+00:00"
+    }
+  ],
+  "evidence_uris": [],
+  "expected": "Both successor paths commit the correctly typed receipt and dispatch together under the existing ledger constraints.",
+  "file_scope_contract": {
+    "actual_changed_files": [
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/routers/factor_correlation.py",
+      "backend/routers/factor_metrics.py",
+      "backend/routers/ingestion.py",
+      "backend/routers/qmt.py",
+      "backend/services/dataset_release/monthly_repair_journal.py",
+      "backend/services/quantevolver/correlation_scheduler.py",
+      "backend/services/quantevolver/factor_dispatch_admission.py",
+      "backend/services/quantevolver/factor_metrics_scheduler.py",
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "backend/tests/quantevolver/test_factor_ingestion_contract.py",
+      "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py",
+      "backend/tests/quantevolver/test_wsl_custom_compute.py",
+      "tests/aistock_validation/bugs/.bug_id_allocator.json",
+      "tests/aistock_validation/bugs/20270101_BUG-2342-qe-retry-and-continuation-violate-ingestion-jobs-job-type.json",
+      "tests/test_node1_monthly_controller.py"
+    ],
+    "added_files": [
+      "backend/tests/quantevolver/test_factor_ingestion_contract.py"
+    ],
+    "changed_files": [
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/routers/factor_correlation.py",
+      "backend/routers/factor_metrics.py",
+      "backend/routers/ingestion.py",
+      "backend/routers/qmt.py",
+      "backend/services/dataset_release/monthly_repair_journal.py",
+      "backend/services/quantevolver/correlation_scheduler.py",
+      "backend/services/quantevolver/factor_dispatch_admission.py",
+      "backend/services/quantevolver/factor_metrics_scheduler.py",
+      "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+      "backend/tests/quantevolver/test_factor_ingestion_contract.py",
+      "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py",
+      "backend/tests/quantevolver/test_wsl_custom_compute.py",
+      "tests/aistock_validation/bugs/.bug_id_allocator.json",
+      "tests/aistock_validation/bugs/20270101_BUG-2342-qe-retry-and-continuation-violate-ingestion-jobs-job-type.json",
+      "tests/test_node1_monthly_controller.py"
+    ],
+    "changed_files_source": "git_finish",
+    "ownership": {
+      "changed_files": [
+        "backend/services/quantevolver/factor_dispatch_admission.py",
+        "backend/services/quantevolver/factor_metrics_scheduler.py",
+        "tests/test_node1_monthly_controller.py",
+        "backend/tests/quantevolver/test_wsl_custom_compute.py",
+        "backend/tests/quantevolver/test_factor_ingestion_contract.py",
+        "backend/routers/qmt.py",
+        "backend/services/dataset_release/monthly_repair_journal.py",
+        "backend/ingestion/tdx_scheduler.py",
+        "backend/routers/ingestion.py",
+        "backend/routers/factor_metrics.py",
+        "backend/routers/factor_correlation.py",
+        "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py",
+        "backend/services/quantevolver/correlation_scheduler.py",
+        "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py"
+      ],
+      "impacted_modules": [
+        "qe.core",
+        "qe.single_experiment",
+        "qe.custom_evolution",
+        "qe.auto_evolution",
+        "qe.enhanced_metrics",
+        "qe.data_completeness",
+        "platform.api",
+        "platform.db",
+        "qlib_data",
+        "local_data",
+        "paper_v2",
+        "selection_center"
+      ],
+      "matched_rules": [
+        {
+          "file": "backend/services/quantevolver/factor_dispatch_admission.py",
+          "impact_modules": [
+            "qe.single_experiment",
+            "qe.custom_evolution",
+            "qe.auto_evolution",
+            "qe.enhanced_metrics",
+            "qe.data_completeness"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_services"
+        },
+        {
+          "file": "backend/services/quantevolver/factor_metrics_scheduler.py",
+          "impact_modules": [
+            "qe.single_experiment",
+            "qe.custom_evolution",
+            "qe.auto_evolution",
+            "qe.enhanced_metrics",
+            "qe.data_completeness"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_services"
+        },
+        {
+          "file": "tests/test_node1_monthly_controller.py",
+          "impact_modules": [
+            "platform.api"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_node_health_scheduler"
+        },
+        {
+          "file": "backend/tests/quantevolver/test_wsl_custom_compute.py",
+          "impact_modules": [
+            "qe.auto_evolution",
+            "qe.enhanced_metrics"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_remaining_tests"
+        },
+        {
+          "file": "backend/tests/quantevolver/test_factor_ingestion_contract.py",
+          "impact_modules": [
+            "qe.auto_evolution",
+            "qe.enhanced_metrics"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_remaining_tests"
+        },
+        {
+          "file": "backend/routers/qmt.py",
+          "impact_modules": [
+            "platform.db"
+          ],
+          "primary_module": "platform.api",
+          "risk_level": "high",
+          "rule_id": "platform_api"
+        },
+        {
+          "file": "backend/services/dataset_release/monthly_repair_journal.py",
+          "impact_modules": [
+            "qe.core",
+            "local_data",
+            "platform.api"
+          ],
+          "primary_module": "qlib_data",
+          "risk_level": "critical",
+          "rule_id": "qlib_monthly_dataset_release"
+        },
+        {
+          "file": "backend/ingestion/tdx_scheduler.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/routers/ingestion.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2",
+            "selection_center"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_tushare_sync_engine"
+        },
+        {
+          "file": "backend/routers/factor_metrics.py",
+          "impact_modules": [
+            "platform.db"
+          ],
+          "primary_module": "platform.api",
+          "risk_level": "high",
+          "rule_id": "platform_api"
+        },
+        {
+          "file": "backend/routers/factor_correlation.py",
+          "impact_modules": [
+            "platform.db"
+          ],
+          "primary_module": "platform.api",
+          "risk_level": "high",
+          "rule_id": "platform_api"
+        },
+        {
+          "file": "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py",
+          "impact_modules": [
+            "qe.single_experiment",
+            "qe.custom_evolution",
+            "qe.auto_evolution",
+            "qe.enhanced_metrics",
+            "qe.data_completeness"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_services"
+        },
+        {
+          "file": "backend/services/quantevolver/correlation_scheduler.py",
+          "impact_modules": [
+            "qe.single_experiment",
+            "qe.custom_evolution",
+            "qe.auto_evolution",
+            "qe.enhanced_metrics",
+            "qe.data_completeness"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_services"
+        },
+        {
+          "file": "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py",
+          "impact_modules": [
+            "platform.db",
+            "qe.core"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_remaining_tests"
+        }
+      ],
+      "risk_levels": [
+        "high",
+        "critical"
+      ],
+      "suggested_scope": [
+        "backend/services/quantevolver/factor_dispatch_admission.py",
+        "backend/services/quantevolver/factor_metrics_scheduler.py",
+        "tests/test_node1_monthly_controller.py",
+        "backend/tests/quantevolver/test_wsl_custom_compute.py",
+        "backend/tests/quantevolver/test_factor_ingestion_contract.py",
+        "backend/routers/qmt.py",
+        "backend/services/dataset_release/monthly_repair_journal.py",
+        "backend/ingestion/tdx_scheduler.py",
+        "backend/routers/ingestion.py",
+        "backend/routers/factor_metrics.py",
+        "backend/routers/factor_correlation.py",
+        "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py",
+        "backend/services/quantevolver/correlation_scheduler.py",
+        "backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py"
+      ],
+      "unmatched_files": []
+    },
+    "planned_files": [
+      "backend/services/quantevolver/factor_dispatch_admission.py",
+      "backend/services/quantevolver/factor_metrics_scheduler.py",
+      "tests/test_node1_monthly_controller.py",
+      "backend/tests/quantevolver/test_wsl_custom_compute.py",
+      "backend/tests/quantevolver/test_factor_ingestion_contract.py",
+      "backend/routers/qmt.py",
+      "backend/services/dataset_release/monthly_repair_journal.py",
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/routers/ingestion.py",
+      "backend/routers/factor_metrics.py",
+      "backend/routers/factor_correlation.py",
+      "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py",
+      "backend/services/quantevolver/correlation_scheduler.py"
+    ],
+    "schema_version": "aistock_submit_bug_file_scope_v1",
+    "scope_files": [
+      "backend/services/quantevolver/factor_dispatch_admission.py",
+      "backend/services/quantevolver/factor_metrics_scheduler.py",
+      "tests/test_node1_monthly_controller.py",
+      "backend/tests/quantevolver/test_wsl_custom_compute.py",
+      "backend/tests/quantevolver/test_factor_ingestion_contract.py",
+      "backend/routers/qmt.py",
+      "backend/services/dataset_release/monthly_repair_journal.py",
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/routers/ingestion.py",
+      "backend/routers/factor_metrics.py",
+      "backend/routers/factor_correlation.py",
+      "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py",
+      "backend/services/quantevolver/correlation_scheduler.py"
+    ]
+  },
+  "first_seen_at": "2027-01-01T15:05:52.362219Z",
+  "fix_branch": null,
+  "fix_commit": null,
+  "fixed_at": null,
+  "github_issue_number": 7723,
+  "github_issue_url": "https://github.com/licong01-cloud/AIstock/issues/7723",
+  "last_seen_at": "2027-01-01T15:05:52.362219Z",
+  "module": "quantevolver",
+  "non_goals": [
+    "Do not start, stop, or restart any user backend without explicit per-target approval."
+  ],
+  "production_backend_dependency_gate": "noop",
+  "production_ddl_gate": "noop",
+  "production_frontend_dependency_gate": "noop",
+  "repository_allocator_persistence": "registry_intake_updates_legacy_observation",
+  "reproduce_command": "python -m pytest -q backend/tests/quantevolver/test_factor_ingestion_contract.py (AISTOCK_QE_DEV_ENV set to local DEV env file)",
+  "required_verification": [
+    "l0",
+    "qe_read_backend",
+    "platform_api_backend",
+    "qlib_data_backend",
+    "data_sync_autonomy_backend"
+  ],
+  "risk_area": "bug",
+  "runtime_contract": {
+    "backend_restart_owner": "user",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/dispatch/nodes",
+    "database_readback_ref": "not_required",
+    "fresh_process_evidence": [
+      "R2 d4fd641a199455dc83e7953fec623fc8e0262e1e fresh Python process, 12 passed (11 loopback DEV pg_temp, one unit). Real SQL, synthetic dispatch/worker/grant and publication fixtures. Router, worker ledger, metrics and TDX modules loaded. Separate worker-scheduler contract pending.",
+      "R3 22baaf5b4c793b919a53d39f07bc3c1be66a8e24 fresh pytest processes. 22 passed (loopback DEV pg_temp and unit), related 901 passed, 14 skipped including separate gates. Dispatch ownership, continuation forgery, scheduler admission/rollback and lifecycle verified. Runtime acceptance pending.",
+      "R4 68f4662c3f988914437a0c541f06ac8635dc8d84 fresh pytest processes. 28 passed (loopback DEV pg_temp and unit), related 902 passed, 14 skipped. Verified dispatch identity, stale timeouts, Go exemption and reserved ingestion options. Runtime acceptance pending."
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "inference_basis": "changed_files",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md",
+    "persistence_basis": "git_tracked_source",
+    "post_restart_effective_gate": "pending_user_restart",
+    "provisional": false,
+    "runtime_identity_match": "pending",
+    "runtime_impact": "backend",
+    "schema_version": "aistock_bug_runtime_contract_v1",
+    "target_id": "backend-main",
+    "target_ids": [
+      "backend-main"
+    ]
+  },
+  "schema_version": "aistock_validation_bug_v1",
+  "severity": "P0",
+  "status": "open",
+  "suspected_modules": [
+    "quantevolver"
+  ],
+  "title": "QE retry and continuation violate ingestion_jobs job_type",
+  "trigger_condition": {
+    "fingerprint": "f7ffdf3cc39b8a1ef116731c",
+    "source_event_id": "FE-20270101-f7ffdf3cc39b"
+  },
+  "validation_evidence": [
+    {
+      "changed_files_digest": "1ca4a4b452b5c84c7d727a4060d91044f0d6a6ecfbc488a0bb196f0b6b20dea6",
+      "command": "python -m pytest -q -p no:cacheprovider --tb=short --disable-warnings backend/tests/quantevolver/test_factor_ingestion_contract.py",
+      "commit": "68f4662c3f988914437a0c541f06ac8635dc8d84",
+      "environment_identity": {
+        "executable": "python.exe",
+        "os": "nt",
+        "platform": "windows",
+        "python": "3.13.5"
+      },
+      "evidence_kind": "pytest",
+      "plan": null,
+      "receipt_id": "be855979c6ff7eef",
+      "recorded_at": "2027-01-01T18:14:11.198861Z",
+      "result": "28 passed, 4 warnings (loopback DEV pg_temp and unit)",
+      "reuse_key": "be855979c6ff7eefe6174b502508fa7e0ebbb7cfa80f963c26df7e213dd30e39",
+      "schema_version": "aistock_validation_receipt_v1",
+      "status": "passed"
+    },
+    {
+      "changed_files_digest": "1ca4a4b452b5c84c7d727a4060d91044f0d6a6ecfbc488a0bb196f0b6b20dea6",
+      "command": "python -m pytest -q -p no:cacheprovider --tb=short --disable-warnings tests/test_node1_monthly_controller.py backend/tests/quantevolver/test_wsl_custom_compute.py backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py backend/tests/dataset_release/test_monthly_repair_journal.py backend/tests/dataset_release/test_monthly_snapshot.py backend/tests/test_monthly_factor_plan.py backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py",
+      "commit": "68f4662c3f988914437a0c541f06ac8635dc8d84",
+      "environment_identity": {
+        "executable": "python.exe",
+        "os": "nt",
+        "platform": "windows",
+        "python": "3.13.5"
+      },
+      "evidence_kind": "pytest",
+      "plan": null,
+      "receipt_id": "cba80f47db8564ae",
+      "recorded_at": "2027-01-01T18:14:11.198901Z",
+      "result": "902 passed, 14 skipped, 2 warnings (monthly journal DEV read-only enabled)",
+      "reuse_key": "cba80f47db8564aea4178d9f369255de4775283f2adb242eb39b68c28e33cc34",
+      "schema_version": "aistock_validation_receipt_v1",
+      "status": "passed"
+    },
+    {
+      "changed_files_digest": "1ca4a4b452b5c84c7d727a4060d91044f0d6a6ecfbc488a0bb196f0b6b20dea6",
+      "command": "python -m nox -s l0 -- backend/ingestion/tdx_scheduler.py backend/routers/factor_correlation.py backend/routers/factor_metrics.py backend/routers/ingestion.py backend/routers/qmt.py backend/services/dataset_release/monthly_repair_journal.py backend/services/quantevolver/correlation_scheduler.py backend/services/quantevolver/factor_dispatch_admission.py backend/services/quantevolver/factor_metrics_scheduler.py backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py backend/tests/quantevolver/test_factor_ingestion_contract.py backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py backend/tests/quantevolver/test_wsl_custom_compute.py tests/aistock_validation/bugs/.bug_id_allocator.json tests/aistock_validation/bugs/20270101_BUG-2342-qe-retry-and-continuation-violate-ingestion-jobs-job-type.json tests/test_node1_monthly_controller.py",
+      "commit": "68f4662c3f988914437a0c541f06ac8635dc8d84",
+      "environment_identity": {
+        "executable": "python.exe",
+        "os": "nt",
+        "platform": "windows",
+        "python": "3.13.5"
+      },
+      "evidence_kind": "nox",
+      "plan": "l0",
+      "receipt_id": "ee6c84eccaead137",
+      "recorded_at": "2027-01-01T18:14:11.198980Z",
+      "result": "passed (16 files, 0 blocking)",
+      "reuse_key": "ee6c84eccaead1379cae75e1c9a30620ff5348ab600178b60667fc834457f74a",
+      "schema_version": "aistock_validation_receipt_v1",
+      "status": "passed"
+    }
+  ],
+  "verification_budget": {
+    "budget": "standard",
+    "ci_premerge_plans": [],
+    "deferred_nightly_verification": {
+      "modules": [
+        "quantevolver",
+        "qe_read",
+        "platform_api",
+        "qlib_data",
+        "data_sync_autonomy"
+      ],
+      "plans": [
+        "qe_read_backend",
+        "platform_api_backend",
+        "qlib_data_backend",
+        "data_sync_autonomy_backend"
+      ],
+      "required": true,
+      "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+    },
+    "delegated_validation": {
+      "receipt_default": "compact",
+      "skill": "aistock-validation-delegation",
+      "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+    },
+    "external_premerge_plans": [],
+    "local_loop_policy": {
+      "delegate_when": [
+        "local validation or exploration exceeds 30 minutes",
+        "exploration commands exceed the task-card soft limit",
+        "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+        "the relevant small matrix already passed and only non-behavioral edits followed"
+      ],
+      "failure_resume_first": [
+        "pytest <path>::<test_name> -q",
+        "pytest --lf -q",
+        "pytest --ff -x -q"
+      ],
+      "max_final_related_matrix_runs": 1,
+      "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+    },
+    "premerge_gate": [
+      "changed-file lint/compile",
+      "direct fix-point targeted test or API/contract smoke",
+      "git diff --check",
+      "production gates"
+    ],
+    "premerge_required_plans": [
+      "l0"
+    ],
+    "schema_version": "aistock_verification_budget_v1",
+    "target_cost_percent_of_legacy": "30-45%"
+  },
+  "verification_run_id": null,
+  "workflow_efficiency_recommendations": {
+    "batch_candidate": false,
+    "cleanup_fast_candidate": false,
+    "compact_success_output": true,
+    "docs_only_merge_with_related_code": true,
+    "full_json_on_failure_only": true,
+    "recommendations": [
+      "Use compact success output; request full JSON only for failures or diagnostics.",
+      "Run targeted validation first, then final gates once the patch is stable.",
+      "Default BUG validation to the smallest safe pre-merge gate; defer broad UI/API/business-flow suites to nightly."
+    ],
+    "schema_version": "aistock_workflow_efficiency_recommendations_v1",
+    "verification_budget": {
+      "budget": "standard",
+      "ci_premerge_plans": [],
+      "deferred_nightly_verification": {
+        "modules": [
+          "quantevolver",
+          "qe_read",
+          "platform_api",
+          "qlib_data",
+          "data_sync_autonomy"
+        ],
+        "plans": [
+          "qe_read_backend",
+          "platform_api_backend",
+          "qlib_data_backend",
+          "data_sync_autonomy_backend"
+        ],
+        "required": true,
+        "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
+      },
+      "delegated_validation": {
+        "receipt_default": "compact",
+        "skill": "aistock-validation-delegation",
+        "use_when": "broad UI/API/business-flow, LLM design-drift, or cross-module validation exceeds the local gate"
+      },
+      "external_premerge_plans": [],
+      "local_loop_policy": {
+        "delegate_when": [
+          "local validation or exploration exceeds 30 minutes",
+          "exploration commands exceed the task-card soft limit",
+          "validation needs broad module, UI/API, business-flow, or cross-module coverage",
+          "the relevant small matrix already passed and only non-behavioral edits followed"
+        ],
+        "failure_resume_first": [
+          "pytest <path>::<test_name> -q",
+          "pytest --lf -q",
+          "pytest --ff -x -q"
+        ],
+        "max_final_related_matrix_runs": 1,
+        "no_repeat_rule": "do not rerun broad or full related suites after every edit; rerun failed nodeids first"
+      },
+      "premerge_gate": [
+        "changed-file lint/compile",
+        "direct fix-point targeted test or API/contract smoke",
+        "git diff --check",
+        "production gates"
+      ],
+      "premerge_required_plans": [
+        "l0"
+      ],
+      "schema_version": "aistock_verification_budget_v1",
+      "target_cost_percent_of_legacy": "30-45%"
+    }
+  }
+}

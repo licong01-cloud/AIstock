@@ -1217,9 +1217,10 @@ def test_continuation_history_contains_dataset_and_frozen_identity(monkeypatch):
     monkeypatch.setattr(admission, "lock_compute_submission", Mock())
     admission.admit_dispatch(cur, data, "dispatch")
     query, params = cur.execute.call_args.args
-    assert "'factor_metrics_compute'" in query and params[0] == "worker"
+    assert "'init'" in query and params[0] == "worker"
     summary = json.loads(params[1])
     assert summary["dataset"] == "factor_metrics_compute" and summary["dispatch_task_id"] == "dispatch"
+    assert summary["job_type"] == "factor_metrics_compute" and summary["mode"] == "host_continuation"
     assert summary["binding_digest"] == plan["binding_digest"] and summary["release_id"] == "release"
     assert summary["publication_status"] == "pending" and summary["required_version"] == "v"
     assert summary["resumed_from_task_id"] == retry.lineage.SOURCE_DISPATCH

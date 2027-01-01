@@ -13,6 +13,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -27,6 +28,7 @@ from .factor_eligibility_service import FactorEligibilityService
 
 logger = logging.getLogger("aistock.correlation_scheduler")
 
+CORRELATION_DATASET_PATTERN = r"^correlation_[A-Za-z0-9_]+$"
 _TERMINAL_DISPATCH_STATUSES = {"success", "failed", "canceled"}
 
 
@@ -187,6 +189,9 @@ class CorrelationScheduler:
         """创建 ingestion_jobs 记录并提交 dispatch 任务。"""
         from .factor_compute_preflight import active_compute, batch_inputs
         from .monthly_factor_plan import preview, publication_address
+
+        if not isinstance(dataset, str) or not re.fullmatch(CORRELATION_DATASET_PATTERN, dataset):
+            raise ValueError("Expected a correlation_ dataset")
 
         if triggered_by == "schedule" and not any(options.get(k) for k in (
                 "cache_generation", "source_binding_digest", "resumed_from_task_id", "logical_binding_digest")):

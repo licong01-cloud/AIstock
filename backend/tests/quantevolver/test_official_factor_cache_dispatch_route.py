@@ -268,6 +268,8 @@ class _FakeComposer:
 
 
 class _NoopCursor:
+    rowcount = 1
+
     def __enter__(self):
         return self
 

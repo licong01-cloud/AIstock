@@ -477,6 +477,10 @@ def refresh_stale_data_stats() -> Dict[str, Any]:
 
 
 SUPPORTED_INGESTION_MODES = {"init", "incremental"}
+_RESERVED_INGESTION_OPTIONS = {
+    "dataset", "mode", "job_type", "status_source", "dispatch_task_id", "continuation_grant",
+    "host_continuation", "publication_status", "resumed_from_task_id", "via",
+}
 
 
 class ToggleRequest(BaseModel):
@@ -1918,14 +1922,10 @@ def trigger_ingestion_run(payload: IngestionRunRequest) -> Dict[str, Any]:
     payload.validate_mode()
     dataset = (payload.dataset or "").strip().lower()
     mode = (payload.mode or "").strip().lower()
-    options = dict(payload.options or {})
+    request_options = {key: value for key, value in payload.options.items() if key not in _RESERVED_INGESTION_OPTIONS}
+    options = request_options.copy()
 
-    # 前复权日线、未复权日线、分钟线的初始化和增量
-    # 已统一为 Go 端实现：
-    #   - init:        /api/ingestion/init
-    #   - incremental: /api/ingestion/incremental
-    # 这里显式禁止通过 Python 调度入口 /api/ingestion/run 触发，
-    # 避免应用误走 Python 版脚本导致行为不一致或无法取消任务。
+    # Kline init and incremental jobs use the Go endpoints exclusively.
     if dataset in {"kline_daily_raw", "kline_minute_raw"} and mode in {"init", "incremental"}:
         raise HTTPException(
             status_code=400,
@@ -2079,7 +2079,7 @@ def trigger_ingestion_run(payload: IngestionRunRequest) -> Dict[str, Any]:
         if mode == "init" and not options.get("end_date"):
             raise HTTPException(status_code=400, detail="sector_data init requires end_date")
 
-    summary = {"dataset": payload.dataset, "mode": payload.mode, **(payload.options or {})}
+    summary = {**request_options, "dataset": payload.dataset, "mode": payload.mode}
     job_type = "init" if payload.mode == "init" else "incremental"
     job_id = _create_job(job_type, summary)
     options["job_id"] = str(job_id)
@@ -2324,27 +2324,29 @@ def bulk_delete_ingestion_logs(
     return {"deleted": int(deleted)}
 
 
+# Dispatch history may be archived independently. These rows still prove consumption.
+_PROTECTED_RECEIPT_SQL = """
+    COALESCE(summary->>'mode' IN ('factor_retry_admission', 'host_continuation')
+             OR summary->>'dataset' = 'factor_metrics_compute'
+             OR summary->>'job_type' IN ('factor_retry_admission', 'factor_metrics_compute')
+             OR summary ?| ARRAY['continuation_grant', 'dispatch_task_id', 'resumed_from_task_id'], FALSE)
+"""
+
+
 @router.delete("/ingestion/jobs/queued")
 def delete_queued_ingestion_jobs() -> Dict[str, Any]:
-    """Bulk delete all queued/pending ingestion jobs and their tasks.
-
-    仅清理队列中的待运行作业及子任务，不影响已完成/正在运行的任务。
-    """
-
-    with get_conn() as conn:
+    """Delete ordinary queued/pending jobs and their tasks in one transaction."""
+    with get_conn(autocommit=False, manage_transaction=True) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """
-                DELETE FROM market.ingestion_job_tasks
-                 WHERE job_id IN (
-                     SELECT job_id FROM market.ingestion_jobs WHERE status IN ('queued','pending')
-                 )
-                """
-            )
-            cur.execute(
-                """
-                DELETE FROM market.ingestion_jobs
-                 WHERE status IN ('queued','pending')
+                f"""
+                WITH candidates AS (
+                    SELECT job_id FROM market.ingestion_jobs WHERE status IN ('queued','pending')
+                       AND NOT ({_PROTECTED_RECEIPT_SQL}) FOR UPDATE
+                ), removed_tasks AS (
+                    DELETE FROM market.ingestion_job_tasks WHERE job_id IN (TABLE candidates)
+                )
+                DELETE FROM market.ingestion_jobs WHERE job_id IN (TABLE candidates)
                 """
             )
             deleted = cur.rowcount
@@ -2357,20 +2359,18 @@ def delete_ingestion_job(job_id: uuid.UUID = Path(...)) -> Dict[str, Any]:
     仅删除数据库记录，不会取消正在运行的后台任务。
     """
 
-    with get_conn() as conn:
+    with get_conn(autocommit=False, manage_transaction=True) as conn:
         with conn.cursor() as cur:
-            # 1) 确认 job 存在
             cur.execute(
-                """
-                SELECT job_id, status
-                  FROM market.ingestion_jobs
-                 WHERE job_id=%s
-                """,
+                f"SELECT job_id, ({_PROTECTED_RECEIPT_SQL}) FROM market.ingestion_jobs WHERE job_id=%s FOR UPDATE",
                 (job_id,),
             )
             row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Job not found")
+
+            if row[1]:
+                raise HTTPException(status_code=409, detail="Dispatch receipt is protected")
 
             # 2) 找出与该 job 关联的 run_id（通过 params->>'job_id' 反查）
             cur.execute(

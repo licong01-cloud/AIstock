@@ -1019,6 +1019,12 @@ class AdmissionConnection:
             assert "node_id <>" in sql and "logical_binding_digest" in sql
             if db.pending:
                 self.row = dict(db.pending[0], node_id="node")
+        elif "SELECT job_id FROM market.ingestion_jobs" in sql and "continuation_grant" in sql:
+            assert "resumed_from_task_id" in sql and args[0] == args[1]
+            for job in db.jobs:
+                if json.loads(job[-1]).get("resumed_from_task_id") == args[0]:
+                    self.row = {"job_id": job[0]}
+                    break
         elif "pg_advisory_xact_lock" in sql:
             assert not self.autocommit and args == ("official-compute:node",)
             if db.barrier:
@@ -1241,11 +1247,15 @@ def _next_failed_attempt(failed_second, retry_route):
 
     root, db, _, client, *_ = failed_second
     response = retry_route()
-    assert response["ok"] and db.inserts == ["dispatch"]
+    assert response["ok"] and db.inserts == ["job", "dispatch"]
     row, = db.pending
     payload, = db.remote
     remote = row["remote_task_id"]
     assert row["task_id"] == response["task_id"]
+    assert db.jobs[-1][0] == row["task_id"]
+    receipt_summary = json.loads(db.jobs[-1][-1])
+    assert receipt_summary["resumed_from_task_id"] == db.source["task_id"]
+    assert receipt_summary["job_type"] == "factor_retry_admission"
     assert recovery.claim(payload) == (root, None)
     worker = payload["task_id"]
     receipt = batch.OfficialFactorComputeProgressReceipt(worker)
@@ -1267,11 +1277,12 @@ def _assert_rejected_before_insert(failed_second, retry_route):
     from fastapi import HTTPException
 
     root, db, _, client, *_ = failed_second
+    committed = list(db.jobs)
     before = {p: p.read_bytes() for p in root.parent.rglob("*") if p.is_file()}
     with pytest.raises(HTTPException) as error:
         retry_route()
     assert error.value.status_code == 409
-    assert not db.inserts and not db.jobs and not db.pending and not db.remote
+    assert not db.inserts and db.jobs == committed and not db.pending and not db.remote
     client.create_task.assert_not_awaited()
     assert before == {p: p.read_bytes() for p in root.parent.rglob("*") if p.is_file()}
 
@@ -1996,7 +2007,8 @@ def test_unsealed_indexed_retry_checks_native_successes_before_copy_and_lock(mon
     assert asyncio.run(recovery.verify_retry(client, original, prior, payload)) == {}
     assert checks.cache_plan(payload) == plan
     cursor = Mock()
-    cursor.fetchone.side_effect = [None, None, dict(task_id="dispatch")]
+    # No logical conflict, archived successor receipt or node conflict, then locked source.
+    cursor.fetchone.side_effect = [None, None, None, dict(task_id="dispatch")]
     checks.lock_compute_submission(cursor, original["node_id"], payload, original)
     if drift in ("missing", "no_checkpoint"):
         path = root / "_meta.json"
@@ -2029,9 +2041,10 @@ def test_unsealed_indexed_retry_checks_native_successes_before_copy_and_lock(mon
     cursor.fetchone.return_value = None
     with pytest.raises(checks.BindingConflict, match="cache_coverage_mismatch"):
         checks.lock_compute_submission(cursor, original["node_id"], payload, original)
-    assert cursor.execute.call_count == 2
+    assert cursor.execute.call_count == 3
     assert cursor.execute.call_args_list[0].args[1][0].startswith("factor-batch:")
-    assert "logical_binding_digest" in cursor.execute.call_args.args[0]
+    assert "logical_binding_digest" in cursor.execute.call_args_list[1].args[0]
+    assert "resumed_from_task_id" in cursor.execute.call_args.args[0]
     with pytest.raises(checks.BindingConflict, match="cache_coverage_mismatch"):
         checks.stage_generation(plan, "287", requested=["c"], **(
             {"source_requested": prior["factor_names"]} if drift == "no_checkpoint" else {}))

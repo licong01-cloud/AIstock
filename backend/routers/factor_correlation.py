@@ -13,7 +13,7 @@ from psycopg2.extras import RealDictCursor
 from backend.db.pg_pool import get_conn
 from backend.services.quantevolver.factor_compute_preflight import default_publication, factor_route
 from backend.services.mcp_payload_budget import artifact_ref, clamp_limit, clamp_offset, strip_forbidden_fields, summary_envelope
-from backend.services.quantevolver.correlation_scheduler import correlation_scheduler
+from backend.services.quantevolver.correlation_scheduler import CORRELATION_DATASET_PATTERN, correlation_scheduler
 from backend.services.quantevolver.factor_compute_preflight import build_official_cache_preflight
 from backend.services.quantevolver.monthly_factor_plan import current_plan, preview, frozen_job_identity
 
@@ -31,7 +31,7 @@ SUBMIT_FACTOR_CORRELATION_CONFIRM = "SUBMIT_FACTOR_CORRELATION"
 
 class FactorCorrelationPlanRequest(BaseModel):
     factor_names: list[str] | None = None
-    dataset: str = "correlation_full"
+    dataset: str = Field(default="correlation_full", pattern=CORRELATION_DATASET_PATTERN)
     method: str = "spearman_ewma"
     release_id: str | None = None
     binding_digest: str | None = None
@@ -173,6 +173,9 @@ def get_job(job_id: str) -> dict[str, Any]:
                finished_at AS completed_at, summary
         FROM market.ingestion_jobs
         WHERE job_id::text = %s
+          AND COALESCE(summary->>'mode', '') <> 'factor_retry_admission'
+          AND COALESCE(summary->>'job_type', '') <> 'factor_retry_admission'
+          AND starts_with(COALESCE(NULLIF(summary->>'dataset', ''), job_type), 'correlation_')
         """,
         (job_id,),
     )
