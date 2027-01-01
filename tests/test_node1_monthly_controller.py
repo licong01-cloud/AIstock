@@ -1120,6 +1120,74 @@ def test_recovery_attaches_only_one_matching_native_attempt(monkeypatch, match):
         monitor.assert_not_called()
 
 
+@pytest.mark.parametrize("verified", [True, False])
+def test_cold_replay_consumes_persisted_dispatch_success(monkeypatch, verified):
+    from collections import OrderedDict
+    from concurrent.futures import Future
+
+    from backend.services import dispatch_service as dispatch
+    from backend.services.quantevolver import factor_metrics_scheduler as metrics
+
+    operation = dict(target_node_id=route.REMOTE, idempotency_key="one")
+    grant = dict(operation=operation)
+    payload = dict(task_id="worker", host_continuation=dict(grant=grant), factor_names=["f"],
+                   monthly_binding=dict(binding_digest="binding"), zero_base=dict(version="v"))
+    endpoint = "https://verified.invalid"
+    config = dict(continuation_grant=grant, payload=payload, endpoint_sha256=retry.digest(endpoint))
+    task = dict(task_id="dispatch", task_name=retry.continuation_name("worker"), node_id=route.REMOTE,
+                config=config, remote_task_id="99", status="success")
+    existing = retry.receipt_status(dict(task, job_id="worker", job_status="running",
+                                         publication_status="pending"), replayed=True)
+
+    # Dispatch committed success, then the controller died before job publication.
+    monkeypatch.setattr(dispatch.DispatchService, "_task_observations", OrderedDict())
+    monkeypatch.setattr(dispatch, "time", Mock(monotonic=Mock(side_effect=[0.0, 66.0])))
+    scheduler = metrics.FactorMetricsScheduler()
+    monkeypatch.setattr(metrics, "factor_metrics_scheduler", scheduler)
+    service = scheduler._dispatch_service
+    client = AsyncMock()
+    monkeypatch.setattr(dispatch, "ComputeNodeClient", lambda _: client)
+    monkeypatch.setattr(service, "get_node", Mock(return_value=dict(node_id=route.REMOTE, api_base_url=endpoint)))
+    monkeypatch.setattr(service, "get_task", Mock(return_value=task))
+    monkeypatch.setattr(service, "_start_collector", Mock())
+    result = dict(success=True, published_generation="v")
+    monkeypatch.setattr(service, "get_task_results", AsyncMock(return_value=dict(latest_result=result)))
+    scheduler._update_job_status = Mock()
+    def check_publication(expected, latest):
+        scheduler._update_job_status.assert_not_called()
+        if not verified:
+            raise ValueError("publication rejected")
+
+    verify = Mock(side_effect=check_publication)
+    monkeypatch.setattr(compute, "verify_terminal_publication", verify)
+
+    # Run the submitted monitor outside the replay event loop, just as the executor does.
+    future = Future()
+    submit = Mock(return_value=future)
+    monkeypatch.setattr(scheduler._executor, "submit", submit)
+    assert not service._task_observations
+    receipt = asyncio.run(retry.replay_receipt(service, operation, existing))
+    assert receipt["submission_status"] == "CONFIRMED"
+    assert receipt["status"] == "running" and receipt["publication_status"] == "pending"
+    assert asyncio.run(retry.replay_receipt(service, operation, existing)) == receipt
+    scheduler._update_job_status.assert_not_called()
+    submit.assert_called_once()
+    monitor, *args = submit.call_args.args
+    future.set_result(monitor(*args))
+
+    client.create_task.assert_not_called()
+    service._start_collector.assert_not_called()
+    service.get_task_results.assert_awaited_once_with("dispatch")
+    verify.assert_called_once_with(compute.metric_publication_expectation(payload), result)
+    scheduler._update_job_status.assert_called_once()
+    worker, status, summary = scheduler._update_job_status.call_args.args
+    assert worker == "worker"
+    assert status == ("success" if verified else "failed")
+    assert summary["publication_status"] == ("published" if verified else "failed")
+    if not verified:
+        assert summary["error"] == "publication rejected"
+
+
 @pytest.mark.parametrize("job,publication,expected", [
     ("failed", "pending", "failed"), ("running", "pending", "running"),
     ("success", "published", "success"), ("success", None, "unknown")])

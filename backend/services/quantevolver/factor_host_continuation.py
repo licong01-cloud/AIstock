@@ -444,6 +444,9 @@ async def reconcile_unknown(service, task_id):
     client = ComputeNodeClient(node["api_base_url"])
     if task.get("remote_task_id"):
         # The identity CAS committed before the process could attach local consumers.
+        if task["status"] == "success":
+            # Active polling cannot restore a terminal observation after restart.
+            service.publish_task_observation(task)
         scheduler.monitor_continuation(task, payload)
         if task["status"] != "success":
             service._start_collector(task_id, client, str(task["remote_task_id"]))
