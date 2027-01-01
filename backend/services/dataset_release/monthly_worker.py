@@ -20,6 +20,7 @@ from .monthly_unified import (
     REQUIRED_CONSUMERS,
     REQUIRED_NODES,
     SOURCE_GATES,
+    ReleaseState,
     STAGES,
     MonthlyPipeline,
     MonthlyReleaseBusy,
@@ -520,6 +521,10 @@ def _validate_semantics(
         manifest = require_json(scope.get("dataset_manifest_ref"), field="dataset_manifest_ref")
         if manifest.get("dataset_manifest_sha256") != scope.get("dataset_manifest_sha256"):
             raise MonthlyProducerError("dataset manifest content identity differs")
+        if plan.get("candidate_only"):
+            from .monthly_incremental import policy_fields
+            if any(manifest.get(key) != value for key, value in policy_fields(plan).items()):
+                raise MonthlyProducerError("sealed BUILD candidate publication policy differs")
     elif stage == "DERIVE":
         if scope.get("hmm_fit_count") != 0 or scope.get("training_started") is not False:
             raise MonthlyProducerError("derive producer attempted training")
@@ -624,6 +629,13 @@ def _validate_semantics(
             "lineage_ref",
             "canonical_sha256",
         }
+        if plan.get("candidate_only"):
+            from .monthly_incremental import policy_fields
+            required_closure.add("local_validation_policy")
+            policy = policy_fields(plan)
+            if (closure.get("local_validation_policy") != policy or "profile_candidate_ref" in scope
+                    or any(scope.get(key) != value for key, value in policy.items())):
+                raise MonthlyProducerError("local release closure publication restrictions differ")
         if set(closure) != required_closure:
             raise MonthlyProducerError("release closure fields differ")
         if not _is_content_ref(closure.get("dataset_manifest_ref")):
@@ -703,6 +715,9 @@ def _validate_semantics(
         validate_candidate_ref(
             closure["lineage_ref"], field="lineage", require_provenance=True
         )
+        if plan.get("candidate_only"):
+            # All file pins and local evidence have been read back above.
+            return
         profile_ref = require_json(
             scope.get("profile_candidate_ref"),
             field="profile_candidate_ref",
@@ -1039,6 +1054,8 @@ class MonthlyReleaseWorker:
                 # Another live attempt owns this operation.  Do not change its
                 # state, consume its request or turn contention into an exit.
                 continue
+            if state.get("status") == ReleaseState.LOCAL_VALIDATED.value:
+                return state
             request = self.service.store.read_request(operation_id)
             if (state.get("status") == "READY_TO_ACTIVATE" and request.get("activation_mode") == "activate_when_ready"
                     and self.service.store.read_plan(operation_id).get("monthly_ready_correction") is None):

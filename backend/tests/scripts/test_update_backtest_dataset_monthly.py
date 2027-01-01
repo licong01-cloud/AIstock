@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -88,7 +88,7 @@ def _output(capsys) -> dict:
 
 def test_monthly_is_one_durable_submission_and_never_creates_run_or_data(tmp_path, capsys) -> None:
     service, store = _service(tmp_path)
-    observed = datetime(2026, 8, 11, tzinfo=UTC)
+    observed = datetime(2026, 8, 11, tzinfo=timezone.utc)
 
     assert (
         cli.main(
@@ -125,7 +125,7 @@ def test_monthly_is_one_durable_submission_and_never_creates_run_or_data(tmp_pat
 
 def test_monthly_explicit_idempotency_key_replays_exact_submission(tmp_path, capsys) -> None:
     service, store = _service(tmp_path)
-    observed = datetime(2026, 8, 11, tzinfo=UTC)
+    observed = datetime(2026, 8, 11, tzinfo=timezone.utc)
     arguments = [
         "monthly",
         "--candidate-only",
@@ -149,7 +149,7 @@ def test_monthly_routes_v2_to_direct_builder_without_creating_legacy_submission(
     tmp_path, capsys, monkeypatch
 ) -> None:
     service, store = _dual_profile_service(tmp_path)
-    observed = datetime(2026, 8, 11, tzinfo=UTC)
+    observed = datetime(2026, 8, 11, tzinfo=timezone.utc)
     calls = []
     monkeypatch.setattr(
         cli,
@@ -214,7 +214,7 @@ def test_v2_monthly_does_not_open_legacy_control_or_profile_gate(capsys, monkeyp
     assert (
         cli.main(
             ["--profile", "qe_hmm_full_v2", "monthly", "--candidate-only"],
-            observed_at=datetime(2026, 9, 3, tzinfo=UTC),
+            observed_at=datetime(2026, 9, 3, tzinfo=timezone.utc),
         )
         == 0
     )
@@ -279,7 +279,7 @@ def test_v2_augment_sw_l1_routes_without_opening_legacy_control(tmp_path, capsys
 
 
 def test_direct_monthly_derives_new_candidate_instead_of_mutating_pre_sw_l1_terminal(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, capsys
 ) -> None:
     parent = tmp_path / "candidates"
     parent.mkdir()
@@ -320,9 +320,10 @@ def test_direct_monthly_derives_new_candidate_instead_of_mutating_pre_sw_l1_term
         ["--profile", "qe_hmm_full_v2", "monthly", "--candidate-only"]
     )
 
-    result = cli._direct_monthly(args, observed_at=datetime(2026, 9, 5, tzinfo=UTC))
+    result = cli._direct_monthly(args, observed_at=datetime(2026, 9, 5, tzinfo=timezone.utc))
 
     assert result["candidate_root"] == str(target)
+    assert "full historical export 2018-08-01 through 2026-08-31" in capsys.readouterr().err
     assert result["baseline_reuse"]["baseline_root"] == str(baseline)
     assert json.loads((baseline / "direct_monthly_state.json").read_text(encoding="utf-8"))[
         "components"
@@ -362,7 +363,7 @@ def test_direct_status_reads_latest_candidate_local_state_without_control_submis
 
 def test_initial_migration_cli_submits_fixed_plan_once_without_execution(tmp_path, capsys) -> None:
     service, store = _dual_profile_service(tmp_path)
-    observed = datetime(2027, 3, 15, tzinfo=UTC)
+    observed = datetime(2027, 3, 15, tzinfo=timezone.utc)
     arguments = [
         "--profile",
         "qe_hmm_full_v2",
@@ -446,7 +447,7 @@ def test_initial_migration_event_window_cannot_change_under_same_plan_id(tmp_pat
 
 def test_status_latest_is_bounded_and_does_not_execute(tmp_path, capsys) -> None:
     service, _ = _service(tmp_path)
-    observed = datetime(2026, 8, 11, tzinfo=UTC)
+    observed = datetime(2026, 8, 11, tzinfo=timezone.utc)
     cli.main(
         ["monthly", "--candidate-only"],
         service=service,
@@ -496,7 +497,7 @@ def test_events_cli_is_bounded_and_never_executes(tmp_path, capsys) -> None:
     cli.main(
         ["monthly", "--candidate-only"],
         service=service,
-        observed_at=datetime(2026, 8, 11, tzinfo=UTC),
+        observed_at=datetime(2026, 8, 11, tzinfo=timezone.utc),
     )
     submitted = _output(capsys)
 
@@ -525,7 +526,7 @@ def test_submission_receipt_cli_reads_terminal_cas_without_execution(tmp_path, c
     cli.main(
         ["monthly", "--candidate-only"],
         service=service,
-        observed_at=datetime(2026, 8, 11, tzinfo=UTC),
+        observed_at=datetime(2026, 8, 11, tzinfo=timezone.utc),
     )
     submitted = _output(capsys)
     reference = CASStore(store.root).put_json(
@@ -597,7 +598,7 @@ def test_cancel_is_a_durable_command_not_process_control(tmp_path, capsys) -> No
     cli.main(
         ["monthly", "--candidate-only"],
         service=service,
-        observed_at=datetime(2026, 8, 11, tzinfo=UTC),
+        observed_at=datetime(2026, 8, 11, tzinfo=timezone.utc),
     )
     submitted = _output(capsys)
 

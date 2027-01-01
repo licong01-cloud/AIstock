@@ -349,9 +349,24 @@ def test_native_finalizer_uses_actual_writer_digest_and_hashes_hardlinks_once(tm
         calls.append(path)
         return original(path)
     monkeypatch.setattr(module, "_sha256", digest)
-    result = UnifiedMonthlyCandidateFinalizer(_Shared()).execute(context=_context(tmp_path), staging_root=staging,
+    from backend.services.dataset_release.direct_margin import require_publishable
+    from backend.services.dataset_release.monthly_incremental import repair_payload
+    from backend.services.dataset_release.monthly_repair_inputs import deferred_margin_authority
+    from datetime import date
+
+    context = _context(tmp_path)
+    context.plan.update(candidate_only=True, incremental_only=True, deferred_margin_cutoff="2026-09-29",
+                        predecessor={"dataset_manifest_sha256": "a"*64})
+    context.plan["monthly_repair_inputs"] = repair_payload(context.plan)
+    result = UnifiedMonthlyCandidateFinalizer(_Shared()).execute(context=context, staging_root=staging,
         compiled=_compiled(tmp_path, source_ref), validation_result=validation, stage_refs=stage_refs)
     manifest = json.loads(result.manifest_path.read_bytes())
+    assert manifest["deferred_margin_cutoff"] == "2026-09-29"
+    assert manifest["deployable"] is manifest["activatable"] is False
+    assert manifest["deferred_margin_authority_sha256"] == deferred_margin_authority(
+        context.plan["monthly_repair_inputs"], target_cutoff=date(2026, 9, 30))
+    with pytest.raises(ValueError, match="USER_DEFERRED_COLLECTION"):
+        require_publishable(staging, ValueError)
     assert manifest["components"]["factor_bundle__factor.h5"]["sha256"] == writer_sha
     assert manifest["components"]["factor_bundle__factor-alias.h5"]["sha256"] == writer_sha
     assert not (staging / "reports/monthly_incremental_baseline_authority.json").exists()

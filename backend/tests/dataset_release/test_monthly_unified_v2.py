@@ -167,8 +167,13 @@ class Pipeline:
             self.fail_once_at = None
             raise RuntimeError("planned interruption")
         if stage == "BUILD":
+            from backend.services.dataset_release.monthly_incremental import policy_fields
+            body = {}
+            if plan.get("candidate_only"):
+                body = {**policy_fields(plan), "release_id": plan["release_id"], "cutoff_trade_date": plan["target_cutoff"]}
+                self.manifest = hashlib.sha256(canonical_json_bytes(body)).hexdigest()
             _canonical(Path(str(plan["candidate_root"])) / "qe_dataset_manifest.json",
-                       {"dataset_manifest_sha256": self.manifest})
+                       {**body, "dataset_manifest_sha256": self.manifest})
             _canonical(
                 Path(str(plan["profile_candidate"])),
                 {
@@ -282,6 +287,9 @@ class Pipeline:
             )
             if self.corrupt_profile_at_close:
                 Path(str(plan["profile_candidate"])).write_text("{}\n", encoding="utf-8")
+        if stage == "LOCAL_VALIDATE" and plan.get("candidate_only"):
+            from backend.services.dataset_release.monthly_incremental import policy_fields
+            scope.update(policy_fields(plan))
         return build_stage_receipt(
             operation_id=operation_id,
             attempt_id=f"{operation_id}:{attempt}",
@@ -2261,3 +2269,130 @@ def test_daily_basic_valuation_audit_flags_only_a_whole_column_outage():
     assert issues == [{"gate": "daily_basic_required_fields", "dataset": "daily_basic", "symbol": "MARKET",
                        "trade_date": gap_day.isoformat(), "reason": "valuation_partition_field_unavailable",
                        "details": {"missing_fields": ["pe", "ps"]}}]
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_local_candidate_atomic_submission_and_worker_terminal(tmp_path, monkeypatch, deferred):
+    from backend.services.dataset_release.monthly_repair_inputs import deferred_margin_authority
+    from backend.services.trading_calendar_status import TradingCalendarStatusService
+
+    cutoff = date(2026, 12, 31)
+    prior = date(2026, 12, 30)
+    pipeline = Pipeline()
+    service = _service(tmp_path, pipeline)
+    service.allowed_cutoff_resolver = lambda: cutoff
+    _active(service.active_profile, cutoff="2026-11-30")
+    profile = json.loads(service.active_profile.read_bytes())
+    manifest = tmp_path / "baseline/qe_dataset_manifest.json"
+    identity = "f003224d7c3c69d9f054f04788968740c498ee001d92313ddb1b177b83e7e295"
+    _canonical(manifest, {"dataset_manifest_sha256": identity})
+    profile["components"].update(dataset_manifest_sha256=identity, dataset_manifest_file_sha256=_sha(manifest))
+    _canonical(service.active_profile, profile)
+    active = service.active_profile.read_bytes()
+    monkeypatch.setattr(TradingCalendarStatusService, "latest_trading_day_on_or_before", lambda self, day: prior)
+    request = replace(_request(), target_cutoff=cutoff, candidate_only=True, incremental_only=True,
+                      deferred_margin_cutoff=prior if deferred else None)
+    with pytest.raises(ValueError):
+        replace(request, candidate_only=False, deferred_margin_cutoff=prior)
+    with pytest.raises(ValueError):
+        replace(request, incremental_only=False, deferred_margin_cutoff=prior)
+    with pytest.raises(ValueError):
+        replace(request, activation_mode="activate_when_ready", activation_authorization_ref="dsauth_" + "0"*32)
+    with pytest.raises(MonthlyReleaseRequestInvalid, match="official"):
+        service.submit(replace(request, deferred_margin_cutoff=date(2026, 12, 29)))
+    manifest_bytes = manifest.read_bytes()
+    operation = service.submit(request)["operation_id"]
+    assert service.submit(request)["operation_id"] == operation
+    assert service.store.read_request(operation)["semantic_digest"] == request.semantic_digest
+    with pytest.raises(MonthlyReleaseConflict, match="idempotency"):
+        service.submit(replace(request, deferred_margin_cutoff=None if deferred else prior))
+    plan = service.store.read_plan(operation)
+    inputs = plan.get("monthly_repair_inputs")
+    if deferred:
+        assert inputs["deferred_source_dates"] == [{"dataset": "margin_detail", "trade_date": "2026-12-31",
+                                                    "reason_code": "USER_DEFERRED_COLLECTION"}]
+        binding = service.store.operation_root(operation) / plan["monthly_repair_inputs_ref"]["id"]
+        assert json.loads(binding.read_bytes())["inputs"] == inputs
+        assert _sha(binding) == plan["monthly_repair_inputs_ref"]["sha256"]
+    else:
+        assert inputs is None
+    with pytest.raises(MonthlyReleaseConflict):
+        service.bind_repair_inputs(operation, inputs={}, principal="operator")
+    worker = MonthlyReleaseWorker(service)
+    state = worker.run_once()
+    assert state["status"] == "LOCAL_VALIDATED", state.get("last_error")
+    assert service.store.read_checkpoint(operation, "CONSUMER_VALIDATE") is None
+    assert state["delta_start"] == "2026-12-01" and state["delta_end"] == "2026-12-31"
+    assert state["business_validation_scope"] == "month_delta" and state["full_history_price_export"] is False
+    assert state["deployment_count"] == state["activation_count"] == 0
+    assert worker.run_once() is None
+    assert service.run(operation) == state
+    assert pipeline.calls == ["SOURCE", "BUILD", "DERIVE", "LOCAL_VALIDATE"]
+    assert service.store.read_checkpoint(operation, "DEPLOY") is None
+    receipt = service.store.read_checkpoint(operation, "LOCAL_VALIDATE")
+    assert receipt["canonical_sha256"] == state["local_receipt_sha256"]
+    assert receipt["scope"]["deployable"] is receipt["scope"]["activatable"] is False
+    with pytest.raises(MonthlyReleaseConflict):
+        monthly_subject.require_publishable(Path(plan["candidate_root"]), MonthlyReleaseConflict)
+    if deferred:
+        assert receipt["scope"]["deferred_margin_authority_sha256"] == deferred_margin_authority(
+            inputs, target_cutoff=cutoff)
+        assert receipt["scope"]["deferred_margin_cutoff"] == "2026-12-30"
+    with pytest.raises(MonthlyReleaseConflict):
+        service.resume(operation)
+    with pytest.raises(monthly_subject.MonthlyReleaseNotReady):
+        service.activate(operation, authorization_store=None, authorization_ref="", principal="test",
+                         verify_after=lambda _: pytest.fail("activation"))
+    assert service.active_profile.read_bytes() == active
+    assert manifest.read_bytes() == manifest_bytes
+    assert service.store.read_state(operation)["status"] == "LOCAL_VALIDATED"
+
+def test_local_interruption_revalidates_manifest_before_terminal_closure(tmp_path):
+    class TamperPipeline(Pipeline):
+        def run_stage(self, **kwargs):
+            receipt = super().run_stage(**kwargs)
+            if kwargs["stage"] == "LOCAL_VALIDATE":
+                path = Path(kwargs["plan"]["candidate_root"]) / "qe_dataset_manifest.json"
+                value = json.loads(path.read_bytes())
+                _canonical(path, {**value, "deployable": True})
+            return receipt
+
+    pipeline = TamperPipeline()
+    service = _service(tmp_path, pipeline)
+    operation = service.submit(replace(_request(), candidate_only=True))["operation_id"]
+    state = service.run(operation)
+    assert state["status"] == "FAILED" and "publication" in state["last_error"]["message"]
+    assert "DEPLOY" not in pipeline.calls
+
+def test_terminal_candidate_keeps_private_identity_for_subsequent_strict_full_margin(tmp_path, monkeypatch):
+    from backend.services.dataset_release.monthly_runtime import MonthlyRuntimeSettings
+    from backend.services.trading_calendar_status import TradingCalendarStatusService
+
+    settings = MonthlyRuntimeSettings(
+        state_root=tmp_path / "state", active_profile=tmp_path / "active.json",
+        controller_release_root=tmp_path / "candidates", profile_candidate_root=tmp_path / "profiles",
+        artifact_root=tmp_path / "artifacts", wsl_release_root="/test", node1_release_root="/other",
+        authorization_root=tmp_path / "authorization")
+    _active(settings.active_profile)
+    service = settings.service(pipeline=Pipeline(), cutoff_resolver=lambda: date(2026, 9, 30))
+    monkeypatch.setattr(TradingCalendarStatusService, "latest_trading_day_on_or_before",
+                        lambda self, day: date(2026, 9, 29))
+    request = replace(_request(), candidate_only=True, incremental_only=True,
+                      deferred_margin_cutoff=date(2026, 9, 29))
+    first = service.submit(request)["operation_id"]
+    assert service.run(first)["status"] == "LOCAL_VALIDATED"
+    path = Path(service.store.read_plan(first)["candidate_root"]) / "qe_dataset_manifest.json"
+    original = path.read_bytes()
+    second = service.submit(replace(request, deferred_margin_cutoff=None, idempotency_key="strict"))["operation_id"]
+    assert service.run(second)["status"] == "LOCAL_VALIDATED"
+    assert service.store.read_plan(first)["candidate_root"] != service.store.read_plan(second)["candidate_root"]
+    assert service.store.read_plan(first)["profile_candidate"] != service.store.read_plan(second)["profile_candidate"]
+    assert "deferred_source_dates" not in service.store.read_state(second)
+    assert path.read_bytes() == original
+
+def test_audited_incremental_predecessor_cannot_be_silently_replaced(tmp_path):
+    service = _service(tmp_path, Pipeline())
+    _active(service.active_profile, cutoff="2026-11-30")
+    service.allowed_cutoff_resolver = lambda: date(2026, 12, 31)
+    with pytest.raises(MonthlyReleaseConflict, match="audited"):
+        service.submit(replace(_request(), target_cutoff=date(2026, 12, 31), incremental_only=True))
+    assert not service.store.operations.exists()

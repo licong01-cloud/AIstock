@@ -307,3 +307,19 @@ def test_token_file_rejects_control_characters_and_excessive_values(
     token.write_text("x" * 4097, encoding="utf-8")
     with pytest.raises(RuntimeError):
         cli._token()
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_incremental_candidate_uses_one_atomic_run(monkeypatch, deferred):
+    from backend.routers.monthly_dataset_releases import _request
+    from backend.services.dataset_release.api_models import UnifiedMonthlyReleaseRequest
+
+    calls = _capture(monkeypatch)
+    args = ["run", "--cutoff", "2026-12-31", "--idempotency-key", "dec-local",
+            "--candidate-only", "--incremental-only"]
+    if deferred:
+        args.extend(["--deferred-margin-cutoff", "2026-12-30"])
+    assert cli.main(args) == 0
+    assert len(calls) == 1
+    request = _request(UnifiedMonthlyReleaseRequest(**calls[0]["body"]), "dec-local")
+    assert request.candidate_only and request.incremental_only and request.activation_mode == "prepare_only"
+    assert request.payload().get("deferred_margin_cutoff") == ("2026-12-30" if deferred else None)

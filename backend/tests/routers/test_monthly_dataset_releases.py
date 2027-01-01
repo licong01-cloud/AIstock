@@ -465,3 +465,24 @@ def test_receipt_index_rejects_file_changed_during_streaming(tmp_path, monkeypat
     monkeypatch.setattr(os, "fstat", changed)
     with pytest.raises(api.MonthlyReleaseError, match="changed"):
         api._receipt_index(tmp_path)
+
+def test_local_incremental_scope_is_bound_by_the_route_and_cannot_auto_activate(tmp_path, monkeypatch):
+    from backend.services.trading_calendar_status import TradingCalendarStatusService
+
+    client, settings, _ = _client(tmp_path)
+    monkeypatch.setattr(TradingCalendarStatusService, "latest_trading_day_on_or_before",
+                        lambda self, day: date(2026, 9, 29))
+    headers = {"Idempotency-Key": "local-tail-202609"}
+    url = "/api/v1/qlib/monthly-releases"
+    body = dict(_body(), candidate_only=True, incremental_only=True, deferred_margin_cutoff="2026-09-29")
+    for changes in ({"candidate_only": False}, {"incremental_only": False}, {"candidate_only": "true"},
+                    {"activation_mode": "activate_when_ready", "activation_authorization_ref": "dsauth_" + "a"*32},
+                    {"deferred_margin_cutoff": "2026-09-28"}):
+        assert client.post(url, json={**body, **changes}, headers=headers).status_code == 422
+    submitted = client.post(url, json=body, headers=headers)
+    assert submitted.status_code == 202
+    operation = submitted.json()["data"]["operation_id"]
+    plan = settings.service().store.read_plan(operation)
+    assert plan["monthly_repair_inputs"]["deferred_source_dates"] == [
+        {"dataset": "margin_detail", "trade_date": "2026-09-30", "reason_code": "USER_DEFERRED_COLLECTION"}]
+    assert client.post(url, json={**body, "deferred_margin_cutoff": None}, headers=headers).status_code == 409

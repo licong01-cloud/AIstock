@@ -30,11 +30,14 @@ from backend.services.canonical_equity_pit import (
 from .canonical import canonical_json_bytes, ensure_sha256
 from .direct_margin import require_publishable
 from .errors import CanonicalizationError
+from .monthly_incremental import (
+    REQUEST_SCHEMA, MonthlyReleaseRequest, bind_initial_policy, check_policy,
+    close_local, ensure_prefix, policy_fields, validate_previous_session,
+)
 from .monthly_error_diagnostics import monthly_error_diagnostics, monthly_error_message
 
 UTC = timezone.utc
 
-REQUEST_SCHEMA = "aistock_monthly_release_request_v1"
 PLAN_SCHEMA = "aistock_monthly_release_plan_v2"
 STATE_SCHEMA = "aistock_monthly_release_state_v1"
 CHECKPOINT_SCHEMA = "aistock_monthly_checkpoint_v2"
@@ -147,6 +150,7 @@ class ReleaseState(str, Enum):
     DATA_SEALED = "DATA_SEALED"
     DERIVING = "DERIVING"
     VALIDATING = "VALIDATING"
+    LOCAL_VALIDATED = "LOCAL_VALIDATED"
     DEPLOYING = "DEPLOYING"
     READY_TO_ACTIVATE = "READY_TO_ACTIVATE"
     ACTIVATING = "ACTIVATING"
@@ -160,6 +164,7 @@ class ReleaseState(str, Enum):
 
 
 TERMINAL_STATES = {
+    ReleaseState.LOCAL_VALIDATED,
     ReleaseState.READY_TO_ACTIVATE,
     ReleaseState.ACTIVATED_VERIFIED,
     ReleaseState.ACTIVATED_VERIFY_FAILED,
@@ -175,47 +180,6 @@ class ComponentAction(str, Enum):
     INCREMENTAL = "INCREMENTAL"
     SELECTIVE_REBUILD = "SELECTIVE_REBUILD"
     COMPONENT_REBUILD = "COMPONENT_REBUILD"
-
-
-@dataclass(frozen=True, slots=True)
-class MonthlyReleaseRequest:
-    target_cutoff: date
-    product_profile: str
-    idempotency_key: str
-    activation_mode: str = "prepare_only"
-    activation_authorization_ref: str | None = None
-    repair_authorization_refs: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,63}", self.product_profile):
-            raise ValueError("product_profile is invalid")
-        if not self.idempotency_key.strip() or len(self.idempotency_key) > 256:
-            raise ValueError("idempotency_key must contain 1..256 characters")
-        if self.activation_mode not in {"prepare_only", "activate_when_ready"}:
-            raise ValueError("activation_mode is invalid")
-        if self.activation_mode == "prepare_only" and self.activation_authorization_ref is not None:
-            raise ValueError("prepare_only cannot carry activation authorization")
-        if self.activation_mode == "activate_when_ready" and not self.activation_authorization_ref:
-            raise ValueError("activate_when_ready requires authorization")
-        if len(set(self.repair_authorization_refs)) != len(self.repair_authorization_refs):
-            raise ValueError("repair authorization refs must be unique")
-
-    def payload(self) -> dict[str, Any]:
-        return {
-            "schema_version": REQUEST_SCHEMA,
-            "target_cutoff": self.target_cutoff.isoformat(),
-            "product_profile": self.product_profile,
-            "idempotency_key": self.idempotency_key,
-            "activation_mode": self.activation_mode,
-            "activation_authorization_ref": self.activation_authorization_ref,
-            "repair_authorization_refs": list(self.repair_authorization_refs),
-        }
-
-    @property
-    def semantic_digest(self) -> str:
-        payload = self.payload()
-        payload.pop("idempotency_key")
-        return _digest(payload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -604,7 +568,8 @@ class MonthlyOperationStore:
                 if existing.get("product_profile") != request.product_profile:
                     continue
                 existing_state = self.read_state(str(existing["operation_id"]))
-                if existing.get("target_cutoff") == request.target_cutoff.isoformat():
+                if (existing.get("target_cutoff") == request.target_cutoff.isoformat()
+                        and existing_state["status"] != ReleaseState.LOCAL_VALIDATED.value):
                     raise MonthlyReleaseConflict("target cutoff is already bound to another operation")
                 if ReleaseState(str(existing_state["status"])) not in TERMINAL_STATES:
                     raise MonthlyReleaseConflict("another monthly operation is active for this product")
@@ -680,6 +645,7 @@ class MonthlyOperationStore:
                 "actions": {component: "PENDING_SOURCE" for component in COMPONENTS},
                 "producer_contract_refs": [],
             }
+            bind_initial_policy(plan, request, root, requested_by, operation_id, _write_exclusive)
             state = {
                 "schema_version": STATE_SCHEMA,
                 "operation_id": operation_id,
@@ -1068,7 +1034,13 @@ class MonthlyReleaseService:
         except Exception as exc:
             raise MonthlyReleaseNotReady(f"shared canonical PIT policy is not ready: {exc}") from exc
 
-    def _validate_target_cutoff(self, requested: date) -> None:
+    def _validate_target_cutoff(self, request: MonthlyReleaseRequest) -> None:
+        requested = request.target_cutoff
+        if request.deferred_margin_cutoff is not None:
+            try:
+                validate_previous_session(request)
+            except ValueError as exc:
+                raise MonthlyReleaseRequestInvalid(str(exc)) from exc
         if self.allowed_cutoff_resolver is None:
             return
         allowed = self.allowed_cutoff_resolver()
@@ -1087,8 +1059,9 @@ class MonthlyReleaseService:
         existing = self.store.find_idempotent(request=request)
         if existing is not None:
             return existing
-        self._validate_target_cutoff(request.target_cutoff)
+        self._validate_target_cutoff(request)
         predecessor = ActiveProfileSnapshot.read(self.active_profile)
+        ensure_prefix(request, predecessor)
         if request.target_cutoff <= predecessor.cutoff:
             raise MonthlyReleaseConflict("target cutoff must be later than the active cutoff")
         return self.store.create(
@@ -1103,8 +1076,9 @@ class MonthlyReleaseService:
         )
 
     def preview(self, request: MonthlyReleaseRequest) -> dict[str, Any]:
-        self._validate_target_cutoff(request.target_cutoff)
+        self._validate_target_cutoff(request)
         predecessor = ActiveProfileSnapshot.read(self.active_profile)
+        ensure_prefix(request, predecessor)
         if request.target_cutoff <= predecessor.cutoff:
             raise MonthlyReleaseConflict("target cutoff must be later than the active cutoff")
         candidate_root = self.candidate_root_factory(request)
@@ -1113,6 +1087,7 @@ class MonthlyReleaseService:
             raise MonthlyReleaseError("candidate/profile targets must be absolute")
         return {
             "schema_version": PLAN_SCHEMA,
+            **request.restrictions(),
             "plan_state": "PREVIEW_AWAITING_SOURCE_SNAPSHOT",
             "target_cutoff": request.target_cutoff.isoformat(),
             "cutoff": request.target_cutoff.isoformat(),
@@ -1754,6 +1729,8 @@ class MonthlyReleaseService:
         root = self.store.operation_root(operation_id)
         with _exclusive_lock(root / ".writer.lock", blocking=False):
             plan = self.store.read_plan(operation_id)
+            if plan.get("candidate_only") or plan.get("incremental_only"):
+                raise MonthlyReleaseConflict("restricted request fixes repair inputs at submission")
             existing = plan.get("monthly_repair_inputs")
             if existing is not None:
                 if canonical_json_bytes(existing) != canonical_json_bytes(inputs):
@@ -1780,21 +1757,10 @@ class MonthlyReleaseService:
                     target_cutoff=date.fromisoformat(plan["target_cutoff"]))
             except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
                 raise MonthlyReleaseRequestInvalid("monthly repair input validation failed", context={"cause": str(exc)}) from exc
-            digest = _digest(normalized)
-            relative = f"inputs/repair-{digest}.json"
-            path = root / relative
-            receipt = {"schema_version": "aistock_monthly_repair_input_binding_v1", "operation_id": operation_id,
-                "input_sha256": digest, "inputs": normalized, "bound_by": principal,
-                "bound_at": datetime.now(UTC).isoformat(), "database_write": False,
-                "active_profile_write": False, "runtime_action": False, "publication_allowed": False}
-            if path.exists():
-                receipt = _read_json(path, label="existing repair input binding")
-                if receipt.get("inputs") != normalized or receipt.get("operation_id") != operation_id:
-                    raise MonthlyReleaseConflict("existing repair input binding differs")
-            else:
-                _write_exclusive(path, receipt)
+            from .monthly_incremental import write_repair_binding
+            receipt, reference = write_repair_binding(root, operation_id, principal, normalized, _write_exclusive)
             self.store.replace_plan(operation_id, {**plan, "monthly_repair_inputs": normalized,
-                "monthly_repair_inputs_ref": {"id": relative, "sha256": _file_sha256(path), "size": path.stat().st_size}})
+                "monthly_repair_inputs_ref": reference})
             return receipt
 
     def bind_prev_close_repairs(self, operation_id: str, *, inputs: Mapping[str, Any], principal: str, cas=None) -> dict[str, Any]:
@@ -2421,6 +2387,7 @@ class MonthlyReleaseService:
                     )
                 return state
             if ReleaseState(state["status"]) in {
+                ReleaseState.LOCAL_VALIDATED,
                 ReleaseState.READY_TO_ACTIVATE,
                 ReleaseState.ACTIVATED,
                 ReleaseState.ACTIVATED_VERIFIED,
@@ -2430,8 +2397,10 @@ class MonthlyReleaseService:
             self.store.update_state(operation_id, attempt=attempt, last_error=None, stage_progress=None)
             prior: dict[str, Mapping[str, Any]] = {}
             request_digest = str(request["semantic_digest"])
-            for stage in STAGES:
+            stages = STAGES[:STAGES.index("LOCAL_VALIDATE") + 1] if request.get("candidate_only") else STAGES
+            for stage in stages:
                 plan = self.store.read_plan(operation_id)
+                check_policy(request, plan, root)
                 if stage == "DEPLOY":
                     require_publishable(Path(plan["candidate_root"]), MonthlyReleaseConflict)
                 plan_digest = _digest(plan)
@@ -2550,6 +2519,9 @@ class MonthlyReleaseService:
                             source_receipt=receipt,
                         )
                         plan_digest = _digest(plan)
+                    if stage == "LOCAL_VALIDATE" and request.get("candidate_only"):
+                        if not all(receipt["scope"].get(k) == v for k, v in policy_fields(plan).items()):
+                            raise MonthlyReleaseConflict("local validation publication policy differs")
                     self.store.write_checkpoint(
                         operation_id,
                         stage=stage,
@@ -2587,6 +2559,11 @@ class MonthlyReleaseService:
                                     "exception_chain": monthly_error_diagnostics(exc)},
                     )
             try:
+                if request.get("candidate_only"):
+                    return self.store.update_state(
+                        operation_id, status=ReleaseState.LOCAL_VALIDATED.value, current_stage=None,
+                        stage_progress=None, **close_local(plan, prior),
+                    )
                 ready = self._close_ready(
                     operation_id, request=request, plan=plan, receipts=prior
                 )
@@ -2768,6 +2745,8 @@ class MonthlyReleaseService:
         root = self.store.operation_root(operation_id)
         with _exclusive_lock(self.store.locks / "active-profile.lock"):
             from .monthly_minute_adoption import guard_minute_activation
+            if self.store.read_request(operation_id).get("candidate_only"):
+                raise MonthlyReleaseNotReady("local candidate cannot be activated")
             guard_minute_activation(self, operation_id)
             state = self.store.read_state(operation_id)
             if state.get("status") not in {
@@ -3213,6 +3192,7 @@ __all__: Sequence[str] = (
     "RELEASE_CLOSURE_SCHEMA",
     "REQUIRED_CONSUMERS",
     "REQUIRED_NODES",
+    "REQUEST_SCHEMA",
     "ReleaseState",
     "SOURCE_GATES",
     "STAGE_RECEIPT_SCHEMA",

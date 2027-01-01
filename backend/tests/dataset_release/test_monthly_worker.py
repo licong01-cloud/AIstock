@@ -658,3 +658,13 @@ def test_subprocess_producer_digest_changes_when_registered_script_bytes_change(
     script.write_text("print('two')\n", encoding="utf-8")
     after = pipeline().stage_identity("SOURCE")
     assert before != after
+
+def test_worker_requires_sealed_local_publication_flags_before_derivation(tmp_path):
+    pipeline = _pipeline(tmp_path)
+    with pytest.raises(MonthlyProducerError, match="publication policy"):
+        pipeline.run_stage(
+            stage="BUILD", operation_id="dmr_" + "1"*32, attempt=1,
+            request={"candidate_only": True},
+            plan={"candidate_only": True, "predecessor": {"dataset_manifest_sha256": SHA}},
+            prior_receipts={"SOURCE": {"scope": {"component_actions": {key: "REUSE" for key in COMPONENTS}}}},
+        )

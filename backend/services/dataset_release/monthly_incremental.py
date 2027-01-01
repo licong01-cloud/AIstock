@@ -1,0 +1,433 @@
+"""Immutable execution restrictions for native monthly candidates."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+from .canonical import canonical_json_bytes
+from .monthly_repair_inputs import SCHEMA, deferred_margin_authority
+
+REQUEST_SCHEMA = "aistock_monthly_release_request_v1"
+
+
+def _digest(value):
+    return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class MonthlyReleaseRequest:
+    target_cutoff: date
+    product_profile: str
+    idempotency_key: str
+    activation_mode: str = "prepare_only"
+    activation_authorization_ref: str | None = None
+    repair_authorization_refs: tuple[str, ...] = ()
+
+    candidate_only: bool = False
+    incremental_only: bool = False
+    deferred_margin_cutoff: date | None = None
+
+    def restrictions(self):
+        # Preserve the original digest for replay of existing operations.
+        return {
+            **({"candidate_only": True} if self.candidate_only else {}),
+            **({"incremental_only": True} if self.incremental_only else {}),
+            **(
+                {"deferred_margin_cutoff": self.deferred_margin_cutoff.isoformat()}
+                if self.deferred_margin_cutoff
+                else {}
+            ),
+        }
+
+    def __post_init__(self) -> None:
+        if type(self.candidate_only) is not bool or type(self.incremental_only) is not bool:
+            raise ValueError("monthly restrictions must be boolean")
+        if self.candidate_only and self.activation_mode != "prepare_only":
+            raise ValueError("candidate_only excludes activation")
+        if self.deferred_margin_cutoff is not None and not (
+            self.candidate_only
+            and self.incremental_only
+            and type(self.deferred_margin_cutoff) is date
+            and self.deferred_margin_cutoff < self.target_cutoff
+        ):
+            raise ValueError("deferred_margin_cutoff requires candidate_only and incremental_only and a prior session")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,63}", self.product_profile):
+            raise ValueError("product_profile is invalid")
+        if not self.idempotency_key.strip() or len(self.idempotency_key) > 256:
+            raise ValueError("idempotency_key must contain 1..256 characters")
+        if self.activation_mode not in {"prepare_only", "activate_when_ready"}:
+            raise ValueError("activation_mode is invalid")
+        if self.activation_mode == "prepare_only" and self.activation_authorization_ref is not None:
+            raise ValueError("prepare_only cannot carry activation authorization")
+        if self.activation_mode == "activate_when_ready" and not self.activation_authorization_ref:
+            raise ValueError("activate_when_ready requires authorization")
+        if len(set(self.repair_authorization_refs)) != len(self.repair_authorization_refs):
+            raise ValueError("repair authorization refs must be unique")
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            **self.restrictions(),
+            "schema_version": REQUEST_SCHEMA,
+            "target_cutoff": self.target_cutoff.isoformat(),
+            "product_profile": self.product_profile,
+            "idempotency_key": self.idempotency_key,
+            "activation_mode": self.activation_mode,
+            "activation_authorization_ref": self.activation_authorization_ref,
+            "repair_authorization_refs": list(self.repair_authorization_refs),
+        }
+
+    @property
+    def semantic_digest(self) -> str:
+        payload = self.payload()
+        payload.pop("idempotency_key")
+        return _digest(payload)
+
+
+def validate_previous_session(request):
+    from backend.services.trading_calendar_status import TradingCalendarStatusService
+
+    prior = TradingCalendarStatusService().latest_trading_day_on_or_before(request.target_cutoff - date.resolution)
+    if prior != request.deferred_margin_cutoff or prior.replace(day=1) != request.target_cutoff.replace(day=1):
+        raise ValueError("deferred_margin_cutoff must equal the previous official trading day")
+
+
+def write_repair_binding(root, operation_id, principal, inputs, write):
+    from .monthly_unified import MonthlyReleaseConflict, _read_json
+
+    digest = _digest(inputs)
+    relative = f"inputs/repair-{digest}.json"
+    path = root / relative
+    receipt = {
+        "schema_version": "aistock_monthly_repair_input_binding_v1",
+        "operation_id": operation_id,
+        "input_sha256": digest,
+        "inputs": inputs,
+        "bound_by": principal,
+        "bound_at": datetime.now(timezone.utc).isoformat(),
+        "database_write": False,
+        "active_profile_write": False,
+        "runtime_action": False,
+        "publication_allowed": False,
+    }
+    if path.exists():
+        receipt = _read_json(path, label="existing repair input binding")
+        if receipt.get("inputs") != inputs or receipt.get("operation_id") != operation_id:
+            raise MonthlyReleaseConflict("existing repair input binding differs")
+    else:
+        write(path, receipt)
+    raw = path.read_bytes()
+    return receipt, {"id": relative, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+
+
+def repair_payload(plan):
+    return {
+        "schema_version": SCHEMA,
+        "target_cutoff": plan["target_cutoff"],
+        "predecessor_manifest_sha256": plan["predecessor"]["dataset_manifest_sha256"],
+        "factor_prefixes": {},
+        "daily_basic_null_repairs": None,
+        "deferred_source_dates": [
+            {"dataset": "margin_detail", "trade_date": plan["target_cutoff"], "reason_code": "USER_DEFERRED_COLLECTION"}
+        ],
+    }
+
+
+def bind_initial_policy(plan, request, root, principal, operation_id, write):
+    plan.update(request.restrictions())
+    if request.deferred_margin_cutoff is not None:
+        inputs = repair_payload(plan)
+        _, ref = write_repair_binding(root, operation_id, principal, inputs, write)
+        plan.update(monthly_repair_inputs=inputs, monthly_repair_inputs_ref=ref)
+
+
+def check_policy(request, plan, root):
+    from .monthly_unified import MonthlyReleaseConflict
+
+    if request.get("candidate_only") or request.get("incremental_only"):
+        semantic = {
+            k: v
+            for k, v in request.items()
+            if k not in {"idempotency_key", "operation_id", "semantic_digest", "requested_by", "created_at"}
+        }
+        if _digest(semantic) != request["semantic_digest"]:
+            raise MonthlyReleaseConflict("monthly request digest differs")
+    for key in ("candidate_only", "incremental_only", "deferred_margin_cutoff", "target_cutoff"):
+        if request.get(key) != plan.get(key):
+            raise MonthlyReleaseConflict("monthly request restrictions differ from plan")
+    if request.get("candidate_only") or request.get("incremental_only"):
+        expected = repair_payload(plan) if request.get("deferred_margin_cutoff") else None
+        if plan.get("monthly_repair_inputs") != expected:
+            raise MonthlyReleaseConflict("restricted monthly repair authority differs")
+        if expected is not None:
+            verify_binding(root, plan, expected)
+
+
+def verify_binding(root, plan, expected):
+    from .monthly_unified import MonthlyReleaseConflict, _require_plain_existing_chain
+
+    reference = plan["monthly_repair_inputs_ref"]
+    relative = f"inputs/repair-{_digest(expected)}.json"
+    path = root / relative
+    _require_plain_existing_chain(path, label="initial deferral binding")
+    raw = path.read_bytes()
+    if reference != {"id": relative, "sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)}:
+        raise MonthlyReleaseConflict("deferred financing binding bytes differ")
+    receipt = json.loads(raw)
+    if (
+        receipt.get("inputs") != expected
+        or receipt.get("input_sha256") != _digest(expected)
+        or receipt.get("operation_id") != plan["operation_id"]
+    ):
+        raise MonthlyReleaseConflict("deferred financing binding identity differs")
+
+
+def policy_fields(plan):
+    if not plan.get("candidate_only"):
+        return {}
+    result = {"candidate_only": True, "deployable": False, "activatable": False, "stop_after": "LOCAL_VALIDATE"}
+    if plan.get("incremental_only"):
+        result.update(
+            incremental_only=True,
+            full_history_price_export=False,
+            predecessor_manifest_sha256=plan["predecessor"]["dataset_manifest_sha256"],
+            business_validation_scope="month_delta",
+            delta_start=plan["target_cutoff"][:8] + "01",
+            delta_end=plan["target_cutoff"],
+        )
+    if plan.get("deferred_margin_cutoff"):
+        inputs = repair_payload(plan)
+        if plan.get("monthly_repair_inputs") != inputs:
+            raise ValueError("deferred financing binding differs")
+        authority = deferred_margin_authority(inputs, target_cutoff=date.fromisoformat(plan["target_cutoff"]))
+        result.update(
+            deferred_margin_cutoff=plan["deferred_margin_cutoff"],
+            margin_detail_effective_cutoff=plan["deferred_margin_cutoff"],
+            deferred_trade_date=plan["target_cutoff"],
+            deferred_source_dates=inputs["deferred_source_dates"],
+            deferred_margin_authority_sha256=authority,
+        )
+    return result
+
+
+def reject_arrived_margin(plan, effective):
+    if plan.get("deferred_margin_cutoff") and effective["deferred_trade_date"] is None:
+        from .monthly_unified import MonthlyReleaseSourceBlocked
+
+        raise MonthlyReleaseSourceBlocked(
+            "margin_detail has arrived or is partial. Submit a strict request without deferral."
+        )
+
+
+def verify_revisions(days, previous, current):
+    """Compare immutable historical numerator revisions, never the new tail denominator."""
+    from .monthly_unified import MonthlyReleaseSourceBlocked
+
+    def blocked(status):
+        raise MonthlyReleaseSourceBlocked(
+            f"adj_factor history revision status {status}. Require complete pins or a targeted restatement plan",
+            context={"adj_history_revision_status": status},
+        )
+
+    def index(rows, field):
+        revisions = {}
+        for pin in rows or ():
+            if pin["dataset"] != "adj_factor":
+                continue
+            day = pin[field]
+            revision = pin.get("data_revision")
+            if day in revisions or type(revision) is not int or revision < 0:
+                blocked("UNKNOWN")
+            revisions[day] = revision
+        return revisions
+
+    inherited = index(previous, "fact_date")
+    observed = index(current, "trade_date")
+    if not days or len(days) != len(set(days)) or set(days) != set(inherited) or set(days) != set(observed):
+        blocked("UNKNOWN")
+    if inherited != observed:
+        changed = sorted(day for day in inherited if observed[day] != inherited[day])
+        raise MonthlyReleaseSourceBlocked(
+            "ADJ_HISTORY_RESTATEMENT requires a targeted plan for daily, minute, factors and derived assets",
+            context={
+                "adj_history_revision_status": "ADJ_HISTORY_RESTATEMENT",
+                "affected_sessions": changed,
+                "automatic_full_export": False,
+            },
+        )
+    return {"status": "UNCHANGED", "session_count": len(days), "revision_sha256": _digest(inherited)}
+
+
+def capture_history(connection, prefix, start):
+    from backend.services.data_integrity.inputs import partition_pins
+    from backend.services.data_integrity.release import PIN_PATH, pin_payload
+    from .monthly_legacy_prefix import _plain_chain
+    from .monthly_unified import MonthlyReleaseSourceBlocked
+
+    def pinned(relative, expected):
+        path = prefix.root / relative
+        _plain_chain(path)
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != expected:
+            raise ValueError("predecessor pin differs")
+        return raw
+
+    try:
+        calendar = pinned("daily_bin/qlib/calendars/day.txt", prefix.manifest["qlib_calendar_sha256"])
+        days = calendar.decode("utf-8").splitlines()
+        if (
+            not days
+            or days != sorted(set(days))
+            or days[0] != start.isoformat()
+            or days[-1] != prefix.cutoff.isoformat()
+        ):
+            raise ValueError("incomplete inherited calendar")
+        pins = [item for item in prefix.manifest["components"].values() if item.get("path") == PIN_PATH]
+        if len(pins) != 1:
+            raise ValueError("missing or ambiguous revision authority")
+        payload = json.loads(pinned(PIN_PATH, pins[0]["sha256"]))
+        previous = payload["partition_refs"]
+        if pin_payload(previous, source_bundle_sha256=payload["source_bundle_sha256"]) != payload:
+            raise ValueError("invalid revision receipt")
+        from backend.services.trading_calendar_status import TradingCalendarStatusService
+
+        sessions = TradingCalendarStatusService.list_trading_days_from_conn(connection, start, prefix.cutoff)
+        if days != [day.isoformat() for day in sessions]:
+            raise ValueError("official history differs from predecessor calendar")
+        current = partition_pins(connection, start, prefix.cutoff, datasets=["adj_factor"])
+        proof = verify_revisions(days, previous, current)
+        return {
+            **proof,
+            "predecessor_manifest_sha256": prefix.manifest_sha256,
+            "predecessor_cutoff": prefix.cutoff.isoformat(),
+            "start": start.isoformat(),
+        }
+    except MonthlyReleaseSourceBlocked:
+        raise
+    except (ValueError, TypeError, KeyError, OSError, AttributeError, RuntimeError) as exc:
+        raise MonthlyReleaseSourceBlocked(
+            "adj_factor history revision status UNKNOWN. Require complete predecessor evidence",
+            context={"adj_history_revision_status": "UNKNOWN"},
+        ) from exc
+
+
+def require_delta(plan, inputs, proof, prefix):
+    target = date.fromisoformat(plan["target_cutoff"])
+    month = target.replace(day=1)
+    if not isinstance(inputs, Mapping):
+        raise ValueError("incremental_only requires native month_delta inputs")
+    if (
+        not isinstance(proof, dict)
+        or proof.get("status") != "UNCHANGED"
+        or proof.get("predecessor_manifest_sha256") != prefix.manifest_sha256
+        or proof.get("predecessor_cutoff") != prefix.cutoff.isoformat()
+        or not re.fullmatch("[0-9a-f]{64}", str(proof.get("revision_sha256")))
+        or type(proof.get("session_count")) is not int
+        or proof["session_count"] <= 0
+    ):
+        raise ValueError("adj_factor history revision status UNKNOWN")
+    if (
+        inputs.get("baseline") is not None
+        or inputs.get("business_validation_scope")
+        != {"start": month.isoformat(), "end": target.isoformat(), "mode": "month_delta"}
+        or not isinstance(inputs.get("monthly_legacy_predecessor"), dict)
+        or inputs.get("monthly_legacy_predecessor", {}).get("predecessor") != plan["predecessor"]
+        or inputs.get("monthly_legacy_predecessor", {}).get("predecessor_manifest_ref")
+        != plan["predecessor_manifest_ref"]
+        or plan["predecessor"]["dataset_manifest_sha256"] != prefix.manifest_sha256
+        or plan["predecessor"]["cutoff"] != prefix.cutoff.isoformat()
+        or not (month - date.resolution).replace(day=1) <= prefix.cutoff < month
+    ):
+        raise ValueError("incremental_only requires immutable month_delta, full history export forbidden")
+
+
+def require_native_operations(operations):
+    """Reject even one fallback before opening a writer or reusing its output."""
+    if (
+        len(operations) != 2
+        or {item.get("dataset") for item in operations} != {"daily_bin", "minute_bin"}
+        or any(item.get("mode") != "inherited_month" for item in operations)
+    ):
+        raise ValueError("incremental_only forbids full history price export")
+
+
+def delta_actions(actions, changes):
+    """Only revisions of the denominator can use the inherited QFQ scaling writer."""
+    result = dict(actions)
+    if not isinstance(changes, (list, tuple)) or any(not isinstance(row, Mapping) or "kind" not in row for row in changes):
+        raise ValueError("incremental_only change classification is incomplete")
+    if any(item["kind"] == "ADJ_HISTORY_RESTATEMENT" for item in changes):
+        raise ValueError("ADJ_HISTORY_RESTATEMENT requires a targeted restatement plan")
+    if any(item["kind"] == "ADJ_DENOMINATOR_CHANGE" for item in changes):
+        if any(item["kind"] == "ADJ_DENOMINATOR_CHANGE" and item.get("dataset") != "adj_factor" for item in changes):
+            raise ValueError("unexpected adjustment denominator dataset")
+        if any(item["kind"] not in {"TAIL_APPEND", "ADJ_DENOMINATOR_CHANGE"} for item in changes):
+            raise ValueError("mixed historical corrections need a separate plan")
+        for key in ("day", "minute", "factor"):
+            if result.get(key) == "SELECTIVE_REBUILD":
+                result[key] = "INCREMENTAL"
+    return result
+
+
+AUDITED_NOVEMBER_MANIFEST = "f003224d7c3c69d9f054f04788968740c498ee001d92313ddb1b177b83e7e295"
+
+
+def ensure_prefix(request, predecessor):
+    """Bind the audited December cutover before creating any operation files."""
+    if not request.incremental_only:
+        return
+    from .monthly_unified import MonthlyReleaseConflict
+
+    month = request.target_cutoff.replace(day=1)
+    if not (month - date.resolution).replace(day=1) <= predecessor.cutoff < month:
+        raise MonthlyReleaseConflict("incremental_only requires the immediately preceding month")
+    if request.target_cutoff == date(2026, 12, 31) and (
+        predecessor.cutoff != date(2026, 11, 30) or predecessor.dataset_manifest_sha256 != AUDITED_NOVEMBER_MANIFEST
+    ):
+        raise MonthlyReleaseConflict("December incremental requires the audited 20261130 predecessor")
+
+
+def ensure_snapshot_session(connection, plan, target):
+    """A cached submission calendar cannot override the authoritative SOURCE snapshot."""
+    from backend.services.trading_calendar_status import TradingCalendarStatusService
+    from .monthly_unified import MonthlyReleaseSourceBlocked
+
+    sessions = TradingCalendarStatusService.list_trading_days_from_conn(connection, target.replace(day=1), target)
+    if len(sessions) < 2 or sessions[-1] != target or sessions[-2].isoformat() != plan["deferred_margin_cutoff"]:
+        raise MonthlyReleaseSourceBlocked("deferred margin deadline differs from the SOURCE calendar")
+
+
+def close_local(plan, receipts):
+    """Close the candidate against its sealed BUILD identity, including on checkpoint replay."""
+    from .monthly_unified import MonthlyReleaseConflict, _require_plain_existing_chain
+
+    path = Path(plan["candidate_root"]) / "qe_dataset_manifest.json"
+    _require_plain_existing_chain(path, label="candidate manifest")
+    manifest = json.loads(path.read_bytes())
+    identity = manifest.pop("dataset_manifest_sha256")
+    policy = policy_fields(plan)
+    local = receipts["LOCAL_VALIDATE"]
+    if (
+        identity != _digest(manifest)
+        or manifest["cutoff_trade_date"] != plan["target_cutoff"]
+        or manifest["release_id"] != plan["release_id"]
+        or receipts["BUILD"]["scope"]["dataset_manifest_sha256"] != identity
+        or receipts["DERIVE"]["scope"]["source_dataset_manifest_sha256"] != identity
+        or local["scope"]["dataset_manifest_sha256"] != identity
+        or any(manifest.get(k) != v or local["scope"].get(k) != v for k, v in policy.items())
+    ):
+        raise MonthlyReleaseConflict("local candidate identity or publication restrictions differ")
+    return {
+        **policy,
+        "dataset_manifest_sha256": identity,
+        "local_receipt_sha256": local["canonical_sha256"],
+        "deployment_count": 0,
+        "activation_count": 0,
+        "candidate_deployed": False,
+        "active_profile_write": False,
+    }
