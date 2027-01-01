@@ -111,7 +111,9 @@
   "risk_area": "bug",
   "runtime_contract": {
     "backend_restart_owner": "user",
-    "fresh_process_evidence": [],
+    "fresh_process_evidence": [
+      "Fresh python process imported backend.qlib_exporter.authoritative_bin_exporter and verified batch size 64. Fresh pytest process ran 55 tests including 130-stock daily export and rollback/retry."
+    ],
     "inference_basis": "planned_scope",
     "persistence_basis": "git_tracked_source",
     "post_restart_effective_gate": "pending_user_restart",
@@ -121,7 +123,10 @@
     "target_id": "backend-main",
     "target_ids": [
       "backend-main"
-    ]
+    ],
+    "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
+    "business_smoke_ref": "http://127.0.0.1:8001/api/v1/qlib/config",
+    "operator_runbook_ref": "docs/operations/backend_main_runtime_restart_runbook.md"
   },
   "schema_version": "aistock_validation_bug_v1",
   "severity": "P2",
