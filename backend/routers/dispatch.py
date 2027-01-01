@@ -248,11 +248,28 @@ class HostContinuationSubmit(HostContinuationPreview):
     idempotency_key: str = Field(pattern="^[a-zA-Z0-9_.-]{1,128}$")
 
 
+def _log_continuation_rejection(stage: str, exc: Exception) -> None:
+    # Exception arguments can contain paths, request data or grant contents.
+    safe_codes = {
+        "historical_attempt_changed", "historical_receipt_changed", "historical_runtime_changed",
+        "continuation_authority_invalid", "continuation_authority_missing", "continuation_authority_changed",
+        "continuation_preview_changed", "continuation_destination_changed", "continuation_already_claimed",
+        "continuation_scheduler_not_idle", "continuation_target_unavailable", "continuation_receipt_archived",
+        "continuation_runtime_unverified", "continuation_progress_changed", "continuation_route_not_pinned",
+        "continuation_source_changed", "continuation_source_or_grant_changed", "continuation_receipt_missing",
+    }
+    code = exc.args[0] if exc.args else None
+    reason = code if type(code) is str and code in safe_codes else "continuation_unverified"
+    logger.warning("host_continuation_rejected stage=%s exception=%s reason_code=%s",
+                   stage, type(exc).__name__, reason)
+
+
 @router.post("/tasks/{source_dispatch_id}/host-continuation/preview")
 async def preview_host_continuation(source_dispatch_id: str, body: HostContinuationPreview):
     try:
         return await _svc.preview_host_continuation(source_dispatch_id, body.target_node_id)
     except (ValueError, KeyError, OSError, TypeError) as exc:
+        _log_continuation_rejection("preview", exc)
         raise HTTPException(409, "continuation_preview_unverified") from exc
 
 
@@ -261,6 +278,7 @@ async def submit_host_continuation(source_dispatch_id: str, body: HostContinuati
     try:
         return await _svc.submit_host_continuation(source_dispatch_id, **body.model_dump())
     except (ValueError, KeyError, OSError, TypeError) as exc:
+        _log_continuation_rejection("submit", exc)
         raise HTTPException(409, "continuation_submission_unverified") from exc
 
 
