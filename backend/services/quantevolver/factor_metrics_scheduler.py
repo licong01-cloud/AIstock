@@ -409,14 +409,14 @@ class FactorMetricsScheduler:
         def insert(cur, dispatch_id):
             summary = dict({**identity, **expected}, dispatch_task_id=str(dispatch_id), status_source="dispatch",
                            dataset="factor_metrics_compute", job_type="factor_metrics_compute",
-                           publication_status="pending",
+                           mode="host_continuation", publication_status="pending",
                            counters=self._build_counters("queued", 0), progress=0,
                            continuation_grant=payload["host_continuation"]["grant"],
                            node_id=payload["host_runtime_binding"]["node_id"],
                            resumed_from_task_id=payload["resumed_from_task_id"])
             cur.execute(
                 """INSERT INTO market.ingestion_jobs (job_id, job_type, status, created_at, summary)
-                   VALUES (%s, 'factor_metrics_compute', 'queued', NOW(), %s)""",
+                   VALUES (%s, 'init', 'queued', NOW(), %s)""",
                 (payload["task_id"], json.dumps(summary)),
             )
 
