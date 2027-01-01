@@ -685,8 +685,10 @@ def test_preview_drift_and_network_replay_never_launch_twice(monkeypatch):
     service._launch_custom.assert_not_called()
 
 
-def test_rebind_from_storage_into_frozen_target(monkeypatch):
-    from backend.services.quantevolver import factor_identity as identity, monthly_factor_plan as monthly
+@pytest.fixture
+def frozen_288(monkeypatch):
+    from backend.services.canonical_equity_pit import CANONICAL_PIT_UNIVERSE_KEY
+    from backend.services.quantevolver import monthly_factor_plan as monthly
 
     history = retry.lineage
     names = [f"factor{i}" for i in range(606)]
@@ -696,25 +698,29 @@ def test_rebind_from_storage_into_frozen_target(monkeypatch):
     def physical(node, tag):
         return dict(dataset_binding=dict(node_id=node, binding_sha256=tag*64), manifest={}, calendar=["2026-12-01"],
                     binding_digest=tag*64, pit_digest="f"*64, execution="TWAP", release_id="release",
+                    universe_key=CANONICAL_PIT_UNIVERSE_KEY,
                     manifest_sha256="b"*64, pit_version="global", start_date="2020-01-01", backtest_end="2026-12-01",
                     factor_data_dir="/data/" + tag, qlib_bin_path="/qlib/" + tag)
 
     source, target = physical(route.LOCAL, "a"), physical(route.REMOTE, "b")
-    prior = dict(monthly_binding=source, task_id="tip", **monthly.preview(source),
-                 definitions=definitions, factor_names=names)
+    prior = dict(monthly_binding=source, task_id=str(uuid.uuid4()), **monthly.preview(source),
+                 definitions=definitions, factor_names=names, workers=1, cache_generation=None,
+                 resumed_from_task_id=history.LEGACY_RETRY["dispatch"], resume_attempt_id=history.LEGACY_RETRY["worker"])
     monkeypatch.setattr(monthly, "verify_worker", lambda _: True)
     monkeypatch.setattr(history, "frozen", lambda _: history.INCIDENT["batch"])
     monkeypatch.setitem(history.INCIDENT, "roster", retry.digest(sorted(names)))
     roster = dict(logical_roster=hashes, names={k: v[0] for k, v in hashes.items()}, definitions=definitions, batches={})
     projection = retry.verify_projection(prior, target, roster)
-    config = dict(payload=prior)
-    row = dict(config=config, remote_task_id="288")
+    config = dict(payload=prior, dataset_binding=source["dataset_binding"])
+    row = dict(config=config, remote_task_id="288", node_id=route.LOCAL, task_id=history.SOURCE_DISPATCH,
+               task_type=retry.FULL, status="failed")
     service = Mock()
     service.get_task.return_value = row
     proof = dict(version=history.INCIDENT["version"], worker=prior["task_id"], frozen_batch=history.INCIDENT["batch"],
                  ancestors=[dict(dispatch=x["dispatch"], worker=x["worker"]) for x in (history.INCIDENT, history.LEGACY_RETRY)])
     record = dict(source_dispatch=history.SOURCE_DISPATCH, source_remote_id="288", source_config_sha256=retry.digest(config),
-                  verified_ancestors=["286", "287", "288"], catalog_batches={}, source_attempt="tip", frozen_recovery=proof)
+                  verified_ancestors=["286", "287", "288"], catalog_batches={}, source_attempt=prior["task_id"],
+                  frozen_recovery=proof)
     record.update(projection, staging_sha256="c"*64, target_plan_sha256=retry.digest(target),
                   preserved_cache_generation=proof["version"])
     operation = dict(preview_receipt_sha256=retry.digest(record), target_node_id=route.REMOTE,
@@ -723,6 +729,189 @@ def test_rebind_from_storage_into_frozen_target(monkeypatch):
                      expected_cache_generation=proof["version"])
     state = dict(record=record, plan=target, prior=prior, roster=hashes, worker="next", projection=projection,
                  bundle=dict(sha256="c"*64))
+    return service, state, operation
+
+
+@pytest.fixture
+def continuation_transaction(monkeypatch, frozen_288):
+    """Exercise the real admission SQL on a rollback-only DEV connection."""
+    import os
+    from contextlib import contextmanager
+
+    import psycopg2
+    from dotenv import dotenv_values
+    from psycopg2.extras import RealDictCursor
+
+    from backend.db import pg_pool
+    from backend.services import dispatch_service
+
+    path = os.getenv("AISTOCK_QE_DEV_ENV")
+    if not path:
+        pytest.skip("requires local DEV PostgreSQL")
+    env = dotenv_values(path, interpolate=False)
+    settings = {key: env["TDX_DB_DEV_" + key.upper()] for key in ("host", "port", "user", "password", "name")}
+    if settings["host"] not in ("localhost", "127.0.0.1") or settings["port"] != "5433" or settings["name"] != "aistock_dev":
+        pytest.fail("requires loopback DEV PostgreSQL")
+
+    class TemporaryCursor(RealDictCursor):
+        def execute(self, query, args=None):
+            query = query.replace("infra.", "pg_temp.").replace("market.", "pg_temp.")
+            return super().execute(query, args)
+
+    class TemporaryConnection(psycopg2.extensions.connection):
+        def cursor(self, *, cursor_factory=None):
+            return super().cursor(cursor_factory=TemporaryCursor)
+
+    conn = psycopg2.connect(dbname=settings.pop("name"), connection_factory=TemporaryConnection, **settings)
+
+    @contextmanager
+    def transaction(**kwargs):
+        # Keep all lookups in this session, including asyncio.to_thread calls.
+        yield conn
+
+    monkeypatch.setattr(dispatch_service, "get_conn", transaction)
+    monkeypatch.setattr(pg_pool, "get_conn", transaction)
+    try:
+        with psycopg2.extensions.connection.cursor(conn) as ddl:
+            ddl.execute("SELECT current_database()")
+            assert ddl.fetchone() == ("aistock_dev",)
+            ddl.execute("""
+                CREATE TEMP TABLE dispatch_tasks (LIKE infra.dispatch_tasks INCLUDING ALL);
+                CREATE TEMP TABLE ingestion_jobs (LIKE market.ingestion_jobs INCLUDING ALL);
+                CREATE TEMP TABLE compute_nodes (LIKE infra.compute_nodes INCLUDING ALL);
+            """)
+        with conn.cursor() as cur:
+            service, state, _ = frozen_288
+            entry = retry.lineage.INCIDENT
+            cur.execute("INSERT INTO pg_temp.compute_nodes (node_id, display_name, api_base_url) VALUES (%s, 'test', %s)",
+                        (route.REMOTE, "https://test.invalid"))
+            cur.execute("""INSERT INTO pg_temp.ingestion_jobs(job_id, job_type, status, created_at, finished_at, summary)
+                           VALUES (%s, 'init', 'failed', now(), now(), %s)""",
+                        (entry["worker"], json.dumps(dict(dispatch_task_id=entry["dispatch"], binding_digest=entry["binding"]))))
+            state["record"]["ancestor_configs"] = {}
+            for ancestor in (entry, retry.lineage.LEGACY_RETRY):
+                config = dict(payload=dict(task_id=ancestor["worker"]))
+                state["record"]["ancestor_configs"][ancestor["dispatch"]] = (ancestor["remote"], retry.digest(config))
+                cur.execute("""INSERT INTO pg_temp.dispatch_tasks(task_id, task_name, task_type, node_id, status, config, remote_task_id)
+                               VALUES (%s, 'ancestor', %s, %s, 'failed', %s, %s)""",
+                            (ancestor["dispatch"], retry.FULL, route.LOCAL, json.dumps(config), ancestor["remote"]))
+            cur.execute("""INSERT INTO pg_temp.dispatch_tasks(task_id, task_name, task_type, node_id, status, config, remote_task_id)
+                           VALUES (%s, 'source', %s, %s, 'failed', %s, '288')""",
+                        (retry.lineage.SOURCE_DISPATCH, retry.FULL, route.LOCAL,
+                         json.dumps(service.get_task.return_value["config"])))
+            yield cur
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_controlled_288_preview_submit_and_replay(monkeypatch, tmp_path, frozen_288, continuation_transaction):
+    from backend.routers import dispatch
+    from backend.services import dispatch_service
+    from backend.services.quantevolver import node_execution
+    from backend.services.quantevolver.factor_metrics_scheduler import factor_metrics_scheduler
+
+    service, state, operation = frozen_288
+    cur = continuation_transaction
+    origin = retry.lineage.SOURCE_DISPATCH
+    target = state["plan"]
+    proof = state["record"]["frozen_recovery"]
+    envelope = target["dataset_binding"]
+    cur.execute("SELECT * FROM pg_temp.compute_nodes WHERE node_id = %s", (route.REMOTE,))
+    service.get_node.return_value = cur.fetchone()
+    service._launch_custom = AsyncMock()
+    for name in ("preview_host_continuation", "submit_host_continuation", "_insert_task"):
+        monkeypatch.setattr(service, name, getattr(dispatch_service.DispatchService, name).__get__(service))
+    monkeypatch.setattr(dispatch, "_svc", service)
+    monkeypatch.setattr(factor_metrics_scheduler, "monitor_continuation", Mock())
+    monkeypatch.setattr(dispatch_service, "frozen_dataset_environment", lambda _: {
+        "QE_QLIB_DATA_PATH": target["qlib_bin_path"], "RDAGENT_FACTOR_DATA_WSL": target["factor_data_dir"]})
+    monkeypatch.setattr(transfer, "empty_generation_bundle", lambda _: dict(state["bundle"], proof=proof))
+    monkeypatch.setattr(compute, "generation_root", lambda _: tmp_path / "empty")
+    monkeypatch.setattr(retry.lineage, "inspect_chain", lambda *_: (None, [{}, {}, proof]))
+    monkeypatch.setattr(retry.lineage, "verify_ancestor_entry", Mock())
+
+    async def audit(*args, **kwargs):
+        return dict(state["record"], logical_roster=state["roster"], target_plan=target, workers=1,
+                    source_receipt=proof, process_observations={}, target_dataset_binding=envelope,
+                    recovery_digest=retry.digest(proof))
+
+    candidate = dict(node_id=route.REMOTE, monthly_tools={"commit": "approved"}, worker_launch={"PATH": "/bin"},
+                     running_tasks_state="verified_idle", blockers=[], admitted=True)
+    preflight = AsyncMock(return_value=dict(selected_node_id=route.REMOTE, dataset_binding=envelope,
+                                           pinned=True, candidates=[candidate]))
+    monkeypatch.setattr(retry, "audit_empty_retry", audit)
+    monkeypatch.setattr(node_execution, "preflight_task_candidates", preflight)
+    preview = asyncio.run(dispatch.preview_host_continuation(origin, dispatch.HostContinuationPreview(target_node_id=route.REMOTE)))
+    assert preview["admitted"]
+    monkeypatch.setenv("AISTOCK_HOST_CONTINUATION_GRANTS", str(tmp_path))
+    operation.update(preview_receipt_sha256=preview["preview_receipt_sha256"],
+                     authorization_ref="HC_test_123456789", idempotency_key="controlled-288")
+    grant = dict(action=retry.AUTH_ACTION, operation=operation, status="approved", consumed=0, limit=1,
+                 expires_at="2099-01-01T00:00:00+00:00")
+    (tmp_path / "HC_test_123456789.json").write_text(json.dumps(grant))
+    request = dispatch.HostContinuationSubmit(**{k: v for k, v in operation.items() if k != "source_dispatch_id"})
+
+    def submit(body):
+        return asyncio.run(dispatch.submit_host_continuation(origin, body))
+
+    for invalid in (dict(authorization_ref="HC_other_123456789"), dict(preview_receipt_sha256="0"*64)):
+        with pytest.raises(dispatch.HTTPException) as error:
+            submit(request.model_copy(update=invalid))
+        assert error.value.status_code == 409
+    candidate["running_tasks_state"] = "busy"
+    with pytest.raises(dispatch.HTTPException) as error:
+        submit(request)
+    assert error.value.status_code == 409
+    candidate["running_tasks_state"] = "verified_idle"
+    candidate["worker_launch"]["PATH"] = "/drift"
+    with pytest.raises(dispatch.HTTPException) as error:
+        submit(request)
+    assert error.value.status_code == 409
+    service._launch_custom.assert_not_awaited()
+    candidate["worker_launch"]["PATH"] = "/bin"
+    first = submit(request)
+    assert first["replayed"] is False and first["job_status"] == "queued"
+    replay = submit(request)
+    assert replay["replayed"] and replay["task_id"] == first["task_id"]
+    with pytest.raises(dispatch.HTTPException) as error:
+        submit(request.model_copy(update={"idempotency_key": "different"}))
+    assert error.value.status_code == 409
+    service._launch_custom.assert_awaited_once()
+    worker = str(uuid.UUID(first["job_id"]))
+    assert preflight.await_args_list[0].args[1]["task_id"] == state["prior"]["task_id"] != worker
+    assert preflight.await_args.args[1]["task_id"] == worker
+    cur.execute("SELECT config FROM pg_temp.dispatch_tasks WHERE status = 'pending'")
+    config, = cur.fetchall()
+    assert config["config"]["payload"]["universe_key"] == target["universe_key"]
+    cur.execute("SELECT job_id FROM pg_temp.ingestion_jobs WHERE status = 'queued'")
+    assert [item["job_id"] for item in cur.fetchall()] == [worker]
+
+
+@pytest.mark.parametrize("stage", ["preview", "submit"])
+def test_host_continuation_log_allowlist(monkeypatch, caplog, stage):
+    from backend.routers import dispatch
+    from backend.services.quantevolver.factor_identity import BindingConflict
+
+    handler = getattr(dispatch, stage + "_host_continuation")
+    for exc, reason in ((BindingConflict("historical_attempt_changed"), "historical_attempt_changed"),
+                        (ValueError("private-grant"), "continuation_unverified")):
+        service = AsyncMock(side_effect=exc)
+        monkeypatch.setattr(dispatch._svc, handler.__name__, service)
+        with pytest.raises(dispatch.HTTPException) as error:
+            asyncio.run(handler("private-source", Mock(target_node_id="private-node", model_dump=lambda: {})))
+        assert error.value.status_code == 409
+        assert f"stage={stage} exception={type(exc).__name__} reason_code={reason}" in caplog.text
+        assert "private" not in caplog.text
+
+
+def test_rebind_from_storage_into_frozen_target(monkeypatch, frozen_288):
+    from backend.services.quantevolver import factor_identity as identity
+
+    service, state, operation = frozen_288
+    prior, target = state["prior"], state["plan"]
+    names, proof = prior["factor_names"], state["record"]["frozen_recovery"]
+    row = service.get_task.return_value
     monkeypatch.setattr(retry, "verify_grant", lambda _: "approved")
     payload, original = retry.bind_submission(service, state, operation, "approved")
     assert original == row and payload["monthly_binding"] == target
@@ -734,7 +923,7 @@ def test_rebind_from_storage_into_frozen_target(monkeypatch):
     for key in ("pit_digest", "execution", "calendar", "release_id", "manifest_sha256", "binding_digest"):
         with pytest.raises(ValueError):
             identity.verify_continuation(dict(payload, monthly_binding=dict(target, **{key: "changed"})))
-    for injected in (dict(force=True), dict(source_cache={"failed": []}), dict(resume_attempt_id="bogus"),
+    for injected in (dict(universe_key="changed"), dict(force=True), dict(source_cache={"failed": []}), dict(resume_attempt_id="bogus"),
                      dict(workers=2), dict(factor_names=names[:-1]), dict(definitions={})):
         with pytest.raises(ValueError):
             identity.verify_continuation(dict(payload, **injected))

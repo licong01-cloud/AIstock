@@ -532,7 +532,9 @@ def bind_submission(service, state, operation, grant):
             or grant != verify_grant(operation) or prior.get("force") or prior.get("force_recompute")
             or prior.get("include_disabled")):
         raise ValueError("continuation_source_or_grant_changed")
-    bound = dict(monthly_binding=plan, definitions=prior["definitions"], **batch_identity(plan, state["roster"]))
+    # The scheduler's default universe differs from the frozen monthly PIT universe.
+    bound = dict(monthly_binding=plan, universe_key=plan["universe_key"],
+                 definitions=prior["definitions"], **batch_identity(plan, state["roster"]))
     payload = scheduler._build_official_full_compute_payload(
         factor_names=prior["factor_names"], options=bound, max_workers=1,
         timeout_per_factor=int(prior.get("timeout_per_factor") or 600))
