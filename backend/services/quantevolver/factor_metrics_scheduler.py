@@ -642,9 +642,12 @@ class FactorMetricsScheduler:
                         f"UPDATE market.ingestion_jobs SET {', '.join(sets)} WHERE job_id = %s",
                         tuple(vals),
                     )
+                    if cur.rowcount != 1:
+                        raise RuntimeError(f"Missing factor metrics ingestion receipt job={job_id} status={status}")
                 conn.commit()
-        except Exception as exc:
-            logger.error(f"更新 job 状态失败 job={job_id} status={status}: {exc} — job 将卡在旧状态")
+        except Exception:
+            logger.exception("Factor metrics lifecycle update failed job=%s status=%s", job_id, status)
+            raise
 
     def _update_schedule_status(
         self,

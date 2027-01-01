@@ -173,6 +173,9 @@ def get_job(job_id: str) -> dict[str, Any]:
                finished_at AS completed_at, summary
         FROM market.ingestion_jobs
         WHERE job_id::text = %s
+          AND COALESCE(summary->>'mode', '') <> 'factor_retry_admission'
+          AND COALESCE(summary->>'job_type', '') <> 'factor_retry_admission'
+          AND starts_with(COALESCE(NULLIF(summary->>'dataset', ''), job_type), 'correlation_')
         """,
         (job_id,),
     )

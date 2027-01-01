@@ -1,4 +1,5 @@
 """Monthly successor ledger integration. Opt in with AISTOCK_QE_DEV_ENV pointing at the DEV env file."""
+import asyncio
 import json
 import os
 import uuid
@@ -31,14 +32,16 @@ def ledger(monkeypatch):
     import psycopg2
     from dotenv import dotenv_values
     from psycopg2.extras import RealDictCursor
-    from backend.routers import factor_metrics, ingestion, quantevolver_evolution
+    from backend.routers import factor_metrics, factor_correlation, ingestion, quantevolver_evolution
+    from backend.db import pg_pool
 
     env = dotenv_values(path, interpolate=False)
     cfg = {key: env["TDX_DB_DEV_" + key.upper()] for key in ("host", "port", "user", "password", "name")}
     if cfg["host"] not in ("localhost", "127.0.0.1") or cfg["port"] != "5433" or cfg["name"] != "aistock_dev":
         pytest.fail("requires the loopback DEV database")
     tables = ("market.ingestion_jobs", "infra.dispatch_tasks", "infra.compute_nodes", "market.ingestion_job_tasks",
-              "market.ingestion_logs", "market.ingestion_errors", "market.ingestion_runs")
+              "market.ingestion_logs", "market.ingestion_errors", "market.ingestion_runs",
+              "market.data_sync_attempts", "market.data_sync_targets")
 
     def isolated(base):
         class TempCursor(base):
@@ -69,12 +72,13 @@ def ledger(monkeypatch):
 
         @contextmanager
         def connection(**options):
-            if options:
-                assert options == dict(autocommit=False, manage_transaction=True)
+            if options and options != dict(autocommit=False, manage_transaction=True):
+                pytest.fail("unexpected connection options")
             with db:
                 yield db
 
-        for module in (metrics, dispatch_service, factor_metrics, ingestion, quantevolver_evolution):
+        for module in (metrics, dispatch_service, factor_metrics, factor_correlation, pg_pool,
+                       ingestion, quantevolver_evolution):
             monkeypatch.setattr(module, "get_conn", connection)
         with db.cursor(cursor_factory=RealDictCursor) as cur:
             yield cur
@@ -191,7 +195,14 @@ def test_atomic_successor(ledger, successor, cross, failure):
     row = service._insert_task(data)
     dispatch = row["task_id"]
     job = payload["task_id"] if cross else dispatch
-    detail = factor_metrics.get_job(job)["job"]
+    from fastapi import HTTPException
+    from backend.routers import factor_correlation
+
+    for api in ([factor_correlation] if cross else [factor_metrics, factor_correlation]):
+        with pytest.raises(HTTPException) as exc:
+            api.get_job(job)
+        assert exc.value.status_code == 404
+    detail = (factor_metrics.get_job(job)["job"] if cross else ingestion.get_ingestion_job(uuid.UUID(job)))
     summary = detail["summary"]
     assert detail["job_type"] == "init"
     assert summary["dispatch_task_id"] == dispatch and summary["resumed_from_task_id"] == op["source_dispatch_id"]
@@ -214,7 +225,7 @@ def test_atomic_successor(ledger, successor, cross, failure):
             with pytest.raises(ValueError, match="already_claimed"):
                 host.existing_dispatch(ledger, changed)
     else:
-        assert items == [] and detail["status"] == "success" and detail["completed_at"]
+        assert items == [] and detail["status"] == "success" and detail["finished_at"]
         with pytest.raises(ValueError, match="already_claimed"):
             host.existing_dispatch(ledger, op)
         assert summary["job_type"] == summary["mode"] == "factor_retry_admission"
@@ -223,8 +234,15 @@ def test_atomic_successor(ledger, successor, cross, failure):
     for target in (True, False):
         with pytest.raises(compute.ComputeConflict):
             service._insert_task(build(target))
+    assert ingestion.delete_queued_ingestion_jobs() == {"deleted": 0}
+    with pytest.raises(HTTPException) as caught:
+        ingestion.delete_ingestion_job(uuid.UUID(job))
+    assert caught.value.status_code == 409
     ledger.execute("DELETE FROM infra.dispatch_tasks WHERE task_id=%s", (dispatch,))
     ledger.connection.commit()
+    with pytest.raises(HTTPException) as archived:
+        ingestion.delete_ingestion_job(uuid.UUID(job))
+    assert archived.value.status_code == 409
     with pytest.raises(ValueError, match="receipt_archived"):
         host.existing_dispatch(ledger, op)
     with pytest.raises(ValueError, match="successor_consumed"):
@@ -314,11 +332,27 @@ def test_publication_readback(ledger, successor, monkeypatch, readable):
         ledger.connection.commit()
         if status == "running":
             scheduler._update_job_status(worker, status)
-            assert host.existing_dispatch(ledger, op)["status"] == "running"
+            ledger.execute("UPDATE market.ingestion_jobs SET started_at=NOW()-interval '3 hours' WHERE job_id=%s",
+                           (worker,))
+            ledger.connection.commit()
+            assert reconcile(ledger, monkeypatch) == 0
+            existing = host.existing_dispatch(ledger, op)
+            assert existing["status"] == existing["job_status"] == "running"
+            ledger.execute("SELECT finished_at FROM market.ingestion_jobs WHERE job_id=%s", (worker,))
+            assert ledger.fetchone()["finished_at"] is None
+            recover = AsyncMock(return_value=True)
+            monkeypatch.setattr(host, "reconcile_unknown", recover)
+            assert asyncio.run(host.replay_receipt(service, op, existing)) == existing
+            recover.assert_awaited_once_with(service, task_id)
         else:
             assert host.existing_dispatch(ledger, op)["publication_status"] == "pending"
     service.wait_for_task_observation.return_value = (1, dict(task, status="success"))
+    ledger.execute("SELECT clock_timestamp() AS boundary")
+    boundary = ledger.fetchone()["boundary"]
+    ledger.connection.commit()
     scheduler._monitor_dispatch_task(worker, None, task_id, False, expected_publication=expected)
+    ledger.execute("SELECT finished_at FROM market.ingestion_jobs WHERE job_id=%s", (worker,))
+    assert ledger.fetchone()["finished_at"] >= boundary
     pull.assert_called_once()
     receipt = host.existing_dispatch(ledger, op)
     assert receipt["status"] == ("success" if readable else "failed")
@@ -336,3 +370,99 @@ def test_publication_readback(ledger, successor, monkeypatch, readable):
         assert detail["published_generation"] == result["cache_generation"]
     else:
         assert "publication" not in detail and "metric_result_identity_mismatch" in item["summary"]["error"]
+
+
+def reconcile(ledger, monkeypatch):
+    from backend.ingestion.tdx_scheduler import TDXScheduler
+
+    def fetch(sql, params):
+        ledger.execute(sql, params)
+        rows = ledger.fetchall()
+        ledger.connection.commit()
+        return rows
+
+    scheduler = TDXScheduler.__new__(TDXScheduler)
+    monkeypatch.setattr(scheduler, "_fetchall", fetch)
+    return scheduler._reconcile_stale_running_ingestion_jobs(older_than_minutes=120)
+
+
+def test_expired_dataset_and_missing_receipt(ledger, monkeypatch):
+    job = uid()
+    ledger.execute("""
+        INSERT INTO market.ingestion_jobs(job_id,job_type,status,started_at,summary)
+        VALUES (%s,'incremental','running',NOW()-interval '121 minutes','{"dataset":"daily"}')
+    """, (job,))
+    ledger.execute("""
+        INSERT INTO market.ingestion_jobs(job_id,job_type,status,started_at,summary)
+        VALUES (%s,'init','running',NOW()-interval '3 hours',
+                '{"dataset":"correlation_full","status_source":"dispatch"}')
+    """, (uid(),))
+    assert reconcile(ledger, monkeypatch) == 1
+    ledger.execute("SELECT status,finished_at FROM market.ingestion_jobs WHERE job_id<>%s", (job,))
+    assert ledger.fetchall() == [dict(status="running", finished_at=None)]
+    ledger.execute("SELECT status,finished_at FROM market.ingestion_jobs WHERE job_id=%s", (job,))
+    row = ledger.fetchone()
+    assert row["status"] == "timeout" and row["finished_at"]
+    with pytest.raises(RuntimeError, match="Missing factor metrics ingestion receipt"):
+        metrics.FactorMetricsScheduler._update_job_status(uid(), "running")
+
+
+def test_ordinary_deletion_and_compute_domains(ledger, monkeypatch):
+    from backend.routers import factor_correlation, factor_metrics, ingestion, qmt
+    from fastapi import HTTPException
+
+    first, second, corr = uid(), uid(), uid()
+    for job, dataset in [(first, "daily"), (second, "daily"), (corr, "correlation_full")]:
+        ledger.execute("""INSERT INTO market.ingestion_jobs(job_id,job_type,status,summary)
+                          VALUES (%s,'init','queued',%s)""",
+                       (job, json.dumps(dict(dataset=dataset, dispatch_task_id=uid()) if job == corr
+                                        else dict(dataset=dataset))))
+    ledger.connection.commit()
+    assert factor_correlation.get_job(corr)["domain"] == "factor_correlation"
+    with pytest.raises(HTTPException) as caught:
+        factor_metrics.get_job(corr)
+    assert caught.value.status_code == 404
+    monkeypatch.setattr(qmt, "_get_client", lambda: Mock(get_task_progress=Mock(return_value=None)))
+    assert qmt.get_task_progress(first)["source"] == "ingestion_job"
+    assert ingestion.delete_ingestion_job(uuid.UUID(first))["deleted"]
+    assert ingestion.delete_queued_ingestion_jobs() == {"deleted": 1}
+    ledger.execute("SELECT job_id::text FROM market.ingestion_jobs")
+    assert ledger.fetchall() == [dict(job_id=corr)]
+
+
+@pytest.mark.parametrize("state", ["pending", "failed"])
+def test_retry_progress_and_monthly_seal(ledger, successor, monkeypatch, state):
+    from backend.routers import qmt
+    from backend.services.dataset_release.monthly_repair_journal import ManagedRepairImpactJournal
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(qmt, "_get_client", lambda: Mock(get_task_progress=Mock(return_value=None)))
+    db = ledger.connection
+    journal = ManagedRepairImpactJournal()
+    before = journal.initial_watermark(db)
+    db.commit()
+    data = successor[1](False)
+    if state == "failed":
+        data["config"]["payload"]["task_id"] = "official_factor_retry_1798800000000_123"
+    dispatch = dispatch_service.DispatchService()._insert_task(data)["task_id"]
+    ledger.execute("UPDATE infra.dispatch_tasks SET status=%s WHERE task_id=%s", (state, dispatch))
+    db.commit()
+    with pytest.raises(HTTPException) as caught:
+        qmt.get_task_progress(dispatch)
+    assert caught.value.status_code == 404
+    assert journal.overlapping_repairs(db, before) == ()
+    after = journal.initial_watermark(db)
+    assert journal.overlapping_repairs(db, after) == ()
+    ledger.execute("SELECT summary FROM market.ingestion_jobs WHERE job_id=%s", (dispatch,))
+    receipt = ledger.fetchone()["summary"]
+    for bad in ({}, dict(mode=receipt["mode"]), {k: v for k, v in receipt.items() if k != "cache_generation"},
+                *(dict(receipt, **{key: value}) for key, value in (
+                    ("worker_task_id", ""), ("resumed_from_task_id", "fake"), ("node_id", "fake"),
+                    ("worker_task_id", uid()), ("resumed_from_task_id", uid()), ("dispatch_task_id", uid()),
+                    ("job_type", "init"), ("publication_status", "published"),
+                    ("actual_dataset", "other"), ("schedule_dataset", None), ("dataset", "")))):
+        ledger.execute("UPDATE market.ingestion_jobs SET summary=%s WHERE job_id=%s", (json.dumps(bad), dispatch))
+        assert journal.overlapping_repairs(db, before) == (f"ingestion_jobs:{dispatch}:unclassified:success",)
+    ledger.execute("UPDATE market.ingestion_jobs SET summary=%s WHERE job_id=%s", (json.dumps(receipt), dispatch))
+    ledger.execute("DELETE FROM infra.dispatch_tasks WHERE task_id=%s", (dispatch,))
+    assert journal.overlapping_repairs(db, before) == (f"ingestion_jobs:{dispatch}:unclassified:success",)

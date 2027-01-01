@@ -54,6 +54,40 @@ MANAGED_SOURCE_DATASETS = frozenset(
 MANAGED_WRITER_SCOPE_POLICY = 'bounded_post_cutoff_proven_date_writers_v3'
 
 
+# Admission and dispatch commit together. Require the independent envelope and
+# the exact writer shape, including nullable generation keys. An archived or
+# inconsistent envelope cannot prove non-overlap.
+_PURE_RETRY_ADMISSION_SQL = """
+    job.job_type = 'init' AND job.status = 'success'
+    AND job.started_at IS NULL AND job.finished_at = job.created_at
+    AND job.summary->>'mode' = 'factor_retry_admission'
+    AND job.summary->>'logical_binding_digest' ~ '^[0-9a-f]{64}$'
+    AND job.summary->>'resumed_from_task_id' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+    AND (job.summary->>'worker_task_id' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+         OR job.summary->>'worker_task_id' ~ '^official_factor_retry_[0-9]{13}_[0-9]+$')
+    AND job.summary->>'resumed_from_task_id' <> job.job_id::text
+    AND job.summary->>'worker_task_id' NOT IN (job.job_id::text, job.summary->>'resumed_from_task_id')
+    AND (job.summary->'cache_generation' = 'null'::jsonb OR job.summary->>'cache_generation' ~ '^[0-9a-f]{32}$')
+    AND (job.summary->'required_version' = 'null'::jsonb OR job.summary->>'required_version' ~ '^[0-9a-f]{32}$')
+    AND NOT EXISTS (SELECT 1 FROM market.ingestion_logs AS evidence WHERE evidence.job_id=job.job_id)
+    AND NOT EXISTS (SELECT 1 FROM market.ingestion_job_tasks AS task WHERE task.job_id::text=job.job_id::text)
+    AND EXISTS (
+        SELECT 1 FROM infra.dispatch_tasks AS dispatch
+         WHERE dispatch.task_id::text = job.job_id::text
+           AND dispatch.task_type = 'official_factor_full_compute'
+           AND dispatch.node_id IN ('wsl2-5080', 'rdagent-node1')
+           AND job.summary = jsonb_build_object(
+               'mode', 'factor_retry_admission', 'job_type', 'factor_retry_admission',
+               'dispatch_task_id', dispatch.task_id::text, 'node_id', dispatch.node_id,
+               'worker_task_id', dispatch.config #>> '{payload,task_id}',
+               'resumed_from_task_id', dispatch.config #>> '{payload,resumed_from_task_id}',
+               'logical_binding_digest', dispatch.config #>> '{payload,logical_binding_digest}',
+               'cache_generation', dispatch.config #>> '{payload,cache_generation}',
+               'required_version', dispatch.config #>> '{payload,zero_base,version}')
+    )
+"""
+
+
 def _proven_date_writer_scope_sql(owner: str, *, sync_target: bool = False) -> str:
     """Bind the registered BY_DATE writer to its own immutable start log.
 
@@ -453,17 +487,22 @@ class ManagedRepairImpactJournal:
                     SELECT 'ingestion_jobs'::text AS ledger_kind,
                            job_id::text AS ledger_identity,
                            lower(status) AS status,
-                           COALESCE(
-                               NULLIF(summary->>'actual_dataset', ''),
-                               NULLIF(summary->>'schedule_dataset', ''),
-                               NULLIF(summary->>'dataset', '')
-                           ) AS dataset,
+                           CASE WHEN summary->>'mode' = 'factor_retry_admission'
+                                  OR summary->>'job_type' = 'factor_retry_admission'
+                                THEN NULL
+                                ELSE COALESCE(
+                                    NULLIF(summary->>'actual_dataset', ''),
+                                    NULLIF(summary->>'schedule_dataset', ''),
+                                    NULLIF(summary->>'dataset', '')
+                                )
+                           END AS dataset,
                            job.created_at,job.started_at,job.finished_at,
                            {_proven_date_writer_scope_sql('job')} AS writer_scope,
                            {_completed_suspend_job_sql('job')} AS empty_date_completion,
                            NULL::date AS target_date
                       FROM market.ingestion_jobs AS job
-                     WHERE job.created_at > %s OR job.started_at > %s OR job.finished_at > %s
+                     WHERE (job.created_at > %s OR job.started_at > %s OR job.finished_at > %s)
+                       AND ({_PURE_RETRY_ADMISSION_SQL}) IS NOT TRUE
                 ), sync_overlap AS (
                     SELECT 'data_sync_attempts'::text AS ledger_kind,
                            attempt.attempt_id::text AS ledger_identity,

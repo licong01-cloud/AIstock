@@ -2324,27 +2324,29 @@ def bulk_delete_ingestion_logs(
     return {"deleted": int(deleted)}
 
 
+# Dispatch history may be archived independently. These rows still prove consumption.
+_PROTECTED_RECEIPT_SQL = """
+    COALESCE(summary->>'mode' IN ('factor_retry_admission', 'host_continuation')
+             OR summary->>'dataset' = 'factor_metrics_compute'
+             OR summary->>'job_type' IN ('factor_retry_admission', 'factor_metrics_compute')
+             OR summary ?| ARRAY['continuation_grant', 'dispatch_task_id', 'resumed_from_task_id'], FALSE)
+"""
+
+
 @router.delete("/ingestion/jobs/queued")
 def delete_queued_ingestion_jobs() -> Dict[str, Any]:
-    """Bulk delete all queued/pending ingestion jobs and their tasks.
-
-    仅清理队列中的待运行作业及子任务，不影响已完成/正在运行的任务。
-    """
-
-    with get_conn() as conn:
+    """Delete ordinary queued/pending jobs and their tasks in one transaction."""
+    with get_conn(autocommit=False, manage_transaction=True) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """
-                DELETE FROM market.ingestion_job_tasks
-                 WHERE job_id IN (
-                     SELECT job_id FROM market.ingestion_jobs WHERE status IN ('queued','pending')
-                 )
-                """
-            )
-            cur.execute(
-                """
-                DELETE FROM market.ingestion_jobs
-                 WHERE status IN ('queued','pending')
+                f"""
+                WITH candidates AS (
+                    SELECT job_id FROM market.ingestion_jobs WHERE status IN ('queued','pending')
+                       AND NOT ({_PROTECTED_RECEIPT_SQL}) FOR UPDATE
+                ), removed_tasks AS (
+                    DELETE FROM market.ingestion_job_tasks WHERE job_id IN (TABLE candidates)
+                )
+                DELETE FROM market.ingestion_jobs WHERE job_id IN (TABLE candidates)
                 """
             )
             deleted = cur.rowcount
@@ -2357,20 +2359,18 @@ def delete_ingestion_job(job_id: uuid.UUID = Path(...)) -> Dict[str, Any]:
     仅删除数据库记录，不会取消正在运行的后台任务。
     """
 
-    with get_conn() as conn:
+    with get_conn(autocommit=False, manage_transaction=True) as conn:
         with conn.cursor() as cur:
-            # 1) 确认 job 存在
             cur.execute(
-                """
-                SELECT job_id, status
-                  FROM market.ingestion_jobs
-                 WHERE job_id=%s
-                """,
+                f"SELECT job_id, ({_PROTECTED_RECEIPT_SQL}) FROM market.ingestion_jobs WHERE job_id=%s FOR UPDATE",
                 (job_id,),
             )
             row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Job not found")
+
+            if row[1]:
+                raise HTTPException(status_code=409, detail="Dispatch receipt is protected")
 
             # 2) 找出与该 job 关联的 run_id（通过 params->>'job_id' 反查）
             cur.execute(

@@ -508,7 +508,9 @@ def get_task_progress(task_id: str) -> Dict[str, Any]:
                     cur.execute(
                         """SELECT job_id, job_type, status, summary
                              FROM market.ingestion_jobs
-                            WHERE job_id = %s::uuid""",
+                            WHERE job_id = %s::uuid
+                              AND COALESCE(summary->>'mode', '') <> 'factor_retry_admission'
+                              AND COALESCE(summary->>'job_type', '') <> 'factor_retry_admission'""",
                         (task_id,),
                     )
                     row = cur.fetchone()

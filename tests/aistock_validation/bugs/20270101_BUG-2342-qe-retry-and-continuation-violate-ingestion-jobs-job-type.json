@@ -7,7 +7,14 @@
     "backend/tests/quantevolver/test_factor_ingestion_contract.py",
     "tests/aistock_validation/bugs/20270101_BUG-2342-qe-retry-and-continuation-violate-ingestion-jobs-job-type.json",
     "tests/aistock_validation/bugs/.bug_id_allocator.json",
-    "backend/tests/quantevolver/test_wsl_custom_compute.py"
+    "backend/tests/quantevolver/test_wsl_custom_compute.py",
+    "backend/routers/qmt.py",
+    "backend/services/dataset_release/monthly_repair_journal.py",
+    "backend/ingestion/tdx_scheduler.py",
+    "backend/routers/ingestion.py",
+    "backend/routers/factor_metrics.py",
+    "backend/routers/factor_correlation.py",
+    "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py"
   ],
   "assigned_agent": null,
   "bug_id": "BUG-2342",
@@ -31,31 +38,57 @@
       "actor": "codex",
       "note": "WSL admission fixture must model the existing archived-successor query and retry receipt after 52 regression failures.",
       "timestamp": "2027-01-01T15:16:20.475336+00:00"
+    },
+    {
+      "action": "expand_test_scope",
+      "actor": "codex",
+      "note": "R1 shared readers and lifecycle regression. The dispatch cursor fixture must report a successful UPDATE rowcount.",
+      "timestamp": "2027-01-01T16:04:54.526168+00:00"
+    },
+    {
+      "action": "runtime_contract_conflict",
+      "actor": "codex",
+      "note": "R2 adds monthly repair journal (worker-scheduler) alongside backend-main. BUG-2342 backend-main contract alone cannot cover both targets. Multi-target finish blocked pending separate runtime BUG and post-restart receipts. No activation.",
+      "timestamp": "2027-01-01T16:10:08.166072Z"
     }
   ],
   "evidence_uris": [],
   "expected": "Both successor paths commit the correctly typed receipt and dispatch together under the existing ledger constraints.",
   "file_scope_contract": {
     "actual_changed_files": [
-      "backend/tests/quantevolver/test_factor_ingestion_contract.py",
-      "tests/aistock_validation/bugs/20270101_BUG-2342-qe-retry-and-continuation-violate-ingestion-jobs-job-type.json",
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/routers/factor_correlation.py",
+      "backend/routers/factor_metrics.py",
+      "backend/routers/ingestion.py",
+      "backend/routers/qmt.py",
+      "backend/services/dataset_release/monthly_repair_journal.py",
       "backend/services/quantevolver/factor_dispatch_admission.py",
       "backend/services/quantevolver/factor_metrics_scheduler.py",
+      "backend/tests/quantevolver/test_factor_ingestion_contract.py",
       "backend/tests/quantevolver/test_wsl_custom_compute.py",
       "tests/aistock_validation/bugs/.bug_id_allocator.json",
-      "tests/test_node1_monthly_controller.py"
+      "tests/aistock_validation/bugs/20270101_BUG-2342-qe-retry-and-continuation-violate-ingestion-jobs-job-type.json",
+      "tests/test_node1_monthly_controller.py",
+      "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py"
     ],
     "added_files": [
       "backend/tests/quantevolver/test_factor_ingestion_contract.py"
     ],
     "changed_files": [
-      "backend/tests/quantevolver/test_factor_ingestion_contract.py",
-      "tests/aistock_validation/bugs/20270101_BUG-2342-qe-retry-and-continuation-violate-ingestion-jobs-job-type.json",
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/routers/factor_correlation.py",
+      "backend/routers/factor_metrics.py",
+      "backend/routers/ingestion.py",
+      "backend/routers/qmt.py",
+      "backend/services/dataset_release/monthly_repair_journal.py",
       "backend/services/quantevolver/factor_dispatch_admission.py",
       "backend/services/quantevolver/factor_metrics_scheduler.py",
+      "backend/tests/quantevolver/test_factor_ingestion_contract.py",
       "backend/tests/quantevolver/test_wsl_custom_compute.py",
       "tests/aistock_validation/bugs/.bug_id_allocator.json",
-      "tests/test_node1_monthly_controller.py"
+      "tests/aistock_validation/bugs/20270101_BUG-2342-qe-retry-and-continuation-violate-ingestion-jobs-job-type.json",
+      "tests/test_node1_monthly_controller.py",
+      "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py"
     ],
     "changed_files_source": "git_finish",
     "ownership": {
@@ -63,8 +96,15 @@
         "backend/services/quantevolver/factor_dispatch_admission.py",
         "backend/services/quantevolver/factor_metrics_scheduler.py",
         "tests/test_node1_monthly_controller.py",
+        "backend/tests/quantevolver/test_wsl_custom_compute.py",
         "backend/tests/quantevolver/test_factor_ingestion_contract.py",
-        "backend/tests/quantevolver/test_wsl_custom_compute.py"
+        "backend/routers/qmt.py",
+        "backend/services/dataset_release/monthly_repair_journal.py",
+        "backend/ingestion/tdx_scheduler.py",
+        "backend/routers/ingestion.py",
+        "backend/routers/factor_metrics.py",
+        "backend/routers/factor_correlation.py",
+        "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py"
       ],
       "impacted_modules": [
         "qe.core",
@@ -73,7 +113,12 @@
         "qe.auto_evolution",
         "qe.enhanced_metrics",
         "qe.data_completeness",
-        "platform.api"
+        "platform.api",
+        "platform.db",
+        "qlib_data",
+        "local_data",
+        "paper_v2",
+        "selection_center"
       ],
       "matched_rules": [
         {
@@ -112,6 +157,16 @@
           "rule_id": "qe_node_health_scheduler"
         },
         {
+          "file": "backend/tests/quantevolver/test_wsl_custom_compute.py",
+          "impact_modules": [
+            "qe.auto_evolution",
+            "qe.enhanced_metrics"
+          ],
+          "primary_module": "qe.core",
+          "risk_level": "high",
+          "rule_id": "qe_remaining_tests"
+        },
+        {
           "file": "backend/tests/quantevolver/test_factor_ingestion_contract.py",
           "impact_modules": [
             "qe.auto_evolution",
@@ -122,25 +177,97 @@
           "rule_id": "qe_remaining_tests"
         },
         {
-          "file": "backend/tests/quantevolver/test_wsl_custom_compute.py",
+          "file": "backend/routers/qmt.py",
           "impact_modules": [
+            "platform.db"
+          ],
+          "primary_module": "platform.api",
+          "risk_level": "high",
+          "rule_id": "platform_api"
+        },
+        {
+          "file": "backend/services/dataset_release/monthly_repair_journal.py",
+          "impact_modules": [
+            "qe.core",
+            "local_data",
+            "platform.api"
+          ],
+          "primary_module": "qlib_data",
+          "risk_level": "critical",
+          "rule_id": "qlib_monthly_dataset_release"
+        },
+        {
+          "file": "backend/ingestion/tdx_scheduler.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_pipeline"
+        },
+        {
+          "file": "backend/routers/ingestion.py",
+          "impact_modules": [
+            "qlib_data",
+            "qe.core",
+            "paper_v2",
+            "selection_center"
+          ],
+          "primary_module": "local_data",
+          "risk_level": "high",
+          "rule_id": "local_data_tushare_sync_engine"
+        },
+        {
+          "file": "backend/routers/factor_metrics.py",
+          "impact_modules": [
+            "platform.db"
+          ],
+          "primary_module": "platform.api",
+          "risk_level": "high",
+          "rule_id": "platform_api"
+        },
+        {
+          "file": "backend/routers/factor_correlation.py",
+          "impact_modules": [
+            "platform.db"
+          ],
+          "primary_module": "platform.api",
+          "risk_level": "high",
+          "rule_id": "platform_api"
+        },
+        {
+          "file": "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py",
+          "impact_modules": [
+            "qe.single_experiment",
+            "qe.custom_evolution",
             "qe.auto_evolution",
-            "qe.enhanced_metrics"
+            "qe.enhanced_metrics",
+            "qe.data_completeness"
           ],
           "primary_module": "qe.core",
           "risk_level": "high",
-          "rule_id": "qe_remaining_tests"
+          "rule_id": "qe_services"
         }
       ],
       "risk_levels": [
-        "high"
+        "high",
+        "critical"
       ],
       "suggested_scope": [
         "backend/services/quantevolver/factor_dispatch_admission.py",
         "backend/services/quantevolver/factor_metrics_scheduler.py",
         "tests/test_node1_monthly_controller.py",
+        "backend/tests/quantevolver/test_wsl_custom_compute.py",
         "backend/tests/quantevolver/test_factor_ingestion_contract.py",
-        "backend/tests/quantevolver/test_wsl_custom_compute.py"
+        "backend/routers/qmt.py",
+        "backend/services/dataset_release/monthly_repair_journal.py",
+        "backend/ingestion/tdx_scheduler.py",
+        "backend/routers/ingestion.py",
+        "backend/routers/factor_metrics.py",
+        "backend/routers/factor_correlation.py",
+        "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py"
       ],
       "unmatched_files": []
     },
@@ -149,7 +276,14 @@
       "backend/services/quantevolver/factor_metrics_scheduler.py",
       "tests/test_node1_monthly_controller.py",
       "backend/tests/quantevolver/test_wsl_custom_compute.py",
-      "backend/tests/quantevolver/test_factor_ingestion_contract.py"
+      "backend/tests/quantevolver/test_factor_ingestion_contract.py",
+      "backend/routers/qmt.py",
+      "backend/services/dataset_release/monthly_repair_journal.py",
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/routers/ingestion.py",
+      "backend/routers/factor_metrics.py",
+      "backend/routers/factor_correlation.py",
+      "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
@@ -157,7 +291,14 @@
       "backend/services/quantevolver/factor_metrics_scheduler.py",
       "tests/test_node1_monthly_controller.py",
       "backend/tests/quantevolver/test_wsl_custom_compute.py",
-      "backend/tests/quantevolver/test_factor_ingestion_contract.py"
+      "backend/tests/quantevolver/test_factor_ingestion_contract.py",
+      "backend/routers/qmt.py",
+      "backend/services/dataset_release/monthly_repair_journal.py",
+      "backend/ingestion/tdx_scheduler.py",
+      "backend/routers/ingestion.py",
+      "backend/routers/factor_metrics.py",
+      "backend/routers/factor_correlation.py",
+      "backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py"
     ]
   },
   "first_seen_at": "2027-01-01T15:05:52.362219Z",
@@ -178,7 +319,10 @@
   "reproduce_command": "python -m pytest -q backend/tests/quantevolver/test_factor_ingestion_contract.py (AISTOCK_QE_DEV_ENV set to local DEV env file)",
   "required_verification": [
     "l0",
-    "qe_read_backend"
+    "qe_read_backend",
+    "platform_api_backend",
+    "qlib_data_backend",
+    "data_sync_autonomy_backend"
   ],
   "risk_area": "bug",
   "runtime_contract": {
@@ -186,7 +330,7 @@
     "business_smoke_ref": "http://127.0.0.1:8001/api/v1/dispatch/nodes",
     "database_readback_ref": "not_required",
     "fresh_process_evidence": [
-      "Fresh python -m pytest -q backend/tests/quantevolver/test_factor_ingestion_contract.py with isolated DEV pg_temp: 8 passed. Both writers loaded from this checkout, verified rollback, claims, list, detail and publication. No live activation."
+      "R1 writer-only commit c27e2302206eca267ee0fdf00e5e8b2cd75448ee: 8 passed in DEV pg_temp. Superseded by R2."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "changed_files",
@@ -278,10 +422,16 @@
     "deferred_nightly_verification": {
       "modules": [
         "quantevolver",
-        "qe_read"
+        "qe_read",
+        "platform_api",
+        "qlib_data",
+        "data_sync_autonomy"
       ],
       "plans": [
-        "qe_read_backend"
+        "qe_read_backend",
+        "platform_api_backend",
+        "qlib_data_backend",
+        "data_sync_autonomy_backend"
       ],
       "required": true,
       "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
@@ -338,10 +488,16 @@
       "deferred_nightly_verification": {
         "modules": [
           "quantevolver",
-          "qe_read"
+          "qe_read",
+          "platform_api",
+          "qlib_data",
+          "data_sync_autonomy"
         ],
         "plans": [
-          "qe_read_backend"
+          "qe_read_backend",
+          "platform_api_backend",
+          "qlib_data_backend",
+          "data_sync_autonomy_backend"
         ],
         "required": true,
         "scope": "deduplicate all merged BUG/PR changes for the day and run deep UI/API/business-flow validation once in nightly or delegated VC/CI runs"
