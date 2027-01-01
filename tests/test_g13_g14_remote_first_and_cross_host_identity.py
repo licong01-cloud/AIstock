@@ -1004,7 +1004,7 @@ def test_r1_02_producer_contract_cannot_be_relabelled(isolated, tmp_path, monkey
     with pytest.raises(identity.BindingConflict, match="metric_contract_mismatch"):
         checks.batch_inputs(local)
     with pytest.raises(identity.BindingConflict, match="metric_contract_mismatch"):
-        FactorMetricsScheduler().submit_job(None, "metrics", dict(node_id=W))
+        FactorMetricsScheduler().submit_job(None, "factor_metrics_compute", dict(node_id=W))
     with pytest.raises(HTTPException) as exc:
         factor_correlation.validate_inputs(factor_correlation.FactorCorrelationPlanRequest(**local))
     assert exc.value.detail["error_code"] == "metric_contract_mismatch"
@@ -1092,7 +1092,7 @@ def test_r1_07_submit_terminal_and_default_consumers_share_published_address(iso
     monkeypatch.setattr(scheduler, "_update_job_status", Mock())
     monkeypatch.setattr(scheduler, "_executor", Mock())
     monkeypatch.setattr(scheduler, "_tracker", Mock())
-    submitted = scheduler.submit_job(None, "matrix", options)
+    submitted = scheduler.submit_job(None, "correlation_full", options)
     address = submitted["publication"]
     assert address["binding_digest"] == submitted["binding_digest"] == options["source_binding_digest"]
     assert submitted["execution_binding_digest"] == plan(R)["binding_digest"] != address["binding_digest"]
@@ -1115,7 +1115,7 @@ def test_r1_07_submit_terminal_and_default_consumers_share_published_address(iso
     job = factor_correlation.get_job("id")
     assert factor_correlation.get_matrix_ref(**job["publication"])["metadata"]["pair_count"] == 3
     metrics = FactorMetricsScheduler()
-    current = metrics.submit_job(None, "metrics", options)
+    current = metrics.submit_job(None, "factor_metrics_compute", options)
     terminal = metrics._build_terminal_summary({}, dict(meta, published_generation=root.parent.name), "success")
     assert current["publication"] == terminal["publication"]
     checks.verify_terminal_publication(current, dict(meta, published_generation=root.parent.name, success=True,
@@ -1152,7 +1152,7 @@ def test_r2_07_monitor_requires_this_attempt_and_its_published_delta(isolated, m
     terminal = dict(task_id="dispatch-new", remote_task_id="42", node_id=options["node_id"], status="success")
     dispatch = scheduler._dispatch_service = Mock(create_and_submit_task=AsyncMock(return_value=terminal),
                                                   wait_for_task_observation=Mock(return_value=(1, terminal)))
-    job = scheduler.submit_job(None, "metrics", options)
+    job = scheduler.submit_job(None, "factor_metrics_compute", options)
     assert scheduler._update_job_status.call_args.args[1] == "running"
     monitor, *args = scheduler._executor.submit.call_args.args
     payload = dispatch.create_and_submit_task.await_args.args[0]["payload"]
@@ -1333,7 +1333,7 @@ def test_r1_09_correlation_read_only_conflict_and_transaction_race(isolated, mon
     assert cur.execute.call_args.args[1][0] == "correlation_compute"
     scheduler = CorrelationScheduler()
     scheduler._dispatch_service = Mock(create_and_submit_task=AsyncMock())
-    assert scheduler.submit_job(None, "matrix", options)["task_id"] == "active-corr"
+    assert scheduler.submit_job(None, "correlation_full", options)["task_id"] == "active-corr"
     scheduler._dispatch_service.create_and_submit_task.assert_not_awaited()
     assert all("INSERT" not in call.args[0] for call in cur.execute.call_args_list)
     active = cur.fetchone.return_value
