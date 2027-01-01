@@ -167,6 +167,8 @@ class Pipeline:
             self.fail_once_at = None
             raise RuntimeError("planned interruption")
         if stage == "BUILD":
+            _canonical(Path(str(plan["candidate_root"])) / "qe_dataset_manifest.json",
+                       {"dataset_manifest_sha256": self.manifest})
             _canonical(
                 Path(str(plan["profile_candidate"])),
                 {
@@ -1402,6 +1404,38 @@ def test_activation_rejects_mixed_runtime_pit_before_profile_cas(tmp_path: Path,
     assert service.store.read_state(operation_id)["status"] == "READY_TO_ACTIVATE"
 
 
+@pytest.mark.parametrize("evidence", [
+    "direct_monthly_state.json", "qe_dataset_manifest.json", "components/factor_h5_static_candidate_v2/meta.json",
+])
+def test_activation_rechecks_deferred_evidence_after_staging(tmp_path, monkeypatch, evidence):
+    service = _service(tmp_path, Pipeline())
+    operation_id = service.submit(_request())["operation_id"]
+    assert service.run(operation_id)["status"] == "READY_TO_ACTIVATE"
+    candidate = Path(service.store.read_plan(operation_id)["candidate_root"])
+    before = service.active_profile.read_bytes()
+    original_hash = monthly_subject._file_sha256
+    original_replace = monthly_subject.os.replace
+    replacements = []
+
+    def inject_after_hash(path):
+        digest = original_hash(path)
+        if path.name.startswith(f".{service.active_profile.name}.") and path.suffix == ".tmp":
+            _canonical(candidate / evidence, {"status": "LOCAL_VALIDATED", "activatable": False})
+        return digest
+
+    def record_replace(source, target):
+        if Path(target) == service.active_profile:
+            replacements.append(source)
+        return original_replace(source, target)
+
+    monkeypatch.setattr(monthly_subject, "_file_sha256", inject_after_hash)
+    monkeypatch.setattr(monthly_subject.os, "replace", record_replace)
+    with pytest.raises(MonthlyReleaseConflict, match="LOCAL_VALIDATE"):
+        _activate_ready(service, operation_id)
+    assert replacements == []
+    assert service.active_profile.read_bytes() == before
+
+
 def test_activation_readback_detects_policy_generation_drift(tmp_path: Path) -> None:
     service = _service(tmp_path, Pipeline())
     operation_id = service.submit(_request())["operation_id"]
@@ -1749,7 +1783,6 @@ def test_ready_correction_retains_source_and_does_not_reuse_ready(tmp_path: Path
     active = service.active_profile.read_bytes()
     original_plan = service.store.read_plan(operation)
     target = Path(original_plan['candidate_root'])
-    target.mkdir()
     baseline_manifest = json.dumps({'dataset_manifest_sha256': pipeline.manifest})
     (target / 'qe_dataset_manifest.json').write_text(baseline_manifest, encoding='utf-8')
 
@@ -1786,7 +1819,6 @@ def test_correction_rejects_different_completed_manifest_without_retiring_eviden
     service.run(operation)
     plan = service.store.read_plan(operation)
     target = Path(plan['candidate_root'])
-    target.mkdir()
     (target / 'qe_dataset_manifest.json').write_text(json.dumps({'dataset_manifest_sha256': 'f' * 64}))
     with pytest.raises(MonthlyReleaseConflict, match='completed BUILD'):
         service.prepare_ready_correction(operation, principal='operator')
@@ -1855,7 +1887,6 @@ def test_preparation_can_recover_after_plan_commit_interruption(tmp_path, monkey
     operation = service.submit(_request())['operation_id']
     service.run(operation)
     target = Path(service.store.read_plan(operation)['candidate_root'])
-    target.mkdir()
     (target / 'qe_dataset_manifest.json').write_text(json.dumps({'dataset_manifest_sha256': service.pipeline.manifest}))
     original = service.store.replace_plan
 
@@ -1879,7 +1910,6 @@ def test_correction_cas_and_rollback_use_current_active_not_physical_parent(tmp_
     service.run(operation)
     base = service.store.read_plan(operation)
     target = Path(base['candidate_root'])
-    target.mkdir()
     (target / 'qe_dataset_manifest.json').write_text(json.dumps({'dataset_manifest_sha256': service.pipeline.manifest}))
     # An independently published August repair advanced the default meanwhile.
     current = json.loads(service.active_profile.read_bytes())
@@ -2008,7 +2038,6 @@ def test_ready_correction_never_inherits_old_automatic_activation(tmp_path):
     operation = service.submit(request)['operation_id']
     service.run(operation)
     target = Path(service.store.read_plan(operation)['candidate_root'])
-    target.mkdir()
     (target / 'qe_dataset_manifest.json').write_text(json.dumps({'dataset_manifest_sha256': service.pipeline.manifest}))
     active = service.active_profile.read_bytes()
     service.prepare_ready_correction(operation, principal='operator')

@@ -12,6 +12,7 @@ import stat
 from typing import Any, Mapping, Sequence
 
 from .canonical import canonical_json_bytes
+from .direct_margin import require_publishable
 
 
 RUNTIME_RELEASE_REGISTRY_DIRECTORY = ".aistock-release-registry"
@@ -74,6 +75,7 @@ def _manifest(manifest_path: Path, *, expected_identity: str) -> tuple[Mapping[s
         raise RuntimeReleaseRegistrationError("candidate manifest canonical identity differs")
     if not str(value.get("release_id") or "") or not str(value.get("cutoff_trade_date") or ""):
         raise RuntimeReleaseRegistrationError("candidate manifest release identity is incomplete")
+    require_publishable(manifest_path.parent, RuntimeReleaseRegistrationError, manifest=value)
     return value, raw
 
 
