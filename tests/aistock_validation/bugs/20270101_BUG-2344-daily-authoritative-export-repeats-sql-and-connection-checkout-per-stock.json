@@ -2,7 +2,7 @@
   "actual": "Five to six SELECTs per stock",
   "allowed_write_scope": [
     "backend/qlib_exporter/authoritative_bin_exporter.py",
-    "backend/tests/test_authoritative_daily_batch.py",
+    "backend/tests/qlib_exporter/test_authoritative_daily_batch.py",
     "tests/aistock_validation/bugs/20270101_BUG-2344-daily-authoritative-export-repeats-sql-and-connection-checkout-per-stock.json",
     "tests/aistock_validation/bugs/.bug_id_allocator.json"
   ],
@@ -28,7 +28,7 @@
   "expected": "Bounded SQL batches with identical output",
   "file_scope_contract": {
     "added_files": [
-      "backend/tests/test_authoritative_daily_batch.py"
+      "backend/tests/qlib_exporter/test_authoritative_daily_batch.py"
     ],
     "changed_files": [
       "backend/qlib_exporter/authoritative_bin_exporter.py"
@@ -37,14 +37,13 @@
     "ownership": {
       "changed_files": [
         "backend/qlib_exporter/authoritative_bin_exporter.py",
-        "backend/tests/test_authoritative_daily_batch.py"
+        "backend/tests/qlib_exporter/test_authoritative_daily_batch.py"
       ],
       "impacted_modules": [
         "qlib_data",
         "qe.core",
         "factor_library",
-        "paper_v2",
-        "tests.backend"
+        "paper_v2"
       ],
       "matched_rules": [
         {
@@ -59,31 +58,34 @@
           "rule_id": "qlib_data_pipeline"
         },
         {
-          "file": "backend/tests/test_authoritative_daily_batch.py",
-          "impact_modules": [],
-          "primary_module": "tests.backend",
-          "risk_level": "medium",
-          "rule_id": "backend_tests_default"
+          "file": "backend/tests/qlib_exporter/test_authoritative_daily_batch.py",
+          "impact_modules": [
+            "qe.core",
+            "factor_library",
+            "paper_v2"
+          ],
+          "primary_module": "qlib_data",
+          "risk_level": "critical",
+          "rule_id": "qlib_data_pipeline"
         }
       ],
       "risk_levels": [
-        "critical",
-        "medium"
+        "critical"
       ],
       "suggested_scope": [
         "backend/qlib_exporter/authoritative_bin_exporter.py",
-        "backend/tests/test_authoritative_daily_batch.py"
+        "backend/tests/qlib_exporter/test_authoritative_daily_batch.py"
       ],
       "unmatched_files": []
     },
     "planned_files": [
       "backend/qlib_exporter/authoritative_bin_exporter.py",
-      "backend/tests/test_authoritative_daily_batch.py"
+      "backend/tests/qlib_exporter/test_authoritative_daily_batch.py"
     ],
     "schema_version": "aistock_submit_bug_file_scope_v1",
     "scope_files": [
       "backend/qlib_exporter/authoritative_bin_exporter.py",
-      "backend/tests/test_authoritative_daily_batch.py"
+      "backend/tests/qlib_exporter/test_authoritative_daily_batch.py"
     ]
   },
   "first_seen_at": "2027-01-01T19:09:42.038762Z",
