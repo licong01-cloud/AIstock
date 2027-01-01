@@ -762,6 +762,11 @@ def test_existing_successor_adoption_issues_exact_authorization_and_activates(
     tmp_path: Path,
 ) -> None:
     service = _service(tmp_path, Pipeline())
+    _active(service.active_profile, cutoff="2026-07-31")
+    service.allowed_cutoff_resolver = lambda: date(2026, 8, 31)
+    local = service.submit(replace(_request(), target_cutoff=date(2026, 8, 31), candidate_only=True))
+    assert service.run(local["operation_id"])["status"] == "LOCAL_VALIDATED"
+    _active(service.active_profile)
     values = _adoptable_successor(tmp_path, service)
     adopted = service.adopt_existing_successor(**values)
     repeated = service.adopt_existing_successor(**values)
@@ -2302,7 +2307,12 @@ def test_local_candidate_atomic_submission_and_worker_terminal(tmp_path, monkeyp
     manifest_bytes = manifest.read_bytes()
     operation = service.submit(request)["operation_id"]
     assert service.submit(request)["operation_id"] == operation
-    assert service.store.read_request(operation)["semantic_digest"] == request.semantic_digest
+    stored = service.store.read_request(operation)
+    semantic = request.payload()
+    semantic.pop("idempotency_key")
+    semantic["frozen_predecessor"] = stored["frozen_predecessor"]
+    assert stored["semantic_digest"] == hashlib.sha256(canonical_json_bytes(semantic)).hexdigest()
+    assert stored["semantic_digest"] != request.semantic_digest
     with pytest.raises(MonthlyReleaseConflict, match="idempotency"):
         service.submit(replace(request, deferred_margin_cutoff=None if deferred else prior))
     plan = service.store.read_plan(operation)
@@ -2388,6 +2398,8 @@ def test_terminal_candidate_keeps_private_identity_for_subsequent_strict_full_ma
     assert service.store.read_plan(first)["profile_candidate"] != service.store.read_plan(second)["profile_candidate"]
     assert "deferred_source_dates" not in service.store.read_state(second)
     assert path.read_bytes() == original
+    assert settings.candidate_name(request) != settings.candidate_name(replace(request, idempotency_key="retry"))
+
 
 def test_audited_incremental_predecessor_cannot_be_silently_replaced(tmp_path):
     service = _service(tmp_path, Pipeline())
@@ -2396,3 +2408,150 @@ def test_audited_incremental_predecessor_cannot_be_silently_replaced(tmp_path):
     with pytest.raises(MonthlyReleaseConflict, match="audited"):
         service.submit(replace(_request(), target_cutoff=date(2026, 12, 31), incremental_only=True))
     assert not service.store.operations.exists()
+
+
+@pytest.mark.parametrize("reason", ["UNKNOWN", "partial", "complete", "cancel"])
+def test_strict_replacement_serializes_and_preserves_blocked_evidence(tmp_path, monkeypatch, reason):
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.services.dataset_release.monthly_incremental import reject_arrived_margin, verify_revisions
+    from backend.services.trading_calendar_status import TradingCalendarStatusService
+
+    monkeypatch.setattr(TradingCalendarStatusService, "latest_trading_day_on_or_before", lambda *_: date(2026, 9, 29))
+    pipeline = Pipeline()
+    service = _service(tmp_path, pipeline)
+    request = replace(_request(), candidate_only=True, incremental_only=True, deferred_margin_cutoff=date(2026, 9, 29))
+    old = service.submit(request)["operation_id"]
+    root = service.store.operation_root(old)
+    evidence = {p: p.read_bytes() for p in root.rglob("*.json") if p.name != "state.json"}
+
+    def blocked(**kwargs):
+        if reason == "UNKNOWN":
+            verify_revisions(["2026-08-31"], [], [])
+        reject_arrived_margin(kwargs["plan"], {"deferred_trade_date": None})
+
+    monkeypatch.setattr(pipeline, "run_stage", blocked)
+    state = service.run(old)
+    assert state["status"] == "SOURCE_BLOCKED"
+    if reason == "cancel":
+        assert service.cancel(old)["status"] == "CANCELLED"
+
+    def submit(key):
+        try:
+            return service.submit(replace(request, deferred_margin_cutoff=None, idempotency_key=key))["operation_id"]
+        except MonthlyReleaseConflict:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winners = list(filter(None, pool.map(submit, ["strict-one", "strict-two"])))
+    assert len(winners) == 1
+    assert service.store.pending_operation_ids() == tuple(winners)
+    assert service.submit(request)["superseded_by"] == winners[0]
+    with pytest.raises(MonthlyReleaseConflict, match="superseded"):
+        service.resume(old)
+    assert service.run(old)["status"] == "CANCELLED"
+    assert service.store.read_state(old)["last_error"] == state["last_error"]
+    assert service.store.read_state(old)["superseded_status"] == ("CANCELLED" if reason == "cancel" else "SOURCE_BLOCKED")
+    assert all(path.read_bytes() == raw for path, raw in evidence.items())
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_same_month_coherent_predecessor_swap_rejected_before_source(tmp_path, resume):
+    from backend.services.dataset_release.monthly_incremental import predecessor_fields
+
+    pipeline = Pipeline()
+    service = _service(tmp_path, pipeline)
+    op = service.submit(replace(_request(), candidate_only=True, incremental_only=True))["operation_id"]
+    root = service.store.operation_root(op)
+    original = {p: p.read_bytes() for p in (root / "request.json", root / "predecessor-profile.json")}
+    if resume:
+        service.store.update_state(op, status="SOURCE_BLOCKED")
+    other = tmp_path / "other"
+    other.mkdir()
+    profile = other / "active.json"
+    _active(profile)
+    manifest = other / "baseline/qe_dataset_manifest.json"
+    _canonical(manifest, {"dataset_manifest_sha256": "e" * 64})
+    value = json.loads(profile.read_bytes())
+    value["components"].update(dataset_manifest_sha256="e" * 64, dataset_manifest_file_sha256=_sha(manifest))
+    _canonical(profile, value)
+    plan = service.store.read_plan(op)
+    plan.update(predecessor_fields(ActiveProfileSnapshot.read(profile), profile))
+    service.store.replace_plan(op, plan)
+    state = service.resume(op) if resume else MonthlyReleaseWorker(service).run_once()
+    assert state["status"] == "FAILED" and "predecessor" in state["last_error"]["message"]
+    assert not pipeline.calls and not service.store.pending_operation_ids()
+    assert all(p.read_bytes() == raw for p, raw in original.items())
+
+
+def test_ordinary_cancellation_retains_exclusive_cutoff(tmp_path):
+    service = _service(tmp_path, Pipeline())
+    op = service.submit(_request())["operation_id"]
+    service.cancel(op)
+    assert service.run(op)["status"] == "CANCELLED"
+    with pytest.raises(MonthlyReleaseConflict, match="target cutoff"):
+        service.submit(replace(_request(key="other"), candidate_only=True))
+    assert service.resume(op)["status"] == "PLANNED"
+
+
+def test_invalid_binding_fails_once_and_worker_continues(tmp_path):
+    pipeline = Pipeline()
+    service = _service(tmp_path, pipeline)
+    op = service.submit(replace(_request(), candidate_only=True))["operation_id"]
+    root = service.store.operation_root(op)
+    _canonical(root / "plan.json", {**service.store.read_plan(op), "candidate_only": False})
+    worker = MonthlyReleaseWorker(service)
+    state = worker.run_once()
+    assert state["status"] == "FAILED" and state["last_error"]["code"] == "MONTHLY_POLICY_INVALID"
+    assert "plan digest" in state["last_error"]["message"] and pipeline.calls == []
+    assert worker.run_once() is None and service.run(op) == state
+    service.allowed_cutoff_resolver = lambda: date(2026, 10, 30)
+    next_op = service.submit(replace(_request(key="next"), target_cutoff=date(2026, 10, 30)))["operation_id"]
+    assert worker.run_once()["operation_id"] == next_op
+    assert pipeline.calls[0] == "SOURCE"
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+def test_v21_source_checkpoint_recovery_only_for_ordinary_request(tmp_path, restricted):
+    from backend.services.dataset_release.monthly_postgres_source import PostgresMonthlySourceAdapter
+    from backend.services.dataset_release.monthly_source_producer import AuditedMonthlySourceProducer
+    from backend.services.dataset_release.monthly_worker import RegisteredMonthlyPipeline
+
+    root = SimpleNamespace(root=tmp_path)
+    adapter = PostgresMonthlySourceAdapter(SimpleNamespace(profile="fixture", semantic_profile_digest=HEX),
+                                           root, tmp_path, root, adapter_version="21")
+    producer = AuditedMonthlySourceProducer("source", "1", tmp_path, lambda: None, adapter)
+    pipeline = Pipeline(fail_once_at="BUILD")
+    pipeline.producers = {"SOURCE": producer}
+    pipeline.stage_identity = lambda stage: (
+        RegisteredMonthlyPipeline.stage_identity(pipeline, stage) if stage == "SOURCE" else HEX
+    )
+    verified = []
+    pipeline.checkpoint_is_valid = lambda stage, receipt: verified.append(stage) is None
+    service = _service(tmp_path, pipeline)
+    request = replace(_request(), candidate_only=restricted, incremental_only=restricted)
+    op = service.submit(request)["operation_id"]
+    if not restricted:
+        assert service.store.read_request(op)["semantic_digest"] == request.semantic_digest
+    assert service.run(op)["status"] == "FAILED"
+    checkpoint = service.store.operation_root(op) / "checkpoints/source.json"
+    sealed = checkpoint.read_bytes()
+    adapter.adapter_version = "22"
+    if restricted:
+        from backend.services.dataset_release.monthly_incremental import verify_revisions
+        original = pipeline.run_stage
+
+        def require_proof(**kwargs):
+            if kwargs["stage"] == "SOURCE":
+                verify_revisions(["2026-08-31"], [], [])
+            return original(**kwargs)
+
+        pipeline.run_stage = require_proof
+    service.resume(op)
+    state = service.run(op)
+    if restricted:
+        assert "SOURCE" not in verified
+        assert state["status"] == "SOURCE_BLOCKED" and "UNKNOWN" in state["last_error"]["message"]
+    else:
+        assert state["status"] == "READY_TO_ACTIVATE", state.get("last_error")
+        assert pipeline.calls.count("SOURCE") == 1 and "SOURCE" in verified
+    assert checkpoint.read_bytes() == sealed

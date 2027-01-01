@@ -32,7 +32,8 @@ from .direct_margin import require_publishable
 from .errors import CanonicalizationError
 from .monthly_incremental import (
     REQUEST_SCHEMA, MonthlyReleaseRequest, bind_initial_policy, check_policy,
-    close_local, ensure_prefix, policy_fields, validate_previous_session,
+    bound_digest, close_local, ensure_prefix, policy_failure, policy_fields, predecessor_fields,
+    legacy_source_digest, releases_cutoff, restricted_request, resume_operation, validate_previous_session,
 )
 from .monthly_error_diagnostics import monthly_error_diagnostics, monthly_error_message
 
@@ -139,6 +140,10 @@ class MonthlyReleaseAuthorizationError(MonthlyReleaseError):
 
 class MonthlyReleaseRequestInvalid(MonthlyReleaseError):
     code = "MONTHLY_RELEASE_REQUEST_INVALID"
+
+
+def release_stages(request):
+    return STAGES[:STAGES.index("LOCAL_VALIDATE") + 1] if request.get("candidate_only") else STAGES
 
 
 class ReleaseState(str, Enum):
@@ -553,6 +558,7 @@ class MonthlyOperationStore:
             raise ValueError("monthly release requester identity is empty")
         lock_path = self.locks / f"{request.product_profile}.lock"
         with _exclusive_lock(lock_path):
+            retire = []
             for child in self.operations.iterdir():
                 request_path = child / "request.json"
                 if not request_path.is_file():
@@ -562,14 +568,19 @@ class MonthlyOperationStore:
                     existing.get("product_profile") == request.product_profile
                     and existing.get("idempotency_key") == request.idempotency_key
                 ):
-                    if existing.get("semantic_digest") != request.semantic_digest:
+                    if existing.get("semantic_digest") != bound_digest(request, existing.get("frozen_predecessor")):
                         raise MonthlyReleaseConflict("idempotency key is bound to another request")
                     return self.read_state(str(existing["operation_id"]))
                 if existing.get("product_profile") != request.product_profile:
                     continue
                 existing_state = self.read_state(str(existing["operation_id"]))
-                if (existing.get("target_cutoff") == request.target_cutoff.isoformat()
-                        and existing_state["status"] != ReleaseState.LOCAL_VALIDATED.value):
+                if existing.get("target_cutoff") == request.target_cutoff.isoformat():
+                    if releases_cutoff(existing, existing_state):
+                        continue
+                    if (request.deferred_margin_cutoff is None and restricted_request(existing)
+                            and existing_state["status"] in {"SOURCE_BLOCKED", "CANCELLED"}):
+                        retire.append(child)
+                        continue
                     raise MonthlyReleaseConflict("target cutoff is already bound to another operation")
                 if ReleaseState(str(existing_state["status"])) not in TERMINAL_STATES:
                     raise MonthlyReleaseConflict("another monthly operation is active for this product")
@@ -590,10 +601,12 @@ class MonthlyOperationStore:
                 handle.write(predecessor_bytes)
                 handle.flush()
                 os.fsync(handle.fileno())
+            identity = predecessor_fields(predecessor, predecessor_profile)
             request_payload = {
                 **request.payload(),
+                **({"frozen_predecessor": identity} if request.restrictions() else {}),
                 "operation_id": operation_id,
-                "semantic_digest": request.semantic_digest,
+                "semantic_digest": bound_digest(request, identity),
                 "requested_by": requested_by,
                 "created_at": observed.isoformat(),
             }
@@ -607,26 +620,7 @@ class MonthlyOperationStore:
                 "generation": generation,
                 "revision": revision,
                 "release_id": f"qe_hmm_full_v2_{request.target_cutoff:%Y%m%d}",
-                "predecessor": {
-                    "profile_path": str(predecessor_profile),
-                    "profile_sha256": predecessor.file_sha256,
-                    "generation": predecessor.generation,
-                    "release_id": predecessor.release_id,
-                    "cutoff": predecessor.cutoff.isoformat(),
-                    "dataset_manifest_sha256": predecessor.dataset_manifest_sha256,
-                    "candidate_root": predecessor.candidate_root,
-                },
-                "predecessor_profile_ref": {
-                    "id": predecessor_profile.name,
-                    "sha256": predecessor.file_sha256,
-                    "size": len(predecessor_bytes),
-                },
-                "predecessor_manifest_ref": {
-                    "id": "qe_dataset_manifest.json",
-                    "sha256": predecessor.dataset_manifest_file_sha256,
-                    "size": predecessor.dataset_manifest_path.stat().st_size,
-                    "dataset_manifest_sha256": predecessor.dataset_manifest_sha256,
-                },
+                **identity,
                 "candidate_root": str(candidate_root.absolute()),
                 "profile_candidate": str(profile_candidate.absolute()),
                 "node_roots": dict(sorted(node_roots.items())),
@@ -650,6 +644,7 @@ class MonthlyOperationStore:
                 "schema_version": STATE_SCHEMA,
                 "operation_id": operation_id,
                 "status": ReleaseState.PLANNED.value,
+                "request_digest": request_payload["semantic_digest"],
                 "attempt": 0,
                 "current_stage": None,
                 "cancel_requested": False,
@@ -662,6 +657,13 @@ class MonthlyOperationStore:
             }
             _write_exclusive(root / "request.json", request_payload)
             _write_exclusive(root / "plan.json", plan)
+            # The product lock also guards resume. Drain a stale worker observation
+            # before publishing the replacement's runnable state.
+            for prior in retire:
+                with _exclusive_lock(prior / ".writer.lock"):
+                    previous = self.read_state(prior.name)
+                    self.update_state(prior.name, status=ReleaseState.CANCELLED.value, current_stage=None,
+                                      superseded_by=operation_id, superseded_status=previous["status"])
             _write_exclusive(root / "state.json", state)
             return state
 
@@ -681,7 +683,7 @@ class MonthlyOperationStore:
                     existing.get("product_profile") == request.product_profile
                     and existing.get("idempotency_key") == request.idempotency_key
                 ):
-                    if existing.get("semantic_digest") != request.semantic_digest:
+                    if existing.get("semantic_digest") != bound_digest(request, existing.get("frozen_predecessor")):
                         raise MonthlyReleaseConflict("idempotency key is bound to another request")
                     return self.read_state(str(existing["operation_id"]))
         return None
@@ -1513,6 +1515,8 @@ class MonthlyReleaseService:
                     existing.get("product_profile") == product_profile
                     and existing.get("target_cutoff") == target_cutoff.isoformat()
                 ):
+                    if releases_cutoff(existing, self.store.read_state(str(existing["operation_id"]))):
+                        continue
                     if supersession and existing.get("operation_id") == supersession["operation_id"]:
                         continue
                     if existing.get("operation_id") in activated_ancestors:
@@ -1696,23 +1700,7 @@ class MonthlyReleaseService:
         return self.store.request_cancel(operation_id)
 
     def resume(self, operation_id: str) -> dict[str, Any]:
-        if (self.store.operation_root(operation_id) / "receipts" / "superseded.json").exists():
-            raise MonthlyReleaseConflict("superseded immutable candidate cannot be resumed")
-        state = self.store.read_state(operation_id)
-        status = ReleaseState(str(state["status"]))
-        if status not in {
-            ReleaseState.SOURCE_BLOCKED,
-            ReleaseState.FAILED,
-            ReleaseState.CANCELLED,
-        }:
-            raise MonthlyReleaseConflict("operation is not resumable")
-        return self.store.update_state(
-            operation_id,
-            status=ReleaseState.PLANNED.value,
-            current_stage=None,
-            cancel_requested=False,
-            last_error=None,
-        )
+        return resume_operation(self.store, operation_id)
 
     def prepare_ready_correction(self, operation_id: str, *, principal: str) -> dict[str, Any]:
         from .monthly_ready_correction import prepare_ready_correction
@@ -2375,9 +2363,9 @@ class MonthlyReleaseService:
     def run(self, operation_id: str) -> dict[str, Any]:
         root = self.store.operation_root(operation_id)
         with _exclusive_lock(root / ".writer.lock", blocking=False):
-            request = self.store.read_request(operation_id)
-            plan = self.store.read_plan(operation_id)
             state = self.store.read_state(operation_id)
+            if state.get("superseded_by") or state.get("policy_failure"):
+                return state
             if ReleaseState(state["status"]) == ReleaseState.SOURCE_BLOCKED:
                 # A stale queue observation must not turn a blocked source into
                 # an implicit retry. A concurrent cancellation needs no producer.
@@ -2396,13 +2384,20 @@ class MonthlyReleaseService:
             attempt = int(state.get("attempt") or 0) + 1
             self.store.update_state(operation_id, attempt=attempt, last_error=None, stage_progress=None)
             prior: dict[str, Mapping[str, Any]] = {}
-            request_digest = str(request["semantic_digest"])
-            stages = STAGES[:STAGES.index("LOCAL_VALIDATE") + 1] if request.get("candidate_only") else STAGES
+            try:
+                request = self.store.read_request(operation_id)
+                request_digest = str(request["semantic_digest"])
+            except Exception as exc:
+                return policy_failure(self.store, operation_id, "SOURCE", exc)
+            stages = release_stages(request)
             for stage in stages:
-                plan = self.store.read_plan(operation_id)
-                check_policy(request, plan, root)
-                if stage == "DEPLOY":
-                    require_publishable(Path(plan["candidate_root"]), MonthlyReleaseConflict)
+                try:
+                    plan = self.store.read_plan(operation_id)
+                    check_policy(request, plan, root, self.store.read_state(operation_id))
+                    if stage == "DEPLOY":
+                        require_publishable(Path(plan["candidate_root"]), MonthlyReleaseConflict)
+                except Exception as exc:
+                    return policy_failure(self.store, operation_id, stage, exc)
                 plan_digest = _digest(plan)
                 identity_reader = getattr(self.pipeline, "stage_identity", None)
                 current_producer_digest = (
@@ -2439,7 +2434,8 @@ class MonthlyReleaseService:
                             hashlib.sha256(_canonical_payload(supplement)).hexdigest() != ref.get("sha256")):
                             raise MonthlyReleaseConflict("source supplement changed the sealed base plan")
                     plan_digest = source_supplements[0]["base_plan_digest"]
-                    current_producer_digest = None  # Original producer remains recorded in its unmodified checkpoint.
+                    if not restricted_request(request):
+                        current_producer_digest = None  # Original producer remains recorded in its unmodified checkpoint.
                 existing = self.store.read_checkpoint(
                     operation_id,
                     stage,
@@ -2448,6 +2444,13 @@ class MonthlyReleaseService:
                     producer_digest=current_producer_digest,
                     input_set_digest=current_input_set_digest,
                 )
+                if existing is None and stage == "SOURCE" and not restricted_request(request):
+                    legacy = legacy_source_digest(self.pipeline, current_producer_digest)
+                    if legacy:
+                        existing = self.store.read_checkpoint(
+                            operation_id, stage, request_digest=request_digest, plan_digest=plan_digest,
+                            producer_digest=legacy, input_set_digest=current_input_set_digest,
+                        )
                 if source_supplements and (existing is None or any(existing["canonical_sha256"] != s["source_receipt_canonical_sha256"] for s in source_supplements)):
                     raise MonthlyReleaseConflict("source supplement cannot replace or rebuild sealed SOURCE")
                 checkpoint_validator = getattr(self.pipeline, "checkpoint_is_valid", None)

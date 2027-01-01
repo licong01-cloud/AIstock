@@ -337,6 +337,9 @@ class PostgresMonthlySourceAdapter:
 
     @property
     def contract_sha256(self) -> str:
+        return self._source_contract(incremental_policy=self.adapter_version != "21")
+
+    def _source_contract(self, *, incremental_policy: bool) -> str:
         return digest_named_fields(
             "aistock_monthly_postgres_source_adapter_v1",
             {
@@ -356,7 +359,8 @@ class PostgresMonthlySourceAdapter:
                 "mvcc_partition_reuse": self.mvcc_partition_reuse,
                 "gates": list(SOURCE_GATES),
                 "source_audit_contract": AUDIT_SCHEMA,
-                "incremental_revision_policy": "complete_session_pins_same_snapshot_v1",
+                **({"incremental_revision_policy": "complete_session_pins_same_snapshot_v1"}
+                   if incremental_policy else {}),
                 "business_validation_scope": "target_calendar_month_only_v1",
                 "payload_scope": "target_month_and_exact_qfq_construction_facts_v1",
                 "factual_population_policy": "all_shsz_source_facts_independent_of_pit_v1",

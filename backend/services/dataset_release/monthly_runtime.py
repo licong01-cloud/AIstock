@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from calendar import monthrange
 from datetime import date, datetime, time, timezone
+import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -163,7 +164,11 @@ class MonthlyRuntimeSettings:
         )
 
     def candidate_name(self, request: MonthlyReleaseRequest) -> str:
-        suffix = f"-local-{request.semantic_digest[:24]}" if request.candidate_only else ""
+        # A cancelled run can already own immutable BUILD outputs for the same policy.
+        suffix = ""
+        if request.candidate_only:
+            key = hashlib.sha256(request.idempotency_key.encode()).hexdigest()
+            suffix = f"-local-{request.semantic_digest[:12]}{key[:12]}"
         return f"{request.target_cutoff:%Y%m%d}-qe_hmm_full_v2-direct-monthly-v2-unified-candidate{suffix}"
 
     def generation(self, request: MonthlyReleaseRequest) -> str:

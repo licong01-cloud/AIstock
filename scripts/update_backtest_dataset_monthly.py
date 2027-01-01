@@ -243,6 +243,12 @@ def _monthly(
     }
 
 
+LOCAL_DELTA_HINT = (
+    "For a monthly delta use monthly_unified_dataset_release.py run --candidate-only --incremental-only "
+    "(zero deployment, stops at LOCAL_VALIDATE)."
+)
+
+
 def _direct_monthly(
     args: argparse.Namespace,
     *,
@@ -255,7 +261,7 @@ def _direct_monthly(
     cutoff = resolve_previous_month_trading_cutoff(observed_at)
     from backend.services.dataset_release.direct_monthly import DIRECT_START_DATE
     print(f"WARNING: Direct full historical export {DIRECT_START_DATE} through {cutoff}. "
-          "For a monthly delta use monthly_unified_dataset_release.py run --incremental-only.",
+          f"{LOCAL_DELTA_HINT}",
           file=sys.stderr, flush=True)
     deferred = parse_margin_cutoff(args.deferred_margin_cutoff, cutoff)
     if deferred:

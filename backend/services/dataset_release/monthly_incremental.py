@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -146,10 +146,112 @@ def bind_initial_policy(plan, request, root, principal, operation_id, write):
         plan.update(monthly_repair_inputs=inputs, monthly_repair_inputs_ref=ref)
 
 
-def check_policy(request, plan, root):
+def predecessor_fields(predecessor, predecessor_profile):
+    return {
+        "predecessor": {
+            "profile_path": str(predecessor_profile),
+            "profile_sha256": predecessor.file_sha256,
+            "generation": predecessor.generation,
+            "release_id": predecessor.release_id,
+            "cutoff": predecessor.cutoff.isoformat(),
+            "dataset_manifest_sha256": predecessor.dataset_manifest_sha256,
+            "candidate_root": predecessor.candidate_root,
+        },
+        "predecessor_profile_ref": {
+            "id": predecessor_profile.name,
+            "sha256": predecessor.file_sha256,
+            "size": predecessor_profile.stat().st_size,
+        },
+        "predecessor_manifest_ref": {
+            "id": "qe_dataset_manifest.json",
+            "sha256": predecessor.dataset_manifest_file_sha256,
+            "size": predecessor.dataset_manifest_path.stat().st_size,
+            "dataset_manifest_sha256": predecessor.dataset_manifest_sha256,
+        },
+    }
+
+
+def bound_digest(request, identity):
+    if not request.restrictions():
+        return request.semantic_digest
+    payload = request.payload()
+    payload.pop("idempotency_key")
+    return _digest({**payload, "frozen_predecessor": identity})
+
+
+def restricted_request(request):
+    return bool(request.get("candidate_only") or request.get("incremental_only"))
+
+
+def releases_cutoff(request, state):
+    return (state["status"] == "LOCAL_VALIDATED" and request.get("candidate_only") is True) or (
+        state["status"] == "CANCELLED" and bool(state.get("superseded_by")) and restricted_request(request)
+    )
+
+
+def resume_operation(store, operation_id):
+    from .monthly_unified import MonthlyReleaseConflict, _exclusive_lock
+
+    root = store.operation_root(operation_id)
+    product = store.read_plan(operation_id)["product_profile"]
+    with _exclusive_lock(store.locks / f"{product}.lock"), _exclusive_lock(root / ".writer.lock"):
+        state = store.read_state(operation_id)
+        if state.get("superseded_by") or (root / "receipts" / "superseded.json").exists():
+            raise MonthlyReleaseConflict("superseded immutable candidate cannot be resumed")
+        if state["status"] not in {"SOURCE_BLOCKED", "FAILED", "CANCELLED"}:
+            raise MonthlyReleaseConflict("operation is not resumable")
+        if state.get("policy_failure"):
+            raise MonthlyReleaseConflict("invalid monthly binding cannot be resumed")
+        try:
+            check_policy(store.read_request(operation_id), store.read_plan(operation_id), root, state)
+        except Exception as exc:
+            return policy_failure(store, operation_id, "SOURCE", exc)
+        return store.update_state(operation_id, status="PLANNED", current_stage=None,
+                                  cancel_requested=False, last_error=None)
+
+
+def legacy_source_digest(pipeline, current_digest):
+    """Only the exact v21 Postgres contract with unchanged producer and configuration is compatible."""
+    from .monthly_postgres_source import PostgresMonthlySourceAdapter
+    from .monthly_source_producer import AuditedMonthlySourceProducer
+
+    producer = getattr(pipeline, "producers", {}).get("SOURCE")
+    if type(producer) is not AuditedMonthlySourceProducer or type(producer.adapter) is not PostgresMonthlySourceAdapter:
+        return None
+    identity = dict(producer.contract_identity())
+    if identity["adapter_version"] != "22" or _digest(identity) != current_digest:
+        return None
+    legacy = replace(producer, adapter=replace(producer.adapter, adapter_version="21"))
+    return _digest(legacy.contract_identity())
+
+
+def policy_failure(store, operation_id, stage, exc):
+    from .monthly_error_diagnostics import monthly_error_diagnostics, monthly_error_message
+
+    return store.update_state(
+        operation_id, status="FAILED", current_stage=stage, policy_failure=True,
+        last_error={"code": "MONTHLY_POLICY_INVALID", "message": monthly_error_message(exc),
+                    "type": type(exc).__name__, "exception_chain": monthly_error_diagnostics(exc)},
+    )
+
+
+def check_policy(request, plan, root, state):
     from .monthly_unified import MonthlyReleaseConflict
 
-    if request.get("candidate_only") or request.get("incremental_only"):
+    if state.get("request_digest") and state["request_digest"] != request["semantic_digest"]:
+        raise MonthlyReleaseConflict("monthly request digest differs from initial state")
+    if restricted_request(request) or "frozen_predecessor" in request:
+        from .monthly_unified import ActiveProfileSnapshot
+
+        if request["operation_id"] != root.name or plan["operation_id"] != root.name or _digest(plan) != state["plan_sha256"]:
+            raise MonthlyReleaseConflict("monthly operation or plan digest differs")
+        profile = root / "predecessor-profile.json"
+        predecessor = ActiveProfileSnapshot.read(profile)
+        identity = predecessor_fields(predecessor, profile)
+        if request.get("frozen_predecessor") != identity or any(plan.get(k) != v for k, v in identity.items()):
+            raise MonthlyReleaseConflict("frozen predecessor identity differs")
+        if request.get("incremental_only"):
+            verify_prefix_date(date.fromisoformat(request["target_cutoff"]), predecessor)
         semantic = {
             k: v
             for k, v in request.items()
@@ -157,10 +259,10 @@ def check_policy(request, plan, root):
         }
         if _digest(semantic) != request["semantic_digest"]:
             raise MonthlyReleaseConflict("monthly request digest differs")
-    for key in ("candidate_only", "incremental_only", "deferred_margin_cutoff", "target_cutoff"):
+    for key in ("candidate_only", "incremental_only", "deferred_margin_cutoff", "target_cutoff", "product_profile"):
         if request.get(key) != plan.get(key):
             raise MonthlyReleaseConflict("monthly request restrictions differ from plan")
-    if request.get("candidate_only") or request.get("incremental_only"):
+    if restricted_request(request):
         expected = repair_payload(plan) if request.get("deferred_margin_cutoff") else None
         if plan.get("monthly_repair_inputs") != expected:
             raise MonthlyReleaseConflict("restricted monthly repair authority differs")
@@ -379,14 +481,17 @@ AUDITED_NOVEMBER_MANIFEST = "f003224d7c3c69d9f054f04788968740c498ee001d92313ddb1
 
 def ensure_prefix(request, predecessor):
     """Bind the audited December cutover before creating any operation files."""
-    if not request.incremental_only:
-        return
+    if request.incremental_only:
+        verify_prefix_date(request.target_cutoff, predecessor)
+
+
+def verify_prefix_date(cutoff, predecessor):
     from .monthly_unified import MonthlyReleaseConflict
 
-    month = request.target_cutoff.replace(day=1)
+    month = cutoff.replace(day=1)
     if not (month - date.resolution).replace(day=1) <= predecessor.cutoff < month:
         raise MonthlyReleaseConflict("incremental_only requires the immediately preceding month")
-    if request.target_cutoff == date(2026, 12, 31) and (
+    if cutoff == date(2026, 12, 31) and (
         predecessor.cutoff != date(2026, 11, 30) or predecessor.dataset_manifest_sha256 != AUDITED_NOVEMBER_MANIFEST
     ):
         raise MonthlyReleaseConflict("December incremental requires the audited 20261130 predecessor")

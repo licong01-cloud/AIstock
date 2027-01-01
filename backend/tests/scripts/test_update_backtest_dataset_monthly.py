@@ -194,6 +194,20 @@ def test_contract_smoke_requires_presence_not_arbitrary_coverage_threshold() -> 
     ]
 
 
+def test_direct_hint_parses_as_zero_deployment():
+    from scripts import monthly_unified_dataset_release as unified
+    from backend.services.dataset_release.monthly_unified import release_stages
+
+    hint = cli.LOCAL_DELTA_HINT
+    assert "zero deployment" in hint
+    flags = hint.split("monthly_unified_dataset_release.py run ")[1].split(" (")[0].split()
+    assert flags == ["--candidate-only", "--incremental-only"]
+    parsed = unified._parser().parse_args(["run", "--cutoff", "2026-09-30", "--idempotency-key", "local", *flags])
+    assert parsed.candidate_only and parsed.incremental_only
+    assert release_stages(vars(parsed)) == ("SOURCE", "BUILD", "DERIVE", "LOCAL_VALIDATE")
+    assert "DEPLOY" in release_stages({"incremental_only": True})
+
+
 def test_v2_monthly_does_not_open_legacy_control_or_profile_gate(capsys, monkeypatch) -> None:
     monkeypatch.setattr(
         cli,
