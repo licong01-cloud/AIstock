@@ -35,6 +35,9 @@ class UnifiedMonthlyReleaseRequest(DatasetReleaseApiModel):
     schema_version: Literal["aistock_monthly_release_request_v1"] = "aistock_monthly_release_request_v1"
     target_cutoff: date
     product_profile: Literal["qe_hmm_full_v2"] = "qe_hmm_full_v2"
+    candidate_only: bool = Field(default=False, strict=True)
+    incremental_only: bool = Field(default=False, strict=True)
+    deferred_margin_cutoff: date | None = None
     activation_mode: Literal["prepare_only", "activate_when_ready"] = "prepare_only"
     activation_authorization_ref: str | None = Field(
         default=None,
@@ -47,6 +50,12 @@ class UnifiedMonthlyReleaseRequest(DatasetReleaseApiModel):
 
     @model_validator(mode="after")
     def validate_authorization_shape(self) -> "UnifiedMonthlyReleaseRequest":
+        if self.candidate_only and self.activation_mode != "prepare_only":
+            raise ValueError("candidate_only excludes activation")
+        if self.deferred_margin_cutoff is not None and not (
+            self.candidate_only and self.incremental_only and self.deferred_margin_cutoff < self.target_cutoff
+        ):
+            raise ValueError("deferred_margin_cutoff requires a prior session and both restrictions")
         if any(re.fullmatch(r"dsauth_[0-9a-f]{32}", item) is None for item in self.repair_authorization_refs):
             raise ValueError("repair authorization reference format is invalid")
         if len(set(self.repair_authorization_refs)) != len(self.repair_authorization_refs):

@@ -410,6 +410,10 @@ class MonthlyCandidateLocalValidationExecutor:
             or manifest.get("cutoff_trade_date") != context.plan.get("target_cutoff")
         ):
             raise MonthlyLocalValidationError("dataset manifest identity differs")
+        from .monthly_incremental import policy_fields
+        policy = policy_fields(context.plan)
+        if any(manifest.get(key) != value for key, value in policy.items()):
+            raise MonthlyLocalValidationError("candidate publication policy differs")
         manifest_paths, component_files = _manifest_inventory(root, manifest)
         _validate_manifest_authorities(root, manifest, manifest_paths)
         _validate_core_inventory(root, set(manifest_paths))
@@ -651,6 +655,7 @@ class MonthlyCandidateLocalValidationExecutor:
         component_validation = _write_canonical(
             provenance / "component-validation.json",
             {
+                **policy,
                 "schema_version": COMPONENT_VALIDATION_SCHEMA,
                 "dataset_manifest_sha256": dataset_manifest_sha256,
                 "deployment_content_sha256": manifest["deployment_content_sha256"],

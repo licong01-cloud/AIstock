@@ -6,6 +6,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import date
 import hashlib
+import json
 from pathlib import Path
 import stat
 import time
@@ -139,6 +140,17 @@ class MatureMonthlyPhysicalBuildRunner:
         )
         if release_digest != expected_release_digest:
             raise MonthlyMatureBuildError("monthly physical release digest differs")
+        if context.plan.get("incremental_only"):
+            from .monthly_build_bridge import load_monthly_predecessor_prefix
+            from .monthly_incremental import require_delta
+            from .monthly_legacy_prefix import _plain_chain
+            prefix = load_monthly_predecessor_prefix(context_plan=context.plan, profile=self.profile)
+            _plain_chain(compiled.source_bundle_path)
+            raw = compiled.source_bundle_path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != compiled.source_bundle_sha256:
+                raise MonthlyMatureBuildError("incremental source bundle changed before prepare")
+            require_delta(context.plan, compiled.physical_plan["build_inputs"],
+                          json.loads(raw).get("adj_history_revision"), prefix)
         physical_plan = dict(compiled.physical_plan)
         from .monthly_industry_history import load_frozen_history
         history = load_frozen_history(self.cas, context_plan=context.plan,
@@ -195,6 +207,9 @@ class MatureMonthlyPhysicalBuildRunner:
             operations = prepare.get("qlib_dump_operations")
             if not isinstance(operations, list) or any(not isinstance(item, Mapping) for item in operations):
                 raise MonthlyMatureBuildError("prepare Qlib operation set is invalid")
+            if context.plan.get("incremental_only"):
+                from .monthly_incremental import require_native_operations
+                require_native_operations(operations)
             dump_refs: dict[str, CASRef] = {}
             for raw in operations:
                 operation = dict(raw)

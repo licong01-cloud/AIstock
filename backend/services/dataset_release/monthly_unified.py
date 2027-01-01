@@ -19,6 +19,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import time
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
@@ -30,11 +31,16 @@ from backend.services.canonical_equity_pit import (
 from .canonical import canonical_json_bytes, ensure_sha256
 from .direct_margin import require_publishable
 from .errors import CanonicalizationError
+from .monthly_incremental import (
+    REQUEST_SCHEMA, MonthlyReleaseRequest, bind_initial_policy, check_policy,
+    bound_digest, close_local, ensure_prefix, finish_replacement, policy_failure, policy_fields, predecessor_fields,
+    recover_replacements, replacement_pending,
+    legacy_source_digest, releases_cutoff, restricted_request, resume_operation, validate_previous_session,
+)
 from .monthly_error_diagnostics import monthly_error_diagnostics, monthly_error_message
 
 UTC = timezone.utc
 
-REQUEST_SCHEMA = "aistock_monthly_release_request_v1"
 PLAN_SCHEMA = "aistock_monthly_release_plan_v2"
 STATE_SCHEMA = "aistock_monthly_release_state_v1"
 CHECKPOINT_SCHEMA = "aistock_monthly_checkpoint_v2"
@@ -138,6 +144,10 @@ class MonthlyReleaseRequestInvalid(MonthlyReleaseError):
     code = "MONTHLY_RELEASE_REQUEST_INVALID"
 
 
+def release_stages(request):
+    return STAGES[:STAGES.index("LOCAL_VALIDATE") + 1] if request.get("candidate_only") else STAGES
+
+
 class ReleaseState(str, Enum):
     PLANNED = "PLANNED"
     CHECKING_SOURCE = "CHECKING_SOURCE"
@@ -147,6 +157,7 @@ class ReleaseState(str, Enum):
     DATA_SEALED = "DATA_SEALED"
     DERIVING = "DERIVING"
     VALIDATING = "VALIDATING"
+    LOCAL_VALIDATED = "LOCAL_VALIDATED"
     DEPLOYING = "DEPLOYING"
     READY_TO_ACTIVATE = "READY_TO_ACTIVATE"
     ACTIVATING = "ACTIVATING"
@@ -160,6 +171,7 @@ class ReleaseState(str, Enum):
 
 
 TERMINAL_STATES = {
+    ReleaseState.LOCAL_VALIDATED,
     ReleaseState.READY_TO_ACTIVATE,
     ReleaseState.ACTIVATED_VERIFIED,
     ReleaseState.ACTIVATED_VERIFY_FAILED,
@@ -178,47 +190,6 @@ class ComponentAction(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class MonthlyReleaseRequest:
-    target_cutoff: date
-    product_profile: str
-    idempotency_key: str
-    activation_mode: str = "prepare_only"
-    activation_authorization_ref: str | None = None
-    repair_authorization_refs: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,63}", self.product_profile):
-            raise ValueError("product_profile is invalid")
-        if not self.idempotency_key.strip() or len(self.idempotency_key) > 256:
-            raise ValueError("idempotency_key must contain 1..256 characters")
-        if self.activation_mode not in {"prepare_only", "activate_when_ready"}:
-            raise ValueError("activation_mode is invalid")
-        if self.activation_mode == "prepare_only" and self.activation_authorization_ref is not None:
-            raise ValueError("prepare_only cannot carry activation authorization")
-        if self.activation_mode == "activate_when_ready" and not self.activation_authorization_ref:
-            raise ValueError("activate_when_ready requires authorization")
-        if len(set(self.repair_authorization_refs)) != len(self.repair_authorization_refs):
-            raise ValueError("repair authorization refs must be unique")
-
-    def payload(self) -> dict[str, Any]:
-        return {
-            "schema_version": REQUEST_SCHEMA,
-            "target_cutoff": self.target_cutoff.isoformat(),
-            "product_profile": self.product_profile,
-            "idempotency_key": self.idempotency_key,
-            "activation_mode": self.activation_mode,
-            "activation_authorization_ref": self.activation_authorization_ref,
-            "repair_authorization_refs": list(self.repair_authorization_refs),
-        }
-
-    @property
-    def semantic_digest(self) -> str:
-        payload = self.payload()
-        payload.pop("idempotency_key")
-        return _digest(payload)
-
-
-@dataclass(frozen=True, slots=True)
 class ActiveProfileSnapshot:
     path: Path
     file_sha256: str
@@ -234,8 +205,7 @@ class ActiveProfileSnapshot:
     @classmethod
     def read(cls, path: Path) -> "ActiveProfileSnapshot":
         requested = path.expanduser().absolute()
-        _require_plain_existing_chain(requested, label="active profile")
-        if not requested.is_file():
+        if not stat.S_ISREG(_require_plain_existing_chain(requested, label="active profile")):
             raise MonthlyReleaseError("active profile must be a regular non-link file")
         resolved = requested.resolve(strict=True)
         payload = resolved.read_bytes()
@@ -244,12 +214,10 @@ class ActiveProfileSnapshot:
             components = value["components"]
             controller = value["controller_paths"]
             candidate_root = Path(str(controller["candidate_root"])).expanduser().absolute()
-            _require_plain_existing_chain(candidate_root, label="controller candidate root")
-            if not candidate_root.is_dir():
+            if not stat.S_ISDIR(_require_plain_existing_chain(candidate_root, label="controller candidate root")):
                 raise ValueError("controller candidate root must be a regular non-link directory")
             requested_manifest = candidate_root / "qe_dataset_manifest.json"
-            _require_plain_existing_chain(requested_manifest, label="dataset manifest")
-            if not requested_manifest.is_file():
+            if not stat.S_ISREG(_require_plain_existing_chain(requested_manifest, label="dataset manifest")):
                 raise ValueError("dataset manifest must be a regular non-link file")
             manifest_path = requested_manifest.resolve(strict=True)
             manifest_file_sha256 = _file_sha256(manifest_path)
@@ -430,17 +398,18 @@ def _is_link_or_junction(path: Path) -> bool:
     return path.is_symlink() or bool(is_junction and is_junction())
 
 
-def _require_plain_existing_chain(path: Path, *, label: str) -> None:
+def _require_plain_existing_chain(path: Path, *, label: str) -> int:
     """Reject links/reparse points in every existing path segment."""
 
     requested = path.expanduser().absolute()
-    current = Path(requested.anchor)
-    for part in requested.parts[1:]:
-        current /= part
-        if not current.exists():
-            raise MonthlyReleaseError(f"{label} path is unavailable")
+    for current in reversed((requested, *requested.parents)):
+        try:
+            mode = current.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise MonthlyReleaseError(f"{label} path is unavailable") from exc
         if _is_link_or_junction(current):
             raise MonthlyReleaseError(f"{label} path traverses a link or junction")
+    return mode
 
 
 def _content_ref(path: Path, *, ref_id: str | None = None) -> dict[str, Any]:
@@ -589,6 +558,8 @@ class MonthlyOperationStore:
             raise ValueError("monthly release requester identity is empty")
         lock_path = self.locks / f"{request.product_profile}.lock"
         with _exclusive_lock(lock_path):
+            finish_replacement(self, request.product_profile)
+            retire = []
             for child in self.operations.iterdir():
                 request_path = child / "request.json"
                 if not request_path.is_file():
@@ -598,13 +569,19 @@ class MonthlyOperationStore:
                     existing.get("product_profile") == request.product_profile
                     and existing.get("idempotency_key") == request.idempotency_key
                 ):
-                    if existing.get("semantic_digest") != request.semantic_digest:
+                    if existing.get("semantic_digest") != bound_digest(request, existing.get("frozen_predecessor")):
                         raise MonthlyReleaseConflict("idempotency key is bound to another request")
                     return self.read_state(str(existing["operation_id"]))
                 if existing.get("product_profile") != request.product_profile:
                     continue
                 existing_state = self.read_state(str(existing["operation_id"]))
                 if existing.get("target_cutoff") == request.target_cutoff.isoformat():
+                    if releases_cutoff(existing, existing_state):
+                        continue
+                    if (request.deferred_margin_cutoff is None and restricted_request(existing)
+                            and existing_state["status"] in {"SOURCE_BLOCKED", "CANCELLED"}):
+                        retire.append(child)
+                        continue
                     raise MonthlyReleaseConflict("target cutoff is already bound to another operation")
                 if ReleaseState(str(existing_state["status"])) not in TERMINAL_STATES:
                     raise MonthlyReleaseConflict("another monthly operation is active for this product")
@@ -615,8 +592,9 @@ class MonthlyOperationStore:
             if hashlib.sha256(predecessor_bytes).hexdigest() != predecessor.file_sha256:
                 raise MonthlyReleaseError("predecessor profile bytes differ before freezing")
             operation_id = f"dmr_{uuid.uuid4().hex}"
-            root = self.operation_root(operation_id)
-            root.mkdir(parents=False, exist_ok=False)
+            published = self.operation_root(operation_id)
+            root = self.root / ".pending" / request.product_profile / operation_id
+            root.mkdir(parents=True, exist_ok=False)
             (root / "checkpoints").mkdir()
             (root / "receipts").mkdir()
             (root / "logs").mkdir()
@@ -625,10 +603,13 @@ class MonthlyOperationStore:
                 handle.write(predecessor_bytes)
                 handle.flush()
                 os.fsync(handle.fileno())
+            identity = predecessor_fields(predecessor, predecessor_profile,
+                                          published_profile=published / predecessor_profile.name)
             request_payload = {
                 **request.payload(),
+                **({"frozen_predecessor": identity} if request.restrictions() else {}),
                 "operation_id": operation_id,
-                "semantic_digest": request.semantic_digest,
+                "semantic_digest": bound_digest(request, identity),
                 "requested_by": requested_by,
                 "created_at": observed.isoformat(),
             }
@@ -642,26 +623,7 @@ class MonthlyOperationStore:
                 "generation": generation,
                 "revision": revision,
                 "release_id": f"qe_hmm_full_v2_{request.target_cutoff:%Y%m%d}",
-                "predecessor": {
-                    "profile_path": str(predecessor_profile),
-                    "profile_sha256": predecessor.file_sha256,
-                    "generation": predecessor.generation,
-                    "release_id": predecessor.release_id,
-                    "cutoff": predecessor.cutoff.isoformat(),
-                    "dataset_manifest_sha256": predecessor.dataset_manifest_sha256,
-                    "candidate_root": predecessor.candidate_root,
-                },
-                "predecessor_profile_ref": {
-                    "id": predecessor_profile.name,
-                    "sha256": predecessor.file_sha256,
-                    "size": len(predecessor_bytes),
-                },
-                "predecessor_manifest_ref": {
-                    "id": "qe_dataset_manifest.json",
-                    "sha256": predecessor.dataset_manifest_file_sha256,
-                    "size": predecessor.dataset_manifest_path.stat().st_size,
-                    "dataset_manifest_sha256": predecessor.dataset_manifest_sha256,
-                },
+                **identity,
                 "candidate_root": str(candidate_root.absolute()),
                 "profile_candidate": str(profile_candidate.absolute()),
                 "node_roots": dict(sorted(node_roots.items())),
@@ -680,10 +642,13 @@ class MonthlyOperationStore:
                 "actions": {component: "PENDING_SOURCE" for component in COMPONENTS},
                 "producer_contract_refs": [],
             }
+            bind_initial_policy(plan, request, root, requested_by, operation_id, _write_exclusive)
             state = {
                 "schema_version": STATE_SCHEMA,
                 "operation_id": operation_id,
+                "product_profile": request.product_profile,
                 "status": ReleaseState.PLANNED.value,
+                "request_digest": request_payload["semantic_digest"],
                 "attempt": 0,
                 "current_stage": None,
                 "cancel_requested": False,
@@ -697,6 +662,15 @@ class MonthlyOperationStore:
             _write_exclusive(root / "request.json", request_payload)
             _write_exclusive(root / "plan.json", plan)
             _write_exclusive(root / "state.json", state)
+            if retire:
+                _write_exclusive(root / "replacement.json", {
+                    "operation_id": operation_id, "predecessors": [prior.name for prior in retire],
+                })
+                # Commit the complete directory before the first predecessor is retired.
+                root.rename(root.parent / "committed")
+                finish_replacement(self, request.product_profile)
+            else:
+                root.rename(published)
             return state
 
     def find_idempotent(self, *, request: MonthlyReleaseRequest) -> dict[str, Any] | None:
@@ -706,6 +680,7 @@ class MonthlyOperationStore:
             return None
         lock_path = self.locks / f"{request.product_profile}.lock"
         with _exclusive_lock(lock_path):
+            finish_replacement(self, request.product_profile)
             for child in self.operations.iterdir():
                 request_path = child / "request.json"
                 if not request_path.is_file():
@@ -715,7 +690,7 @@ class MonthlyOperationStore:
                     existing.get("product_profile") == request.product_profile
                     and existing.get("idempotency_key") == request.idempotency_key
                 ):
-                    if existing.get("semantic_digest") != request.semantic_digest:
+                    if existing.get("semantic_digest") != bound_digest(request, existing.get("frozen_predecessor")):
                         raise MonthlyReleaseConflict("idempotency key is bound to another request")
                     return self.read_state(str(existing["operation_id"]))
         return None
@@ -726,7 +701,10 @@ class MonthlyOperationStore:
         pending: list[tuple[str, str]] = []
         if not self.operations.is_dir():
             return ()
+        conflicted = recover_replacements(self)
         for child in self.operations.iterdir():
+            if child.name in conflicted:
+                continue
             state_path = child / "state.json"
             if not state_path.is_file():
                 continue
@@ -1068,7 +1046,13 @@ class MonthlyReleaseService:
         except Exception as exc:
             raise MonthlyReleaseNotReady(f"shared canonical PIT policy is not ready: {exc}") from exc
 
-    def _validate_target_cutoff(self, requested: date) -> None:
+    def _validate_target_cutoff(self, request: MonthlyReleaseRequest) -> None:
+        requested = request.target_cutoff
+        if request.deferred_margin_cutoff is not None:
+            try:
+                validate_previous_session(request)
+            except ValueError as exc:
+                raise MonthlyReleaseRequestInvalid(str(exc)) from exc
         if self.allowed_cutoff_resolver is None:
             return
         allowed = self.allowed_cutoff_resolver()
@@ -1087,8 +1071,9 @@ class MonthlyReleaseService:
         existing = self.store.find_idempotent(request=request)
         if existing is not None:
             return existing
-        self._validate_target_cutoff(request.target_cutoff)
+        self._validate_target_cutoff(request)
         predecessor = ActiveProfileSnapshot.read(self.active_profile)
+        ensure_prefix(request, predecessor)
         if request.target_cutoff <= predecessor.cutoff:
             raise MonthlyReleaseConflict("target cutoff must be later than the active cutoff")
         return self.store.create(
@@ -1103,8 +1088,9 @@ class MonthlyReleaseService:
         )
 
     def preview(self, request: MonthlyReleaseRequest) -> dict[str, Any]:
-        self._validate_target_cutoff(request.target_cutoff)
+        self._validate_target_cutoff(request)
         predecessor = ActiveProfileSnapshot.read(self.active_profile)
+        ensure_prefix(request, predecessor)
         if request.target_cutoff <= predecessor.cutoff:
             raise MonthlyReleaseConflict("target cutoff must be later than the active cutoff")
         candidate_root = self.candidate_root_factory(request)
@@ -1113,6 +1099,7 @@ class MonthlyReleaseService:
             raise MonthlyReleaseError("candidate/profile targets must be absolute")
         return {
             "schema_version": PLAN_SCHEMA,
+            **request.restrictions(),
             "plan_state": "PREVIEW_AWAITING_SOURCE_SNAPSHOT",
             "target_cutoff": request.target_cutoff.isoformat(),
             "cutoff": request.target_cutoff.isoformat(),
@@ -1512,6 +1499,7 @@ class MonthlyReleaseService:
         self.store.operations.mkdir(parents=True, exist_ok=True)
         self.store.locks.mkdir(parents=True, exist_ok=True)
         with _exclusive_lock(self.store.locks / f"{product_profile}.lock"), _exclusive_lock(self.store.locks / "active-profile.lock"):
+            finish_replacement(self.store, product_profile)
             if ActiveProfileSnapshot.read(self.active_profile).file_sha256 != expected_predecessor:
                 raise MonthlyReleaseConflict("active changed while adopting successor")
             if supersession:
@@ -1538,6 +1526,8 @@ class MonthlyReleaseService:
                     existing.get("product_profile") == product_profile
                     and existing.get("target_cutoff") == target_cutoff.isoformat()
                 ):
+                    if releases_cutoff(existing, self.store.read_state(str(existing["operation_id"]))):
+                        continue
                     if supersession and existing.get("operation_id") == supersession["operation_id"]:
                         continue
                     if existing.get("operation_id") in activated_ancestors:
@@ -1721,23 +1711,7 @@ class MonthlyReleaseService:
         return self.store.request_cancel(operation_id)
 
     def resume(self, operation_id: str) -> dict[str, Any]:
-        if (self.store.operation_root(operation_id) / "receipts" / "superseded.json").exists():
-            raise MonthlyReleaseConflict("superseded immutable candidate cannot be resumed")
-        state = self.store.read_state(operation_id)
-        status = ReleaseState(str(state["status"]))
-        if status not in {
-            ReleaseState.SOURCE_BLOCKED,
-            ReleaseState.FAILED,
-            ReleaseState.CANCELLED,
-        }:
-            raise MonthlyReleaseConflict("operation is not resumable")
-        return self.store.update_state(
-            operation_id,
-            status=ReleaseState.PLANNED.value,
-            current_stage=None,
-            cancel_requested=False,
-            last_error=None,
-        )
+        return resume_operation(self.store, operation_id)
 
     def prepare_ready_correction(self, operation_id: str, *, principal: str) -> dict[str, Any]:
         from .monthly_ready_correction import prepare_ready_correction
@@ -1754,6 +1728,8 @@ class MonthlyReleaseService:
         root = self.store.operation_root(operation_id)
         with _exclusive_lock(root / ".writer.lock", blocking=False):
             plan = self.store.read_plan(operation_id)
+            if plan.get("candidate_only") or plan.get("incremental_only"):
+                raise MonthlyReleaseConflict("restricted request fixes repair inputs at submission")
             existing = plan.get("monthly_repair_inputs")
             if existing is not None:
                 if canonical_json_bytes(existing) != canonical_json_bytes(inputs):
@@ -1780,21 +1756,10 @@ class MonthlyReleaseService:
                     target_cutoff=date.fromisoformat(plan["target_cutoff"]))
             except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
                 raise MonthlyReleaseRequestInvalid("monthly repair input validation failed", context={"cause": str(exc)}) from exc
-            digest = _digest(normalized)
-            relative = f"inputs/repair-{digest}.json"
-            path = root / relative
-            receipt = {"schema_version": "aistock_monthly_repair_input_binding_v1", "operation_id": operation_id,
-                "input_sha256": digest, "inputs": normalized, "bound_by": principal,
-                "bound_at": datetime.now(UTC).isoformat(), "database_write": False,
-                "active_profile_write": False, "runtime_action": False, "publication_allowed": False}
-            if path.exists():
-                receipt = _read_json(path, label="existing repair input binding")
-                if receipt.get("inputs") != normalized or receipt.get("operation_id") != operation_id:
-                    raise MonthlyReleaseConflict("existing repair input binding differs")
-            else:
-                _write_exclusive(path, receipt)
+            from .monthly_incremental import write_repair_binding
+            receipt, reference = write_repair_binding(root, operation_id, principal, normalized, _write_exclusive)
             self.store.replace_plan(operation_id, {**plan, "monthly_repair_inputs": normalized,
-                "monthly_repair_inputs_ref": {"id": relative, "sha256": _file_sha256(path), "size": path.stat().st_size}})
+                "monthly_repair_inputs_ref": reference})
             return receipt
 
     def bind_prev_close_repairs(self, operation_id: str, *, inputs: Mapping[str, Any], principal: str, cas=None) -> dict[str, Any]:
@@ -2409,9 +2374,13 @@ class MonthlyReleaseService:
     def run(self, operation_id: str) -> dict[str, Any]:
         root = self.store.operation_root(operation_id)
         with _exclusive_lock(root / ".writer.lock", blocking=False):
-            request = self.store.read_request(operation_id)
-            plan = self.store.read_plan(operation_id)
             state = self.store.read_state(operation_id)
+            if state["status"] == ReleaseState.CANCELLED or state.get("superseded_by"):
+                return state
+            if state.get("policy_failure") or state.get("policy_read_error"):
+                return state
+            if replacement_pending(self.store, state):
+                raise MonthlyReleaseBusy("monthly replacement awaits recovery")
             if ReleaseState(state["status"]) == ReleaseState.SOURCE_BLOCKED:
                 # A stale queue observation must not turn a blocked source into
                 # an implicit retry. A concurrent cancellation needs no producer.
@@ -2421,6 +2390,7 @@ class MonthlyReleaseService:
                     )
                 return state
             if ReleaseState(state["status"]) in {
+                ReleaseState.LOCAL_VALIDATED,
                 ReleaseState.READY_TO_ACTIVATE,
                 ReleaseState.ACTIVATED,
                 ReleaseState.ACTIVATED_VERIFIED,
@@ -2429,11 +2399,20 @@ class MonthlyReleaseService:
             attempt = int(state.get("attempt") or 0) + 1
             self.store.update_state(operation_id, attempt=attempt, last_error=None, stage_progress=None)
             prior: dict[str, Mapping[str, Any]] = {}
-            request_digest = str(request["semantic_digest"])
-            for stage in STAGES:
-                plan = self.store.read_plan(operation_id)
-                if stage == "DEPLOY":
-                    require_publishable(Path(plan["candidate_root"]), MonthlyReleaseConflict)
+            try:
+                request = self.store.read_request(operation_id)
+                request_digest = str(request["semantic_digest"])
+            except Exception as exc:
+                return policy_failure(self.store, operation_id, "SOURCE", exc)
+            stages = release_stages(request)
+            for stage in stages:
+                try:
+                    plan = self.store.read_plan(operation_id)
+                    check_policy(request, plan, root, self.store.read_state(operation_id))
+                    if stage == "DEPLOY":
+                        require_publishable(Path(plan["candidate_root"]), MonthlyReleaseConflict)
+                except Exception as exc:
+                    return policy_failure(self.store, operation_id, stage, exc)
                 plan_digest = _digest(plan)
                 identity_reader = getattr(self.pipeline, "stage_identity", None)
                 current_producer_digest = (
@@ -2470,7 +2449,8 @@ class MonthlyReleaseService:
                             hashlib.sha256(_canonical_payload(supplement)).hexdigest() != ref.get("sha256")):
                             raise MonthlyReleaseConflict("source supplement changed the sealed base plan")
                     plan_digest = source_supplements[0]["base_plan_digest"]
-                    current_producer_digest = None  # Original producer remains recorded in its unmodified checkpoint.
+                    if not restricted_request(request):
+                        current_producer_digest = None  # Original producer remains recorded in its unmodified checkpoint.
                 existing = self.store.read_checkpoint(
                     operation_id,
                     stage,
@@ -2479,6 +2459,13 @@ class MonthlyReleaseService:
                     producer_digest=current_producer_digest,
                     input_set_digest=current_input_set_digest,
                 )
+                if existing is None and stage == "SOURCE" and not restricted_request(request):
+                    legacy = legacy_source_digest(self.pipeline, current_producer_digest)
+                    if legacy:
+                        existing = self.store.read_checkpoint(
+                            operation_id, stage, request_digest=request_digest, plan_digest=plan_digest,
+                            producer_digest=legacy, input_set_digest=current_input_set_digest,
+                        )
                 if source_supplements and (existing is None or any(existing["canonical_sha256"] != s["source_receipt_canonical_sha256"] for s in source_supplements)):
                     raise MonthlyReleaseConflict("source supplement cannot replace or rebuild sealed SOURCE")
                 checkpoint_validator = getattr(self.pipeline, "checkpoint_is_valid", None)
@@ -2550,6 +2537,9 @@ class MonthlyReleaseService:
                             source_receipt=receipt,
                         )
                         plan_digest = _digest(plan)
+                    if stage == "LOCAL_VALIDATE" and request.get("candidate_only"):
+                        if not all(receipt["scope"].get(k) == v for k, v in policy_fields(plan).items()):
+                            raise MonthlyReleaseConflict("local validation publication policy differs")
                     self.store.write_checkpoint(
                         operation_id,
                         stage=stage,
@@ -2587,6 +2577,11 @@ class MonthlyReleaseService:
                                     "exception_chain": monthly_error_diagnostics(exc)},
                     )
             try:
+                if request.get("candidate_only"):
+                    return self.store.update_state(
+                        operation_id, status=ReleaseState.LOCAL_VALIDATED.value, current_stage=None,
+                        stage_progress=None, **close_local(plan, prior),
+                    )
                 ready = self._close_ready(
                     operation_id, request=request, plan=plan, receipts=prior
                 )
@@ -2768,6 +2763,8 @@ class MonthlyReleaseService:
         root = self.store.operation_root(operation_id)
         with _exclusive_lock(self.store.locks / "active-profile.lock"):
             from .monthly_minute_adoption import guard_minute_activation
+            if self.store.read_request(operation_id).get("candidate_only"):
+                raise MonthlyReleaseNotReady("local candidate cannot be activated")
             guard_minute_activation(self, operation_id)
             state = self.store.read_state(operation_id)
             if state.get("status") not in {
@@ -3213,6 +3210,7 @@ __all__: Sequence[str] = (
     "RELEASE_CLOSURE_SCHEMA",
     "REQUIRED_CONSUMERS",
     "REQUIRED_NODES",
+    "REQUEST_SCHEMA",
     "ReleaseState",
     "SOURCE_GATES",
     "STAGE_RECEIPT_SCHEMA",

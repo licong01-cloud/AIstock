@@ -1555,7 +1555,7 @@ def test_deferred_margin_deploy_and_activation_refused(tmp_path, monkeypatch):
         deploy._inventory(SimpleNamespace(plan=plan), dataset_manifest_sha256="a" * 64)
     store = SimpleNamespace(operation_root=lambda _: tmp_path, locks=tmp_path,
                             read_state=lambda _: {"status": unified.ReleaseState.READY_TO_ACTIVATE.value},
-                            read_plan=lambda _: plan)
+                            read_request=lambda _: {"candidate_only": False}, read_plan=lambda _: plan)
     monkeypatch.setattr(unified, "_exclusive_lock", lambda _: nullcontext())
     monkeypatch.setattr("backend.services.dataset_release.monthly_minute_adoption.guard_minute_activation",
                         lambda *_: None)

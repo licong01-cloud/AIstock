@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from calendar import monthrange
 from datetime import date, datetime, time, timezone
+import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -163,7 +164,12 @@ class MonthlyRuntimeSettings:
         )
 
     def candidate_name(self, request: MonthlyReleaseRequest) -> str:
-        return f"{request.target_cutoff:%Y%m%d}-qe_hmm_full_v2-direct-monthly-v2-unified-candidate"
+        # A cancelled run can already own immutable BUILD outputs for the same policy.
+        suffix = ""
+        if request.candidate_only:
+            key = hashlib.sha256(request.idempotency_key.encode()).hexdigest()
+            suffix = f"-local-{request.semantic_digest[:12]}{key[:12]}"
+        return f"{request.target_cutoff:%Y%m%d}-qe_hmm_full_v2-direct-monthly-v2-unified-candidate{suffix}"
 
     def generation(self, request: MonthlyReleaseRequest) -> str:
         return f"{request.target_cutoff:%Y%m%d}-monthly-v2-unified"
@@ -187,7 +193,8 @@ class MonthlyRuntimeSettings:
             candidate_root_factory=lambda request: self.controller_release_root
             / self.candidate_name(request),
             profile_candidate_factory=lambda request: self.profile_candidate_root
-            / f"{request.product_profile}_{request.target_cutoff:%Y%m%d}_monthly_v2.json",
+            / (f"{self.candidate_name(request)}.json" if request.candidate_only else
+               f"{request.product_profile}_{request.target_cutoff:%Y%m%d}_monthly_v2.json"),
             node_root_factory=lambda request: {
                 "wsl2-5080": f"{self.wsl_release_root}/{self.candidate_name(request)}",
                 "rdagent-node1": f"{self.node1_release_root}/{self.candidate_name(request)}",

@@ -647,6 +647,12 @@ class OfficialLocalValidateAdapter:
         if unmatched:
             raise OfficialMonthlyAdapterError("release closure derived outputs are incomplete")
 
+        from .monthly_incremental import policy_fields
+        policy = policy_fields(context.plan)
+        if policy:
+            sealed = _read_canonical_object(manifest_path, label="local candidate manifest")
+            if any(sealed.get(key) != value for key, value in policy.items()):
+                raise OfficialMonthlyAdapterError("candidate manifest publication restrictions differ")
         closure: dict[str, Any] = {
             "schema_version": RELEASE_CLOSURE_SCHEMA,
             "dataset_manifest_ref": manifest_ref,
@@ -660,24 +666,31 @@ class OfficialLocalValidateAdapter:
                 require_provenance=True,
             ),
         }
+        if policy:
+            closure["local_validation_policy"] = policy
         closure["canonical_sha256"] = hashlib.sha256(canonical_json_bytes(closure)).hexdigest()
         closure_path = _write_canonical_exclusive(
             candidate_root / "release_closure_receipt.json",
             closure,
             accept_identical=True,
         )
-        profile_path = self.profile_builder.execute(
-            context,
-            release_closure_path=closure_path,
-            derived_asset_registry_path=registry_path,
-        )
-        planned_profile_path = Path(str(context.plan.get("profile_candidate") or ""))
-        if (
-            not planned_profile_path.is_absolute()
-            or _plain_file(profile_path, label="profile candidate")
-            != planned_profile_path.resolve(strict=True)
-        ):
-            raise OfficialMonthlyAdapterError("profile candidate path differs from release plan")
+        # Profile construction performs publication checks. A sealed local
+        # candidate has no activation profile and no node registration.
+        profile_outputs = ()
+        if not policy:
+            profile_path = self.profile_builder.execute(
+                context,
+                release_closure_path=closure_path,
+                derived_asset_registry_path=registry_path,
+            )
+            planned_profile_path = Path(str(context.plan.get("profile_candidate") or ""))
+            if (
+                not planned_profile_path.is_absolute()
+                or _plain_file(profile_path, label="profile candidate")
+                != planned_profile_path.resolve(strict=True)
+            ):
+                raise OfficialMonthlyAdapterError("profile candidate path differs from release plan")
+            profile_outputs = (profile_path,)
         inputs = tuple(
             _artifact(_adapter_roots(self), path, label="local validation input") for path in result.input_artifacts
         )
@@ -687,11 +700,13 @@ class OfficialLocalValidateAdapter:
             *result.component_validations,
             result.lineage_path,
             closure_path,
-            profile_path,
+            *profile_outputs,
         )
         outputs = tuple(_artifact(_adapter_roots(self), path, label="local validation output") for path in output_paths)
         closure_ref = _content_ref(_adapter_roots(self), closure_path, label="release closure")
-        profile_ref = _content_ref(_adapter_roots(self), profile_path, label="profile candidate")
+        publication = policy or {
+            "profile_candidate_ref": _content_ref(_adapter_roots(self), profile_path, label="profile candidate")
+        }
         return MonthlyStageResult(
             scope={
                 "dataset_manifest_sha256": manifest_sha,
@@ -700,7 +715,7 @@ class OfficialLocalValidateAdapter:
                 "release_closure": closure,
                 "release_closure_ref": closure_ref,
                 "release_closure_file_sha256": closure_ref["sha256"],
-                "profile_candidate_ref": profile_ref,
+                **publication,
             },
             input_artifacts=inputs,
             output_artifacts=outputs,

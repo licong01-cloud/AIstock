@@ -547,7 +547,14 @@ def compile_initial_monthly_build(
         require_preceding_month_prefix(prefix, month_start=month_start)
     except LegacyMonthlyPrefixError as exc:
         raise MonthlyBuildBridgeError(str(exc)) from exc
-    action_plan = _physical_action_plan(monthly_actions)
+    bounded_actions = monthly_actions
+    if context_plan.get("incremental_only"):
+        from .monthly_incremental import delta_actions, require_delta
+        try:
+            bounded_actions = delta_actions(monthly_actions, source_scope.get("changes", ()))
+        except ValueError as exc:
+            raise MonthlyBuildBridgeError(str(exc)) from exc
+    action_plan = _physical_action_plan(bounded_actions)
     if any(item.action not in {PhysicalAction.REUSE, PhysicalAction.INCREMENTAL} for item in action_plan.actions):
         raise MonthlyBuildBridgeError("historical source correction requires an approved repair input, not a full export")
     # A new calendar month always needs a physical tail, even when SOURCE
@@ -650,6 +657,11 @@ def compile_initial_monthly_build(
         },
         "safety": dict(_ZERO_SAFETY),
     }
+    if context_plan.get("incremental_only"):
+        try:
+            require_delta(context_plan, build_inputs, bundle.get("adj_history_revision"), prefix)
+        except ValueError as exc:
+            raise MonthlyBuildBridgeError(str(exc)) from exc
     action_rows = [
         item.as_dict()
         for item in sorted(

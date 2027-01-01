@@ -659,9 +659,12 @@ class ProfileBuilder:
         )
 
 
-def test_local_validate_adapter_constructs_release_closure(tmp_path: Path) -> None:
+@pytest.mark.parametrize("candidate_only", [False, True])
+def test_local_validate_adapter_constructs_release_closure(tmp_path: Path, candidate_only: bool) -> None:
+    from backend.services.dataset_release.monthly_incremental import policy_fields
     candidate = tmp_path / "candidate"
-    manifest = _write(candidate / "qe_dataset_manifest.json", {"x": 1})
+    policy = policy_fields({"candidate_only": candidate_only})
+    manifest = _write(candidate / "qe_dataset_manifest.json", {"x": 1, **policy})
     asset = _write(candidate / "derived" / "coefficients.json", {"x": 2})
     registry = _write(
         candidate / "derived" / "derived_asset_registry.json",
@@ -684,20 +687,23 @@ def test_local_validate_adapter_constructs_release_closure(tmp_path: Path) -> No
         LocalExecutor(candidate),
         ProfileBuilder(),
     )
-    result = adapter.execute(
-        _context(
-            "LOCAL_VALIDATE",
-            build_scope={
-                "dataset_manifest_sha256": MANIFEST,
-                "dataset_manifest_ref": _ref(tmp_path, manifest),
-            },
-            derive_scope={
-                "derived_assets": [_ref(tmp_path, asset)],
-                "derived_asset_registry_ref": _ref(tmp_path, registry),
-            },
-            candidate_root=candidate,
-        )
+    context = _context(
+        "LOCAL_VALIDATE",
+        build_scope={"dataset_manifest_sha256": MANIFEST, "dataset_manifest_ref": _ref(tmp_path, manifest)},
+        derive_scope={"derived_assets": [_ref(tmp_path, asset)], "derived_asset_registry_ref": _ref(tmp_path, registry)},
+        candidate_root=candidate,
     )
+    context.plan["candidate_only"] = candidate_only
+    result = adapter.execute(context)
+    if candidate_only:
+        receipt = _run_pipeline(tmp_path, adapter, context)
+        assert receipt["scope"]["release_closure"]["local_validation_policy"] == policy
+        assert "profile_candidate_ref" not in result.scope
+        assert not Path(context.plan["profile_candidate"]).exists()
+        assert result.scope["release_closure"]["local_validation_policy"] == policy
+        assert result.scope["deployable"] is result.scope["activatable"] is False
+    else:
+        assert result.scope["profile_candidate_ref"]
     assert result.scope["dataset_identity_complete"] is True
     assert set(result.scope["pool_gap_counts"].values()) == {0}
     assert result.scope["release_closure"]["canonical_sha256"]

@@ -365,6 +365,9 @@ class UnifiedMonthlyCandidateFinalizer:
         }
         if not required_stage_refs.issubset(stage_refs):
             raise MonthlyCandidateFinalizerError("candidate stage evidence is incomplete")
+        from .monthly_incremental import policy_fields
+        if context.plan.get("incremental_only") and validation_result.get("validation_scope") != "month_delta":
+            raise MonthlyCandidateFinalizerError("incremental_only forbids full history validation")
         native_month = validation_result.get("validation_scope") == "month_delta"
         output_pins = validation_result.get("verified_output_files", {}) if native_month else {}
         if native_month and (
@@ -579,6 +582,7 @@ class UnifiedMonthlyCandidateFinalizer:
             )
         st_pit_sha = hashlib.sha256(canonical_json_bytes(st_pit)).hexdigest()
         manifest: dict[str, Any] = {
+            **policy_fields(context.plan),
             "schema_version": "qe_dataset_manifest_v1",
             "release_id": release_id,
             "revision": revision,

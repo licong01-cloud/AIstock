@@ -406,3 +406,45 @@ def test_initial_bridge_compiles_sealed_source_without_database_read(
         {} if source_estimate == "missing" else {"predicted_remaining_new_bytes": source_estimate}
     )
     assert json.loads(bundle_path.read_text(encoding="utf-8")) == bundle
+
+def test_incremental_guard_month_bounds_prefix_and_native_price_writers():
+    from datetime import date
+    from backend.services.dataset_release.monthly_incremental import require_delta, require_native_operations
+
+    predecessor = {"dataset_manifest_sha256": "f"*64, "cutoff": "2026-11-30"}
+    prefix = SimpleNamespace(cutoff=date(2026, 11, 30), manifest_sha256="f"*64)
+    proof = {"predecessor_manifest_sha256": prefix.manifest_sha256, "predecessor_cutoff": "2026-11-30",
+             "session_count": 2020, "revision_sha256": "c"*64, "status": "UNCHANGED"}
+    baseline = {"predecessor": predecessor, "predecessor_manifest_ref": {"sha256": "a"*64}}
+    plan = {**baseline, "target_cutoff": "2026-12-31", "incremental_only": True}
+    bounds = {"mode": "month_delta", "start": "2026-12-01", "end": "2026-12-31"}
+    inputs = {"monthly_legacy_predecessor": baseline, "business_validation_scope": bounds}
+    require_delta(plan, inputs, proof, prefix)
+    for override in ({"mode": "full"}, {"start": "2018-08-01"}, {"end": "2027-01-01"}):
+        with pytest.raises(ValueError, match="month_delta"):
+            require_delta(plan, {**inputs, "business_validation_scope": {**bounds, **override}}, proof, prefix)
+    with pytest.raises(ValueError, match="month_delta"):
+        require_delta(plan, {"business_validation_scope": bounds}, proof, prefix)
+    with pytest.raises(ValueError, match="month_delta"):
+        require_delta(plan, {**inputs, "baseline": {"rebuild": True}}, proof, prefix)
+    for unknown in (None, {"status": "UNKNOWN"}, {**proof, "predecessor_manifest_sha256": "d"*64}):
+        with pytest.raises(ValueError, match="UNKNOWN"):
+            require_delta(plan, inputs, unknown, prefix)
+    operations = [{"dataset": name, "mode": "inherited_month"} for name in ("daily_bin", "minute_bin")]
+    require_native_operations(operations)
+    for i in range(2):
+        fallback = list(operations)
+        fallback[i] = {**operations[i], "mode": "full"}
+        with pytest.raises(ValueError, match="full history"):
+            require_native_operations(fallback)
+
+
+def test_incremental_denominator_change_only_uses_bounded_scaling():
+    from backend.services.dataset_release.monthly_incremental import delta_actions
+
+    actions = {name: "SELECTIVE_REBUILD" for name in ("day", "minute", "factor")}
+    changes = [{"kind": "ADJ_DENOMINATOR_CHANGE", "dataset": "adj_factor"}]
+    assert set(delta_actions(actions, changes).values()) == {"INCREMENTAL"}
+    assert set(actions.values()) == {"SELECTIVE_REBUILD"}
+    with pytest.raises(ValueError, match="ADJ_HISTORY_RESTATEMENT"):
+        delta_actions(actions, [*changes, {"kind": "ADJ_HISTORY_RESTATEMENT"}])

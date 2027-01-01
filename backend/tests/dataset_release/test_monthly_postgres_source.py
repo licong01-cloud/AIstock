@@ -369,7 +369,7 @@ def test_monthly_adapter_registry_identity_pins_sector_publication_policy(tmp_pa
         "source_audit_contract": source.AUDIT_SCHEMA,
     }
     old_identity = digest_named_fields("aistock_monthly_postgres_source_adapter_v1", old_fields)
-    assert adapter.adapter_version == "21"
+    assert adapter.adapter_version == "22"
     assert adapter.contract_sha256 != old_identity
     assert adapter.contract_sha256 == digest_named_fields(
         "aistock_monthly_postgres_source_adapter_v1",
@@ -378,6 +378,7 @@ def test_monthly_adapter_registry_identity_pins_sector_publication_policy(tmp_pa
             "sector_source_policy": "classification_published_snapshot_v1",
             "refresh_audit_readiness_policy": source.REFRESH_READINESS_POLICY,
             "required_fact_readiness_policy": "same_snapshot_monthly_required_fact_projection_v1",
+            "incremental_revision_policy": "complete_session_pins_same_snapshot_v1",
             "business_validation_scope": "target_calendar_month_only_v1",
             "payload_scope": "target_month_and_exact_qfq_construction_facts_v1",
             "factual_population_policy": "all_shsz_source_facts_independent_of_pit_v1",
@@ -1436,3 +1437,96 @@ def test_provider_publication_identity_survives_source_freeze(defect):
             _sanitize_refresh_audit_row(raw)
     else:
         assert _sanitize_refresh_audit_row(raw)["provider_publication"] == proof
+
+def test_native_history_requires_every_pinned_session_in_the_same_snapshot(tmp_path, monkeypatch):
+    import hashlib
+    from backend.services.dataset_release.canonical import canonical_json_bytes
+    from backend.services.dataset_release.monthly_unified import MonthlyReleaseSourceBlocked
+    from backend.services.data_integrity import inputs, release
+    from backend.services.dataset_release.monthly_incremental import capture_history
+
+    days = ["2018-08-01", "2018-08-02", "2026-11-30"]
+    calendar = tmp_path / "daily_bin/qlib/calendars/day.txt"
+    calendar.parent.mkdir(parents=True)
+    calendar.write_bytes(("\n".join(days) + "\n").encode())
+    path = tmp_path / release.PIN_PATH
+    path.parent.mkdir()
+    pins = [{"dataset": "adj_factor", "fact_date": day, "data_revision": 1} for day in days]
+    manifest = {"qlib_calendar_sha256": hashlib.sha256(calendar.read_bytes()).hexdigest(),
+                "components": {"pins": {"path": release.PIN_PATH}}}
+    prefix = SimpleNamespace(root=tmp_path, cutoff=date(2026, 11, 30),
+                             manifest=manifest, manifest_sha256="f"*64)
+    connection = object()
+    current = [{"dataset": "adj_factor", "trade_date": day, "data_revision": 1} for day in days]
+
+    def snapshot(conn, start, end, datasets):
+        assert conn is connection and datasets == ["adj_factor"]
+        assert (start, end) == (date(2018, 8, 1), prefix.cutoff)
+        return current
+
+    def seal(rows):
+        path.write_bytes(canonical_json_bytes(release.pin_payload(rows, source_bundle_sha256="b"*64)))
+        manifest["components"]["pins"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    from backend.services.trading_calendar_status import TradingCalendarStatusService
+    monkeypatch.setattr(TradingCalendarStatusService, "list_trading_days_from_conn",
+                        lambda conn, start, end: [date.fromisoformat(d) for d in days])
+    monkeypatch.setattr(inputs, "partition_pins", snapshot)
+    seal(pins[1:])
+    with pytest.raises(MonthlyReleaseSourceBlocked, match="UNKNOWN") as unknown:
+        capture_history(connection, prefix, date(2018, 8, 1))
+    assert unknown.value.context["adj_history_revision_status"] == "UNKNOWN"
+    assert manifest["components"]["pins"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    seal(pins)
+    unchanged = path.read_bytes()
+    assert capture_history(connection, prefix, date(2018, 8, 1))["session_count"] == 3
+    current[0]["data_revision"] += 1
+    with pytest.raises(MonthlyReleaseSourceBlocked, match="ADJ_HISTORY_RESTATEMENT"):
+        capture_history(connection, prefix, date(2018, 8, 1))
+    current.pop()
+    with pytest.raises(MonthlyReleaseSourceBlocked, match="UNKNOWN"):
+        capture_history(connection, prefix, date(2018, 8, 1))
+    assert path.read_bytes() == unchanged
+
+
+def test_atomic_deferral_never_masks_partial_or_prior_margin_and_no_implicit_waiver():
+    from backend.services.dataset_release.monthly_unified import MonthlyReleaseSourceBlocked
+    from backend.services.dataset_release.monthly_incremental import reject_arrived_margin, repair_payload
+    from backend.services.dataset_release.monthly_late_publication import effective_margin_deferral
+
+    plan = {"target_cutoff": "2026-12-31", "deferred_margin_cutoff": "2026-12-30",
+            "predecessor": {"dataset_manifest_sha256": "a"*64}}
+
+    class Partial:
+        @contextmanager
+        def cursor(self):
+            yield self
+
+        def execute(self, sql, params):
+            assert "market.margin_detail" in sql and params == (date(2026, 12, 31),)
+
+        def fetchone(self):
+            return (True,)
+
+    effective = effective_margin_deferral(Partial(), repair_payload(plan), trade_date=plan["target_cutoff"])
+    with pytest.raises(MonthlyReleaseSourceBlocked, match="partial"):
+        reject_arrived_margin(plan, effective)
+    for day in (date(2026, 12, 30), date(2026, 12, 31)):
+        gate = GateCounter("financial_moneyflow")
+        audit_margin_publication(day=day, rows=[], receipt={}, gate=gate)
+        assert gate.status == "BLOCKED"
+    gate = GateCounter("financial_moneyflow")
+    audit_margin_publication(day=date(2026, 12, 31), rows=[], receipt={}, gate=gate,
+                             deferred_authority_sha256="a"*64)
+    assert gate.status == "PASS"
+
+def test_deferral_is_rechecked_against_frozen_official_sessions(monkeypatch):
+    from backend.services.trading_calendar_status import TradingCalendarStatusService
+    from backend.services.dataset_release.monthly_incremental import ensure_snapshot_session
+    from backend.services.dataset_release.monthly_unified import MonthlyReleaseSourceBlocked
+
+    sessions = [date(2026, 12, 29), date(2026, 12, 30), date(2026, 12, 31)]
+    monkeypatch.setattr(TradingCalendarStatusService, "list_trading_days_from_conn", lambda *_: sessions)
+    ensure_snapshot_session(object(), {"deferred_margin_cutoff": "2026-12-30"}, sessions[-1])
+    with pytest.raises(MonthlyReleaseSourceBlocked, match="calendar"):
+        ensure_snapshot_session(object(), {"deferred_margin_cutoff": "2026-12-29"}, sessions[-1])

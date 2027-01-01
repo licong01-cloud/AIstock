@@ -708,3 +708,18 @@ def test_runner_rejects_bridge_release_digest_drift(tmp_path: Path) -> None:
 
     with pytest.raises(MonthlyMatureBuildError, match="release digest differs"):
         runner.execute(context=_context(), staging_root=staging, compiled=drifted)
+
+def test_incremental_only_stops_before_prepare_or_price_export_on_missing_prefix(tmp_path, monkeypatch):
+    from backend.services.dataset_release import monthly_build_bridge
+
+    staging = tmp_path / ".staging" / ".local"
+    staging.parent.mkdir()
+    runner = MatureMonthlyPhysicalBuildRunner(
+        profile=SimpleNamespace(candidate_root=tmp_path, stage_timeouts_seconds={"full_build": 3600}),
+        cas=_cas(tmp_path), project_root=tmp_path, finalizer=_Finalizer(),
+        qlib_writer=_Writer(), consumer_smoke=_Smoke())
+    context = replace(_context(), plan={**_context().plan, "incremental_only": True})
+    monkeypatch.setattr(runner_module, "run_build_stage", lambda _: pytest.fail("full history prepare"))
+    with pytest.raises(monthly_build_bridge.MonthlyBuildBridgeError, match="predecessor"):
+        runner.execute(context=context, staging_root=staging, compiled=_compiled())
+    assert not staging.exists()

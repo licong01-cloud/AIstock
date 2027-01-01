@@ -36,6 +36,9 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--cutoff", type=date.fromisoformat, required=True)
         command.add_argument("--profile", choices=("qe_hmm_full_v2",), default="qe_hmm_full_v2")
         command.add_argument("--idempotency-key", required=True)
+        command.add_argument("--candidate-only", action="store_true")
+        command.add_argument("--incremental-only", action="store_true")
+        command.add_argument("--deferred-margin-cutoff", type=date.fromisoformat)
         command.add_argument("--repair-authorization-ref", action="append", default=[])
         if name == "run":
             command.add_argument("--activate", action="store_true")
@@ -143,6 +146,13 @@ def _validate_args(args: argparse.Namespace) -> None:
             raise ValueError("repair-authorization-ref format is invalid")
         if len(refs) != len(set(refs)):
             raise ValueError("repair-authorization-ref values are duplicated")
+    if args.command in {"plan", "run"}:
+        if args.candidate_only and getattr(args, "activate", False):
+            raise ValueError("--candidate-only excludes --activate")
+        if args.deferred_margin_cutoff is not None and not (
+            args.candidate_only and args.incremental_only and args.deferred_margin_cutoff < args.cutoff
+        ):
+            raise ValueError("--deferred-margin-cutoff requires --candidate-only --incremental-only and a prior session")
     if args.command == "run":
         if args.activate != (args.authorization_ref is not None):
             raise ValueError("--activate and --authorization-ref must be supplied together")
@@ -206,6 +216,9 @@ def _release_body(args: argparse.Namespace) -> dict[str, Any]:
         "product_profile": args.profile,
         "activation_mode": "activate_when_ready" if activate else "prepare_only",
         "activation_authorization_ref": args.authorization_ref if activate else None,
+        **({"candidate_only": True} if args.candidate_only else {}),
+        **({"incremental_only": True} if args.incremental_only else {}),
+        **({"deferred_margin_cutoff": args.deferred_margin_cutoff.isoformat()} if args.deferred_margin_cutoff else {}),
         "repair_authorization_refs": args.repair_authorization_ref,
     }
 
