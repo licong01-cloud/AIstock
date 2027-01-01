@@ -32,7 +32,8 @@ from .direct_margin import require_publishable
 from .errors import CanonicalizationError
 from .monthly_incremental import (
     REQUEST_SCHEMA, MonthlyReleaseRequest, bind_initial_policy, check_policy,
-    bound_digest, close_local, ensure_prefix, policy_failure, policy_fields, predecessor_fields,
+    bound_digest, close_local, ensure_prefix, finish_replacement, policy_failure, policy_fields, predecessor_fields,
+    recover_replacements,
     legacy_source_digest, releases_cutoff, restricted_request, resume_operation, validate_previous_session,
 )
 from .monthly_error_diagnostics import monthly_error_diagnostics, monthly_error_message
@@ -558,6 +559,7 @@ class MonthlyOperationStore:
             raise ValueError("monthly release requester identity is empty")
         lock_path = self.locks / f"{request.product_profile}.lock"
         with _exclusive_lock(lock_path):
+            finish_replacement(self, request.product_profile)
             retire = []
             for child in self.operations.iterdir():
                 request_path = child / "request.json"
@@ -591,8 +593,9 @@ class MonthlyOperationStore:
             if hashlib.sha256(predecessor_bytes).hexdigest() != predecessor.file_sha256:
                 raise MonthlyReleaseError("predecessor profile bytes differ before freezing")
             operation_id = f"dmr_{uuid.uuid4().hex}"
-            root = self.operation_root(operation_id)
-            root.mkdir(parents=False, exist_ok=False)
+            published = self.operation_root(operation_id)
+            root = self.root / ".pending" / request.product_profile / operation_id
+            root.mkdir(parents=True, exist_ok=False)
             (root / "checkpoints").mkdir()
             (root / "receipts").mkdir()
             (root / "logs").mkdir()
@@ -601,7 +604,8 @@ class MonthlyOperationStore:
                 handle.write(predecessor_bytes)
                 handle.flush()
                 os.fsync(handle.fileno())
-            identity = predecessor_fields(predecessor, predecessor_profile)
+            identity = predecessor_fields(predecessor, predecessor_profile,
+                                          published_profile=published / predecessor_profile.name)
             request_payload = {
                 **request.payload(),
                 **({"frozen_predecessor": identity} if request.restrictions() else {}),
@@ -657,14 +661,16 @@ class MonthlyOperationStore:
             }
             _write_exclusive(root / "request.json", request_payload)
             _write_exclusive(root / "plan.json", plan)
-            # The product lock also guards resume. Drain a stale worker observation
-            # before publishing the replacement's runnable state.
-            for prior in retire:
-                with _exclusive_lock(prior / ".writer.lock"):
-                    previous = self.read_state(prior.name)
-                    self.update_state(prior.name, status=ReleaseState.CANCELLED.value, current_stage=None,
-                                      superseded_by=operation_id, superseded_status=previous["status"])
             _write_exclusive(root / "state.json", state)
+            if retire:
+                _write_exclusive(root / "replacement.json", {
+                    "operation_id": operation_id, "predecessors": [prior.name for prior in retire],
+                })
+                # Commit the complete directory before the first predecessor is retired.
+                root.rename(root.parent / "committed")
+                finish_replacement(self, request.product_profile)
+            else:
+                root.rename(published)
             return state
 
     def find_idempotent(self, *, request: MonthlyReleaseRequest) -> dict[str, Any] | None:
@@ -674,6 +680,7 @@ class MonthlyOperationStore:
             return None
         lock_path = self.locks / f"{request.product_profile}.lock"
         with _exclusive_lock(lock_path):
+            finish_replacement(self, request.product_profile)
             for child in self.operations.iterdir():
                 request_path = child / "request.json"
                 if not request_path.is_file():
@@ -694,6 +701,7 @@ class MonthlyOperationStore:
         pending: list[tuple[str, str]] = []
         if not self.operations.is_dir():
             return ()
+        recover_replacements(self)
         for child in self.operations.iterdir():
             state_path = child / "state.json"
             if not state_path.is_file():
@@ -1489,6 +1497,7 @@ class MonthlyReleaseService:
         self.store.operations.mkdir(parents=True, exist_ok=True)
         self.store.locks.mkdir(parents=True, exist_ok=True)
         with _exclusive_lock(self.store.locks / f"{product_profile}.lock"), _exclusive_lock(self.store.locks / "active-profile.lock"):
+            finish_replacement(self.store, product_profile)
             if ActiveProfileSnapshot.read(self.active_profile).file_sha256 != expected_predecessor:
                 raise MonthlyReleaseConflict("active changed while adopting successor")
             if supersession:
@@ -2364,7 +2373,7 @@ class MonthlyReleaseService:
         root = self.store.operation_root(operation_id)
         with _exclusive_lock(root / ".writer.lock", blocking=False):
             state = self.store.read_state(operation_id)
-            if state.get("superseded_by") or state.get("policy_failure"):
+            if state.get("superseded_by") or state.get("policy_failure") or state.get("policy_read_error"):
                 return state
             if ReleaseState(state["status"]) == ReleaseState.SOURCE_BLOCKED:
                 # A stale queue observation must not turn a blocked source into

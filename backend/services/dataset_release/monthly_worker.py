@@ -1054,7 +1054,7 @@ class MonthlyReleaseWorker:
                 # Another live attempt owns this operation.  Do not change its
                 # state, consume its request or turn contention into an exit.
                 continue
-            if state.get("policy_failure") or state.get("status") == ReleaseState.LOCAL_VALIDATED.value:
+            if state.get("policy_failure") or state.get("policy_read_error") or state.get("status") == ReleaseState.LOCAL_VALIDATED.value:
                 return state
             request = self.service.store.read_request(operation_id)
             if (state.get("status") == "READY_TO_ACTIVATE" and request.get("activation_mode") == "activate_when_ready"

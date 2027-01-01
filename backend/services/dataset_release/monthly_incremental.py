@@ -146,10 +146,10 @@ def bind_initial_policy(plan, request, root, principal, operation_id, write):
         plan.update(monthly_repair_inputs=inputs, monthly_repair_inputs_ref=ref)
 
 
-def predecessor_fields(predecessor, predecessor_profile):
+def predecessor_fields(predecessor, predecessor_profile, *, published_profile=None):
     return {
         "predecessor": {
-            "profile_path": str(predecessor_profile),
+            "profile_path": str(published_profile or predecessor_profile),
             "profile_sha256": predecessor.file_sha256,
             "generation": predecessor.generation,
             "release_id": predecessor.release_id,
@@ -189,12 +189,53 @@ def releases_cutoff(request, state):
     )
 
 
+def finish_replacement(store, product):
+    """Replay the single committed intent under the product lock, before exposing its state."""
+    from .monthly_unified import MonthlyReleaseConflict, _exclusive_lock, _read_json
+
+    committed = store.root / ".pending" / product / "committed"
+    try:
+        committed.stat()
+    except FileNotFoundError:
+        return
+    intent = _read_json(committed / "replacement.json", label="monthly replacement")
+    successor = intent["operation_id"]
+    destination = store.operation_root(successor)
+    for prior in intent["predecessors"]:
+        with _exclusive_lock(store.operation_root(prior) / ".writer.lock"):
+            previous = store.read_state(prior)
+            if previous.get("superseded_by") == successor:
+                continue
+            if previous.get("superseded_by") or previous["status"] not in {"SOURCE_BLOCKED", "CANCELLED"}:
+                raise MonthlyReleaseConflict("replacement predecessor is no longer eligible")
+            store.update_state(prior, status="CANCELLED", current_stage=None,
+                               superseded_by=successor, superseded_status=previous["status"])
+    committed.rename(destination)
+
+
+def recover_replacements(store):
+    from .monthly_unified import _exclusive_lock
+
+    for directory in (store.root / ".pending").glob("*"):
+        if (directory / "committed").is_dir():
+            with _exclusive_lock(store.locks / f"{directory.name}.lock"):
+                finish_replacement(store, directory.name)
+
+
 def resume_operation(store, operation_id):
-    from .monthly_unified import MonthlyReleaseConflict, _exclusive_lock
+    from .monthly_unified import _exclusive_lock
 
     root = store.operation_root(operation_id)
     product = store.read_plan(operation_id)["product_profile"]
-    with _exclusive_lock(store.locks / f"{product}.lock"), _exclusive_lock(root / ".writer.lock"):
+    with _exclusive_lock(store.locks / f"{product}.lock"):
+        finish_replacement(store, product)
+        return _resume_locked(store, operation_id, root)
+
+
+def _resume_locked(store, operation_id, root):
+    from .monthly_unified import MonthlyReleaseConflict, _exclusive_lock
+
+    with _exclusive_lock(root / ".writer.lock"):
         state = store.read_state(operation_id)
         if state.get("superseded_by") or (root / "receipts" / "superseded.json").exists():
             raise MonthlyReleaseConflict("superseded immutable candidate cannot be resumed")
@@ -207,7 +248,7 @@ def resume_operation(store, operation_id):
         except Exception as exc:
             return policy_failure(store, operation_id, "SOURCE", exc)
         return store.update_state(operation_id, status="PLANNED", current_stage=None,
-                                  cancel_requested=False, last_error=None)
+                                  cancel_requested=False, last_error=None, policy_read_error=False)
 
 
 def legacy_source_digest(pipeline, current_digest):
@@ -228,11 +269,15 @@ def legacy_source_digest(pipeline, current_digest):
 def policy_failure(store, operation_id, stage, exc):
     from .monthly_error_diagnostics import monthly_error_diagnostics, monthly_error_message
 
-    return store.update_state(
-        operation_id, status="FAILED", current_stage=stage, policy_failure=True,
-        last_error={"code": "MONTHLY_POLICY_INVALID", "message": monthly_error_message(exc),
-                    "type": type(exc).__name__, "exception_chain": monthly_error_diagnostics(exc)},
-    )
+    # _read_json wraps filesystem failures, while snapshot reads expose them directly.
+    cause = exc if isinstance(exc, OSError) else exc.__cause__
+    retryable = isinstance(cause, OSError) and not isinstance(cause, (FileNotFoundError, NotADirectoryError))
+    error = {"code": "MONTHLY_POLICY_READ_ERROR" if retryable else "MONTHLY_POLICY_INVALID",
+             "message": monthly_error_message(exc), "type": type(exc).__name__,
+             "exception_chain": monthly_error_diagnostics(exc)}
+    evidence = {"last_policy_read_error": error} if retryable else {}
+    return store.update_state(operation_id, status="FAILED", current_stage=stage, policy_failure=not retryable,
+                              policy_read_error=retryable, last_error=error, **evidence)
 
 
 def check_policy(request, plan, root, state):
@@ -240,7 +285,13 @@ def check_policy(request, plan, root, state):
 
     if state.get("request_digest") and state["request_digest"] != request["semantic_digest"]:
         raise MonthlyReleaseConflict("monthly request digest differs from initial state")
-    if restricted_request(request) or "frozen_predecessor" in request:
+    restricted = restricted_request(request) or "frozen_predecessor" in request
+    if state.get("request_digest") or restricted:
+        metadata = {"idempotency_key", "operation_id", "semantic_digest", "requested_by", "created_at"}
+        semantic = {k: v for k, v in request.items() if k not in metadata}
+        if _digest(semantic) != request["semantic_digest"]:
+            raise MonthlyReleaseConflict("monthly request digest differs")
+    if restricted:
         from .monthly_unified import ActiveProfileSnapshot
 
         if request["operation_id"] != root.name or plan["operation_id"] != root.name or _digest(plan) != state["plan_sha256"]:
@@ -252,13 +303,6 @@ def check_policy(request, plan, root, state):
             raise MonthlyReleaseConflict("frozen predecessor identity differs")
         if request.get("incremental_only"):
             verify_prefix_date(date.fromisoformat(request["target_cutoff"]), predecessor)
-        semantic = {
-            k: v
-            for k, v in request.items()
-            if k not in {"idempotency_key", "operation_id", "semantic_digest", "requested_by", "created_at"}
-        }
-        if _digest(semantic) != request["semantic_digest"]:
-            raise MonthlyReleaseConflict("monthly request digest differs")
     for key in ("candidate_only", "incremental_only", "deferred_margin_cutoff", "target_cutoff", "product_profile"):
         if request.get(key) != plan.get(key):
             raise MonthlyReleaseConflict("monthly request restrictions differ from plan")

@@ -2483,6 +2483,146 @@ def test_same_month_coherent_predecessor_swap_rejected_before_source(tmp_path, r
     assert all(p.read_bytes() == raw for p, raw in original.items())
 
 
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("refresh", [False, True])
+def test_joint_restriction_loss_cannot_expand_stages(tmp_path, resume, refresh):
+    pipeline = Pipeline()
+    service = _service(tmp_path, pipeline)
+    op = service.submit(replace(_request(), candidate_only=True, incremental_only=True))["operation_id"]
+    root = service.store.operation_root(op)
+    if resume:
+        service.store.update_state(op, status="SOURCE_BLOCKED")
+    request = service.store.read_request(op)
+    plan = service.store.read_plan(op)
+    for key in ("candidate_only", "incremental_only"):
+        del request[key], plan[key]
+    del request["frozen_predecessor"]
+    plan["predecessor"]["dataset_manifest_sha256"] = "d" * 64
+    _canonical(root / "request.json", request)
+    if refresh:
+        service.store.replace_plan(op, plan)
+    else:
+        _canonical(root / "plan.json", plan)
+    state = service.resume(op) if resume else MonthlyReleaseWorker(service).run_once()
+    assert state["request_digest"] == request["semantic_digest"]
+    assert state["status"] == "FAILED" and state["policy_failure"]
+    assert "request digest" in state["last_error"]["message"]
+    assert not pipeline.calls and not service.store.pending_operation_ids()
+    with pytest.raises(MonthlyReleaseConflict, match="invalid monthly binding"):
+        service.resume(op)
+
+
+@pytest.mark.parametrize("file,tamper", [("predecessor-profile.json", False), ("request.json", False),
+                                         ("plan.json", False), ("predecessor-profile.json", True)])
+def test_transient_policy_read_waits_for_verified_resume(tmp_path, monkeypatch, file, tamper):
+    pipeline = Pipeline()
+    service = _service(tmp_path, pipeline)
+    op = service.submit(replace(_request(), candidate_only=True, incremental_only=True))["operation_id"]
+    root = service.store.operation_root(op)
+    original = {p: p.read_bytes() for p in root.rglob("*.json") if p.name != "state.json"}
+    read_bytes, read_text = Path.read_bytes, Path.read_text
+
+    def glitch(path, *args, **kwargs):
+        if path == root / file:
+            raise OSError(errno.EIO, "temporary read failure")
+        return reader(path, *args, **kwargs)
+
+    method, reader = ("read_bytes", read_bytes) if file.endswith("profile.json") else ("read_text", read_text)
+    worker = MonthlyReleaseWorker(service)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, method, glitch)
+        state = worker.run_once()
+    assert state["status"] == "FAILED" and not state["policy_failure"]
+    assert state["last_error"]["code"] == "MONTHLY_POLICY_READ_ERROR"
+    assert worker.run_once() is None and service.run(op) == state and not pipeline.calls
+    assert all(p.read_bytes() == raw for p, raw in original.items())
+    if tamper:
+        service.store.replace_plan(op, {**service.store.read_plan(op), "candidate_only": False})
+        failed = service.resume(op)
+        assert failed["policy_failure"] and failed["last_error"]["code"] == "MONTHLY_POLICY_INVALID"
+        assert failed["last_policy_read_error"] == state["last_error"]
+        with pytest.raises(MonthlyReleaseConflict, match="invalid monthly binding"):
+            service.resume(op)
+        assert worker.run_once() is None and not pipeline.calls
+        return
+    assert service.resume(op)["status"] == "PLANNED"
+    recovered = worker.run_once()
+    assert recovered["status"] == "LOCAL_VALIDATED" and pipeline.calls.count("SOURCE") == 1
+    assert recovered["last_policy_read_error"] == state["last_error"]
+    assert all(p.read_bytes() == raw for p, raw in original.items() if p.name != "plan.json")
+
+
+@pytest.mark.parametrize("boundary", ["request.json", "plan.json", "before_state", "state.json",
+                                      "replacement.json", "committed", "retired", "before_publish", "published"])
+def test_replacement_commit_recovers_at_each_boundary(tmp_path, monkeypatch, boundary):
+    from concurrent.futures import ThreadPoolExecutor
+
+    service = _service(tmp_path, Pipeline())
+    request = replace(_request(), candidate_only=True, incremental_only=True)
+    old = service.submit(request)["operation_id"]
+    store = service.store
+    root = store.operation_root(old)
+    store.update_state(old, status="SOURCE_BLOCKED")
+    evidence = {p: p.read_bytes() for p in root.rglob("*.json") if p.name != "state.json"}
+    strict = replace(request, idempotency_key="replacement")
+    write, swap, rename = monthly_subject._write_exclusive, monthly_subject._replace_json, Path.rename
+
+    def interrupt(step):
+        if boundary == step:
+            raise OSError("injected interruption")
+
+    def create(path, payload):
+        if path.name == "state.json":
+            interrupt("before_state")
+        write(path, payload)
+        interrupt(path.name)
+
+    def replace_json(path, payload):
+        swap(path, payload)
+        if path == root / "state.json" and payload.get("superseded_by"):
+            interrupt("retired")
+        interrupt(path.name)
+
+    def publish(path, destination):
+        if destination.name == "committed":
+            rename(path, destination)
+            interrupt("committed")
+            return
+        interrupt("before_publish")
+        rename(path, destination)
+        interrupt("published")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(monthly_subject, "_write_exclusive", create)
+        patch.setattr(monthly_subject, "_replace_json", replace_json)
+        patch.setattr(Path, "rename", publish)
+        with pytest.raises(OSError, match="injected"):
+            service.submit(strict)
+    if boundary in {"request.json", "plan.json", "before_state", "state.json", "replacement.json"}:
+        assert store.pending_operation_ids() == ()
+        assert service.resume(old)["status"] == "PLANNED"
+        store.update_state(old, status="SOURCE_BLOCKED")
+    elif boundary == "committed":
+        with pytest.raises(MonthlyReleaseConflict, match="superseded"):
+            service.resume(old)
+    elif boundary != "retired":
+        assert len(store.pending_operation_ids()) == 1
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(service.submit, [strict, strict])
+    successor = first["operation_id"]
+    assert successor == second["operation_id"] == store.read_state(old)["superseded_by"]
+    assert store.pending_operation_ids() == (successor,)
+    with pytest.raises(MonthlyReleaseConflict, match="superseded"):
+        service.resume(old)
+    with pytest.raises(MonthlyReleaseConflict, match="target cutoff"):
+        service.submit(replace(strict, idempotency_key="competitor"))
+    assert all(path.read_bytes() == raw for path, raw in evidence.items())
+    assert MonthlyReleaseWorker(service).run_once()["status"] == "LOCAL_VALIDATED"
+    service.allowed_cutoff_resolver = lambda: date(2026, 10, 30)
+    later = replace(_request(key="later"), target_cutoff=date(2026, 10, 30))
+    assert service.submit(later)["status"] == "PLANNED"
+
+
 def test_ordinary_cancellation_retains_exclusive_cutoff(tmp_path):
     service = _service(tmp_path, Pipeline())
     op = service.submit(_request())["operation_id"]
