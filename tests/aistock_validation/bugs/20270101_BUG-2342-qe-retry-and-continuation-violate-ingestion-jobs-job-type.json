@@ -356,7 +356,8 @@
     "business_smoke_ref": "http://127.0.0.1:8001/api/v1/dispatch/nodes",
     "database_readback_ref": "not_required",
     "fresh_process_evidence": [
-      "R2 d4fd641a199455dc83e7953fec623fc8e0262e1e fresh Python process, 12 passed (11 loopback DEV pg_temp, one unit). Real SQL, synthetic dispatch/worker/grant and publication fixtures. Router, worker ledger, metrics and TDX modules loaded. Separate worker-scheduler contract pending."
+      "R2 d4fd641a199455dc83e7953fec623fc8e0262e1e fresh Python process, 12 passed (11 loopback DEV pg_temp, one unit). Real SQL, synthetic dispatch/worker/grant and publication fixtures. Router, worker ledger, metrics and TDX modules loaded. Separate worker-scheduler contract pending.",
+      "R3 22baaf5b4c793b919a53d39f07bc3c1be66a8e24 fresh pytest processes. 22 passed (loopback DEV pg_temp and unit), related 901 passed, 14 skipped including separate gates. Dispatch ownership, continuation forgery, scheduler admission/rollback and lifecycle verified. Runtime acceptance pending."
     ],
     "identity_ref": "http://127.0.0.1:8001/api/v1/runtime-identity",
     "inference_basis": "changed_files",
@@ -385,9 +386,9 @@
   },
   "validation_evidence": [
     {
-      "changed_files_digest": "e718cc4dcb68092f862bb09fa756b9436d441a112fc52346bc63ec6dcc8c5eaa",
-      "command": "python -m pytest -q -p no:cacheprovider tests/test_node1_monthly_controller.py backend/tests/quantevolver/test_wsl_custom_compute.py --tb=short --disable-warnings",
-      "commit": "d4fd641a199455dc83e7953fec623fc8e0262e1e",
+      "changed_files_digest": "2dd68c2c1ec10fecbbc79f1f192d1e888b8549605cc65202b277cfb0aeab1e29",
+      "command": "python -m pytest -q -p no:cacheprovider --tb=short --disable-warnings backend/tests/quantevolver/test_factor_ingestion_contract.py",
+      "commit": "22baaf5b4c793b919a53d39f07bc3c1be66a8e24",
       "environment_identity": {
         "executable": "python.exe",
         "os": "nt",
@@ -396,17 +397,17 @@
       },
       "evidence_kind": "pytest",
       "plan": null,
-      "receipt_id": "093e17ce53614329",
-      "recorded_at": "2027-01-01T16:12:10.538537Z",
-      "result": "374 passed",
-      "reuse_key": "093e17ce53614329d466fe4e8a64983dbc8d91e64110ac74c9149afcd70bcc57",
+      "receipt_id": "81a6c8e1076687f1",
+      "recorded_at": "2027-01-01T16:54:33.814316Z",
+      "result": "22 passed, 4 warnings (loopback DEV pg_temp and unit)",
+      "reuse_key": "81a6c8e1076687f1fd12b47a11e0d9f5b5e212b222e77ad67476fbab6d763f99",
       "schema_version": "aistock_validation_receipt_v1",
       "status": "passed"
     },
     {
-      "changed_files_digest": "e718cc4dcb68092f862bb09fa756b9436d441a112fc52346bc63ec6dcc8c5eaa",
-      "command": "python -m pytest -q backend/tests/quantevolver/test_factor_ingestion_contract.py --tb=short --disable-warnings -p no:cacheprovider",
-      "commit": "d4fd641a199455dc83e7953fec623fc8e0262e1e",
+      "changed_files_digest": "2dd68c2c1ec10fecbbc79f1f192d1e888b8549605cc65202b277cfb0aeab1e29",
+      "command": "python -m pytest -q -p no:cacheprovider --tb=short --disable-warnings tests/test_node1_monthly_controller.py backend/tests/quantevolver/test_wsl_custom_compute.py backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py backend/tests/dataset_release/test_monthly_repair_journal.py backend/tests/dataset_release/test_monthly_snapshot.py backend/tests/test_monthly_factor_plan.py backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py",
+      "commit": "22baaf5b4c793b919a53d39f07bc3c1be66a8e24",
       "environment_identity": {
         "executable": "python.exe",
         "os": "nt",
@@ -415,55 +416,17 @@
       },
       "evidence_kind": "pytest",
       "plan": null,
-      "receipt_id": "54f2da93bc50b021",
-      "recorded_at": "2027-01-01T16:12:10.538581Z",
-      "result": "12 passed, 4 warnings (loopback DEV pg_temp)",
-      "reuse_key": "54f2da93bc50b0219229245a6c5edc5c7a90f8a806ef442be478d46a710c6eab",
+      "receipt_id": "0a48e6369616400d",
+      "recorded_at": "2027-01-01T16:54:33.814358Z",
+      "result": "901 passed, 14 skipped, 2 warnings (monthly journal DEV read-only enabled)",
+      "reuse_key": "0a48e6369616400d6b24ec58d9af8266aa7576566ca1d2a80b6ae37fabbe7096",
       "schema_version": "aistock_validation_receipt_v1",
       "status": "passed"
     },
     {
-      "changed_files_digest": "e718cc4dcb68092f862bb09fa756b9436d441a112fc52346bc63ec6dcc8c5eaa",
-      "command": "python -m pytest -q -p no:cacheprovider backend/tests/ingestion/test_tdx_scheduler_state_reconciliation.py backend/tests/dataset_release/test_monthly_repair_journal.py backend/tests/dataset_release/test_monthly_snapshot.py backend/tests/test_monthly_factor_plan.py backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py --tb=short --disable-warnings",
-      "commit": "d4fd641a199455dc83e7953fec623fc8e0262e1e",
-      "environment_identity": {
-        "executable": "python.exe",
-        "os": "nt",
-        "platform": "windows",
-        "python": "3.13.5"
-      },
-      "evidence_kind": "pytest",
-      "plan": null,
-      "receipt_id": "3dfddc1cabc5d4a1",
-      "recorded_at": "2027-01-01T16:12:10.538599Z",
-      "result": "456 passed, 85 skipped, 2 warnings",
-      "reuse_key": "3dfddc1cabc5d4a105d071a9bbfb45cc16a686e8bb5b4d78519c5b60326aa7f3",
-      "schema_version": "aistock_validation_receipt_v1",
-      "status": "passed"
-    },
-    {
-      "changed_files_digest": "e718cc4dcb68092f862bb09fa756b9436d441a112fc52346bc63ec6dcc8c5eaa",
-      "command": "python -m pytest -q -p no:cacheprovider backend/tests/dataset_release/test_monthly_repair_journal.py --tb=short --disable-warnings",
-      "commit": "d4fd641a199455dc83e7953fec623fc8e0262e1e",
-      "environment_identity": {
-        "executable": "python.exe",
-        "os": "nt",
-        "platform": "windows",
-        "python": "3.13.5"
-      },
-      "evidence_kind": "pytest",
-      "plan": null,
-      "receipt_id": "a994c5d22b2df4cd",
-      "recorded_at": "2027-01-01T16:12:10.538611Z",
-      "result": "193 passed (DEV read-only; pytest.main equivalent)",
-      "reuse_key": "a994c5d22b2df4cdea125eb34e251718ace3bda48df97bcac6ff47b4fbd38ba0",
-      "schema_version": "aistock_validation_receipt_v1",
-      "status": "passed"
-    },
-    {
-      "changed_files_digest": "e718cc4dcb68092f862bb09fa756b9436d441a112fc52346bc63ec6dcc8c5eaa",
-      "command": "python -m nox -s l0 -- backend/ingestion/tdx_scheduler.py backend/routers/factor_correlation.py backend/routers/factor_metrics.py backend/routers/ingestion.py backend/routers/qmt.py backend/services/dataset_release/monthly_repair_journal.py backend/services/quantevolver/factor_dispatch_admission.py backend/services/quantevolver/factor_metrics_scheduler.py backend/tests/quantevolver/test_factor_ingestion_contract.py backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py backend/tests/quantevolver/test_wsl_custom_compute.py tests/aistock_validation/bugs/.bug_id_allocator.json tests/aistock_validation/bugs/20270101_BUG-2342-qe-retry-and-continuation-violate-ingestion-jobs-job-type.json tests/test_node1_monthly_controller.py",
-      "commit": "d4fd641a199455dc83e7953fec623fc8e0262e1e",
+      "changed_files_digest": "2dd68c2c1ec10fecbbc79f1f192d1e888b8549605cc65202b277cfb0aeab1e29",
+      "command": "python -m nox -s l0 -- backend/ingestion/tdx_scheduler.py backend/routers/factor_correlation.py backend/routers/factor_metrics.py backend/routers/ingestion.py backend/routers/qmt.py backend/services/dataset_release/monthly_repair_journal.py backend/services/quantevolver/correlation_scheduler.py backend/services/quantevolver/factor_dispatch_admission.py backend/services/quantevolver/factor_metrics_scheduler.py backend/tests/quantevolver/test_factor_ingestion_contract.py backend/tests/quantevolver/test_official_factor_cache_dispatch_route.py backend/tests/quantevolver/test_wsl_custom_compute.py tests/aistock_validation/bugs/.bug_id_allocator.json tests/aistock_validation/bugs/20270101_BUG-2342-qe-retry-and-continuation-violate-ingestion-jobs-job-type.json tests/test_node1_monthly_controller.py",
+      "commit": "22baaf5b4c793b919a53d39f07bc3c1be66a8e24",
       "environment_identity": {
         "executable": "python.exe",
         "os": "nt",
@@ -472,10 +435,10 @@
       },
       "evidence_kind": "nox",
       "plan": "l0",
-      "receipt_id": "e02a7f629c38197b",
-      "recorded_at": "2027-01-01T16:12:10.538687Z",
-      "result": "passed",
-      "reuse_key": "e02a7f629c38197bf5813ae4055ec2cefa8c1f6d44ceae2954ec50a102b629af",
+      "receipt_id": "a2699893c01d1114",
+      "recorded_at": "2027-01-01T16:54:33.814438Z",
+      "result": "passed (15 files, 0 blocking)",
+      "reuse_key": "a2699893c01d11142787b56287e1c416a9a216e855969510929ac64a5f020231",
       "schema_version": "aistock_validation_receipt_v1",
       "status": "passed"
     }
