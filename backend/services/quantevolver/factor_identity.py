@@ -331,3 +331,108 @@ def cache_plan(payload, *, verify_files=True):
             or (proof["failed"] and sorted(payload["factor_names"]) != proof["failed"])):
         raise BindingConflict("frozen_cache_changed")
     return {**plan, **frozen}
+
+
+def verify_projection(prior, target, catalog):
+    """Validate each physical authority independently before comparing economic inputs."""
+    from . import factor_zero_base as lineage
+    from .factor_compute_preflight import catalog_digest
+    from .monthly_factor_plan import preview, verify_worker
+
+    source = prior["monthly_binding"]
+    verify_worker(prior)
+    verify_worker(dict(monthly_binding=target, dataset_binding=target["dataset_binding"], **preview(target)))
+    if (source["dataset_binding"]["node_id"] == target["dataset_binding"]["node_id"]
+            or source["binding_digest"] == target["binding_digest"]
+            or logical_inputs(source) != logical_inputs(target)
+            or source["manifest"] != target["manifest"] or source["calendar"] != target["calendar"]
+            or source["execution"] != "TWAP"):
+        raise ValueError("continuation_release_changed")
+    roster = catalog["logical_roster"]
+    if prior.get("catalog_digest") is not None and prior["catalog_digest"] != catalog_digest(catalog):
+        raise ValueError("continuation_catalog_changed")
+    if (not roster or catalog["definitions"] != prior["definitions"]
+            or set(roster) != set(prior["definitions"])
+            or sorted(v[0] for v in roster.values()) != sorted(prior["factor_names"])
+            or any(prior["definitions"][k]["digest"] != sha[:16] for k, (_, sha) in roster.items())):
+        raise ValueError("continuation_roster_changed")
+    identity = batch_identity(source, roster)
+    if identity["logical_binding_digest"] != batch_identity(target, roster)["logical_binding_digest"]:
+        raise ValueError("continuation_contract_changed")
+    return dict(source_node_id=source["dataset_binding"]["node_id"],
+                target_node_id=target["dataset_binding"]["node_id"],
+                source_binding_digest=source["binding_digest"], target_binding_digest=target["binding_digest"],
+                logical_binding_digest=identity["logical_binding_digest"], catalog_sha256=catalog_digest(catalog),
+                roster_sha256=digest(roster), frozen_batch=lineage.frozen(prior))
+
+
+def verify_continuation(payload):
+    from .factor_zero_base import INCIDENT, require_incident, validate_successor
+    from .monthly_factor_plan import preview
+
+    evidence = payload["host_continuation"]
+    grant = evidence["grant"]["operation"]
+    receipt = evidence["receipt"]
+    if (digest(receipt) != grant["preview_receipt_sha256"]
+            or receipt["target_plan_sha256"] != digest(payload["monthly_binding"])
+            or receipt["staging_sha256"] != evidence["bundle"]["sha256"]
+            or receipt["source_dispatch"] != grant["source_dispatch_id"]
+            or receipt["source_config_sha256"] != grant["expected_source_config_sha256"]
+            or receipt["target_node_id"] != grant["target_node_id"]
+            or receipt["frozen_recovery"] != payload["zero_base"]
+            or receipt["verified_ancestors"] != evidence["remotes"]
+            or receipt["catalog_batches"] != evidence["batches"]
+            or receipt["preserved_cache_generation"] != grant["expected_cache_generation"]
+            or digest(payload["zero_base"]) != grant["expected_recovery_digest"]
+            or any(receipt.get(k) != v for k, v in evidence["projection"].items())):
+        raise BindingConflict("historical_receipt_changed")
+    prior = evidence["original"]
+    plan = payload["monthly_binding"]
+    proof = payload["zero_base"]
+    require_incident(payload["resumed_from_task_id"], evidence["remotes"], proof, prior)
+    validate_successor(payload, proof)
+    if (plan["dataset_binding"]["node_id"] != evidence["projection"]["target_node_id"]
+            or payload["resume_attempt_id"] != proof["worker"]
+            or payload.get("compute_device") != "cpu" or payload.get("include_disabled")
+            or payload.get("host_runtime_binding") != host_binding(plan)):
+        raise BindingConflict("historical_runtime_changed")
+    verify_identity(plan, payload)
+    if (any(payload.get(k) != v for k, v in preview(plan).items())
+            or payload.get("source_cache") or payload.get("cache_generation") or payload.get("resume_proof")
+            or payload.get("force") or payload.get("force_recompute")
+            or payload.get("resume_requested") or payload.get("source_binding_digest")
+            or payload.get("task_id") in {prior["task_id"], payload["resumed_from_task_id"]}
+            or payload["resume_attempt_id"] != prior["task_id"]
+            or payload["workers"] != 1 or payload.get("max_workers", 1) != 1
+            or payload["factor_names"] != prior["factor_names"]
+            or payload["definitions"] != prior["definitions"]
+            or digest(sorted(payload["factor_names"])) != INCIDENT["roster"]):
+        raise BindingConflict("historical_attempt_changed")
+    catalog = dict(logical_roster=payload["logical_roster"], definitions=payload["definitions"],
+                   names={key: value[0] for key, value in payload["logical_roster"].items()},
+                   batches=evidence["batches"])
+    projection = verify_projection(prior, plan, catalog)
+    if projection != evidence["projection"]:
+        raise BindingConflict("historical_projection_changed")
+    return prior
+
+
+def prepare_monthly_attempt(config):
+    import os
+    from .monthly_factor_plan import verify_worker
+
+    config = canonical_monthly_payload(config)
+    universe = verify_worker(config)
+    plan = cache_plan(config)
+    if config["monthly_binding"]["dataset_binding"]["binding_sha256"] != os.environ.get(
+            "AISTOCK_DATASET_BINDING_SHA256"):
+        raise ValueError("worker environment differs from frozen dispatch")
+    if not config.get("factor_names"):
+        raise ValueError("empty monthly delta cannot expand to all factors")
+    # The dispatch ID identifies the failed row. Its worker ID indexes staging.
+    resume = None
+    if config.get("resumed_from_task_id"):
+        resume = config.get("resume_attempt_id")
+        if not resume:
+            raise ValueError("monthly retry lacks the failed worker attempt key")
+    return config, universe, plan, resume

@@ -234,6 +234,36 @@ async def list_tasks(
     return _svc.list_tasks(status=status, node_id=node_id, task_type=task_type, limit=limit, offset=offset)
 
 
+class HostContinuationPreview(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    target_node_id: str = Field(min_length=1, max_length=100)
+
+
+class HostContinuationSubmit(HostContinuationPreview):
+    preview_receipt_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+    expected_source_config_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+    expected_recovery_digest: str = Field(pattern="^[a-f0-9]{64}$")
+    expected_cache_generation: str = Field(pattern="^[a-f0-9]{32}$")
+    authorization_ref: str = Field(min_length=1, max_length=100)
+    idempotency_key: str = Field(pattern="^[a-zA-Z0-9_.-]{1,128}$")
+
+
+@router.post("/tasks/{source_dispatch_id}/host-continuation/preview")
+async def preview_host_continuation(source_dispatch_id: str, body: HostContinuationPreview):
+    try:
+        return await _svc.preview_host_continuation(source_dispatch_id, body.target_node_id)
+    except (ValueError, KeyError, OSError, TypeError) as exc:
+        raise HTTPException(409, "continuation_preview_unverified") from exc
+
+
+@router.post("/tasks/{source_dispatch_id}/host-continuation/submit")
+async def submit_host_continuation(source_dispatch_id: str, body: HostContinuationSubmit):
+    try:
+        return await _svc.submit_host_continuation(source_dispatch_id, **body.model_dump())
+    except (ValueError, KeyError, OSError, TypeError) as exc:
+        raise HTTPException(409, "continuation_submission_unverified") from exc
+
+
 @router.post("/tasks/preflight")
 async def preflight_task(req: TaskCreateRequest):
     try:

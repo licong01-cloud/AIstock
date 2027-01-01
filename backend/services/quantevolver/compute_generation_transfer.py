@@ -270,6 +270,8 @@ def import_publication(stream, checksum, payload, result, *, max_bytes):
 
     plan = payload["monthly_binding"]
     partial = result.get("success") is False and result.get("parked") is True
+    if partial and payload.get("host_continuation"):
+        raise ValueError("continuation_incomplete")
     version = version_hex(result["cache_generation"] if partial else result["published_generation"])
     verify_identity(plan, payload)
     expected = metric_publication_expectation(payload)
@@ -295,6 +297,9 @@ def import_publication(stream, checksum, payload, result, *, max_bytes):
     if previous and previous.parent.name == version:
         from .factor_compute_preflight import verify_terminal_publication
 
+        if payload.get("host_continuation"):
+            verify_recovery_history(previous.parent, payload)
+
         verify_publication(plan, previous, requested=payload["logical_roster"], verify_files=True)
         verify_terminal_publication(expected, result)
         return dict(version=version, recovery="verified_controller_readback")
@@ -302,6 +307,8 @@ def import_publication(stream, checksum, payload, result, *, max_bytes):
         raise ValueError("stale_generation_base")
 
     def verify(folder):
+        if payload.get("host_continuation"):
+            verify_recovery_history(folder, payload)
         values = folder / "factor_values"
         meta = json.loads((values / "_meta.json").read_bytes())
         receipt = json.loads((folder / "published.json").read_bytes())
@@ -455,3 +462,81 @@ def receive_monthly_command(cmd, env, body, config, result):
         if result_ssh.returncode or not re.fullmatch(b"[0-9a-f]{64}", result_ssh.stderr.strip()):
             raise ValueError("generation_transfer_interrupted")
         return import_publication(spool, result_ssh.stderr.strip().decode(), payload, result, max_bytes=MAX_TRANSFER)
+
+
+def empty_generation_bundle(original, *, staging=None):
+    """Only the incident's null base, two predecessor claims and three checkpoints travel."""
+    import base64
+    from .factor_zero_base import inspect_chain
+
+    root, proofs = inspect_chain(original, original["task_id"], staging=staging)
+    folder = root.parent
+    files = {}
+    for path in folder.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("unsafe_recovery_path")
+        if path.is_file():
+            data = path.read_bytes()
+            files[path.relative_to(folder).as_posix()] = base64.b64encode(data).decode("ascii")
+    if len(files) != 6 or sum(map(len, files.values())) > MAX_HEADER:
+        raise ValueError("unexpected_recovery_extent")
+    identity = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+    return dict(files=files, sha256=hashlib.sha256(identity).hexdigest(), proof=proofs[-1])
+
+
+def install_empty_generation(payload, original):
+    """Verify in a private directory, atomically install once, then reopen the final bytes."""
+    import base64
+    from .factor_compute_preflight import generation_root, published_root
+    from .factor_zero_base import INCIDENT, _claim_name, _worker_key
+
+    bundle = payload["host_continuation"]["bundle"]
+    proof = payload["zero_base"]
+    workers = [a["worker"] for a in proof["ancestors"]] + [proof["worker"]]
+    expected = {"base.json", _claim_name(1), _claim_name(2)}
+    expected.update(f"factor_values/checkpoints/{_worker_key(w)}.progress.json" for w in workers)
+    if (set(bundle["files"]) != expected or bundle["proof"] != proof
+            or sum(map(len, bundle["files"].values())) > MAX_HEADER or proof["version"] != INCIDENT["version"]):
+        raise ValueError("invalid_original_staging")
+    plan = payload["monthly_binding"]
+    base = generation_root(plan)
+    if base.is_symlink() or base.resolve() != base.absolute() or published_root(plan):
+        raise ValueError("target_generation_conflict")
+    base.parent.mkdir(parents=True, exist_ok=True)
+    require_disk(base.parent, MAX_HEADER)
+    with tempfile.TemporaryDirectory(dir=base.parent) as scratch:
+        stage = Path(scratch)
+        version = stage / INCIDENT["version"]
+        (version / "factor_values/single").mkdir(parents=True)
+        (version / "factor_values/checkpoints").mkdir()
+        for name, encoded in bundle["files"].items():
+            with (version / path_key(name)).open("xb") as stream:
+                stream.write(base64.b64decode(encoded, validate=True))
+        if empty_generation_bundle(original, staging=stage) != bundle:
+            raise ValueError("target_stage_checksum_changed")
+        base.mkdir(exist_ok=True)
+        if any(base.iterdir()) or base.is_symlink():
+            raise ValueError("target_generation_conflict")
+        version.rename(base / INCIDENT["version"])
+    if empty_generation_bundle(original, staging=base) != bundle or published_root(plan):
+        raise ValueError("installed_generation_changed")
+    return base / INCIDENT["version"] / "factor_values"
+
+
+def verify_recovery_history(folder, payload):
+    """The published producer must still contain the three original exits and this one successor."""
+    import base64
+    from .factor_zero_base import _claim_record, _claim_name
+
+    evidence = payload["host_continuation"]["bundle"]
+    for name, encoded in evidence["files"].items():
+        path = folder / path_key(name)
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != base64.b64decode(encoded, validate=True):
+            raise ValueError("historical_bytes_changed")
+    claims = {p.name for p in folder.glob("recovery*.json")}
+    if claims != {_claim_name(n) for n in range(1, 4)}:
+        raise ValueError("unexpected_generation_claim")
+    successor = json.loads((folder / _claim_name(3)).read_bytes())
+    expected = _claim_record(payload["zero_base"], payload["resumed_from_task_id"], payload["task_id"])
+    if successor != expected:
+        raise ValueError("unexpected_generation_successor")

@@ -250,6 +250,8 @@ class FactorMetricsScheduler:
         def insert_job(cur, dispatch_id):
             # Called locally only, after admission, inside the dispatch transaction.
             summary = dict(summary_payload, dispatch_task_id=dispatch_id)
+            if payload.get("resumed_from_task_id"):
+                summary["resumed_from_task_id"] = payload["resumed_from_task_id"]
             cur.execute(
                 """INSERT INTO market.ingestion_jobs
                    (job_id, job_type, status, created_at, summary)
@@ -397,6 +399,45 @@ class FactorMetricsScheduler:
             raise ValueError(f"official factor cache window date must be YYYY-MM-DD: {raw}") from exc
         return raw
 
+    def continuation_job(self, payload):
+        from .factor_compute_preflight import metric_publication_expectation
+        from .monthly_factor_plan import preview
+
+        expected = metric_publication_expectation(payload)
+        identity = preview(payload["monthly_binding"])
+
+        def insert(cur, dispatch_id):
+            summary = dict({**identity, **expected}, dispatch_task_id=str(dispatch_id), status_source="dispatch",
+                           dataset="factor_metrics_compute", job_type="factor_metrics_compute",
+                           publication_status="pending",
+                           counters=self._build_counters("queued", 0), progress=0,
+                           continuation_grant=payload["host_continuation"]["grant"],
+                           node_id=payload["host_runtime_binding"]["node_id"],
+                           resumed_from_task_id=payload["resumed_from_task_id"])
+            cur.execute(
+                """INSERT INTO market.ingestion_jobs (job_id, job_type, status, created_at, summary)
+                   VALUES (%s, 'factor_metrics_compute', 'queued', NOW(), %s)""",
+                (payload["task_id"], json.dumps(summary)),
+            )
+
+        return insert
+
+    def continuation_monitored(self, worker):
+        return self._tracker.is_running("factor_metrics-manual:" + worker)
+
+    def monitor_continuation(self, task, payload):
+        from .factor_compute_preflight import metric_publication_expectation
+
+        key = "factor_metrics-manual:" + payload["task_id"]
+        tracker = self._tracker
+        with self._lock:
+            if self.continuation_monitored(payload["task_id"]):
+                return
+            future = self._executor.submit(self._monitor_dispatch_task, payload["task_id"], None, str(task["task_id"]),
+                                           False, None, metric_publication_expectation(payload))
+            tracker.add(key, future)
+            future.add_done_callback(lambda _: tracker.remove(key))
+
     def _monitor_dispatch_task(
         self,
         job_id: str,
@@ -455,11 +496,17 @@ class FactorMetricsScheduler:
                     )
                     from .task_admission import REMOTE
 
+                    if expected_publication.get("required_version") and "config" not in task:
+                        task = self._dispatch_service.get_task(dispatch_task_id)
                     config = task.get("config") or {}
                     if isinstance(config, str):
                         config = json.loads(config)
                     submitted = config.get("payload") or {}
                     parked = local_status == "failed" and latest_result.get("parked") is True
+                    if expected_publication.get("required_version") and (
+                            parked or task.get("node_id") != REMOTE or not latest_result.get("published_generation")
+                            or latest_result.get("recovery") or not submitted.get("host_continuation")):
+                        raise ValueError("continuation_result_unpublishable")
                     if (task.get("node_id") == REMOTE and (latest_result.get("published_generation") or parked)
                             and submitted.get("logical_roster")
                             and latest_result.get("recovery") != "publication_readback_only"):
@@ -471,6 +518,8 @@ class FactorMetricsScheduler:
                     if local_status == "success":
                         verify_terminal_publication(expected_publication, latest_result)
                 final_summary = self._build_terminal_summary(task, latest_result, local_status)
+                if expected_publication and expected_publication.get("required_version"):
+                    final_summary["publication_status"] = "published" if local_status == "success" else "failed"
                 self._update_job_status(job_id, local_status, final_summary)
                 if schedule_id:
                     self._update_schedule_status(schedule_id, last_status=local_status)
@@ -482,6 +531,8 @@ class FactorMetricsScheduler:
             self._update_job_status(job_id, "failed", {
                 "dispatch_task_id": dispatch_task_id,
                 "error": str(exc),
+                **({"publication_status": "failed"} if expected_publication and expected_publication.get(
+                    "required_version") else {}),
                 "counters": self._build_counters("failed", 0),
                 "progress": 0,
             })

@@ -20,6 +20,7 @@ from typing import Any, Callable, Iterable, Optional
 
 import pandas as pd
 
+from .factor_zero_base import OfficialFactorComputeProgressReceipt
 from ...db.pg_pool import get_conn
 from ...data_service.moneyflow_contract import MONEYFLOW_UNIT_CONTRACT_VERSION
 from ...infra.wsl_qlib_runner import win_to_wsl_path
@@ -62,83 +63,6 @@ DEFAULT_MAX_EFFECTIVE_WORKERS = 4
 RESOURCE_GATE_FAILED = "memory_gate_failed"
 FACTOR_TIMEOUT = "factor_timeout"
 FactorResultHandler = Callable[[str, FactorExecutionResult], None]
-
-
-class OfficialFactorComputeProgressReceipt:
-    """Persist restart-safe, factor-level progress without changing the official snapshot."""
-
-    def __init__(self, task_id: str) -> None:
-        self._task_id = task_id
-        self._path = OFFICIAL_FACTOR_CACHE_CHECKPOINT_DIR / f"{task_id}.progress.json"
-        self._total = 0
-        self._value_ready: set[str] = set()
-        self._completed: dict[str, bool] = {}
-        self._active: set[str] = set()
-        self._status = "running"
-        self._last_event = ""
-
-    def observe(self, event: dict[str, Any]) -> None:
-        event_type = str(event.get("type") or "")
-        if event_type == "factor_plan_ready":
-            self._total = int(event.get("eligible_count") or 0)
-        elif event_type == "factor_started":
-            name = str(event.get("factor_name") or "").strip()
-            if name:
-                self._active.add(name)
-        elif event_type == "factor_done":
-            name = str(event.get("factor_name") or "").strip()
-            if name:
-                self._value_ready.add(name)
-        elif event_type == "factor_failed":
-            name = str(event.get("factor_name") or "").strip()
-            if name:
-                self._active.discard(name)
-                self._completed[name] = False
-        elif event_type == "metric_done":
-            name = str(event.get("factor_name") or "").strip()
-            if name:
-                self._active.discard(name)
-                self._completed[name] = bool(event.get("ok"))
-        elif event_type in {"success", "failed"}:
-            self._status = "success" if event_type == "success" else "failed"
-            result = event.get("result")
-            if isinstance(result, dict):
-                runtime_validation = result.get("runtime_validation")
-                factor_results = runtime_validation.get("factor_results", []) if isinstance(runtime_validation, dict) else []
-                for item in factor_results:
-                    if isinstance(item, dict) and item.get("name"):
-                        self._completed[str(item["name"])] = bool(item.get("success"))
-        if "active_factor_names" in event:
-            self._active = set(event["active_factor_names"])
-        # A pre-load refusal refreshes scope without advancing the zero-output
-        # checkpoint that factor_zero_base verifies before a same-batch retry.
-        if event_type != "worker_admission_denied" or self._last_event != "factor_plan_ready":
-            self._last_event = event_type
-        self._write(self._last_event)
-
-    def _write(self, event_type: str) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        success_count = sum(1 for ok in self._completed.values() if ok)
-        failed_count = sum(1 for ok in self._completed.values() if not ok)
-        payload = {
-            "schema_version": "official_factor_compute_progress_v1",
-            "scope": wsl_custom_compute.last_proof,
-            "frozen_batch": getattr(self, "frozen_batch", None),
-            "roster_digest": getattr(self, "roster_digest", None),
-            "task_id": self._task_id,
-            "status": self._status,
-            "total_factors": self._total,
-            "value_ready_count": len(self._value_ready),
-            "completed_count": len(self._completed),
-            "success_count": success_count,
-            "failed_count": failed_count,
-            "active_factor_names": sorted(self._active),
-            "last_event": event_type,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
-        tmp = self._path.with_suffix(".progress.json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self._path)
 
 
 @dataclass(frozen=True)
@@ -230,47 +154,13 @@ class OfficialFactorBatchComputeService:
         return OFFICIAL_FACTOR_CACHE_META_PATH
 
     def _recover_metric_publication(self, config, resume):
-        from .factor_compute_preflight import (
-            attempt_path, generation_root, inspect_generation, publish_generation, published_root,
-            valid_metrics, write_index,
-        )
-        from .monthly_factor_plan import preview
+        from .factor_compute_preflight import recover_metric_publication
 
-        plan = self._monthly
-        attempt = json.loads(attempt_path(plan, resume).read_text(encoding="utf-8"))
-        if not attempt.get("publish_only"):
-            return None
-        names = sorted(config["factor_names"])
-        if attempt["failed"] or names != attempt["publish_only"]:
-            raise ValueError("publication retry differs from completed attempt")
-        root = generation_root(plan) / uuid.UUID(attempt["version"]).hex / "factor_values"
-        current = published_root(plan)
-        if current != root and attempt["base"] != (current.parent.name if current else None):
-            raise ValueError("retry base changed")
-        delta = inspect_generation(plan, root=root)
-        meta = json.loads((root / "_meta.json").read_text(encoding="utf-8"))
-        if (meta.get("frozen_identity") != preview(plan) or meta.get("snapshot_status") != "complete"
-                or delta["pending"] or not delta["ready"]
-                or any(delta["definitions"][key]["digest"] != item["digest"]
-                       for key, item in config["definitions"].items())
-                or any(not valid_metrics(root, name, meta["factors"][name], verify_file=True) for name in names)):
-            raise ValueError("publication retry metric readback failed")
-        task = config["task_id"]
-        if current != root:
-            write_index(attempt_path(plan, task), dict(attempt, task_id=task))
-            publish_generation(plan, root, current)
-        return dict(preview(plan), success=True, status="success", task_id=task,
-                    execution_binding_digest=config.get("monthly_binding", plan)["binding_digest"],
-                    logical_binding_digest=config.get("logical_binding_digest"),
-                    calc_batch_id=str(uuid.UUID(root.parent.name)),
-                    cache_root=str(root), cache_generation=root.parent.name,
-                    published_generation=root.parent.name, requested_factors=names,
-                    retry_factor_names=[], success_count=len(names), fail_count=0,
-                    total_metrics_inserted=0, recovery="publication_readback_only")
+        return recover_metric_publication(self._monthly, config, resume)
 
     def compute(self, config: BatchComputeConfig | dict[str, Any]) -> dict[str, Any]:
         from .factor_compute_preflight import publish_generation, stage_generation
-        from .monthly_factor_plan import preview, verify_worker
+        from .monthly_factor_plan import preview
 
         assert_wsl_runtime("official_factor_full_compute")
         if isinstance(config, dict):
@@ -278,24 +168,14 @@ class OfficialFactorBatchComputeService:
         if self._generation_dir:
             raise RuntimeError("compute service is scoped to a single generation")
         if isinstance(config, dict) and "monthly_binding" in config:
-            from .factor_identity import cache_plan, canonical_monthly_payload
+            from .factor_identity import cache_plan, prepare_monthly_attempt
 
-            config = canonical_monthly_payload(config)
-            self._universe_service = verify_worker(config)
+            config, self._universe_service, self._monthly, resume = prepare_monthly_attempt(config)
+            if config.get("host_continuation"):
+                from .factor_zero_base import claim_continuation
 
-            self._monthly = cache_plan(config)
-            if config["monthly_binding"]["dataset_binding"]["binding_sha256"] != os.environ.get(
-                    "AISTOCK_DATASET_BINDING_SHA256"):
-                raise ValueError("worker environment differs from frozen dispatch")
-            if not config.get("factor_names"):
-                raise ValueError("empty monthly delta cannot expand to all factors")
-            # The dispatch ID identifies the failed row. Its worker ID indexes staging.
-            resume = None
-            if config.get("resumed_from_task_id"):
-                resume = config.get("resume_attempt_id")
-                if not resume:
-                    raise ValueError("monthly retry lacks the failed worker attempt key")
-            if config.get("zero_base"):
+                self._generation_dir, previous = claim_continuation(config)
+            elif config.get("zero_base"):
                 if not resume:
                     raise ValueError("empty staging requires failed dispatch lineage")
                 from .factor_zero_base import claim

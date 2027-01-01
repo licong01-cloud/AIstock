@@ -6,7 +6,10 @@ import json
 import os
 from pathlib import Path
 import uuid
+from datetime import datetime, timezone
+from typing import Any
 
+from . import wsl_custom_compute
 from .factor_compute_preflight import attempt_path, generation_root, published_root
 from .wsl_custom_compute import CONTRACT, failed_exit
 
@@ -109,14 +112,14 @@ def inspect_empty(payload, worker):
     return root, proofs[-1]
 
 
-def inspect_chain(payload, worker):
+def inspect_chain(payload, worker, *, staging=None):
     """Reconstruct each worker's proof from disk, in claim order through the tip."""
     plan = payload["monthly_binding"]
     _worker_key(worker)
     if len(plan["binding_digest"]) != 64 or bytes.fromhex(plan["binding_digest"]).hex() != plan["binding_digest"]:
         raise ValueError("invalid monthly digest")
-    base = generation_root(plan)
-    if base.is_symlink() or published_root(plan) or payload.get("cache_generation") is not None:
+    base = staging if staging is not None else generation_root(plan)
+    if base.is_symlink() or (staging is None and published_root(plan)) or payload.get("cache_generation") is not None:
         raise ValueError("base or persisted attempt exists")
     versions = list(base.iterdir())
     if len(versions) != 1 or uuid.UUID(versions[0].name).hex != versions[0].name:
@@ -388,3 +391,111 @@ if __name__ == "__main__":
         raise SystemExit("incident controller row unavailable")
     node_client = service.get_node_client(original["node_id"])
     print(asyncio.run(reconcile_orphan(node_client, original, args.scheduler_state, runtime_manifest)))
+
+SOURCE_DISPATCH = "ba7f23a4-d907-4ad0-84b3-0f326fc35848"
+
+
+def require_incident(source_id, remotes, proof, prior):
+    ancestors = proof.get("ancestors", [])
+    if (source_id != SOURCE_DISPATCH or remotes != [INCIDENT["remote"], LEGACY_RETRY["remote"], "288"]
+            or ancestors != [dict(dispatch=a["dispatch"], worker=a["worker"]) for a in (INCIDENT, LEGACY_RETRY)]
+            or proof["version"] != INCIDENT["version"] or proof["frozen_batch"] != INCIDENT["batch"]
+            or frozen(prior) != INCIDENT["batch"] or proof["worker"] != prior["task_id"]
+            or len(prior["factor_names"]) != 606 or len(prior["definitions"]) != 606):
+        raise ValueError("historical_lineage_changed")
+
+
+def claim_continuation(payload):
+    from .compute_generation_transfer import install_empty_generation, verify_recovery_history
+    from .factor_identity import verify_continuation
+
+    prior = verify_continuation(payload)
+    root = install_empty_generation(payload, prior)
+    proof = payload["zero_base"]
+    validate_successor(payload, proof)
+    path = root.parent / _claim_name(len(proof["ancestors"]) + 1)
+    with path.open("x", encoding="utf8") as stream:
+        json.dump(_claim_record(proof, SOURCE_DISPATCH, payload["task_id"]), stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    verify_recovery_history(root.parent, payload)
+    return root, None
+
+
+class OfficialFactorComputeProgressReceipt:
+    """Persist restart-safe, factor-level progress without changing the official snapshot."""
+
+    def __init__(self, task_id: str) -> None:
+        from .official_factor_batch_compute_service import OFFICIAL_FACTOR_CACHE_CHECKPOINT_DIR
+
+        self._task_id = task_id
+        self._path = OFFICIAL_FACTOR_CACHE_CHECKPOINT_DIR / f"{task_id}.progress.json"
+        self._total = 0
+        self._value_ready: set[str] = set()
+        self._completed: dict[str, bool] = {}
+        self._active: set[str] = set()
+        self._status = "running"
+        self._last_event = ""
+
+    def observe(self, event: dict[str, Any]) -> None:
+        event_type = str(event.get("type") or "")
+        if event_type == "factor_plan_ready":
+            self._total = int(event.get("eligible_count") or 0)
+        elif event_type == "factor_started":
+            name = str(event.get("factor_name") or "").strip()
+            if name:
+                self._active.add(name)
+        elif event_type == "factor_done":
+            name = str(event.get("factor_name") or "").strip()
+            if name:
+                self._value_ready.add(name)
+        elif event_type == "factor_failed":
+            name = str(event.get("factor_name") or "").strip()
+            if name:
+                self._active.discard(name)
+                self._completed[name] = False
+        elif event_type == "metric_done":
+            name = str(event.get("factor_name") or "").strip()
+            if name:
+                self._active.discard(name)
+                self._completed[name] = bool(event.get("ok"))
+        elif event_type in {"success", "failed"}:
+            self._status = "success" if event_type == "success" else "failed"
+            result = event.get("result")
+            if isinstance(result, dict):
+                runtime_validation = result.get("runtime_validation")
+                factor_results = runtime_validation.get("factor_results", []) if isinstance(runtime_validation, dict) else []
+                for item in factor_results:
+                    if isinstance(item, dict) and item.get("name"):
+                        self._completed[str(item["name"])] = bool(item.get("success"))
+        if "active_factor_names" in event:
+            self._active = set(event["active_factor_names"])
+        # A pre-load refusal refreshes scope without advancing the zero-output
+        # checkpoint that factor_zero_base verifies before a same-batch retry.
+        if event_type != "worker_admission_denied" or self._last_event != "factor_plan_ready":
+            self._last_event = event_type
+        self._write(self._last_event)
+
+    def _write(self, event_type: str) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        success_count = sum(1 for ok in self._completed.values() if ok)
+        failed_count = sum(1 for ok in self._completed.values() if not ok)
+        payload = {
+            "schema_version": "official_factor_compute_progress_v1",
+            "scope": wsl_custom_compute.last_proof,
+            "frozen_batch": getattr(self, "frozen_batch", None),
+            "roster_digest": getattr(self, "roster_digest", None),
+            "task_id": self._task_id,
+            "status": self._status,
+            "total_factors": self._total,
+            "value_ready_count": len(self._value_ready),
+            "completed_count": len(self._completed),
+            "success_count": success_count,
+            "failed_count": failed_count,
+            "active_factor_names": sorted(self._active),
+            "last_event": event_type,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        tmp = self._path.with_suffix(".progress.json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self._path)

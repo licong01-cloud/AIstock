@@ -40,9 +40,14 @@ def factor_route(plan, options, *, correlation, resolver, submit=False):
               or options.get("resumed_from_task_id") or options.get("factor_data_dir")
               or options.get("qlib_bin_path") or generation_root(plan).exists())
     if pinned:
+        from .task_admission import REMOTE
+
         request.update(node_id=envelope["node_id"], dataset_binding=envelope, binding_digest=plan["binding_digest"])
-        if source and not correlation and not submit:
-            request.update(_batch_payload(plan, options, correlation=False))
+        if not correlation and not submit and (source or (
+                not options.get("cache_generation") and not options.get("resumed_from_task_id")
+                and envelope["node_id"] == REMOTE)):
+            projection = _batch_payload(plan, options, correlation=False)
+            request.update(projection)
         if not source and not options.get("cache_generation"):
             current = published_root(plan)
             if current:
@@ -176,7 +181,7 @@ def logical_conflict(cur, payload, task_type, *, lock=False):
           AND config #>> '{payload,monthly_binding,pit_digest}' IS NOT DISTINCT FROM %s
           AND config #>> '{payload,monthly_binding,backtest_end}' = %s
           AND (config #> '{payload,factor_names}') ?| %s::text[]
-          AND (status IN ('pending','queued','running','paused')
+          AND (status IN ('pending','unknown','queued','running','paused')
                OR (config #>> '{payload,resumed_from_task_id}' = %s)
                OR (config #>> '{payload,cache_generation}' IS NOT DISTINCT FROM %s
                    AND (config #>> '{payload,logical_binding_digest}' = %s
@@ -189,6 +194,16 @@ def logical_conflict(cur, payload, task_type, *, lock=False):
           not payload.get("resumed_from_task_id") and task_type == "official_factor_full_compute",
           plan["dataset_binding"]["node_id"]))
     row = cur.fetchone()
+    if not row and payload.get("resumed_from_task_id") and task_type == "official_factor_full_compute":
+        # Both physical retry routes hold the same batch lock until their insert commits.
+        cur.execute("""
+            SELECT job_id FROM market.ingestion_jobs
+            WHERE summary #>> '{continuation_grant,operation,source_dispatch_id}' = %s
+               OR summary ->> 'resumed_from_task_id' = %s
+            LIMIT 1
+        """, (payload["resumed_from_task_id"], payload["resumed_from_task_id"]))
+        if cur.fetchone():
+            raise ValueError("continuation_successor_consumed")
     if row:
         return dict(status="busy", error_code="logical_batch_already_submitted", task_id=str(row["task_id"]),
                     node_id=row["node_id"], job_status=row["status"], remote_task_id=row["remote_task_id"])
@@ -208,7 +223,7 @@ def _submission_conflict(cur, node, payload):
     cur.execute("""
         SELECT task_id, status, remote_task_id FROM infra.dispatch_tasks
         WHERE node_id = %s AND task_type = 'official_factor_full_compute'
-          AND (status IN ('pending', 'queued', 'running', 'paused')
+          AND (status IN ('pending', 'unknown', 'queued', 'running', 'paused')
                OR (config -> 'payload' ->> 'resumed_from_task_id' = %s
                    AND config -> 'payload' -> 'zero_base' IS NOT NULL)
                OR (status = 'failed' AND task_id IS DISTINCT FROM %s
@@ -287,6 +302,12 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
         conflict = logical_conflict(cur, payload, task_type, lock=True)
         if conflict:
             raise ComputeConflict(conflict)
+    if payload.get("host_continuation"):
+        if task_type != "official_factor_full_compute" or not payload.get("zero_base") or not portable:
+            raise ValueError("invalid_continuation_claim")
+        from .factor_host_continuation import lock_authority
+
+        lock_authority(cur, payload)
     if portable:
         # Dispatch has hashed every file before opening the transaction. Recheck the
         # exact pointer, marker and metric receipts here. The worker re-hashes the files.
@@ -332,7 +353,30 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
             """, (INCIDENT["worker"], INCIDENT["dispatch"], INCIDENT["binding"]))
             if not cur.fetchone():
                 raise ValueError("original business job has not reconciled")
-        _, proofs = inspect_chain(payload, payload["resume_attempt_id"])
+        historical = payload.get("host_continuation")
+        if historical:
+            from .factor_identity import verify_continuation
+            from .compute_generation_transfer import empty_generation_bundle
+
+            target_root = generation_root(payload["monthly_binding"])
+            if target_root.is_symlink() or (target_root.exists() and any(target_root.iterdir())):
+                raise ValueError("continuation_destination_occupied")
+            original = verify_continuation(payload)
+            if (not source or str(source["remote_task_id"]) != "288"
+                    or source["node_id"] != original["monthly_binding"]["dataset_binding"]["node_id"]
+                    or source["node_id"] == node or node != payload["monthly_binding"]["dataset_binding"]["node_id"]
+                    or empty_generation_bundle(original) != historical["bundle"]):
+                raise ValueError("historical_source_changed")
+            node = source["node_id"]
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("official-compute:" + str(node),))
+            source_claim = dict(original, resumed_from_task_id=payload["resumed_from_task_id"],
+                                zero_base=payload["zero_base"])
+            conflict = _submission_conflict(cur, node, source_claim)
+            if conflict:
+                raise ComputeConflict(conflict)
+            payload = dict(payload, monthly_binding=original["monthly_binding"])
+        proof_input = original if historical else payload
+        _, proofs = inspect_chain(proof_input, payload["resume_attempt_id"])
         validate_successor(payload, proofs[-1])
         # Only the exact failed predecessors in the verified on-disk chain
         # are exempt from the roster conflict. Lock them until insert commits.
@@ -356,9 +400,18 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
             raise ValueError("unverified retry source")
         config = source["config"]
         prior = (json.loads(config) if isinstance(config, str) else config)["payload"]
-        if not payload.get("source_cache") and monthly_identity(prior) != monthly_identity(payload):
+        if payload.get("host_continuation"):
+            envelope = payload["host_continuation"]
+            operation = envelope["grant"]["operation"]
+            if (prior != envelope["original"] or digest(config) != operation["expected_source_config_sha256"]
+                    or operation["source_dispatch_id"] != payload["resumed_from_task_id"]
+                    or operation["target_node_id"] != envelope["projection"]["target_node_id"]
+                    or operation["expected_recovery_digest"] != digest(payload["zero_base"])
+                    or operation["expected_cache_generation"] != payload["zero_base"]["version"]):
+                raise BindingConflict("continuation_source_changed")
+        elif not payload.get("source_cache") and monthly_identity(prior) != monthly_identity(payload):
             raise BindingConflict("resume_source_mismatch")
-        if payload.get("logical_roster"):
+        if payload.get("logical_roster") and not payload.get("host_continuation"):
             if (prior["task_id"] != payload.get("resume_attempt_id")
                     or prior.get("cache_generation") != payload.get("cache_generation")
                     or prior.get("logical_roster") != payload["logical_roster"]
@@ -373,6 +426,10 @@ def lock_compute_submission(cur, node, payload, source=None, verified_ancestors=
               config if isinstance(config, str) else json.dumps(config)))
         if not cur.fetchone():
             raise ValueError("original failed dispatch changed during admission")
+        if payload.get("host_continuation"):
+            from .factor_host_continuation import verify_final_admission
+
+            verify_final_admission(cur, envelope)
 
 
 def active_compute(plan, payload=None, task_type="official_factor_full_compute"):
@@ -988,7 +1045,9 @@ def metric_publication_expectation(payload):
     """Freeze the submitted attempt independently of the worker's eventual output UUID."""
     from .monthly_factor_plan import publication_address
 
-    return dict(publication_address(payload), worker_task_id=payload["task_id"],
+    return dict(publication_address(payload),
+                **({"required_version": payload["zero_base"]["version"]} if payload.get("host_continuation") else {}),
+                worker_task_id=payload["task_id"],
                 requested_factors=sorted(payload["factor_names"]), base=payload.get("cache_generation"),
                 logical_binding_digest=payload.get("logical_binding_digest"),
                 host_runtime_binding=payload.get("host_runtime_binding"),
@@ -1000,6 +1059,8 @@ def verify_metric_result(expected, result, version, *, strict=False):
     worker = expected.get("worker_task_id")
     logical = expected["logical_binding_digest"]
     names = expected["requested_factors"]
+    if expected.get("required_version", version) != version:
+        raise BindingConflict("original_generation_changed")
     if strict and (not names or not expected["host_runtime_binding"]
                    or result.get("host_runtime_binding") != expected["host_runtime_binding"]
                    or not isinstance(result.get("requested_factors"), list)
@@ -1099,3 +1160,38 @@ def verify_terminal_publication(expected, result):
             raise
         except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
             raise BindingConflict("metric_publication_unavailable") from exc
+
+
+
+def recover_metric_publication(plan, config, resume):
+    """Reopen a sealed attempt without entering generation computation."""
+    attempt = json.loads(attempt_path(plan, resume).read_text(encoding="utf-8"))
+    if not attempt.get("publish_only"):
+        return None
+    names = sorted(config["factor_names"])
+    if attempt["failed"] or names != attempt["publish_only"]:
+        raise ValueError("publication retry differs from completed attempt")
+    root = generation_root(plan) / uuid.UUID(attempt["version"]).hex / "factor_values"
+    current = published_root(plan)
+    if current != root and attempt["base"] != (current.parent.name if current else None):
+        raise ValueError("retry base changed")
+    delta = inspect_generation(plan, root=root)
+    meta = json.loads((root / "_meta.json").read_text(encoding="utf-8"))
+    if (meta.get("frozen_identity") != preview(plan) or meta.get("snapshot_status") != "complete"
+            or delta["pending"] or not delta["ready"]
+            or any(delta["definitions"][key]["digest"] != item["digest"]
+                   for key, item in config["definitions"].items())
+            or any(not valid_metrics(root, name, meta["factors"][name], verify_file=True) for name in names)):
+        raise ValueError("publication retry metric readback failed")
+    task = config["task_id"]
+    if current != root:
+        write_index(attempt_path(plan, task), dict(attempt, task_id=task))
+        publish_generation(plan, root, current)
+    return dict(preview(plan), success=True, status="success", task_id=task,
+                execution_binding_digest=config.get("monthly_binding", plan)["binding_digest"],
+                logical_binding_digest=config.get("logical_binding_digest"),
+                calc_batch_id=str(uuid.UUID(root.parent.name)),
+                cache_root=str(root), cache_generation=root.parent.name,
+                published_generation=root.parent.name, requested_factors=names,
+                retry_factor_names=[], success_count=len(names), fail_count=0,
+                total_metrics_inserted=0, recovery="publication_readback_only")

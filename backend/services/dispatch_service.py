@@ -376,6 +376,36 @@ def dispatch_config_binding(data):
             if key not in ("node_id", "dataset_binding")}
 
 
+# Project only the frozen endpoint and worker keys needed for continuation recovery.
+_ACTIVE_TASKS_AGGREGATE = """
+COALESCE((
+  SELECT jsonb_agg(
+    jsonb_build_object(
+      'task_id', task.task_id, 'task_name', task.task_name,
+      'endpoint_sha256', task.config ->> 'endpoint_sha256',
+      'continuation_worker', CASE WHEN task.config ? 'continuation_grant'
+                                  THEN task.config #>> '{payload,task_id}' END,
+      'task_type', task.task_type,
+      'node_id', task.node_id,
+      'status', task.status,
+      'current_loop', task.current_loop, 'total_loops', task.total_loops,
+      'progress_pct', task.progress_pct,
+      'remote_task_id', task.remote_task_id,
+      'best_ic', task.best_ic, 'best_sharpe', task.best_sharpe,
+      'best_ann_return', task.best_ann_return, 'best_max_dd', task.best_max_dd,
+      'log_tail', task.log_tail,
+      'started_at', task.started_at, 'finished_at', task.finished_at,
+      'updated_at', task.updated_at
+    ) ORDER BY task.created_at
+  )
+  FROM infra.dispatch_tasks AS task
+  WHERE task.status IN ('running', 'queued', 'paused')
+     OR (task.config ? 'continuation_grant' AND (task.status = 'unknown'
+         OR (task.status = 'pending' AND task.created_at < NOW() - interval '2 minutes')))
+), '[]'::jsonb)
+"""
+
+
 class DispatchService:
     """调度中心核心服务。"""
 
@@ -730,31 +760,7 @@ class DispatchService:
                         )
                         FROM infra.compute_nodes AS node
                       ), '[]'::jsonb) AS nodes,
-                      COALESCE((
-                        SELECT jsonb_agg(
-                          jsonb_build_object(
-                            'task_id', task.task_id,
-                            'task_name', task.task_name,
-                            'task_type', task.task_type,
-                            'node_id', task.node_id,
-                            'status', task.status,
-                            'current_loop', task.current_loop,
-                            'total_loops', task.total_loops,
-                            'progress_pct', task.progress_pct,
-                            'remote_task_id', task.remote_task_id,
-                            'best_ic', task.best_ic,
-                            'best_sharpe', task.best_sharpe,
-                            'best_ann_return', task.best_ann_return,
-                            'best_max_dd', task.best_max_dd,
-                            'log_tail', task.log_tail,
-                            'started_at', task.started_at,
-                            'finished_at', task.finished_at,
-                            'updated_at', task.updated_at
-                          ) ORDER BY task.created_at
-                        )
-                        FROM infra.dispatch_tasks AS task
-                        WHERE task.status IN ('running', 'queued', 'paused')
-                      ), '[]'::jsonb) AS tasks
+                      """ + _ACTIVE_TASKS_AGGREGATE + """ AS tasks
                 """)
                 row = dict(cur.fetchone() or {})
         return {
@@ -864,12 +870,9 @@ class DispatchService:
                 if monthly:
                     if conn.autocommit:
                         raise RuntimeError("official compute admission requires a transaction")
-                    from .quantevolver.factor_compute_preflight import lock_compute_submission
+                    from .quantevolver.factor_dispatch_admission import admit_dispatch
 
-                    lock_compute_submission(cur, data["node_id"], config["payload"], data.get("retry_source"),
-                                            data.get("verified_ancestors"), task_type=data["task_type"])
-                    if data.get("_insert_metrics_job") is not None:
-                        data["_insert_metrics_job"](cur, task_id)
+                    admit_dispatch(cur, data, task_id)
                 cur.execute(
                     """
                     INSERT INTO infra.dispatch_tasks
@@ -1070,6 +1073,11 @@ class DispatchService:
         from .quantevolver.factor_host_continuation import preview_empty_retry
 
         return await preview_empty_retry(self, source_id, target_node)
+
+    async def submit_host_continuation(self, source_id, **request):
+        from .quantevolver.factor_host_continuation import submit_controlled
+
+        return await submit_controlled(self, source_id, request)
 
     async def plan_task(self, data: Dict[str, Any], *, _for_submission=False) -> Dict[str, Any]:
         from .quantevolver.factor_identity import OPTIONAL_IDENTITY, canonical_monthly_payload, monthly_identity
@@ -1371,6 +1379,8 @@ class DispatchService:
         payload = dict(payload, compute_isolation=CONTRACT)
         if payload.get("monthly_binding"):
             payload = canonical_monthly_payload(payload)
+        if "host_continuation" in payload:
+            raise ValueError("dedicated_continuation_required")
         payload.pop("zero_base", None)
         payload.pop("resume_attempt_id", None)
 
@@ -1463,56 +1473,28 @@ class DispatchService:
             cache_plan(payload)
         if payload.get("monthly_binding") and payload["monthly_binding"]["dataset_binding"] != frozen_dataset_binding:
             raise ValueError("monthly input differs from dispatch envelope")
-        config = {
-            **({"monthly_tools": data["_monthly_tools"]} if data.get("_monthly_tools") else {}),
-            "task_type": task_type,
-            "payload": payload,
-        }
+        config = dict(task_type=task_type, payload=payload)
+        if data.get("_monthly_tools"):
+            config["monthly_tools"] = data["_monthly_tools"]
         if frozen_dataset_binding is not None:
             config["dataset_binding"] = frozen_dataset_binding
-        if frozen_dataset_binding is not None:
             dataset_env = frozen_dataset_environment(frozen_dataset_binding)
             _require_active_dispatch_payload(payload, dataset_env)
             _merge_dataset_environment(env_overrides, dataset_env)
-        task = self._insert_task(
-            {
-                "task_name": data["task_name"],
-                "task_type": task_type,
-                "node_id": node["node_id"],
-                "config": config,
-                "retry_source": original,
-                "verified_ancestors": verified_ancestors,
-                "_insert_metrics_job": data.get("_insert_metrics_job"),
-                "env_overrides": env_overrides,
-                "total_loops": 1,
-                "time_limit": data.get("all_duration"),
-            }
-        )
+        task = self._insert_task(dict(
+            task_name=data["task_name"], task_type=task_type, node_id=node["node_id"], config=config,
+            retry_source=original, verified_ancestors=verified_ancestors,
+            _insert_metrics_job=data.get("_insert_metrics_job"), env_overrides=env_overrides,
+            total_loops=1, time_limit=data.get("all_duration"),
+        ))
+        return await self._launch_custom(task, data, node, config, env_overrides)
+
+    async def _launch_custom(self, task, data, node, config, env_overrides):
+        from .quantevolver.factor_host_continuation import custom_scheduler_request, mark_unknown
+
         task_id = task["task_id"]
         self._add_event(task_id, "created", {"config": config})
-
-        scheduler_task_type = task_type
-        scheduler_payload_payload = payload
-        if task_type == "official_factor_full_compute":
-            # Older WSL scheduler workers only know the official_evaluation
-            # custom handler. Keep AIstock's local task typed as the new
-            # full-compute task, but route the remote worker through the
-            # compatibility runner and preserve the authoritative handler in
-            # the payload.
-            scheduler_task_type = "official_evaluation"
-            scheduler_payload_payload = dict(payload)
-            scheduler_payload_payload.setdefault("task_type", task_type)
-            scheduler_payload_payload["handler_task_type"] = task_type
-
-        scheduler_payload = {
-            "name": data["task_name"],
-            "task_type": scheduler_task_type,
-            "payload": scheduler_payload_payload,
-            "loop_n": 1,
-            "all_duration": data.get("all_duration") or "24:00:00",
-            "env_overrides": env_overrides,
-        }
-
+        scheduler_payload = custom_scheduler_request(data, config["task_type"], config["payload"], env_overrides)
         try:
             client = ComputeNodeClient(node["api_base_url"])
             resp = await client.create_task(scheduler_payload)
@@ -1520,12 +1502,9 @@ class DispatchService:
             remote_task_id = str(task_data.get("id") or task_data.get("name") or "")
             if not remote_task_id:
                 raise ValueError("节点未返回有效的任务标识")
-            self._update_task_fields(
-                task_id,
-                status="running",
-                remote_task_id=remote_task_id,
-                started_at=datetime.now(timezone.utc).isoformat(),
-            )
+            self._update_task_fields(task_id, status="running", remote_task_id=remote_task_id,
+                                     started_at=datetime.now(timezone.utc).isoformat())
+            task.update(status="running", remote_task_id=remote_task_id)
             self._add_event(task_id, "submitted", {"remote_task_id": remote_task_id})
             with get_conn() as conn:
                 with conn.cursor() as cur:
@@ -1533,10 +1512,11 @@ class DispatchService:
                         "UPDATE infra.compute_nodes SET current_task_id = %s WHERE node_id = %s",
                         (task_id, node["node_id"]),
                     )
-            task["status"] = "running"
-            task["remote_task_id"] = remote_task_id
             self._start_collector(task_id, client, remote_task_id)
         except Exception as e:
+            if config.get("continuation_grant"):
+                mark_unknown(self, task)
+                return task
             logger.error("提交自定义任务到节点失败: %s", e)
             self._update_task_fields(task_id, status="failed", error_message=str(e))
             self._add_event(task_id, "submit_failed", {"error": str(e)})
@@ -1918,10 +1898,16 @@ class DispatchService:
             self.publish_task_observation(task)
         synced = 0
         for task in tasks:
-            if not task.get("remote_task_id") or not task.get("node_id"):
+            if not task.get("node_id"):
                 continue
             try:
                 node = node_by_id.get(str(task["node_id"]))
+                if task.get("endpoint_sha256"):
+                    from .quantevolver.factor_host_continuation import observe_continuation
+
+                    await observe_continuation(self, task, node)
+                if not task.get("remote_task_id"):
+                    continue
                 if node is None:
                     raise RuntimeError(f"dispatch node missing from observer snapshot: {task['node_id']}")
                 client = ComputeNodeClient(str(node["api_base_url"]))
