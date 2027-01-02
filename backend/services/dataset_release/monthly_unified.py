@@ -35,7 +35,7 @@ from .monthly_incremental import (
     REQUEST_SCHEMA, MonthlyReleaseRequest, bind_initial_policy, check_policy,
     bound_digest, close_local, ensure_prefix, finish_replacement, policy_failure, policy_fields, predecessor_fields,
     recover_replacements, replacement_pending,
-    legacy_source_digest, releases_cutoff, restricted_request, resume_operation, validate_previous_session,
+    can_replace_blocked, legacy_source_digest, releases_cutoff, restricted_request, resume_operation, validate_previous_session,
 )
 from .monthly_error_diagnostics import monthly_error_diagnostics, monthly_error_message
 
@@ -578,8 +578,7 @@ class MonthlyOperationStore:
                 if existing.get("target_cutoff") == request.target_cutoff.isoformat():
                     if releases_cutoff(existing, existing_state):
                         continue
-                    if (request.deferred_margin_cutoff is None and restricted_request(existing)
-                            and existing_state["status"] in {"SOURCE_BLOCKED", "CANCELLED"}):
+                    if can_replace_blocked(request, existing, existing_state, predecessor):
                         retire.append(child)
                         continue
                     raise MonthlyReleaseConflict("target cutoff is already bound to another operation")

@@ -53,11 +53,10 @@ class MonthlyReleaseRequest:
             raise ValueError("candidate_only excludes activation")
         if self.deferred_margin_cutoff is not None and not (
             self.candidate_only
-            and self.incremental_only
             and type(self.deferred_margin_cutoff) is date
             and self.deferred_margin_cutoff < self.target_cutoff
         ):
-            raise ValueError("deferred_margin_cutoff requires candidate_only and incremental_only and a prior session")
+            raise ValueError("deferred_margin_cutoff requires candidate_only and a prior session")
         if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,63}", self.product_profile):
             raise ValueError("product_profile is invalid")
         if not self.idempotency_key.strip() or len(self.idempotency_key) > 256:
@@ -187,6 +186,26 @@ def restricted_request(request):
 def releases_cutoff(request, state):
     return (state["status"] == "LOCAL_VALIDATED" and request.get("candidate_only") is True) or (
         state["status"] == "CANCELLED" and bool(state.get("superseded_by")) and restricted_request(request)
+    )
+
+
+def can_replace_blocked(request, existing, state, predecessor):
+    if not restricted_request(existing) or state["status"] not in {"SOURCE_BLOCKED", "CANCELLED"}:
+        return False
+    if request.deferred_margin_cutoff is None:
+        return True
+
+    # Retry only the unprovable incremental prefix against the same active
+    # profile. A full SOURCE still checks the calendar and publication anew.
+    failure = state.get("last_error") or {}
+    frozen = existing.get("frozen_predecessor", {}).get("predecessor", {})
+    return (
+        request.candidate_only and not request.incremental_only
+        and existing.get("candidate_only") is True and existing.get("incremental_only") is True
+        and existing.get("deferred_margin_cutoff") == request.deferred_margin_cutoff.isoformat()
+        and frozen.get("profile_sha256") == predecessor.file_sha256
+        and state["status"] == "SOURCE_BLOCKED" and state.get("current_stage") == "SOURCE"
+        and failure.get("context", {}).get("adj_history_revision_status") == "UNKNOWN"
     )
 
 

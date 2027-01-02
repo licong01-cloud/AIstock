@@ -1503,7 +1503,8 @@ def test_atomic_deferral_never_masks_partial_or_prior_margin_and_no_implicit_wai
             yield self
 
         def execute(self, sql, params):
-            assert "market.margin_detail" in sql and params == (date(2026, 12, 31),)
+            assert "market.margin_detail" in sql and params == (date(2026, 12, 31),) * 2
+            assert "dataset_date_refresh_audit" in sql and "status='success'" in sql
 
         def fetchone(self):
             return (True,)

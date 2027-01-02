@@ -150,9 +150,9 @@ def _validate_args(args: argparse.Namespace) -> None:
         if args.candidate_only and getattr(args, "activate", False):
             raise ValueError("--candidate-only excludes --activate")
         if args.deferred_margin_cutoff is not None and not (
-            args.candidate_only and args.incremental_only and args.deferred_margin_cutoff < args.cutoff
+            args.candidate_only and args.deferred_margin_cutoff < args.cutoff
         ):
-            raise ValueError("--deferred-margin-cutoff requires --candidate-only --incremental-only and a prior session")
+            raise ValueError("--deferred-margin-cutoff requires --candidate-only and a prior session")
     if args.command == "run":
         if args.activate != (args.authorization_ref is not None):
             raise ValueError("--activate and --authorization-ref must be supplied together")
