@@ -161,7 +161,7 @@ def test_frozen_bundle_pins_formal_source_stage_receipt(has_revision_pins) -> No
     assert bundle["integrity_revision_pins"] == pins
 
 
-@pytest.mark.parametrize("repair_kind", ["deferred", "arrived", "no_deferral", "absent", "wrong_date", "wrong_predecessor", "history", "daily_history"])
+@pytest.mark.parametrize("repair_kind", ["deferred", "full", "arrived", "no_deferral", "absent", "wrong_date", "wrong_predecessor", "history", "daily_history"])
 def test_adapter_read_pins_canonical_repair_authority_for_strict_source_seal(tmp_path, monkeypatch, repair_kind):
     from dataclasses import replace
     from backend.services.dataset_release import monthly_postgres_source as source
@@ -180,7 +180,7 @@ def test_adapter_read_pins_canonical_repair_authority_for_strict_source_seal(tmp
         "schema_version": "aistock_monthly_repair_inputs_v1", "target_cutoff": "2026-09-30",
         "predecessor_manifest_sha256": "a" * 64, "factor_prefixes": {}, "daily_basic_null_repairs": None,
         "deferred_source_dates": ([{"dataset": "margin_detail", "trade_date": "2026-09-30",
-                                   "reason_code": "USER_DEFERRED_COLLECTION"}] if repair_kind in {"deferred", "arrived", "wrong_date"} else []),
+                                   "reason_code": "USER_DEFERRED_COLLECTION"}] if repair_kind in {"deferred", "full", "arrived", "wrong_date"} else []),
     }
     if repair_kind == "wrong_date":
         repair["deferred_source_dates"][0]["trade_date"] = "2026-09-29"
@@ -227,7 +227,7 @@ def test_adapter_read_pins_canonical_repair_authority_for_strict_source_seal(tmp
         if repair_kind == "arrived":
             expected_sha = None  # Historical deferral stays pinned, but no longer exempts arrived facts.
         assert kwargs["deferred_margin_authority_sha256"] == expected_sha
-        assert kwargs["audit_causal_history"] is False
+        assert kwargs["audit_causal_history"] is kwargs["full_history"] is (repair_kind == "full")
         gates, artifacts = [], []
         for name in SOURCE_GATES:
             paths = [kwargs["input_root"] / f"{name}-{kind}.json" for kind in ("expectation", "readback")]
@@ -250,6 +250,19 @@ def test_adapter_read_pins_canonical_repair_authority_for_strict_source_seal(tmp
         artifact_root=tmp_path, source_catalog=SimpleNamespace(root=tmp_path))
     context = SimpleNamespace(operation_id="dmr_test", attempt=1,
         plan={"predecessor": {"cutoff": "2026-08-31"}, "target_cutoff": "2026-09-30", "monthly_repair_inputs": repair})
+    if repair_kind == "full":
+        from backend.services.dataset_release import monthly_incremental
+        monkeypatch.setattr(monthly_incremental, "ensure_snapshot_session", lambda *_: None)
+        context.plan.update(candidate_only=True, deferred_margin_cutoff="2026-09-29")
+        adapter.profile.start_date = date(2018, 8, 1)
+        adapter.profile.minute_start_date = date(2024, 1, 2)
+        observed = {}
+
+        def authority(*args, **kwargs):
+            observed.update(kwargs)
+            return SimpleNamespace(freeze=lambda **_kw: freeze_calls.append("freeze") or frozen)
+
+        monkeypatch.setattr(source, "MonthlyObservedSourceAuthority", authority)
     if repair_kind in {"wrong_date", "wrong_predecessor"}:
         with pytest.raises(ValueError, match="financing cutoff deferral|predecessor/month identity"):
             adapter.read(None, MonthlySnapshotIdentity("1-AA-1", "2026-10-01T00:00:00+00:00", "repair"), context)
@@ -265,6 +278,13 @@ def test_adapter_read_pins_canonical_repair_authority_for_strict_source_seal(tmp
     bundle_path = next(item.path for item in read_set.input_artifacts if item.path.name == "frozen-source-bundle.json")
     bundle = json.loads(bundle_path.read_bytes())
     assert bundle["monthly_repair_inputs"] == repair
+    if repair_kind == "full":
+        assert observed["month_start"] is None and observed["construction_anchors"] == ()
+        assert observed["deferred_margin_cutoff"] == frozen.official_cutoff
+        assert bundle["full_history_start"] == "2018-08-01"
+        assert bundle["full_history_minute_start"] == "2024-01-02"
+        assert "historical_minute_coverage_ref" not in bundle
+        assert "historical_daily_catalog_ref" not in bundle
     if repair_kind == 'daily_history':
         daily_ref = CASRef.from_value(bundle['historical_daily_catalog_ref'])
         assert hashes[daily_ref.relative_path] == daily_ref.sha256
@@ -369,7 +389,7 @@ def test_monthly_adapter_registry_identity_pins_sector_publication_policy(tmp_pa
         "source_audit_contract": source.AUDIT_SCHEMA,
     }
     old_identity = digest_named_fields("aistock_monthly_postgres_source_adapter_v1", old_fields)
-    assert adapter.adapter_version == "22"
+    assert adapter.adapter_version == "23"
     assert adapter.contract_sha256 != old_identity
     assert adapter.contract_sha256 == digest_named_fields(
         "aistock_monthly_postgres_source_adapter_v1",
@@ -379,8 +399,8 @@ def test_monthly_adapter_registry_identity_pins_sector_publication_policy(tmp_pa
             "refresh_audit_readiness_policy": source.REFRESH_READINESS_POLICY,
             "required_fact_readiness_policy": "same_snapshot_monthly_required_fact_projection_v1",
             "incremental_revision_policy": "complete_session_pins_same_snapshot_v1",
-            "business_validation_scope": "target_calendar_month_only_v1",
-            "payload_scope": "target_month_and_exact_qfq_construction_facts_v1",
+            "business_validation_scope": "full_deferred_candidate_else_target_calendar_month_v1",
+            "payload_scope": "full_snapshot_or_native_month_and_exact_qfq_construction_facts_v1",
             "factual_population_policy": "all_shsz_source_facts_independent_of_pit_v1",
             "sector_mapping_policy": "immutable_predecessor_shared_ids_v1",
             "historical_classification_policy": "immutable_version_qualified_effective_history_v1",
@@ -570,6 +590,56 @@ def test_refresh_readiness_pass_preserves_per_partition_fact_validation():
         cutoff=DAY,
     )
     assert checked == [("kline_minute_raw", date(2026, 9, 1), DAY)]
+
+
+def test_full_history_freeze_reads_revised_facts_and_only_withholds_final_margin(dataset_profile, monkeypatch):
+    from backend.services.dataset_release.monthly_source_progress import MonthlyObservedSourceAuthority
+    from backend.services.dataset_release.source_authority import PRODUCTION_QUERY_SPECS
+    from backend.services.dataset_release import monthly_postgres_source as source
+
+    authority = MonthlyObservedSourceAuthority(
+        dataset_profile, None, progress=lambda _: None, month_start=None, deferred_margin_cutoff=DAY,
+    )
+    pit = SimpleNamespace(spans=[SimpleNamespace(ts_code="000001.SZ")])
+    for dataset in ("adj_factor", "kline_daily_raw", "kline_minute_raw", "margin_detail"):
+        query = PRODUCTION_QUERY_SPECS[dataset]
+        params = [values for _, values in authority._partition_requests(query, DAY, pit_snapshot=pit)]
+        expected_start = dataset_profile.minute_start_date if dataset == "kline_minute_raw" else dataset_profile.start_date
+        assert min(row["start"] for row in params) == expected_start
+        assert max(row["end"] for row in params) == (DAY - date.resolution if dataset == "margin_detail" else DAY)
+        exceptions = [row["user_deferred_trade_date"] for row in params if "user_deferred_trade_date" in row]
+        assert exceptions == ([DAY] if dataset == "margin_detail" else [])
+    batches = []
+
+    def stream(query, params, *, fetch_rows):
+        batches.append(params["codes"])
+        return iter(params["codes"])
+
+    codes = [f"{n:06d}.SZ" for n in range(129)]
+    for dataset in ("kline_daily_raw", "adj_factor", "stk_limit"):
+        batches.clear()
+        facts = authority._iter_execution_rows(
+            SimpleNamespace(stream=stream), query=PRODUCTION_QUERY_SPECS[dataset],
+            semantic_params={"codes": list(reversed(codes)), "start": DAY, "end": DAY},
+            pressure_rung=0, fetch_rows=1000,
+        )
+        assert list(facts) == codes
+        assert list(map(len, batches)) == [64, 64, 1]
+
+    checked = []
+    ledger = SimpleNamespace(partition_digest=lambda *args: checked.append(args))
+    monkeypatch.setattr(authority, "_freeze_refresh_audit", lambda *_a, **_kw: ledger)
+
+    @contextmanager
+    def factory(_policy):
+        yield None
+
+    source._preflight_refresh_readiness(
+        authority, factory, profile=dataset_profile, cutoff=DAY, deferred_margin_cutoff=DAY,
+    )
+    assert ("adj_factor", dataset_profile.start_date, DAY) in checked
+    assert ("margin_detail", dataset_profile.start_date, DAY - date.resolution) in checked
+    assert all(end == DAY for name, _, end in checked if name != "margin_detail")
 
 
 def test_explicit_financing_deferral_only_changes_actual_tail_query_and_audit_end(dataset_profile):

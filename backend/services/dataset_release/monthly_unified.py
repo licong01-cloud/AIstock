@@ -34,8 +34,8 @@ from .errors import CanonicalizationError
 from .monthly_incremental import (
     REQUEST_SCHEMA, MonthlyReleaseRequest, bind_initial_policy, check_policy,
     bound_digest, close_local, ensure_prefix, finish_replacement, policy_failure, policy_fields, predecessor_fields,
-    recover_replacements, replacement_pending,
-    can_replace_blocked, legacy_source_digest, releases_cutoff, restricted_request, resume_operation, validate_previous_session,
+    blocked_evidence, independently_superseded, recover_replacements, replacement_pending,
+    can_replace_blocked, legacy_source_digests, releases_cutoff, restricted_request, resume_operation, validate_previous_session,
 )
 from .monthly_error_diagnostics import monthly_error_diagnostics, monthly_error_message
 
@@ -575,10 +575,14 @@ class MonthlyOperationStore:
                 if existing.get("product_profile") != request.product_profile:
                     continue
                 existing_state = self.read_state(str(existing["operation_id"]))
+                if independently_superseded(self, existing_state):
+                    continue
                 if existing.get("target_cutoff") == request.target_cutoff.isoformat():
                     if releases_cutoff(existing, existing_state):
                         continue
                     if can_replace_blocked(request, existing, existing_state, predecessor):
+                        if self.read_plan(child.name).get("supersedes_blocked_source"):
+                            raise MonthlyReleaseConflict("cannot chain a blocked SOURCE replacement")
                         retire.append(child)
                         continue
                     raise MonthlyReleaseConflict("target cutoff is already bound to another operation")
@@ -641,6 +645,10 @@ class MonthlyOperationStore:
                 "actions": {component: "PENDING_SOURCE" for component in COMPONENTS},
                 "producer_contract_refs": [],
             }
+            if retire and request.deferred_margin_cutoff is not None:
+                if len(retire) != 1:
+                    raise MonthlyReleaseConflict("ambiguous blocked incremental predecessor")
+                plan["supersedes_blocked_source"] = blocked_evidence(retire[0])
             bind_initial_policy(plan, request, root, requested_by, operation_id, _write_exclusive)
             state = {
                 "schema_version": STATE_SCHEMA,
@@ -662,9 +670,10 @@ class MonthlyOperationStore:
             _write_exclusive(root / "plan.json", plan)
             _write_exclusive(root / "state.json", state)
             if retire:
-                _write_exclusive(root / "replacement.json", {
-                    "operation_id": operation_id, "predecessors": [prior.name for prior in retire],
-                })
+                intent = {"operation_id": operation_id, "predecessors": [prior.name for prior in retire]}
+                if plan.get("supersedes_blocked_source"):
+                    intent["immutable_predecessors"] = intent["predecessors"]
+                _write_exclusive(root / "replacement.json", intent)
                 # Commit the complete directory before the first predecessor is retired.
                 root.rename(root.parent / "committed")
                 finish_replacement(self, request.product_profile)
@@ -758,7 +767,9 @@ class MonthlyOperationStore:
         with _exclusive_lock(root / ".operation.lock"):
             state = self.read_state(operation_id)
             status = ReleaseState(state["status"])
-            if status in TERMINAL_STATES:
+            if status in TERMINAL_STATES or independently_superseded(self, state):
+                return state
+            if status == ReleaseState.SOURCE_BLOCKED and replacement_pending(self, state):
                 return state
             state["cancel_requested"] = True
             if status == ReleaseState.SOURCE_BLOCKED:
@@ -1525,7 +1536,8 @@ class MonthlyReleaseService:
                     existing.get("product_profile") == product_profile
                     and existing.get("target_cutoff") == target_cutoff.isoformat()
                 ):
-                    if releases_cutoff(existing, self.store.read_state(str(existing["operation_id"]))):
+                    prior_state = self.store.read_state(str(existing["operation_id"]))
+                    if independently_superseded(self.store, prior_state) or releases_cutoff(existing, prior_state):
                         continue
                     if supersession and existing.get("operation_id") == supersession["operation_id"]:
                         continue
@@ -2374,7 +2386,8 @@ class MonthlyReleaseService:
         root = self.store.operation_root(operation_id)
         with _exclusive_lock(root / ".writer.lock", blocking=False):
             state = self.store.read_state(operation_id)
-            if state["status"] == ReleaseState.CANCELLED or state.get("superseded_by"):
+            if (state["status"] == ReleaseState.CANCELLED or state.get("superseded_by")
+                    or independently_superseded(self.store, state)):
                 return state
             if state.get("policy_failure") or state.get("policy_read_error"):
                 return state
@@ -2459,12 +2472,13 @@ class MonthlyReleaseService:
                     input_set_digest=current_input_set_digest,
                 )
                 if existing is None and stage == "SOURCE" and not restricted_request(request):
-                    legacy = legacy_source_digest(self.pipeline, current_producer_digest)
-                    if legacy:
+                    for legacy in legacy_source_digests(self.pipeline, current_producer_digest):
                         existing = self.store.read_checkpoint(
                             operation_id, stage, request_digest=request_digest, plan_digest=plan_digest,
                             producer_digest=legacy, input_set_digest=current_input_set_digest,
                         )
+                        if existing is not None:
+                            break
                 if source_supplements and (existing is None or any(existing["canonical_sha256"] != s["source_receipt_canonical_sha256"] for s in source_supplements)):
                     raise MonthlyReleaseConflict("source supplement cannot replace or rebuild sealed SOURCE")
                 checkpoint_validator = getattr(self.pipeline, "checkpoint_is_valid", None)

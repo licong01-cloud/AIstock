@@ -714,7 +714,10 @@ def apply_retained_history(resume, *, context, compiled, prepare, cas, profile):
     from .monthly_build_bridge import load_monthly_predecessor_prefix
     # A future ordinary month inherits the repaired history without scanning
     # or re-serializing it. Only a genuinely changed history gets this producer.
-    prefix = load_monthly_predecessor_prefix(context_plan=context.plan, profile=profile)
+    from .monthly_incremental import full_deferred_history
+    prefix = None if full_deferred_history(context.plan) else load_monthly_predecessor_prefix(
+        context_plan=context.plan, profile=profile,
+    )
     if prefix is not None:
         candidates = [pin for pin in prefix.manifest["components"].values()
                       if pin.get("path", "").endswith("/industry_l2_history_authority.json")]

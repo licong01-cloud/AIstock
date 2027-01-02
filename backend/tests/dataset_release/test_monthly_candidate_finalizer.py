@@ -224,6 +224,19 @@ def _setup(tmp_path: Path):  # type: ignore[no-untyped-def]
     return staging, cas, stage_refs, source_ref, validation
 
 
+def test_full_deferred_candidate_rejects_native_month_receipt(tmp_path):
+    from backend.services.dataset_release.monthly_candidate_finalizer import MonthlyCandidateFinalizerError
+
+    staging, _, stage_refs, source_ref, validation = _setup(tmp_path)
+    context = _context(tmp_path)
+    context.plan.update(candidate_only=True, deferred_margin_cutoff="2026-09-29")
+    with pytest.raises(MonthlyCandidateFinalizerError, match="requires full history"):
+        UnifiedMonthlyCandidateFinalizer(_Shared()).execute(
+            context=context, staging_root=staging, compiled=_compiled(tmp_path, source_ref),
+            validation_result={**validation, "validation_scope": "month_delta"}, stage_refs=stage_refs,
+        )
+
+
 def test_finalizer_seals_all_release_files_and_manifest_identity(tmp_path: Path) -> None:
     staging, _cas, stage_refs, source_ref, validation = _setup(tmp_path)
     result = UnifiedMonthlyCandidateFinalizer(_Shared()).execute(

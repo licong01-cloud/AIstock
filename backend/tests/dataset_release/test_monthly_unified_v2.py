@@ -2334,7 +2334,8 @@ def test_local_candidate_atomic_submission_and_worker_terminal(tmp_path, monkeyp
         assert state["business_validation_scope"] == "month_delta" and state["full_history_price_export"] is False
     else:
         assert "incremental_only" not in plan and "delta_start" not in state
-        assert "full_history_price_export" not in state
+        assert state["full_history_price_export"] is True
+        assert state["business_validation_scope"] == "full"
     assert state["deployment_count"] == state["activation_count"] == 0
     assert worker.run_once() is None
     assert service.run(operation) == state
@@ -2434,6 +2435,8 @@ def test_strict_replacement_serializes_and_preserves_blocked_evidence(tmp_path, 
     monkeypatch.setattr(pipeline, "run_stage", blocked)
     state = service.run(old)
     assert state["status"] == "SOURCE_BLOCKED"
+    if reason == "full":
+        evidence = {p: p.read_bytes() for p in root.rglob("*.json")}
     if reason == "cancel":
         assert service.cancel(old)["status"] == "CANCELLED"
 
@@ -2455,6 +2458,27 @@ def test_strict_replacement_serializes_and_preserves_blocked_evidence(tmp_path, 
         winners = list(filter(None, pool.map(submit, ["strict-one", "strict-two"])))
     assert len(winners) == 1
     assert service.store.pending_operation_ids() == tuple(winners)
+    if reason == "full":
+        import hashlib
+        pins = {name: hashlib.sha256(evidence[root / name]).hexdigest() for name in ("state.json", "request.json")}
+        assert service.submit(request) == state
+        assert service.run(old) == service.cancel(old) == state
+        assert state["status"] == "SOURCE_BLOCKED" and state["current_stage"] == "SOURCE"
+        with pytest.raises(MonthlyReleaseConflict, match="superseded"):
+            service.resume(old)
+        with pytest.raises(MonthlyReleaseConflict):
+            service.submit(replace(full, idempotency_key="competitor"))
+        successor_plan = service.store.read_plan(winners[0])
+        assert successor_plan["supersedes_blocked_source"] == {
+            "operation_id": old, "state_sha256": pins["state.json"], "request_sha256": pins["request.json"],
+        }
+        service.store.update_state(winners[0], status="SOURCE_BLOCKED", current_stage="SOURCE")
+        with pytest.raises(MonthlyReleaseConflict, match="cannot chain"):
+            service.submit(replace(request, incremental_only=False, deferred_margin_cutoff=None, idempotency_key="chain"))
+        assert service.store.read_state(old) == state
+        assert {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in pins} == pins
+        assert {p: p.read_bytes() for p in root.rglob("*.json")} == evidence
+        return
     assert service.submit(request)["superseded_by"] == winners[0]
     with pytest.raises(MonthlyReleaseConflict, match="superseded"):
         service.resume(old)
