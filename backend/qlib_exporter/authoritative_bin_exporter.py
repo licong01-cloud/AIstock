@@ -4,6 +4,7 @@ import csv
 import json
 import re
 import shutil
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any, Iterable, Sequence
 import numpy as np
 import pandas as pd
 
-from ..db.pg_pool import get_conn
+from ..db.pg_pool import capture_read_snapshot, get_conn
 from ..services.dataset_release.a_share_limit_rule import derive_limit_prices
 from ..services.dataset_release.source_fact_history import fact_codes, is_a_share
 from .config import IPO_FILTER_DAYS
@@ -658,12 +659,50 @@ def rewrite_stock_all_txt_for_ipo_filter(
     return summary
 
 
+_DAILY_BATCH_SIZE = 64
+
+
+class _DailyBatch:
+    """Lazy per-query cache for a single bounded, read-only daily snapshot."""
+
+    def __init__(self, connection: Any, codes: Sequence[str]):
+        self.connection = connection
+        self.codes = list(codes)
+        self.cache: dict[tuple, tuple[list[str], dict[str, list]]] = {}
+
+    def read(self, sql: str, params: dict[str, object]) -> pd.DataFrame:
+        code = str(params["code"])
+        window = {key: value for key, value in params.items() if key != "code"}
+        key = (sql, *window.items())
+        if key not in self.cache:
+            # Keep the scalar loaders' projections, filters and within-code ordering.
+            predicate = "= %(code)s"
+            if sql.count(predicate) != 1:
+                raise ValueError("daily batch requires one stock predicate")
+            query = sql.replace(predicate, "= ANY(%(codes)s)")
+            with self.connection.cursor() as cursor:
+                cursor.execute(query, {**window, "codes": self.codes})
+                columns = [field[0] for field in cursor.description]
+                index = columns.index("ts_code")
+                grouped: dict[str, list] = {}
+                for row in cursor:
+                    grouped.setdefault(row[index], []).append(row)
+            self.cache[key] = columns, grouped
+
+        # Infer types per stock, like read_sql. A null in another stock must
+        # not promote an integer column to float and change its CSV bytes.
+        columns, grouped = self.cache[key]
+        return pd.DataFrame.from_records(grouped.get(code, []), columns=columns, coerce_float=True)
+
+
 def _read_sql(
     sql: str,
     *,
     params: dict[str, object],
     connection: Any | None = None,
 ) -> pd.DataFrame:
+    if isinstance(connection, _DailyBatch):
+        return connection.read(sql, params)
     if connection is not None:
         return pd.read_sql(sql, connection, params=params)
     with get_conn() as owned_connection:
@@ -919,7 +958,7 @@ def _load_suspend_dates(
     connection: Any | None = None,
 ) -> set[date]:
     sql = """
-        SELECT trade_date
+        SELECT ts_code, trade_date
         FROM market.suspend_d
         WHERE ts_code = %(code)s
           AND trade_date >= %(start)s
@@ -972,7 +1011,7 @@ def _load_minute_raw(
     )
 
 
-def _load_daily_raw(code: str, start: date, end: date) -> pd.DataFrame:
+def _load_daily_raw(code: str, start: date, end: date, *, connection: Any | None = None) -> pd.DataFrame:
     sql = """
         SELECT d.trade_date,
                d.ts_code,
@@ -990,8 +1029,7 @@ def _load_daily_raw(code: str, start: date, end: date) -> pd.DataFrame:
           AND d.trade_date >= s.list_date
         ORDER BY d.trade_date
     """
-    with get_conn() as conn:
-        return pd.read_sql(sql, conn, params={"code": code, "start": start, "end": end})
+    return _read_sql(sql, params={"code": code, "start": start, "end": end}, connection=connection)
 
 
 def _load_daily_close_history(
@@ -1003,7 +1041,7 @@ def _load_daily_close_history(
     connection: Any | None = None,
 ) -> pd.DataFrame:
     sql = """
-        SELECT d.trade_date, d.close_li
+        SELECT d.ts_code, d.trade_date, d.close_li
         FROM market.kline_daily_raw d
         JOIN market.stock_basic s ON s.ts_code = d.ts_code
         WHERE d.ts_code = %(code)s
@@ -1159,18 +1197,19 @@ def _build_daily_expected_frame(
     basis_start: date,
     basis_end: date,
     strict_limit: bool,
+    connection: Any | None = None,
 ) -> pd.DataFrame:
     df = raw_df.copy()
     df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.date
-    adj = _load_adj_factors(code, basis_start, basis_end)
-    limits = _load_limits(code, start, end)
-    daily_history = _load_daily_close_history(code, start, end)
+    adj = _load_adj_factors(code, basis_start, basis_end, connection=connection)
+    limits = _load_limits(code, start, end, connection=connection)
+    daily_history = _load_daily_close_history(code, start, end, connection=connection)
     daily_history = _augment_daily_history_from_price_rows(daily_history, df)
     limits, derived_limit_rows = _complete_missing_limits_with_rules(
         limits=limits,
         daily_history=daily_history,
         adj_factors=adj,
-        st_periods=_load_st_periods(code, start, end),
+        st_periods=_load_st_periods(code, start, end, connection=connection),
         required_keys=df[["ts_code", "trade_date"]],
     )
     df = df.merge(adj[["trade_date", "qfq_factor"]], on="trade_date", how="left")
@@ -1179,7 +1218,7 @@ def _build_daily_expected_frame(
     filled_prev_close = 0
     filled_prev_close_from_daily = 0
     if df["prev_close"].isna().any():
-        suspend_dates = _load_suspend_dates(code, start, end)
+        suspend_dates = _load_suspend_dates(code, start, end, connection=connection)
         if suspend_dates:
             daily_volume = pd.to_numeric(df["volume_hand"], errors="coerce").fillna(0)
             fill_mask = df["prev_close"].isna() & df["trade_date"].isin(suspend_dates) & (daily_volume == 0)
@@ -1834,33 +1873,39 @@ def export_stock_daily_csv(
     previous_daily_prev_close_filled_rows = 0
     rule_derived_limit_rows = 0
     resumed_csv_files = 0
-    for code in codes:
-        df = _load_daily_raw(code, start, end)
-        if df.empty:
-            skipped += 1
-            continue
-        csv_path = csv_dir / f"{code}.csv"
-        if resume_csv and _daily_csv_matches_raw_rows(csv_path, code, df):
-            resumed_csv_files += 1
-            continue
-        out = _build_daily_expected_frame(
-            code,
-            df,
-            start=start,
-            end=end,
-            basis_start=basis_start,
-            basis_end=basis_end,
-            strict_limit=strict_limit,
-        )
+    use_batches = len(codes) > 1 and _DAILY_BATCH_SIZE > 1
+    for offset in range(0, len(codes), _DAILY_BATCH_SIZE):
+        chunk = codes[offset : offset + _DAILY_BATCH_SIZE]
+        with capture_read_snapshot() if use_batches else nullcontext() as conn:
+            batch = _DailyBatch(conn, chunk) if conn is not None else None
+            for code in chunk:
+                df = _load_daily_raw(code, start, end, connection=batch)
+                if df.empty:
+                    skipped += 1
+                    continue
+                csv_path = csv_dir / f"{code}.csv"
+                if resume_csv and _daily_csv_matches_raw_rows(csv_path, code, df):
+                    resumed_csv_files += 1
+                    continue
+                out = _build_daily_expected_frame(
+                    code,
+                    df,
+                    start=start,
+                    end=end,
+                    basis_start=basis_start,
+                    basis_end=basis_end,
+                    strict_limit=strict_limit,
+                    connection=batch,
+                )
 
-        required = DAILY_REQUIRED_COLUMNS if strict_limit else ["date", "symbol", "open", "high", "low", "close", "volume", "amount", "factor"]
-        _check_required_non_null(out, code, required)
-        _write_csv_atomic(out, csv_path, DAILY_REQUIRED_COLUMNS)
-        csv_files += 1
-        csv_rows += len(out)
-        suspended_prev_close_filled_rows += int(out.attrs.get("suspended_prev_close_filled_rows", 0))
-        previous_daily_prev_close_filled_rows += int(out.attrs.get("previous_daily_prev_close_filled_rows", 0))
-        rule_derived_limit_rows += int(out.attrs.get("rule_derived_limit_rows", 0))
+                required = DAILY_REQUIRED_COLUMNS if strict_limit else ["date", "symbol", "open", "high", "low", "close", "volume", "amount", "factor"]
+                _check_required_non_null(out, code, required)
+                _write_csv_atomic(out, csv_path, DAILY_REQUIRED_COLUMNS)
+                csv_files += 1
+                csv_rows += len(out)
+                suspended_prev_close_filled_rows += int(out.attrs.get("suspended_prev_close_filled_rows", 0))
+                previous_daily_prev_close_filled_rows += int(out.attrs.get("previous_daily_prev_close_filled_rows", 0))
+                rule_derived_limit_rows += int(out.attrs.get("rule_derived_limit_rows", 0))
 
     csv_files_final, csv_rows_final = _count_csv_dir(csv_dir) if resume_csv else (csv_files, csv_rows)
     summary = CsvExportSummary(
