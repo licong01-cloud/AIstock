@@ -407,6 +407,95 @@ def test_initial_bridge_compiles_sealed_source_without_database_read(
     )
     assert json.loads(bundle_path.read_text(encoding="utf-8")) == bundle
 
+    if source_estimate is None and source_action == "REUSE":
+        plan = compile_build.keywords["context_plan"]
+        profile.minute_start_date = profile.start_date.replace(year=2024, month=1, day=2)
+        plan.update(candidate_only=True, deferred_margin_cutoff="2026-09-29")
+        with pytest.raises(MonthlyBuildBridgeError, match="full-history SOURCE"):
+            compile_build()
+        bundle["full_history_start"] = profile.start_date.isoformat()
+        bundle["full_history_minute_start"] = profile.minute_start_date.isoformat()
+        bundle_path.write_bytes(canonical_json_bytes(bundle) + b"\n")
+        ref = compile_build.keywords["source_receipt"]["input_refs"][0]
+        ref.update(size=bundle_path.stat().st_size, sha256=hashlib.sha256(bundle_path.read_bytes()).hexdigest())
+        monkeypatch.setattr(bridge_module, "load_monthly_predecessor_prefix", no_baseline_gate)
+        full = compile_build().physical_plan
+        plan["incremental_only"] = True
+        with pytest.raises(MonthlyBuildBridgeError, match="cannot feed a native month"):
+            compile_build()
+        assert {item["action"] for item in full["actions"]} == {"FULL_REBUILD"}
+        rebuilt = full["build_inputs"]
+        assert "monthly_legacy_predecessor" not in rebuilt
+        _verify_full_snapshot_repricing(tmp_path, monkeypatch, full)
+        assert rebuilt["baseline"] is None
+        assert rebuilt["business_validation_scope"] == {
+            "mode": "full", "start": "2018-08-01", "end": "2026-09-30",
+        }
+
+
+def _verify_full_snapshot_repricing(tmp_path, monkeypatch, physical_plan):
+    import csv
+    import shutil
+    import struct
+    from datetime import date
+    from backend.services.dataset_release import build_stage as stages
+    from backend.tests.dataset_release.test_monthly_legacy_build_stage import _setup
+
+    invocation, source, pit, toolchain, provider, data, calls = _setup(tmp_path)
+    invocation.plan = physical_plan
+    invocation.build_inputs = physical_plan["build_inputs"]
+    invocation.attempt_id = "full-price-test"
+    invocation.attempt_fence = 1
+    invocation.profile.profile = invocation.build_inputs["profile"]
+    invocation.profile.minute_start_date = date(2024, 1, 2)
+    invocation.profile.resource_policy = SimpleNamespace(minute_code_batch_size=20)
+    invocation.profile.pressure_ladder.update(minute_batch=(20,))
+    invocation.profile.qlib_toolchain = SimpleNamespace(build_verified=lambda _: toolchain)
+    source.component_manifests = {Component.DAILY_BIN: {}, Component.DOMESTIC_INDEX_CONTEXT: {}}
+    source.pit_snapshot = pit
+    source.contract_ref = invocation.cas.put_json({"dataset": "daily_bin"})
+    # Supply only the unrelated index dependency. Real disk merge, QFQ,
+    # canonical CSV preparation and full Qlib batch selection all run.
+    index = invocation.staging_root / "index_context"
+    (index / "index_materialization_receipt.json").write_text("{}", encoding="utf-8")
+    invocation.staging_root = tmp_path / ".staging/full.building"
+
+    def index_dependency(*args, **kwargs):
+        from backend.services.dataset_release.daily_minute_materializer import DOMESTIC_INDEX_DEFINITIONS
+
+        invocation.profile.indices = DOMESTIC_INDEX_DEFINITIONS
+        shutil.copytree(index, invocation.staging_root / "index_context")
+        csv_root = invocation.staging_root / "index_context/index_csv"
+        template = (index / "index_csv/000300.SH.csv").read_text(encoding="utf-8")
+        for definition in DOMESTIC_INDEX_DEFINITIONS:
+            (csv_root / f"{definition.daily_code}.csv").write_text(
+                template.replace("000300.SH", definition.daily_code), encoding="utf-8",
+            )
+        return {}
+
+    from backend.services.dataset_release import monthly_preparation_executor
+    monkeypatch.setattr(monthly_preparation_executor, "reuse_private_index_dependency", index_dependency)
+    monkeypatch.setattr(stages, "_existing_index_receipt", lambda *_: {})
+    invocation.plan = {**physical_plan, "preparation_predecessor_profile_sha256": "1" * 64}
+    august = date(2026, 8, 31)
+    old = (provider / "features/000001.sz/factor.day.bin").read_bytes()
+    assert struct.unpack("<ff", old)[1] == 0.5
+    for dataset in ("kline_daily_raw", "stk_limit"):
+        data[dataset].insert(0, {**data[dataset][0], "trade_date": august})
+    result = stages._prepare(
+        invocation, ledger=SimpleNamespace(chunk=lambda _: None), checkpoint=lambda: None, private_source=source,
+    )
+    assert [op["mode"] for op in result["qlib_dump_operations"]] == ["batched_full"]
+    path = invocation.staging_root / "daily_bin/csv/000001.SZ.csv"
+    with path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [(row["date"], float(row["factor"]), float(row["close"])) for row in rows] == [
+        ("2026-08-31", 0.25, 1.5), ("2026-09-01", 1.0, 6.0),
+    ]
+    assert all(not ranges for _, ranges, _ in calls)
+    assert (provider / "features/000001.sz/factor.day.bin").read_bytes() == old
+
+
 def test_incremental_guard_month_bounds_prefix_and_native_price_writers():
     from datetime import date
     from backend.services.dataset_release.monthly_incremental import require_delta, require_native_operations

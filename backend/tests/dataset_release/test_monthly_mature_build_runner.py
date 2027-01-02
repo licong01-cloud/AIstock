@@ -140,6 +140,33 @@ def _native_month_fixture(tmp_path: Path):
     return runner, context, staging, replace(compiled, physical_plan=physical), operation, prepared, provider
 
 
+@pytest.mark.parametrize("bad_dataset", ["daily_bin", "minute_bin"])
+def test_full_history_rejects_one_inherited_operation_before_any_dump(tmp_path, monkeypatch, bad_dataset):
+    runner, context, staging, compiled, _, _, _ = _native_month_fixture(tmp_path)
+    from datetime import date
+    runner.profile.start_date = date(2018, 8, 1)
+    context.plan.update(candidate_only=True, deferred_margin_cutoff="2026-08-31")
+    compiled.physical_plan["build_inputs"]["business_validation_scope"] = {
+        "mode": "full", "start": "2018-08-01", "end": "2026-09-01",
+    }
+
+    def prepare(invocation):
+        assert invocation.stage == "prepare"
+        assert "preparation_predecessor_profile_sha256" not in invocation.plan
+        return {
+            "schema_version": "dataset_release_build_stage_result_v1", "stage": "prepare", "status": "PASS",
+            "qlib_dump_operations": [
+                {"dataset": dataset, "mode": "inherited_month" if dataset == bad_dataset else "batched_full"}
+                for dataset in ("daily_bin", "minute_bin")
+            ],
+        }
+
+    monkeypatch.setattr(runner_module, "run_build_stage", prepare)
+    with pytest.raises(runner_module.MonthlyMatureBuildError, match="batched_full"):
+        runner.execute(context=context, staging_root=staging, compiled=compiled)
+    assert runner.qlib_writer.operations == []
+
+
 def test_formal_build_runner_dispatches_to_real_native_month_append(tmp_path, monkeypatch):
     runner, context, staging, compiled, operation, _, provider = _native_month_fixture(tmp_path)
     received = []

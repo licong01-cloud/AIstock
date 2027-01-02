@@ -365,10 +365,18 @@ class UnifiedMonthlyCandidateFinalizer:
         }
         if not required_stage_refs.issubset(stage_refs):
             raise MonthlyCandidateFinalizerError("candidate stage evidence is incomplete")
-        from .monthly_incremental import policy_fields
+        from .monthly_incremental import full_deferred_history, policy_fields
         if context.plan.get("incremental_only") and validation_result.get("validation_scope") != "month_delta":
             raise MonthlyCandidateFinalizerError("incremental_only forbids full history validation")
         native_month = validation_result.get("validation_scope") == "month_delta"
+        # The canonical all-history validator predates scope tags and returns
+        # a sealed validation_ref. Native month evidence always has a scope.
+        if full_deferred_history(context.plan) and (
+            validation_result.get("validation_scope") not in (None, "legacy_full", "full")
+            or not validation_result.get("validation_ref")
+            or compiled.physical_plan.get("build_inputs", {}).get("monthly_legacy_predecessor") is not None
+        ):
+            raise MonthlyCandidateFinalizerError("full candidate requires full history validation")
         output_pins = validation_result.get("verified_output_files", {}) if native_month else {}
         if native_month and (
             validation_result.get("source_bundle_sha256") != compiled.source_bundle_sha256
@@ -429,7 +437,7 @@ class UnifiedMonthlyCandidateFinalizer:
             from backend.services.data_integrity.release import PIN_PATH, pin_payload
             predecessor = context.plan.get("predecessor", {})
             previous_path = Path(predecessor.get("candidate_root", "")) / PIN_PATH
-            if previous_path.is_absolute() and previous_path.is_file():
+            if not full_deferred_history(context.plan) and previous_path.is_absolute() and previous_path.is_file():
                 previous_manifest_path = previous_path.parent.parent / "qe_dataset_manifest.json"
                 previous_manifest = json.loads(previous_manifest_path.read_bytes())
                 if _manifest_identity(previous_manifest) != predecessor.get("dataset_manifest_sha256"):

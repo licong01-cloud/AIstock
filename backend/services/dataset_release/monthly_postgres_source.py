@@ -54,7 +54,7 @@ from .source_authority import (
 
 FROZEN_SOURCE_BUNDLE_SCHEMA = "aistock_monthly_frozen_source_bundle_v1"
 SOURCE_DIFF_SCHEMA = "aistock_monthly_frozen_source_diff_v1"
-POSTGRES_SOURCE_ADAPTER_VERSION = "22"
+POSTGRES_SOURCE_ADAPTER_VERSION = "23"
 REFRESH_READINESS_POLICY = "same_snapshot_target_month_before_payload_v1"
 _PARTITION_DATE = re.compile(r"(?P<start>\d{4}-\d{2}-\d{2})_(?P<end>\d{4}-\d{2}-\d{2})")
 
@@ -117,11 +117,14 @@ def _preflight_refresh_readiness(
     """
     with session_factory(profile.resource_policy) as session:
         ledger = authority._freeze_refresh_audit(session, cutoff=cutoff, checkpoint=checkpoint)
+    # Preserve the requested scope through the same provider that froze the ledger.
+    start_policy = getattr(authority, "_refresh_audit_start", None)
+    scope_start = start_policy(cutoff) if start_policy else cutoff.replace(day=1)
     ranges = sorted(
         {
             (
                 str(query.audit_dataset),
-                max(cutoff.replace(day=1), profile.minute_start_date if query.start_policy == "minute" else profile.start_date),
+                max(scope_start, profile.minute_start_date if query.start_policy == "minute" else profile.start_date),
             )
             for query in authority._database_query_specs()
             if query.date_expression is not None
@@ -361,8 +364,13 @@ class PostgresMonthlySourceAdapter:
                 "source_audit_contract": AUDIT_SCHEMA,
                 **({"incremental_revision_policy": "complete_session_pins_same_snapshot_v1"}
                    if incremental_policy else {}),
-                "business_validation_scope": "target_calendar_month_only_v1",
-                "payload_scope": "target_month_and_exact_qfq_construction_facts_v1",
+                **({
+                    "business_validation_scope": "full_deferred_candidate_else_target_calendar_month_v1",
+                    "payload_scope": "full_snapshot_or_native_month_and_exact_qfq_construction_facts_v1",
+                } if self.adapter_version == "23" else {
+                    "business_validation_scope": "target_calendar_month_only_v1",
+                    "payload_scope": "target_month_and_exact_qfq_construction_facts_v1",
+                }),
                 "factual_population_policy": "all_shsz_source_facts_independent_of_pit_v1",
                 "sector_mapping_policy": "immutable_predecessor_shared_ids_v1",
                 "historical_classification_policy": "immutable_version_qualified_effective_history_v1",
@@ -387,9 +395,11 @@ class PostgresMonthlySourceAdapter:
         target_cutoff = date.fromisoformat(str(context.plan["target_cutoff"]))
         if target_cutoff <= predecessor_cutoff:
             raise MonthlyPostgresSourceError("monthly source cutoff did not advance")
+        from .monthly_incremental import ensure_snapshot_session, full_deferred_history
         if context.plan.get("deferred_margin_cutoff"):
-            from .monthly_incremental import ensure_snapshot_session
             ensure_snapshot_session(connection, context.plan, target_cutoff)
+        full_history = full_deferred_history(context.plan)
+        month_start = None if full_history else target_cutoff.replace(day=1)
         history_proof = None
         from .monthly_build_bridge import load_monthly_predecessor_prefix
         if context.plan.get("incremental_only"):
@@ -426,7 +436,7 @@ class PostgresMonthlySourceAdapter:
                                "UNION SELECT ts_code FROM market.kline_daily_raw "
                                "WHERE trade_date BETWEEN %s AND %s AND adjust_type='none' "
                                "AND ts_code ~ '^[0-9]{6}\\.(SH|SZ)$' ORDER BY ts_code",
-                               (target_cutoff, target_cutoff.replace(day=1), target_cutoff))
+                               (target_cutoff, month_start or self.profile.start_date, target_cutoff))
                 from .source_fact_history import fact_codes
                 fact_stock_codes = fact_codes(row[0] for row in cursor.fetchall())
 
@@ -467,8 +477,10 @@ class PostgresMonthlySourceAdapter:
             if history is not None:
                 sector_mapping = {**sector_mapping, "historical_classification": history.payload}
                 from .monthly_industry_facts import capture_industry_quote_source, predecessor_context_matches
-                prefix = load_monthly_predecessor_prefix(context_plan=context.plan, profile=self.profile)
-                if prefix is not None and not predecessor_context_matches(prefix, history):
+                prefix = None if full_history else load_monthly_predecessor_prefix(
+                    context_plan=context.plan, profile=self.profile,
+                )
+                if full_history or (prefix is not None and not predecessor_context_matches(prefix, history)):
                     sector_mapping["historical_quote_source"] = capture_industry_quote_source(
                         connection, cas=self.cas, projection=history,
                     )
@@ -479,7 +491,7 @@ class PostgresMonthlySourceAdapter:
             session_factory=session_factory,
             mvcc_reuse_capability=self.mvcc_partition_reuse,
             sector_source_policy=MONTHLY_SECTOR_SOURCE_POLICY,
-            month_start=target_cutoff.replace(day=1), construction_anchors=construction_anchors,
+            month_start=month_start, construction_anchors=() if full_history else construction_anchors,
             deferred_margin_cutoff=target_cutoff if deferred_margin_sha is not None else None,
             monthly_sector_mapping=sector_mapping,
             fact_stock_codes=fact_stock_codes,
@@ -498,7 +510,9 @@ class PostgresMonthlySourceAdapter:
             # No optional caller PASS flags: only the code-owned registry may
             # install the preparation executor. Catch within snapshot.read so
             # the coordinator can still perform its repair-watermark seal.
-            if self.preparation_executor is None:
+            # Private month preparation may adopt a prefix and cannot supply
+            # independent historical evidence for a full candidate.
+            if full_history or self.preparation_executor is None:
                 raise
             plan = blocked.context.get("component_preparation_plan")
             if not isinstance(plan, Mapping) or not plan.get("eligible_component_count"):
@@ -603,7 +617,7 @@ class PostgresMonthlySourceAdapter:
         diffs = _source_diffs(
             baseline=baseline_manifest,
             current=current_reuse,
-            predecessor_cutoff=predecessor_cutoff,
+            predecessor_cutoff=self.profile.start_date - date.resolution if full_history else predecessor_cutoff,
             target_cutoff=target_cutoff,
             pit_changed=pit_changed,
         )
@@ -656,7 +670,8 @@ class PostgresMonthlySourceAdapter:
             snapshot_group_id=f"postgres:{identity.snapshot_id}",
             changes=changes,
             predecessor_cutoff=predecessor_cutoff,
-            audit_causal_history=False,
+            audit_causal_history=full_history,
+            full_history=full_history,
             deferred_margin_authority_sha256=deferred_margin_sha,
             quality_acceptance=quality_acceptance,
             checkpoint=checkpoint,
@@ -665,7 +680,7 @@ class PostgresMonthlySourceAdapter:
         # or seal. Failed audit evidence must never enter the reuse catalog.
         _require_preparable_source(gates=gates, issues_path=input_root / "source-issues.ndjson",
                                    cutoff=target_cutoff, predecessor_cutoff=predecessor_cutoff, changes=changes)
-        ready = ArtifactReadySourceBuilder(self.profile, self.cas, month_start=target_cutoff.replace(day=1)).build(
+        ready = ArtifactReadySourceBuilder(self.profile, self.cas, month_start=month_start).build(
             frozen, checkpoint=checkpoint,
         )
         loaded = load_artifact_ready_contract(
@@ -687,14 +702,14 @@ class PostgresMonthlySourceAdapter:
         if raw_limit.unexplained_missing_count or raw_limit.invalid_value_count:
             prepared_limit, prepared_artifacts = audit_prepared_limit_source(
                 cas=self.cas, frozen=frozen, profile=self.profile, raw_gate=raw_limit,
-                input_root=input_root, artifact_root=self.artifact_root, checkpoint=checkpoint,
+                input_root=input_root, artifact_root=self.artifact_root, checkpoint=checkpoint, full_history=full_history,
             )
             gates = tuple(prepared_limit if gate.gate == "suspend_limit" else gate for gate in gates)
             audit_artifacts = (*audit_artifacts, *prepared_artifacts)
         close_source_audit(cutoff=target_cutoff, predecessor_cutoff=predecessor_cutoff, gates=gates, changes=changes)
         from .monthly_minute_coverage import capture_historical_coverage
 
-        prefix = load_monthly_predecessor_prefix(context_plan=context.plan, profile=self.profile)
+        prefix = None if full_history else load_monthly_predecessor_prefix(context_plan=context.plan, profile=self.profile)
         from .monthly_construction_facts import capture_daily_catalog_history
         historical_daily = capture_daily_catalog_history(
             prefix=prefix, fact_stock_codes=fact_stock_codes, cutoff=target_cutoff,
@@ -738,6 +753,9 @@ class PostgresMonthlySourceAdapter:
             bundle["integrity_revision_pins"] = [captured[k] for k in sorted(captured)]
         if history_proof is not None:
             bundle["adj_history_revision"] = history_proof
+        if full_history:
+            bundle["full_history_start"] = self.profile.start_date.isoformat()
+            bundle["full_history_minute_start"] = self.profile.minute_start_date.isoformat()
         bundle["monthly_repair_inputs"] = repair_inputs
         if historical_minutes_ref is not None:
             bundle["historical_minute_coverage_ref"] = historical_minutes_ref.as_dict()

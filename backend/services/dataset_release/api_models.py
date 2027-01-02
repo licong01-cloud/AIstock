@@ -53,9 +53,9 @@ class UnifiedMonthlyReleaseRequest(DatasetReleaseApiModel):
         if self.candidate_only and self.activation_mode != "prepare_only":
             raise ValueError("candidate_only excludes activation")
         if self.deferred_margin_cutoff is not None and not (
-            self.candidate_only and self.incremental_only and self.deferred_margin_cutoff < self.target_cutoff
+            self.candidate_only and self.deferred_margin_cutoff < self.target_cutoff
         ):
-            raise ValueError("deferred_margin_cutoff requires a prior session and both restrictions")
+            raise ValueError("deferred_margin_cutoff requires candidate_only and a prior session")
         if any(re.fullmatch(r"dsauth_[0-9a-f]{32}", item) is None for item in self.repair_authorization_refs):
             raise ValueError("repair authorization reference format is invalid")
         if len(set(self.repair_authorization_refs)) != len(self.repair_authorization_refs):

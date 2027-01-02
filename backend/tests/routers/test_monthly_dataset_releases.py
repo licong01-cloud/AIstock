@@ -466,7 +466,8 @@ def test_receipt_index_rejects_file_changed_during_streaming(tmp_path, monkeypat
     with pytest.raises(api.MonthlyReleaseError, match="changed"):
         api._receipt_index(tmp_path)
 
-def test_local_incremental_scope_is_bound_by_the_route_and_cannot_auto_activate(tmp_path, monkeypatch):
+@pytest.mark.parametrize("incremental", [True, False])
+def test_local_scope_is_bound_by_the_route_and_cannot_auto_activate(tmp_path, monkeypatch, incremental):
     from backend.services.trading_calendar_status import TradingCalendarStatusService
 
     client, settings, _ = _client(tmp_path)
@@ -474,8 +475,8 @@ def test_local_incremental_scope_is_bound_by_the_route_and_cannot_auto_activate(
                         lambda self, day: date(2026, 9, 29))
     headers = {"Idempotency-Key": "local-tail-202609"}
     url = "/api/v1/qlib/monthly-releases"
-    body = dict(_body(), candidate_only=True, incremental_only=True, deferred_margin_cutoff="2026-09-29")
-    for changes in ({"candidate_only": False}, {"incremental_only": False}, {"candidate_only": "true"},
+    body = dict(_body(), candidate_only=True, incremental_only=incremental, deferred_margin_cutoff="2026-09-29")
+    for changes in ({"candidate_only": False}, {"incremental_only": "false"}, {"candidate_only": "true"},
                     {"activation_mode": "activate_when_ready", "activation_authorization_ref": "dsauth_" + "a"*32},
                     {"deferred_margin_cutoff": "2026-09-28"}):
         assert client.post(url, json={**body, **changes}, headers=headers).status_code == 422

@@ -151,14 +151,25 @@ class MatureMonthlyPhysicalBuildRunner:
                 raise MonthlyMatureBuildError("incremental source bundle changed before prepare")
             require_delta(context.plan, compiled.physical_plan["build_inputs"],
                           json.loads(raw).get("adj_history_revision"), prefix)
+        from .monthly_incremental import full_deferred_history
+        full_history = full_deferred_history(context.plan)
         physical_plan = dict(compiled.physical_plan)
+        if full_history:
+            inputs = physical_plan["build_inputs"]
+            if (inputs.get("monthly_legacy_predecessor") is not None or inputs.get("baseline") is not None
+                    or inputs.get("historical_minute_coverage_ref") is not None
+                    or inputs.get("historical_daily_catalog_ref") is not None
+                    or inputs.get("business_validation_scope") != {
+                        "mode": "full", "start": self.profile.start_date.isoformat(), "end": context.plan["target_cutoff"],
+                    }):
+                raise MonthlyMatureBuildError("full history build inputs differ")
         from .monthly_industry_history import load_frozen_history
         history = load_frozen_history(self.cas, context_plan=context.plan,
                                       build_inputs=physical_plan.get("build_inputs", {}))
         if history is not None:
             physical_plan["industry_history_projection_sha256"] = history.sha256
         predecessor = context.plan.get("predecessor")
-        if isinstance(predecessor, Mapping):
+        if not full_history and isinstance(predecessor, Mapping):
             # Only the durable controller plan supplies this lineage, never a
             # path from an API caller or a partial preparation SOURCE receipt.
             physical_plan["preparation_predecessor_profile_sha256"] = predecessor.get("profile_sha256")
@@ -210,6 +221,11 @@ class MatureMonthlyPhysicalBuildRunner:
             if context.plan.get("incremental_only"):
                 from .monthly_incremental import require_native_operations
                 require_native_operations(operations)
+            if full_history and (
+                sorted(str(item.get("dataset")) for item in operations) != ["daily_bin", "minute_bin"]
+                or any(item.get("mode") != "batched_full" for item in operations)
+            ):
+                raise MonthlyMatureBuildError("full candidate requires independent batched_full price exports")
             dump_refs: dict[str, CASRef] = {}
             for raw in operations:
                 operation = dict(raw)

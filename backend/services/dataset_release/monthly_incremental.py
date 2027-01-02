@@ -53,11 +53,10 @@ class MonthlyReleaseRequest:
             raise ValueError("candidate_only excludes activation")
         if self.deferred_margin_cutoff is not None and not (
             self.candidate_only
-            and self.incremental_only
             and type(self.deferred_margin_cutoff) is date
             and self.deferred_margin_cutoff < self.target_cutoff
         ):
-            raise ValueError("deferred_margin_cutoff requires candidate_only and incremental_only and a prior session")
+            raise ValueError("deferred_margin_cutoff requires candidate_only and a prior session")
         if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,63}", self.product_profile):
             raise ValueError("product_profile is invalid")
         if not self.idempotency_key.strip() or len(self.idempotency_key) > 256:
@@ -190,6 +189,65 @@ def releases_cutoff(request, state):
     )
 
 
+def can_replace_blocked(request, existing, state, predecessor):
+    if not restricted_request(existing) or state["status"] not in {"SOURCE_BLOCKED", "CANCELLED"}:
+        return False
+    if request.deferred_margin_cutoff is None:
+        return True
+
+    # Retry only the unprovable incremental prefix against the same active
+    # profile. A full SOURCE still checks the calendar and publication anew.
+    failure = state.get("last_error") or {}
+    frozen = existing.get("frozen_predecessor", {}).get("predecessor", {})
+    return (
+        request.candidate_only and not request.incremental_only
+        and existing.get("candidate_only") is True and existing.get("incremental_only") is True
+        and existing.get("deferred_margin_cutoff") == request.deferred_margin_cutoff.isoformat()
+        and frozen.get("profile_sha256") == predecessor.file_sha256
+        and state["status"] == "SOURCE_BLOCKED" and state.get("current_stage") == "SOURCE"
+        and failure.get("context", {}).get("adj_history_revision_status") == "UNKNOWN"
+    )
+
+
+def blocked_evidence(root):
+    return {
+        "operation_id": root.name,
+        "state_sha256": hashlib.sha256((root / "state.json").read_bytes()).hexdigest(),
+        "request_sha256": hashlib.sha256((root / "request.json").read_bytes()).hexdigest(),
+    }
+
+
+def independently_superseded(store, state):
+    """Published successor intents are the retirement index for immutable SOURCE evidence."""
+    if state["status"] != "SOURCE_BLOCKED":
+        return False
+    from .monthly_unified import MonthlyReleaseConflict, _read_json
+
+    for path in store.operations.glob("*/replacement.json"):
+        intent = _read_json(path, label="monthly replacement")
+        if state["operation_id"] not in intent.get("immutable_predecessors", ()):
+            continue
+        if intent["operation_id"] != path.parent.name:
+            raise MonthlyReleaseConflict("replacement identity differs")
+        verify_retirement(store, path.parent, state["operation_id"], intent)
+        return True
+    return False
+
+
+def verify_retirement(store, root, prior, intent):
+    from .monthly_unified import MonthlyReleaseConflict, _read_json
+
+    plan = _read_json(root / "plan.json", label="replacement plan")
+    state = _read_json(root / "state.json", label="replacement state")
+    evidence = store.operation_root(prior)
+    if (intent["predecessors"] != [prior] or intent["immutable_predecessors"] != [prior]
+            or store.read_request(prior)["product_profile"] != plan["product_profile"]
+            or state["operation_id"] != plan["operation_id"] or plan["operation_id"] != intent["operation_id"]
+            or state["plan_sha256"] != _digest(plan) or not full_deferred_history(plan)
+            or plan["supersedes_blocked_source"] != blocked_evidence(evidence)):
+        raise MonthlyReleaseConflict("blocked SOURCE replacement evidence differs")
+
+
 def finish_replacement(store, product):
     """Replay the single committed intent under the product lock, before exposing its state."""
     from .monthly_unified import MonthlyReleaseConflict, _exclusive_lock, _read_json
@@ -209,6 +267,14 @@ def finish_replacement(store, product):
                 continue
             if previous.get("superseded_by") or previous["status"] not in {"SOURCE_BLOCKED", "CANCELLED"}:
                 raise MonthlyReleaseConflict("replacement predecessor is no longer eligible")
+            if prior in intent.get("immutable_predecessors", ()):
+                if previous["status"] != "SOURCE_BLOCKED" or independently_superseded(store, previous):
+                    raise MonthlyReleaseConflict("immutable predecessor is no longer eligible")
+                # Publication of the intent itself retires this operation.
+                with _exclusive_lock(store.operation_root(prior) / ".operation.lock"):
+                    verify_retirement(store, committed, prior, intent)
+                    committed.rename(destination)
+                return
             store.update_state(prior, status="CANCELLED", current_stage=None,
                                superseded_by=successor, superseded_status=previous["status"])
     committed.rename(destination)
@@ -267,7 +333,8 @@ def _resume_locked(store, operation_id, root):
 
     with _exclusive_lock(root / ".writer.lock"):
         state = store.read_state(operation_id)
-        if state.get("superseded_by") or (root / "receipts" / "superseded.json").exists():
+        if (independently_superseded(store, state) or state.get("superseded_by")
+                or (root / "receipts" / "superseded.json").exists()):
             raise MonthlyReleaseConflict("superseded immutable candidate cannot be resumed")
         if state["status"] not in {"SOURCE_BLOCKED", "FAILED", "CANCELLED"}:
             raise MonthlyReleaseConflict("operation is not resumable")
@@ -281,19 +348,22 @@ def _resume_locked(store, operation_id, root):
                                   cancel_requested=False, last_error=None, policy_read_error=False)
 
 
-def legacy_source_digest(pipeline, current_digest):
-    """Only the exact v21 Postgres contract with unchanged producer and configuration is compatible."""
+def legacy_source_digests(pipeline, current_digest):
+    """Keep ordinary sealed month checkpoints only under exact historical producer identities."""
     from .monthly_postgres_source import PostgresMonthlySourceAdapter
     from .monthly_source_producer import AuditedMonthlySourceProducer
 
     producer = getattr(pipeline, "producers", {}).get("SOURCE")
     if type(producer) is not AuditedMonthlySourceProducer or type(producer.adapter) is not PostgresMonthlySourceAdapter:
-        return None
+        return ()
     identity = dict(producer.contract_identity())
-    if identity["adapter_version"] != "22" or _digest(identity) != current_digest:
-        return None
-    legacy = replace(producer, adapter=replace(producer.adapter, adapter_version="21"))
-    return _digest(legacy.contract_identity())
+    if _digest(identity) != current_digest:
+        return ()
+    versions = {"23": ("22", "21"), "22": ("21",)}
+    return tuple(
+        _digest(replace(producer, adapter=replace(producer.adapter, adapter_version=version)).contract_identity())
+        for version in versions.get(identity["adapter_version"], ())
+    )
 
 
 def policy_failure(store, operation_id, stage, exc):
@@ -363,6 +433,10 @@ def verify_binding(root, plan, expected):
         raise MonthlyReleaseConflict("deferred financing binding identity differs")
 
 
+def full_deferred_history(plan):
+    return bool(plan.get("candidate_only") and plan.get("deferred_margin_cutoff") and not plan.get("incremental_only"))
+
+
 def policy_fields(plan):
     if not plan.get("candidate_only"):
         return {}
@@ -376,6 +450,8 @@ def policy_fields(plan):
             delta_start=plan["target_cutoff"][:8] + "01",
             delta_end=plan["target_cutoff"],
         )
+    if full_deferred_history(plan):
+        result.update(full_history_price_export=True, business_validation_scope="full")
     if plan.get("deferred_margin_cutoff"):
         inputs = repair_payload(plan)
         if plan.get("monthly_repair_inputs") != inputs:

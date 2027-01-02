@@ -475,10 +475,9 @@ def compile_initial_monthly_build(
 ) -> CompiledMonthlyBuild:
     """Compile a unified-v2 physical build from sealed SOURCE evidence.
 
-    Inherit the controller-bound physical prefix and append the latest natural
-    month. Absence of an old CAS baseline is not a reason to export history.
-    Historical source corrections must be supplied as approved repair inputs;
-    this compiler never silently converts them into an all-history rebuild.
+    An explicitly deferred full candidate must carry a sealed history
+    starting at the profile boundary. Native monthly work always requires
+    its controller-bound prefix, even when historical CAS evidence is absent.
     """
 
     try:
@@ -541,27 +540,56 @@ def compile_initial_monthly_build(
         expected_source_content_root=frozen.source_content_root,
         expected_pit_snapshot_digest=frozen.pit_snapshot_digest,
     )
-    prefix = load_monthly_predecessor_prefix(context_plan=context_plan, profile=profile)
-    month_start = target_cutoff.replace(day=1)
-    try:
-        require_preceding_month_prefix(prefix, month_start=month_start)
-    except LegacyMonthlyPrefixError as exc:
-        raise MonthlyBuildBridgeError(str(exc)) from exc
-    bounded_actions = monthly_actions
-    if context_plan.get("incremental_only"):
-        from .monthly_incremental import delta_actions, require_delta
+    from .monthly_incremental import full_deferred_history
+
+    full_history = full_deferred_history(context_plan)
+    if not full_history and "full_history_start" in bundle:
+        raise MonthlyBuildBridgeError("full-history SOURCE cannot feed a native month")
+    if full_history:
+        if (bundle.get("full_history_start") != profile.start_date.isoformat()
+                or bundle.get("full_history_minute_start") != profile.minute_start_date.isoformat()
+                or bundle.get("historical_minute_coverage_ref") is not None
+                or bundle.get("historical_daily_catalog_ref") is not None):
+            raise MonthlyBuildBridgeError("full candidate requires a frozen full-history SOURCE")
+        action_plan = _physical_action_plan(monthly_actions, force_full_rebuild=True)
+        history_inputs = {
+            "business_validation_scope": {
+                "start": profile.start_date.isoformat(), "end": target_cutoff.isoformat(), "mode": "full",
+            },
+        }
+    else:
+        prefix = load_monthly_predecessor_prefix(context_plan=context_plan, profile=profile)
+        month_start = target_cutoff.replace(day=1)
         try:
-            bounded_actions = delta_actions(monthly_actions, source_scope.get("changes", ()))
-        except ValueError as exc:
+            require_preceding_month_prefix(prefix, month_start=month_start)
+        except LegacyMonthlyPrefixError as exc:
             raise MonthlyBuildBridgeError(str(exc)) from exc
-    action_plan = _physical_action_plan(bounded_actions)
-    if any(item.action not in {PhysicalAction.REUSE, PhysicalAction.INCREMENTAL} for item in action_plan.actions):
-        raise MonthlyBuildBridgeError("historical source correction requires an approved repair input, not a full export")
-    # A new calendar month always needs a physical tail, even when SOURCE
-    # cannot compare an old source receipt and therefore labels it REUSE.
-    action_plan = _physical_action_plan({**monthly_actions, **{
-        name: MonthlyAction.INCREMENTAL.value for name in _PHYSICAL_COMPONENTS
-    }})
+        bounded_actions = monthly_actions
+        if context_plan.get("incremental_only"):
+            from .monthly_incremental import delta_actions, require_delta
+            try:
+                bounded_actions = delta_actions(monthly_actions, source_scope.get("changes", ()))
+            except ValueError as exc:
+                raise MonthlyBuildBridgeError(str(exc)) from exc
+        action_plan = _physical_action_plan(bounded_actions)
+        if any(item.action not in {PhysicalAction.REUSE, PhysicalAction.INCREMENTAL} for item in action_plan.actions):
+            raise MonthlyBuildBridgeError("historical source correction requires an approved repair input, not a full export")
+        # A new calendar month always needs a physical tail, even when SOURCE
+        # cannot compare an old source receipt and therefore labels it REUSE.
+        action_plan = _physical_action_plan({**monthly_actions, **{
+            name: MonthlyAction.INCREMENTAL.value for name in _PHYSICAL_COMPONENTS
+        }})
+        history_inputs = {
+            "monthly_legacy_predecessor": {
+                "predecessor": dict(predecessor),
+                "predecessor_manifest_ref": dict(context_plan["predecessor_manifest_ref"]),
+            },
+            "historical_minute_coverage_ref": bundle.get("historical_minute_coverage_ref"),
+            "historical_daily_catalog_ref": bundle.get("historical_daily_catalog_ref"),
+            "business_validation_scope": {
+                "start": month_start.isoformat(), "end": target_cutoff.isoformat(), "mode": "month_delta",
+            },
+        }
     effective_partitions: dict[str, list[dict[str, Any]]] = {}
     for component in Component:
         manifest = cas.get_json_bounded(
@@ -592,18 +620,9 @@ def compile_initial_monthly_build(
         "profile": profile.profile,
         "scope": "full",
         "cutoff": target_cutoff.isoformat(),
-        "monthly_legacy_predecessor": {
-            "predecessor": dict(predecessor),
-            "predecessor_manifest_ref": dict(context_plan["predecessor_manifest_ref"]),
-        },
+        **history_inputs,
         "source_bundle_sha256": bundle_sha,
         "monthly_repair_inputs": context_plan.get("monthly_repair_inputs"),
-        "historical_minute_coverage_ref": bundle.get("historical_minute_coverage_ref"),
-        "historical_daily_catalog_ref": bundle.get("historical_daily_catalog_ref"),
-        "business_validation_scope": {
-            "start": month_start.isoformat(), "end": target_cutoff.isoformat(),
-            "mode": "month_delta",
-        },
         "logical_request_key": digest_named_fields(
             "aistock_monthly_build_logical_request_v1",
             {

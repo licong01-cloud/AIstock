@@ -564,8 +564,8 @@ def audit_margin_publication(
 
 
 def audit_prepared_limit_source(*, cas, frozen, profile, raw_gate, input_root, artifact_root,
-                               checkpoint=lambda: None):
-    """Audit effective limits only; never reread minute rows or old-month facts."""
+                               checkpoint=lambda: None, full_history=False):
+    """Recheck effective limits over the same sessions as the raw gate."""
     from .artifact_ready_build_source import ArtifactReadyBuildSource
     from .contracts import Component
     from .monthly_shared_components import _pit_intervals
@@ -576,7 +576,8 @@ def audit_prepared_limit_source(*, cas, frozen, profile, raw_gate, input_root, a
         source_partitions=tuple(partition.as_build_input() for partition in frozen.partitions),
         artifact_ready_contract_ref=frozen.artifact_ready_contract_ref,
     )
-    start, end = frozen.official_cutoff.replace(day=1), frozen.official_cutoff
+    end = frozen.official_cutoff
+    start = profile.start_date if full_history else end.replace(day=1)
     dates = tuple(_day(row["cal_date"]) for partition in source.ordered_partitions(
         Component.DAILY_BIN, "trading_calendar", date_ranges=((start, end),),
     ) for row in partition.rows)
@@ -640,6 +641,7 @@ def audit_frozen_source(
     predecessor_cutoff: date,
     checkpoint: Callable[[], None] = lambda: None,
     audit_causal_history: bool = True,
+    full_history: bool = False,
     deferred_margin_authority_sha256: str | None = None,
     quality_acceptance: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[SourceGateEvidence, ...], tuple[SourceArtifact, ...]]:
@@ -670,7 +672,7 @@ def audit_frozen_source(
             checkpoint()
 
     calendar = tuple(_day(row["cal_date"]) for row in stream("trading_calendar"))
-    audit_start = frozen.official_cutoff.replace(day=1)
+    audit_start = profile.start_date if full_history else frozen.official_cutoff.replace(day=1)
     validate_trading_calendar(
         sessions=tuple(day for day in calendar if day >= audit_start), cutoff=frozen.official_cutoff,
     )

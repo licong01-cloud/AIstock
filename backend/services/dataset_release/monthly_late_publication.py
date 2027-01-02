@@ -46,8 +46,12 @@ def effective_margin_deferral(connection, payload, *, trade_date: str):
     if result["deferred_trade_date"] is None:
         return result
     with connection.cursor() as cursor:
-        cursor.execute("SELECT EXISTS (SELECT 1 FROM market.margin_detail WHERE trade_date=%s)",
-                       (date.fromisoformat(trade_date),))
+        cursor.execute(
+            "SELECT EXISTS (SELECT 1 FROM market.margin_detail WHERE trade_date=%s "
+            "UNION ALL SELECT 1 FROM market.dataset_date_refresh_audit "
+            "WHERE dataset='margin_detail' AND status='success' AND trade_date=%s)",
+            (date.fromisoformat(trade_date),) * 2,
+        )
         available = bool(cursor.fetchone()[0])
     return resolve_margin_deferral(payload, trade_date=trade_date, source_available=available)
 

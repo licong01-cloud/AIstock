@@ -28,8 +28,9 @@ class MonthlyObservedSourceAuthority(MonthlySourceAuthority):
             raise SourceProviderContractError("monthly source start must be the natural month start")
         self._month_start = month_start
         if deferred_margin_cutoff is not None and (
-            type(deferred_margin_cutoff) is not date or deferred_margin_cutoff.replace(day=1) != month_start
-            or deferred_margin_cutoff <= month_start
+            type(deferred_margin_cutoff) is not date
+            or (month_start is not None and deferred_margin_cutoff.replace(day=1) != month_start)
+            or deferred_margin_cutoff.day == 1
         ):
             raise SourceProviderContractError("deferred financing date is outside the target month")
         self._deferred_margin_cutoff = deferred_margin_cutoff
@@ -51,12 +52,12 @@ class MonthlyObservedSourceAuthority(MonthlySourceAuthority):
     def _freeze_refresh_audit(self, session, *, cutoff, checkpoint, read_chunk_rows=None):
         ledger = super()._freeze_refresh_audit(session, cutoff=cutoff, checkpoint=checkpoint,
                                              read_chunk_rows=read_chunk_rows)
-        if self._month_start is None:
+        if self._month_start is None and self._deferred_margin_cutoff is None:
             return ledger
         # A source-wide verdict is never rewritten as consumer completeness.
         # These bounded reads share the SOURCE snapshot; later frozen fact gates
         # still check every required key and export still includes all facts.
-        start = self._month_start
+        start = self._month_start or self.profile.start_date
         fetch = read_chunk_rows or self.profile.resource_policy.validation_read_chunk_rows
         params = {"start": start, "end": cutoff, "cutoff": cutoff}
         days = tuple(d for d in ledger.trading_dates if start <= d <= cutoff)
@@ -174,15 +175,12 @@ class MonthlyObservedSourceAuthority(MonthlySourceAuthority):
             source_cutoff = cutoff - date.resolution
         requests = super()._partition_requests(
             query, source_cutoff, pit_snapshot=pit_snapshot, selected_stock_codes=selected_stock_codes,
-            # Shared BUILD already inherits the frozen factual suspend prefix,
-            # including raw events and reviewed historical resolutions. Sparse
-            # events do not justify re-reading/auditing all historical months.
-            # Explicit historical repairs retain their separate bound inputs.
+            # Only a native tail may rely on inherited historical facts.
             start_override=self._month_start if query.date_expression is not None else None,
         )
         identity = load_default_security_source_identity_manifest() if query.query_id == "moneyflow_ts" else None
         for key, params in requests:
-            if source_cutoff != cutoff:
+            if source_cutoff != cutoff and params["end"] == source_cutoff:
                 # Keep the shared logical month backing identity. Its actual
                 # query end and the deliberately withheld date remain explicit
                 # parameters; raw row counts/min/max never claim a cutoff fact.
@@ -199,6 +197,23 @@ class MonthlyObservedSourceAuthority(MonthlySourceAuthority):
                     },
                 )}
             yield key, params
+
+    def _iter_execution_rows(self, session, *, query, semantic_params, pressure_rung, fetch_rows):
+        if (self._month_start is None and self._deferred_margin_cutoff is not None and pressure_rung == 0
+                and query.query_id in {"kline_daily_raw", "adj_factor", "stk_limit"}):
+            # One imported snapshot and one logical partition. The exporter
+            # batches code-major facts sequentially, so no cross-batch merge
+            # or second database connection is needed during BUILD.
+            from backend.qlib_exporter.authoritative_bin_exporter import daily_code_batches
+            codes = sorted(semantic_params["codes"])
+            if not codes or len(set(codes)) != len(codes) or query.key_columns[0] != "ts_code":
+                raise SourceProviderContractError("full price export requires stock-major SOURCE facts")
+            for batch in daily_code_batches(codes):
+                yield from session.stream(query.query_id, {**semantic_params, "codes": batch}, fetch_rows=fetch_rows)
+            return
+        yield from super()._iter_execution_rows(
+            session, query=query, semantic_params=semantic_params, pressure_rung=pressure_rung, fetch_rows=fetch_rows,
+        )
 
     def _seal_query_partition(self, session, *, query, partition_key, **kwargs):
         if kwargs.get("payload_observer") is not None:

@@ -2275,8 +2275,8 @@ def test_daily_basic_valuation_audit_flags_only_a_whole_column_outage():
                        "trade_date": gap_day.isoformat(), "reason": "valuation_partition_field_unavailable",
                        "details": {"missing_fields": ["pe", "ps"]}}]
 
-@pytest.mark.parametrize("deferred", [False, True])
-def test_local_candidate_atomic_submission_and_worker_terminal(tmp_path, monkeypatch, deferred):
+@pytest.mark.parametrize("incremental,deferred", [(True, False), (True, True), (False, True)])
+def test_local_candidate_atomic_submission_and_worker_terminal(tmp_path, monkeypatch, incremental, deferred):
     from backend.services.dataset_release.monthly_repair_inputs import deferred_margin_authority
     from backend.services.trading_calendar_status import TradingCalendarStatusService
 
@@ -2294,12 +2294,10 @@ def test_local_candidate_atomic_submission_and_worker_terminal(tmp_path, monkeyp
     _canonical(service.active_profile, profile)
     active = service.active_profile.read_bytes()
     monkeypatch.setattr(TradingCalendarStatusService, "latest_trading_day_on_or_before", lambda self, day: prior)
-    request = replace(_request(), target_cutoff=cutoff, candidate_only=True, incremental_only=True,
+    request = replace(_request(), target_cutoff=cutoff, candidate_only=True, incremental_only=incremental,
                       deferred_margin_cutoff=prior if deferred else None)
     with pytest.raises(ValueError):
         replace(request, candidate_only=False, deferred_margin_cutoff=prior)
-    with pytest.raises(ValueError):
-        replace(request, incremental_only=False, deferred_margin_cutoff=prior)
     with pytest.raises(ValueError):
         replace(request, activation_mode="activate_when_ready", activation_authorization_ref="dsauth_" + "0"*32)
     with pytest.raises(MonthlyReleaseRequestInvalid, match="official"):
@@ -2331,8 +2329,13 @@ def test_local_candidate_atomic_submission_and_worker_terminal(tmp_path, monkeyp
     state = worker.run_once()
     assert state["status"] == "LOCAL_VALIDATED", state.get("last_error")
     assert service.store.read_checkpoint(operation, "CONSUMER_VALIDATE") is None
-    assert state["delta_start"] == "2026-12-01" and state["delta_end"] == "2026-12-31"
-    assert state["business_validation_scope"] == "month_delta" and state["full_history_price_export"] is False
+    if incremental:
+        assert state["delta_start"] == "2026-12-01" and state["delta_end"] == "2026-12-31"
+        assert state["business_validation_scope"] == "month_delta" and state["full_history_price_export"] is False
+    else:
+        assert "incremental_only" not in plan and "delta_start" not in state
+        assert state["full_history_price_export"] is True
+        assert state["business_validation_scope"] == "full"
     assert state["deployment_count"] == state["activation_count"] == 0
     assert worker.run_once() is None
     assert service.run(operation) == state
@@ -2410,7 +2413,7 @@ def test_audited_incremental_predecessor_cannot_be_silently_replaced(tmp_path):
     assert not service.store.operations.exists()
 
 
-@pytest.mark.parametrize("reason", ["UNKNOWN", "partial", "complete", "cancel"])
+@pytest.mark.parametrize("reason", ["UNKNOWN", "partial", "complete", "cancel", "full"])
 def test_strict_replacement_serializes_and_preserves_blocked_evidence(tmp_path, monkeypatch, reason):
     from concurrent.futures import ThreadPoolExecutor
     from backend.services.dataset_release.monthly_incremental import reject_arrived_margin, verify_revisions
@@ -2425,19 +2428,29 @@ def test_strict_replacement_serializes_and_preserves_blocked_evidence(tmp_path, 
     evidence = {p: p.read_bytes() for p in root.rglob("*.json") if p.name != "state.json"}
 
     def blocked(**kwargs):
-        if reason == "UNKNOWN":
+        if reason in {"UNKNOWN", "full"}:
             verify_revisions(["2026-08-31"], [], [])
         reject_arrived_margin(kwargs["plan"], {"deferred_trade_date": None})
 
     monkeypatch.setattr(pipeline, "run_stage", blocked)
     state = service.run(old)
     assert state["status"] == "SOURCE_BLOCKED"
+    if reason == "full":
+        evidence = {p: p.read_bytes() for p in root.rglob("*.json")}
     if reason == "cancel":
         assert service.cancel(old)["status"] == "CANCELLED"
 
+    full = replace(request, incremental_only=False, idempotency_key="full")
+    with pytest.raises(MonthlyReleaseConflict):
+        service.submit(replace(request, idempotency_key="same-mode"))
+    if reason not in {"UNKNOWN", "full"}:
+        with pytest.raises(MonthlyReleaseConflict):
+            service.submit(full)
+
     def submit(key):
         try:
-            return service.submit(replace(request, deferred_margin_cutoff=None, idempotency_key=key))["operation_id"]
+            successor = full if reason == "full" else replace(request, deferred_margin_cutoff=None)
+            return service.submit(replace(successor, idempotency_key=key))["operation_id"]
         except MonthlyReleaseConflict:
             return None
 
@@ -2445,6 +2458,27 @@ def test_strict_replacement_serializes_and_preserves_blocked_evidence(tmp_path, 
         winners = list(filter(None, pool.map(submit, ["strict-one", "strict-two"])))
     assert len(winners) == 1
     assert service.store.pending_operation_ids() == tuple(winners)
+    if reason == "full":
+        import hashlib
+        pins = {name: hashlib.sha256(evidence[root / name]).hexdigest() for name in ("state.json", "request.json")}
+        assert service.submit(request) == state
+        assert service.run(old) == service.cancel(old) == state
+        assert state["status"] == "SOURCE_BLOCKED" and state["current_stage"] == "SOURCE"
+        with pytest.raises(MonthlyReleaseConflict, match="superseded"):
+            service.resume(old)
+        with pytest.raises(MonthlyReleaseConflict):
+            service.submit(replace(full, idempotency_key="competitor"))
+        successor_plan = service.store.read_plan(winners[0])
+        assert successor_plan["supersedes_blocked_source"] == {
+            "operation_id": old, "state_sha256": pins["state.json"], "request_sha256": pins["request.json"],
+        }
+        service.store.update_state(winners[0], status="SOURCE_BLOCKED", current_stage="SOURCE")
+        with pytest.raises(MonthlyReleaseConflict, match="cannot chain"):
+            service.submit(replace(request, incremental_only=False, deferred_margin_cutoff=None, idempotency_key="chain"))
+        assert service.store.read_state(old) == state
+        assert {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in pins} == pins
+        assert {p: p.read_bytes() for p in root.rglob("*.json")} == evidence
+        return
     assert service.submit(request)["superseded_by"] == winners[0]
     with pytest.raises(MonthlyReleaseConflict, match="superseded"):
         service.resume(old)

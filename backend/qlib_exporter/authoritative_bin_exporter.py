@@ -662,6 +662,12 @@ def rewrite_stock_all_txt_for_ipo_filter(
 _DAILY_BATCH_SIZE = 64
 
 
+def daily_code_batches(codes: Sequence[str]) -> Iterable[Sequence[str]]:
+    """Use the same bounded instrument windows for direct and frozen PG reads."""
+    for offset in range(0, len(codes), _DAILY_BATCH_SIZE):
+        yield codes[offset : offset + _DAILY_BATCH_SIZE]
+
+
 class _DailyBatch:
     """Lazy per-query cache for a single bounded, read-only daily snapshot."""
 
@@ -1874,8 +1880,7 @@ def export_stock_daily_csv(
     rule_derived_limit_rows = 0
     resumed_csv_files = 0
     use_batches = len(codes) > 1 and _DAILY_BATCH_SIZE > 1
-    for offset in range(0, len(codes), _DAILY_BATCH_SIZE):
-        chunk = codes[offset : offset + _DAILY_BATCH_SIZE]
+    for chunk in daily_code_batches(codes):
         with capture_read_snapshot() if use_batches else nullcontext() as conn:
             batch = _DailyBatch(conn, chunk) if conn is not None else None
             for code in chunk:
